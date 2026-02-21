@@ -8,7 +8,7 @@ effort to develop comprehensive code style guidelines for the Asterinas project.
 ## Dataset
 
 A pre-collected snapshot of the dataset (1,853 PRs) is available on the
-[`dataset_20260221`](https://github.com/tatetian/asterinas-pr-reviews/tree/dataset_20260221)
+[`dataset_20260221`](https://github.com/asterinas/pr-review-analysis/tree/dataset_20260221)
 branch. To use it locally:
 
 ```bash
