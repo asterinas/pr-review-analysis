@@ -5,6 +5,20 @@ Tooling to collect, analyze, and summarize the code review history of
 The distilled best practices inform the project's
 [style guidelines](https://asterinas.github.io/book/to-contribute/style-guidelines/).
 
+## Dataset
+
+A pre-collected snapshot of the dataset (1,853 PRs) is available on the
+[`dataset_20260221`](https://github.com/tatetian/asterinas-pr-reviews/tree/dataset_20260221)
+branch. To use it locally:
+
+```bash
+git fetch origin dataset_20260221
+git checkout dataset_20260221 -- dataset/ analysis.json summary.json
+```
+
+This lets you skip the collection step and jump straight to analysis or
+browsing.
+
 ## Prerequisites
 
 - Python 3.10+
@@ -45,8 +59,8 @@ representative examples from real reviews.
 ├── README.md
 ├── collect.py          # Step 1 — fetch PR reviews via GitHub API
 ├── analyze.py          # Step 2 — classify comments into themes
-├── dataset/            # Raw per-PR JSON files (gitignored)
-├── analysis.json       # Theme analysis output (gitignored)
-├── summary.json        # Intermediate summary (gitignored)
+├── dataset/            # Raw per-PR JSON files (gitignored on main)
+├── analysis.json       # Theme analysis output (gitignored on main)
+├── summary.json        # Intermediate summary (gitignored on main)
 └── summary.md          # Final human-readable best-practices document
 ```
