@@ -23,7 +23,8 @@ def load_all_comments():
     review_level = []  # top-level review bodies
 
     for f in files:
-        d = json.load(open(f))
+        with open(f) as fp:
+            d = json.load(fp)
         pr_num = d["number"]
         pr_title = d["title"]
 
@@ -325,7 +326,6 @@ THEME_PATTERNS = {
 def classify_comment(body: str) -> dict[str, float]:
     """Return a dict of theme -> score for a comment."""
     scores = {}
-    body_lower = body.lower()
     for theme, cfg in THEME_PATTERNS.items():
         score = 0.0
         for pattern, weight in cfg["patterns"]:
