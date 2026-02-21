@@ -1,0 +1,84 @@
+{
+  "number": 1218,
+  "title": "Support Interrupt Remapping and Queued Invalidation in IOMMU",
+  "url": "https://github.com/asterinas/asterinas/pull/1218",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2024-08-22T08:46:41Z",
+  "merged_at": "2024-11-09T02:42:46Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-06T09:08:17Z",
+      "body": "Good job on implementing interrupt remapping! It is important to guard against (potential) malicious interrupts from peripheral devices. IOMMU is not enabled in CI until a recent PR #1537 . Could you double check that this IOMMU feature is indeed enabled in the CI test?",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci/capability/msix.rs",
+          "line": 178,
+          "diff_hunk": "@@ -163,18 +164,41 @@ impl CapabilityMsixData {\n     }\n \n     /// Enables an interrupt line, it will replace the old handle with the new handle.\n-    pub fn set_interrupt_vector(&mut self, handle: IrqLine, index: u16) {\n+    pub fn set_interrupt_vector(&mut self, irq: IrqLine, index: u16) {\n         if index >= self.table_size {\n             return;\n         }\n-        self.table_bar\n-            .io_mem()\n-            .write_val(\n-                (16 * index + 8) as usize + self.table_offset,\n-                &(handle.num() as u32),\n-            )\n-            .unwrap();\n-        let old_handles = core::mem::replace(&mut self.irqs[index as usize], Some(handle));\n+        if has_interrupt_remapping() {\n+            let mut handle = irq.inner_irq().bind_remapping_entry().unwrap().lock();\n+            // Enable irt entry\n+            let irt_entry_mut = handle.irt_entry_mut().unwrap();\n+            irt_entry_mut.enable_default(irq.num() as u32);\n+\n+            // Use remappable format\n+            let mut address = 0xFEE0_0000u32;",
+          "body": "Where does this magical address come from?"
+        },
+        {
+          "path": "ostd/src/bus/pci/capability/msix.rs",
+          "line": 188,
+          "diff_hunk": "@@ -163,18 +164,41 @@ impl CapabilityMsixData {\n     }\n \n     /// Enables an interrupt line, it will replace the old handle with the new handle.\n-    pub fn set_interrupt_vector(&mut self, handle: IrqLine, index: u16) {\n+    pub fn set_interrupt_vector(&mut self, irq: IrqLine, index: u16) {\n         if index >= self.table_size {\n             return;\n         }\n-        self.table_bar\n-            .io_mem()\n-            .write_val(\n-                (16 * index + 8) as usize + self.table_offset,\n-                &(handle.num() as u32),\n-            )\n-            .unwrap();\n-        let old_handles = core::mem::replace(&mut self.irqs[index as usize], Some(handle));\n+        if has_interrupt_remapping() {\n+            let mut handle = irq.inner_irq().bind_remapping_entry().unwrap().lock();\n+            // Enable irt entry\n+            let irt_entry_mut = handle.irt_entry_mut().unwrap();\n+            irt_entry_mut.enable_default(irq.num() as u32);\n+\n+            // Use remappable format\n+            let mut address = 0xFEE0_0000u32;\n+            address |= 0b1_1000;\n+            address |= (handle.index() as u32 & 0x7FFF) << 5;\n+            address |= (handle.index() as u32 & 0x8000) >> 13;",
+          "body": "Could you add comments to explain the intentions of these lines? And where do the bit patterns, masks, and offsets come from? Giving them self-describing names would be good."
+        },
+        {
+          "path": "ostd/src/arch/x86/iommu/registers/mod.rs",
+          "line": 143,
+          "diff_hunk": "@@ -98,6 +111,93 @@ impl IommuRegisters {\n         while !self.global_status().contains(GlobalStatus::TES) {}\n     }\n \n+    /// Enable Interrupt Remapping with IntRemappingTable\n+    pub(super) fn enable_interrupt_remapping(&mut self, table: &'static IntRemappingTable) {\n+        assert!(self\n+            .extended_capability()\n+            .flags()\n+            .contains(ExtendedCapabilityFlags::IR));\n+        // Set interrupt remapping table address\n+        self.interrupt_remapping_table_addr.write(table.encode());\n+        self.write_global_command(GlobalCommand::SIRTP, true);\n+        while !self.global_status().contains(GlobalStatus::IRTPS) {}\n+\n+        // Enable Interrupt Remapping\n+        self.write_global_command(GlobalCommand::IRE, true);\n+        while !self.global_status().contains(GlobalStatus::IRES) {}\n+\n+        // Invalidate interrupt cache\n+        if self.global_status().contains(GlobalStatus::QIES) {\n+            let mut queue = QUEUE.get().unwrap().lock();\n+            queue.append_descriptor(InterruptEntryCache::global_invalidation().0);\n+            let tail = queue.tail();\n+            self.invalidate.queue_tail.write((tail << 4) as u64);\n+            while (self.invalidate.queue_head.read() >> 4) == tail as u64 - 1 {}",
+          "body": "In theory, `tail` could be 0. I think we should avoid writing `tail - 1`."
+        },
+        {
+          "path": "ostd/src/arch/x86/iommu/registers/mod.rs",
+          "line": 145,
+          "diff_hunk": "@@ -98,6 +111,93 @@ impl IommuRegisters {\n         while !self.global_status().contains(GlobalStatus::TES) {}\n     }\n \n+    /// Enable Interrupt Remapping with IntRemappingTable\n+    pub(super) fn enable_interrupt_remapping(&mut self, table: &'static IntRemappingTable) {\n+        assert!(self\n+            .extended_capability()\n+            .flags()\n+            .contains(ExtendedCapabilityFlags::IR));\n+        // Set interrupt remapping table address\n+        self.interrupt_remapping_table_addr.write(table.encode());\n+        self.write_global_command(GlobalCommand::SIRTP, true);\n+        while !self.global_status().contains(GlobalStatus::IRTPS) {}\n+\n+        // Enable Interrupt Remapping\n+        self.write_global_command(GlobalCommand::IRE, true);\n+        while !self.global_status().contains(GlobalStatus::IRES) {}\n+\n+        // Invalidate interrupt cache\n+        if self.global_status().contains(GlobalStatus::QIES) {\n+            let mut queue = QUEUE.get().unwrap().lock();\n+            queue.append_descriptor(InterruptEntryCache::global_invalidation().0);\n+            let tail = queue.tail();\n+            self.invalidate.queue_tail.write((tail << 4) as u64);\n+            while (self.invalidate.queue_head.read() >> 4) == tail as u64 - 1 {}\n+\n+            queue.append_descriptor(0x5 | 0x10);",
+          "body": "I would really appreciate if the low-level, hardware-interacting code can be written in a more readable way. As a good starter, all magic numbers should be replaced by consts with good, self-describing names or associated with comments. It is quite easy to introduce programming mistakes in low-level code. Writing readable code reduces the odds of such mistakes. Plenty of programming mistakes have been found in the past. Recent examples can be found in #1552."
+        },
+        {
+          "path": "ostd/src/arch/x86/iommu/registers/mod.rs",
+          "line": 161,
+          "diff_hunk": "@@ -98,6 +111,93 @@ impl IommuRegisters {\n         while !self.global_status().contains(GlobalStatus::TES) {}\n     }\n \n+    /// Enable Interrupt Remapping with IntRemappingTable\n+    pub(super) fn enable_interrupt_remapping(&mut self, table: &'static IntRemappingTable) {\n+        assert!(self\n+            .extended_capability()\n+            .flags()\n+            .contains(ExtendedCapabilityFlags::IR));\n+        // Set interrupt remapping table address\n+        self.interrupt_remapping_table_addr.write(table.encode());\n+        self.write_global_command(GlobalCommand::SIRTP, true);\n+        while !self.global_status().contains(GlobalStatus::IRTPS) {}\n+\n+        // Enable Interrupt Remapping\n+        self.write_global_command(GlobalCommand::IRE, true);\n+        while !self.global_status().contains(GlobalStatus::IRES) {}\n+\n+        // Invalidate interrupt cache\n+        if self.global_status().contains(GlobalStatus::QIES) {\n+            let mut queue = QUEUE.get().unwrap().lock();\n+            queue.append_descriptor(InterruptEntryCache::global_invalidation().0);\n+            let tail = queue.tail();\n+            self.invalidate.queue_tail.write((tail << 4) as u64);\n+            while (self.invalidate.queue_head.read() >> 4) == tail as u64 - 1 {}\n+\n+            queue.append_descriptor(0x5 | 0x10);\n+            let tail = queue.tail();\n+            self.invalidate.queue_tail.write((tail << 4) as u64);\n+            while self.invalidate.completion_status.read() == 0 {}\n+        } else {\n+            self.global_invalidation()\n+        }\n+\n+        // Disable Compatibility format interrupts\n+        if self.global_status().contains(GlobalStatus::CFIS) {",
+          "body": "Prefix all getter and setter methods that do MMIO with `read_` and `write_` prefixes. Using simple getter names like `global_status` is misleading: such a name implies that the operation is cheap, simply reading a value in memory, but in fact it performs a memory load to external-modifiable memory (in this case MMIO), which is more expensive than normal memory loads and may have other side effects."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T02:39:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci/capability/msix.rs",
+          "line": 178,
+          "diff_hunk": "@@ -163,18 +164,41 @@ impl CapabilityMsixData {\n     }\n \n     /// Enables an interrupt line, it will replace the old handle with the new handle.\n-    pub fn set_interrupt_vector(&mut self, handle: IrqLine, index: u16) {\n+    pub fn set_interrupt_vector(&mut self, irq: IrqLine, index: u16) {\n         if index >= self.table_size {\n             return;\n         }\n-        self.table_bar\n-            .io_mem()\n-            .write_val(\n-                (16 * index + 8) as usize + self.table_offset,\n-                &(handle.num() as u32),\n-            )\n-            .unwrap();\n-        let old_handles = core::mem::replace(&mut self.irqs[index as usize], Some(handle));\n+        if has_interrupt_remapping() {\n+            let mut handle = irq.inner_irq().bind_remapping_entry().unwrap().lock();\n+            // Enable irt entry\n+            let irt_entry_mut = handle.irt_entry_mut().unwrap();\n+            irt_entry_mut.enable_default(irq.num() as u32);\n+\n+            // Use remappable format\n+            let mut address = 0xFEE0_0000u32;",
+          "body": "This is MSIX's default address for x86_64. I have stored this value in a constant variable `MSIX_DEFAULT_MSG_ADDR`."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T02:44:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci/capability/msix.rs",
+          "line": 188,
+          "diff_hunk": "@@ -163,18 +164,41 @@ impl CapabilityMsixData {\n     }\n \n     /// Enables an interrupt line, it will replace the old handle with the new handle.\n-    pub fn set_interrupt_vector(&mut self, handle: IrqLine, index: u16) {\n+    pub fn set_interrupt_vector(&mut self, irq: IrqLine, index: u16) {\n         if index >= self.table_size {\n             return;\n         }\n-        self.table_bar\n-            .io_mem()\n-            .write_val(\n-                (16 * index + 8) as usize + self.table_offset,\n-                &(handle.num() as u32),\n-            )\n-            .unwrap();\n-        let old_handles = core::mem::replace(&mut self.irqs[index as usize], Some(handle));\n+        if has_interrupt_remapping() {\n+            let mut handle = irq.inner_irq().bind_remapping_entry().unwrap().lock();\n+            // Enable irt entry\n+            let irt_entry_mut = handle.irt_entry_mut().unwrap();\n+            irt_entry_mut.enable_default(irq.num() as u32);\n+\n+            // Use remappable format\n+            let mut address = 0xFEE0_0000u32;\n+            address |= 0b1_1000;\n+            address |= (handle.index() as u32 & 0x7FFF) << 5;\n+            address |= (handle.index() as u32 & 0x8000) >> 13;",
+          "body": "Of course, In the newest commit, I review these places and add comments to explain the reason or the name of these values.\r\n\r\nI hope the documentation is better understood than the previous one."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-09T02:42:22Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

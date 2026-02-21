@@ -1,0 +1,131 @@
+{
+  "number": 1861,
+  "title": "Support PR_SET/GET_CHILD_SUBREAPER for `sys_prctl`",
+  "url": "https://github.com/asterinas/asterinas/pull/1861",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-02-25T11:17:02Z",
+  "merged_at": "2025-03-03T11:31:50Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-26T08:14:06Z",
+      "body": "Good job!",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 65,
+          "diff_hunk": "@@ -41,22 +43,71 @@ fn send_parent_death_signal(current_process: &Process) {\n     }\n }\n \n-/// Moves the children to the init process.\n-fn move_children_to_init(current_process: &Process) {\n+/// Finds a reaper process for `current_process`.\n+///\n+/// If there is no reaper process for `current_process`, returns `None`.\n+fn find_reaper_process(current_process: &Process) -> Option<Arc<Process>> {\n+    let mut parent = current_process.parent().lock().process();\n+\n+    while let Some(process) = parent.upgrade() {\n+        if is_init_process(&process) {\n+            return Some(process);\n+        }\n+\n+        if !process.has_child_subreaper().load(Ordering::Acquire) {\n+            return None;\n+        }\n+\n+        let is_reaper = process.is_child_subreaper().load(Ordering::Acquire);\n+        if is_reaper {\n+            return Some(process);\n+        }",
+          "body": "If the reaper process is zombie itself, we should directly find upward until first living reaper process, right? Otherwise, the code in line 100-105 can be an endless loop."
+        },
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 75,
+          "diff_hunk": "@@ -41,22 +43,71 @@ fn send_parent_death_signal(current_process: &Process) {\n     }\n }\n \n-/// Moves the children to the init process.\n-fn move_children_to_init(current_process: &Process) {\n+/// Finds a reaper process for `current_process`.\n+///\n+/// If there is no reaper process for `current_process`, returns `None`.\n+fn find_reaper_process(current_process: &Process) -> Option<Arc<Process>> {\n+    let mut parent = current_process.parent().lock().process();\n+\n+    while let Some(process) = parent.upgrade() {\n+        if is_init_process(&process) {\n+            return Some(process);\n+        }\n+\n+        if !process.has_child_subreaper().load(Ordering::Acquire) {\n+            return None;\n+        }\n+\n+        let is_reaper = process.is_child_subreaper().load(Ordering::Acquire);\n+        if is_reaper {\n+            return Some(process);\n+        }\n+\n+        parent = process.parent().lock().process();\n+    }\n+\n+    None\n+}\n+\n+/// Copies the children of `current_process` to be the children of `reaper_process`.\n+///\n+/// If the `reaper_process` is zombie, returns `Err(())`.\n+fn copy_process_children(",
+          "body": "It's better to use `move` instead of `copy`."
+        },
+        {
+          "path": "kernel/src/syscall/prctl.rs",
+          "line": 123,
+          "diff_hunk": "@@ -80,11 +82,53 @@ pub fn sys_prctl(\n                 thread_name.set_name(&new_thread_name)?;\n             }\n         }\n+        PrctlCmd::PR_SET_CHILD_SUBREAPER(is_set) => {\n+            let process = ctx.process;\n+            if is_set {\n+                process.is_child_subreaper().store(true, Ordering::Release);\n+                let has_child_subreaper = process\n+                    .has_child_subreaper()\n+                    .fetch_or(true, Ordering::Release);\n+                if !has_child_subreaper {\n+                    propagate_has_child_subreaper(process);\n+                }\n+            } else {\n+                process.is_child_subreaper().store(false, Ordering::Release);\n+            }\n+        }\n+        PrctlCmd::PR_GET_CHILD_SUBREAPER(write_addr) => {\n+            let process = ctx.process;\n+            ctx.user_space().write_val(\n+                write_addr,\n+                &(process.is_child_subreaper().load(Ordering::Acquire) as u32),\n+            )?;\n+        }\n         _ => todo!(),\n     }\n     Ok(SyscallReturn::Return(0))\n }\n \n+/// Set all descendants of the current process as having child subreaper.\n+fn propagate_has_child_subreaper(current_process: &Process) {\n+    let mut process_queue = VecDeque::new();\n+    let children = current_process.children().lock();\n+    for child_process in children.values() {\n+        if !child_process.has_child_subreaper().load(Ordering::Acquire) {\n+            process_queue.push_back(child_process.clone());\n+        }\n+    }\n+\n+    while let Some(process) = process_queue.pop_front() {\n+        process.has_child_subreaper().store(true, Ordering::Release);\n+        let children = current_process.children().lock();",
+          "body": "Should be `process.children()` instead of `current_process.children()` here?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-26T08:35:18Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-27T04:01:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 197,
+          "diff_hunk": "@@ -180,6 +194,7 @@ impl Process {\n \n         resource_limits: ResourceLimits,\n         nice: Nice,\n+        has_child_subreaper: bool,\n         sig_dispositions: Arc<Mutex<SigDispositions>>,",
+          "body": "I think `has_child_subreaper` is the least important property. So it is more logically to add it to the end of the arguments."
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 95,
+          "diff_hunk": "@@ -88,6 +88,20 @@ pub struct Process {\n     /// the threads in a process should share a nice value.\n     nice: AtomicNice,\n \n+    // Child reaper attribute\n+    /// Whether the process is a child subreaper.\n+    ///\n+    /// A subreaper prevents orphaned processes from becoming zombies\n+    /// by reaping them when their immediate parent terminates.",
+          "body": "> A subreaper prevents orphaned processes from becoming zombies\r\n\r\nThis statement is misleading. A subreaper or the init process does NOT prevent processes from becoming zombies. From the moment that a process exits, it becomes a zombie. The only difference is how long the child stays zombie before getting reaped by its parent (if alive), the init process, or a subreaper.\r\n\r\nI think a more accurate description is as follows.\r\n\r\n```rust\r\n/// Whether the process is a child subreaper.\r\n///\r\n/// A subreaper can be considered as a sort of \"sub-init\".\r\n/// Instead of letting the init process to reap all orphaned zombie processes,\r\n/// a subreaper can reap the orphaned zombie processes among its descendants.\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/prctl.rs",
+          "line": 112,
+          "diff_hunk": "@@ -80,11 +82,53 @@ pub fn sys_prctl(\n                 thread_name.set_name(&new_thread_name)?;\n             }\n         }\n+        PrctlCmd::PR_SET_CHILD_SUBREAPER(is_set) => {\n+            let process = ctx.process;\n+            if is_set {\n+                process.is_child_subreaper().store(true, Ordering::Release);\n+                let has_child_subreaper = process\n+                    .has_child_subreaper()\n+                    .fetch_or(true, Ordering::Release);\n+                if !has_child_subreaper {\n+                    propagate_has_child_subreaper(process);\n+                }\n+            } else {\n+                process.is_child_subreaper().store(false, Ordering::Release);\n+            }\n+        }\n+        PrctlCmd::PR_GET_CHILD_SUBREAPER(write_addr) => {\n+            let process = ctx.process;\n+            ctx.user_space().write_val(\n+                write_addr,\n+                &(process.is_child_subreaper().load(Ordering::Acquire) as u32),\n+            )?;\n+        }\n         _ => todo!(),\n     }\n     Ok(SyscallReturn::Return(0))\n }\n \n+/// Sets all descendants of the current process as having child subreaper.\n+fn propagate_has_child_subreaper(current_process: &Process) {",
+          "body": "Did you check out [the original patch of the subreaper feature in Linux](https://web.git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ebec18a6d3aa1e7d84aab16225e87fd25170ec2b)? The patch does not contain any logic of propagation. I don't know if subsequent patches added this propagation logic.\r\n\r\nI think it is ok for a new process to determine this `has_child_subreaper` property on fork or clone. After a process has been created, any changes to the `is_child_subreaper` property of its ancestor should NOT impact this process's `has_child_subreaper` property."
+        },
+        {
+          "path": "test/apps/prctl/subreaper.c",
+          "line": 58,
+          "diff_hunk": "@@ -0,0 +1,101 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <sys/prctl.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <sys/wait.h>\n+#include <errno.h>\n+\n+void set_child_subreaper()\n+{\n+\tif (prctl(PR_SET_CHILD_SUBREAPER, 1) == -1) {\n+\t\tperror(\"prctl: PR_SET_CHILD_SUBREAPER failed\");\n+\t\texit(EXIT_FAILURE);\n+\t}\n+\tprintf(\"Process %d is now a child subreaper\\n\", getpid());\n+}\n+\n+void get_child_subreaper()\n+{\n+\tint subreaper;\n+\tif (prctl(PR_GET_CHILD_SUBREAPER, &subreaper) == -1) {\n+\t\tperror(\"prctl: PR_GET_CHILD_SUBREAPER failed\");\n+\t\texit(EXIT_FAILURE);\n+\t}\n+\tprintf(\"Process %d has_child_subreaper: %d\\n\", getpid(), subreaper);\n+}\n+\n+void print_process_info(const char *name)\n+{\n+\tprintf(\"%s: PID=%d, PPID=%d\\n\", name, getpid(), getppid());\n+}\n+\n+void child_process()\n+{\n+\tprint_process_info(\"Child process\");\n+\n+\tpid_t grandchild_pid = fork();\n+\tif (grandchild_pid < 0) {\n+\t\tperror(\"fork failed\");\n+\t\texit(EXIT_FAILURE);\n+\t} else if (grandchild_pid == 0) {\n+\t\tprint_process_info(\"Grandchild process\");\n+\t\tsleep(2);\n+\t\tprintf(\"Grandchild process %d exiting\\n\", getpid());\n+\t\texit(EXIT_SUCCESS);\n+\t} else {\n+\t\tsleep(1);\n+\t\tprintf(\"Child process %d exiting\\n\", getpid());\n+\t\texit(EXIT_SUCCESS);\n+\t}\n+}\n+\n+int main()\n+{\n+\t// Set the current process as the subreaper.\n+\tset_child_subreaper();\n+\tget_child_subreaper();",
+          "body": "Does gvisor test suites include test cases for subreaper?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-27T06:06:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/prctl/subreaper.c",
+          "line": 58,
+          "diff_hunk": "@@ -0,0 +1,101 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <sys/prctl.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <sys/wait.h>\n+#include <errno.h>\n+\n+void set_child_subreaper()\n+{\n+\tif (prctl(PR_SET_CHILD_SUBREAPER, 1) == -1) {\n+\t\tperror(\"prctl: PR_SET_CHILD_SUBREAPER failed\");\n+\t\texit(EXIT_FAILURE);\n+\t}\n+\tprintf(\"Process %d is now a child subreaper\\n\", getpid());\n+}\n+\n+void get_child_subreaper()\n+{\n+\tint subreaper;\n+\tif (prctl(PR_GET_CHILD_SUBREAPER, &subreaper) == -1) {\n+\t\tperror(\"prctl: PR_GET_CHILD_SUBREAPER failed\");\n+\t\texit(EXIT_FAILURE);\n+\t}\n+\tprintf(\"Process %d has_child_subreaper: %d\\n\", getpid(), subreaper);\n+}\n+\n+void print_process_info(const char *name)\n+{\n+\tprintf(\"%s: PID=%d, PPID=%d\\n\", name, getpid(), getppid());\n+}\n+\n+void child_process()\n+{\n+\tprint_process_info(\"Child process\");\n+\n+\tpid_t grandchild_pid = fork();\n+\tif (grandchild_pid < 0) {\n+\t\tperror(\"fork failed\");\n+\t\texit(EXIT_FAILURE);\n+\t} else if (grandchild_pid == 0) {\n+\t\tprint_process_info(\"Grandchild process\");\n+\t\tsleep(2);\n+\t\tprintf(\"Grandchild process %d exiting\\n\", getpid());\n+\t\texit(EXIT_SUCCESS);\n+\t} else {\n+\t\tsleep(1);\n+\t\tprintf(\"Child process %d exiting\\n\", getpid());\n+\t\texit(EXIT_SUCCESS);\n+\t}\n+}\n+\n+int main()\n+{\n+\t// Set the current process as the subreaper.\n+\tset_child_subreaper();\n+\tget_child_subreaper();",
+          "body": "Our gVisor prctl test does not contain test cases for subreaper. Yet I take a look at the latest version of gVisor, and it has added two relevant test cases. We may need a additional PR to bump docker version and update the gVisor test."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-27T06:16:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/prctl.rs",
+          "line": 112,
+          "diff_hunk": "@@ -80,11 +82,53 @@ pub fn sys_prctl(\n                 thread_name.set_name(&new_thread_name)?;\n             }\n         }\n+        PrctlCmd::PR_SET_CHILD_SUBREAPER(is_set) => {\n+            let process = ctx.process;\n+            if is_set {\n+                process.is_child_subreaper().store(true, Ordering::Release);\n+                let has_child_subreaper = process\n+                    .has_child_subreaper()\n+                    .fetch_or(true, Ordering::Release);\n+                if !has_child_subreaper {\n+                    propagate_has_child_subreaper(process);\n+                }\n+            } else {\n+                process.is_child_subreaper().store(false, Ordering::Release);\n+            }\n+        }\n+        PrctlCmd::PR_GET_CHILD_SUBREAPER(write_addr) => {\n+            let process = ctx.process;\n+            ctx.user_space().write_val(\n+                write_addr,\n+                &(process.is_child_subreaper().load(Ordering::Acquire) as u32),\n+            )?;\n+        }\n         _ => todo!(),\n     }\n     Ok(SyscallReturn::Return(0))\n }\n \n+/// Sets all descendants of the current process as having child subreaper.\n+fn propagate_has_child_subreaper(current_process: &Process) {",
+          "body": "The latest linux has the related logics: https://github.com/torvalds/linux/blob/dd83757f6e686a2188997cb58b5975f744bb7786/kernel/sys.c#L2625C25-L2625C54\r\n\r\nWhen the current process sets itself as a subreaper, propagation only occurs if its `has_child_subreaper` flag is `false`, because in this situation, the descendants of the process do not inherit the `has_child_subreaper` flag during the fork operation, and they do indeed have a child subreaper now.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T06:44:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 690,
+          "diff_hunk": "@@ -668,6 +686,18 @@ impl Process {\n     pub fn status(&self) -> &ProcessStatus {\n         &self.status\n     }\n+\n+    // ******************* Attribute ********************",
+          "body": "Not all attributes of a process is under this part. So the more appropriate name of this section is \"subreaper\".\r\n\r\n```\r\n    // ******************* Subreaper ********************\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/prctl.rs",
+          "line": 112,
+          "diff_hunk": "@@ -80,11 +82,53 @@ pub fn sys_prctl(\n                 thread_name.set_name(&new_thread_name)?;\n             }\n         }\n+        PrctlCmd::PR_SET_CHILD_SUBREAPER(is_set) => {\n+            let process = ctx.process;\n+            if is_set {\n+                process.is_child_subreaper().store(true, Ordering::Release);\n+                let has_child_subreaper = process\n+                    .has_child_subreaper()\n+                    .fetch_or(true, Ordering::Release);\n+                if !has_child_subreaper {\n+                    propagate_has_child_subreaper(process);\n+                }\n+            } else {\n+                process.is_child_subreaper().store(false, Ordering::Release);\n+            }\n+        }\n+        PrctlCmd::PR_GET_CHILD_SUBREAPER(write_addr) => {\n+            let process = ctx.process;\n+            ctx.user_space().write_val(\n+                write_addr,\n+                &(process.is_child_subreaper().load(Ordering::Acquire) as u32),\n+            )?;\n+        }\n         _ => todo!(),\n     }\n     Ok(SyscallReturn::Return(0))\n }\n \n+/// Sets all descendants of the current process as having child subreaper.\n+fn propagate_has_child_subreaper(current_process: &Process) {",
+          "body": "Ok. Now that you have clarified that `propagate_has_child_subreaper` is necessary, I suggest moving much of the logic in this system call file, especially `propagate_has_child_subreaper` into the process module.\r\n\r\nThe current interface exposes the internal, subreaper state of a process.\r\n\r\n```rust\r\nimpl Process {\r\n    /// Returns a reference to the `is_child_subreaper` attribute.\r\n    pub fn is_child_subreaper(&self) -> &AtomicBool {\r\n        &self.is_child_subreaper\r\n    }\r\n\r\n    /// Returns a reference to the `has_child_subreaper` attribute.\r\n    pub fn has_child_subreaper(&self) -> &AtomicBool {\r\n        &self.has_child_subreaper\r\n    }\r\n}\r\n```\r\n\r\nUsing this interface, anyone can modify these `AtomicBool` values, making it impossible for `Process` to keep any invariants about subreapers. So I think the interface of `Process` should mimic the system call interface.\r\n\r\n```rust\r\nimpl Process {\r\n    pub fn set_child_subreaper(&self, is_set: bool) {\r\n        todo!()\r\n    }\r\n\r\n    pub fn is_child_subreaper(&self) -> bool {\r\n        todo!()\r\n    }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-03T11:31:44Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

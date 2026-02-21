@@ -1,0 +1,188 @@
+{
+  "number": 1702,
+  "title": "Add support for group-based permission checking in ext2",
+  "url": "https://github.com/asterinas/asterinas/pull/1702",
+  "author": "anbo225",
+  "state": "MERGED",
+  "created_at": "2024-12-12T09:00:55Z",
+  "merged_at": "2024-12-26T09:07:55Z",
+  "reviews": [
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-17T03:50:29Z",
+      "body": "Thanks for enhancing the FS permission checking! Before merging this capability, there are a few improvements to consider.\r\n\r\nFirstly, are there additional test cases, such as those in the gVisor test framework, that could help verify the accuracy of the implementation? (We have blocked some test cases in gVisor, are there any permission-related cases that can now pass?)\r\n\r\nAdditionally, the new permission check incurs a cost (`current_thread!().as_posix_thread()` is required for each call). We should evaluate potential performance regressions. Testing the fs-related microbenchmarks using lmbench would be a worthwhile approach (see https://github.com/asterinas/asterinas/tree/main/test/benchmark).",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 84,
+          "diff_hunk": "@@ -80,6 +80,43 @@ impl From<DeviceType> for InodeType {\n     }\n }\n \n+bitflags! {\n+    pub struct RequestPermission: u16 {",
+          "body": "The name `RequestPermission` may be too long since it appears frequently as a parameter in the trait function `check_permission()`. Additionally, treating these flags as \"requests\" might not be appropriate. Therefore, we can choose a more concise name such as `Permission` directly."
+        },
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 98,
+          "diff_hunk": "@@ -80,6 +80,43 @@ impl From<DeviceType> for InodeType {\n     }\n }\n \n+bitflags! {\n+    pub struct RequestPermission: u16 {\n+        // This implementation refers the implementation of linux\n+        // https://elixir.bootlin.com/linux/v6.0.9/source/include/linux/fs.h#L95\n+        const MAY_EXEC\t\t= 0x0001;\n+        const MAY_WRITE\t\t= 0x0002;\n+        const MAY_READ\t\t= 0x0004;\n+        const MAY_APPEND    = 0x0008;\n+        const MAY_ACCESS\t= 0x0010;\n+        const MAY_OPEN\t\t= 0x0020;\n+        const MAY_CHDIR\t\t= 0x0040;\n+        const MAY_NOT_BLOCK\t= 0x0080;\n+    }\n+}\n+impl RequestPermission {\n+    pub fn request_read(&self) -> bool {",
+          "body": "Is `allow_read()` or `can_read()` a better function name?"
+        },
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 503,
+          "diff_hunk": "@@ -434,6 +495,45 @@ pub trait Inode: Any + Sync + Send {\n     fn extension(&self) -> Option<&Extension> {\n         None\n     }\n+\n+    ///  Used to check for read/write/execute permissions on a file.\n+    ///\n+    ///  We use \"fsuid\" for this, letting us set arbitrary permissions\n+    ///  for filesystem access without changing the \"normal\" uids which\n+    ///  are used for other things..",
+          "body": "I found this API documentation at https://elixir.bootlin.com/linux/v6.0.9/source/fs/namei.c#L381 with no modification, which violates our license. Can we revise it to be more descriptive and accurate?"
+        },
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 504,
+          "diff_hunk": "@@ -434,6 +495,45 @@ pub trait Inode: Any + Sync + Send {\n     fn extension(&self) -> Option<&Extension> {\n         None\n     }\n+\n+    ///  Used to check for read/write/execute permissions on a file.\n+    ///\n+    ///  We use \"fsuid\" for this, letting us set arbitrary permissions\n+    ///  for filesystem access without changing the \"normal\" uids which\n+    ///  are used for other things..\n+    fn check_permission(&self, mut req: RequestPermission) -> Result<()> {",
+          "body": "The following code can be improved for readability:\r\n1. Try not to put all logic inside one large `if let { ... }` block, return ealy instead:\r\n```rust\r\nlet posix_thread = match current_thread!().as_posix_thread() {\r\n        Some(thread) => thread,\r\n        None => return Ok(()),\r\n    };\r\n/* Code omitted */\r\n```\r\n2. For better debugging, use `return_errno_with_message!()`, e.g., `return_errno_with_message!(Errno::EACCES, \"owner permission check failed\")`."
+        },
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 539,
+          "diff_hunk": "@@ -434,6 +495,45 @@ pub trait Inode: Any + Sync + Send {\n     fn extension(&self) -> Option<&Extension> {\n         None\n     }\n+\n+    ///  Used to check for read/write/execute permissions on a file.\n+    ///\n+    ///  We use \"fsuid\" for this, letting us set arbitrary permissions\n+    ///  for filesystem access without changing the \"normal\" uids which\n+    ///  are used for other things..\n+    fn check_permission(&self, mut req: RequestPermission) -> Result<()> {\n+        if let Some(posix_thread) = current_thread!().as_posix_thread() {\n+            req = req.intersection(\n+                RequestPermission::MAY_READ\n+                    | RequestPermission::MAY_WRITE\n+                    | RequestPermission::MAY_EXEC,\n+            );\n+            let creds = posix_thread.credentials();\n+            let mode = self.mode().unwrap();\n+\n+            if self.metadata().uid == creds.fsuid() {\n+                if (req.request_read() && !mode.is_owner_readable())\n+                    || (req.request_write() && !mode.is_owner_writable())\n+                    || (req.request_exec() && !mode.is_owner_executable())\n+                {\n+                    return_errno!(Errno::EACCES);\n+                }\n+            } else if self.metadata().gid == creds.fsgid() {\n+                if (req.request_read() && !mode.is_group_readable())\n+                    || (req.request_write() && !mode.is_group_writable())\n+                    || (req.request_exec() && !mode.is_group_executable())\n+                {\n+                    return_errno!(Errno::EACCES);\n+                }\n+            } else if (req.request_read() && !mode.is_other_readable())\n+                || (req.request_write() && !mode.is_other_writable())\n+                || (req.request_exec() && !mode.is_other_executable())\n+            {\n+                return_errno!(Errno::EACCES);\n+            }\n+        };\n+        Ok(())\n+    }",
+          "body": "Is it correct and aligned with Linux for each type of inode to have its own `check_permission()`? If not, then this function might be better placed in `impl dyn Inode { ... }` to provide a single generic implementation."
+        },
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 1193,
+          "diff_hunk": "@@ -1189,6 +1189,17 @@ impl Inode for RamInode {\n     fn extension(&self) -> Option<&Extension> {\n         Some(&self.extension)\n     }\n+\n+    fn check_permission(&self, req: crate::fs::utils::RequestPermission) -> Result<()> {",
+          "body": "Is the implementation consistent with Linux's ramfs/tmpfs, where only the owner's permissions need to be checked?"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-18T06:38:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 504,
+          "diff_hunk": "@@ -434,6 +495,45 @@ pub trait Inode: Any + Sync + Send {\n     fn extension(&self) -> Option<&Extension> {\n         None\n     }\n+\n+    ///  Used to check for read/write/execute permissions on a file.\n+    ///\n+    ///  We use \"fsuid\" for this, letting us set arbitrary permissions\n+    ///  for filesystem access without changing the \"normal\" uids which\n+    ///  are used for other things..\n+    fn check_permission(&self, mut req: RequestPermission) -> Result<()> {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-18T06:39:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 503,
+          "diff_hunk": "@@ -434,6 +495,45 @@ pub trait Inode: Any + Sync + Send {\n     fn extension(&self) -> Option<&Extension> {\n         None\n     }\n+\n+    ///  Used to check for read/write/execute permissions on a file.\n+    ///\n+    ///  We use \"fsuid\" for this, letting us set arbitrary permissions\n+    ///  for filesystem access without changing the \"normal\" uids which\n+    ///  are used for other things..",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-18T06:40:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 98,
+          "diff_hunk": "@@ -80,6 +80,43 @@ impl From<DeviceType> for InodeType {\n     }\n }\n \n+bitflags! {\n+    pub struct RequestPermission: u16 {\n+        // This implementation refers the implementation of linux\n+        // https://elixir.bootlin.com/linux/v6.0.9/source/include/linux/fs.h#L95\n+        const MAY_EXEC\t\t= 0x0001;\n+        const MAY_WRITE\t\t= 0x0002;\n+        const MAY_READ\t\t= 0x0004;\n+        const MAY_APPEND    = 0x0008;\n+        const MAY_ACCESS\t= 0x0010;\n+        const MAY_OPEN\t\t= 0x0020;\n+        const MAY_CHDIR\t\t= 0x0040;\n+        const MAY_NOT_BLOCK\t= 0x0080;\n+    }\n+}\n+impl RequestPermission {\n+    pub fn request_read(&self) -> bool {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-18T06:49:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 539,
+          "diff_hunk": "@@ -434,6 +495,45 @@ pub trait Inode: Any + Sync + Send {\n     fn extension(&self) -> Option<&Extension> {\n         None\n     }\n+\n+    ///  Used to check for read/write/execute permissions on a file.\n+    ///\n+    ///  We use \"fsuid\" for this, letting us set arbitrary permissions\n+    ///  for filesystem access without changing the \"normal\" uids which\n+    ///  are used for other things..\n+    fn check_permission(&self, mut req: RequestPermission) -> Result<()> {\n+        if let Some(posix_thread) = current_thread!().as_posix_thread() {\n+            req = req.intersection(\n+                RequestPermission::MAY_READ\n+                    | RequestPermission::MAY_WRITE\n+                    | RequestPermission::MAY_EXEC,\n+            );\n+            let creds = posix_thread.credentials();\n+            let mode = self.mode().unwrap();\n+\n+            if self.metadata().uid == creds.fsuid() {\n+                if (req.request_read() && !mode.is_owner_readable())\n+                    || (req.request_write() && !mode.is_owner_writable())\n+                    || (req.request_exec() && !mode.is_owner_executable())\n+                {\n+                    return_errno!(Errno::EACCES);\n+                }\n+            } else if self.metadata().gid == creds.fsgid() {\n+                if (req.request_read() && !mode.is_group_readable())\n+                    || (req.request_write() && !mode.is_group_writable())\n+                    || (req.request_exec() && !mode.is_group_executable())\n+                {\n+                    return_errno!(Errno::EACCES);\n+                }\n+            } else if (req.request_read() && !mode.is_other_readable())\n+                || (req.request_write() && !mode.is_other_writable())\n+                || (req.request_exec() && !mode.is_other_executable())\n+            {\n+                return_errno!(Errno::EACCES);\n+            }\n+        };\n+        Ok(())\n+    }",
+          "body": "Yes, in Linux, each file system can have its own implementation of check_permission(), and it also provides a default implementation. Here is an example:\r\n\r\n[Default implementation](https://elixir.bootlin.com/linux/v2.6.11/source/fs/namei.c#L167) 。\r\n\r\next3: [Link to source](https://elixir.bootlin.com/linux/v2.6.11/source/fs/ext3/file.c#L129)\r\n\r\n```\r\nstruct inode_operations ext3_file_inode_operations = {\r\n    .truncate    = ext3_truncate,\r\n    .setattr     = ext3_setattr,\r\n#ifdef CONFIG_EXT3_FS_XATTR\r\n    .setxattr    = generic_setxattr,\r\n    .getxattr    = generic_getxattr,\r\n    .listxattr   = ext3_listxattr,\r\n    .removexattr = generic_removexattr,\r\n#endif\r\n    .permission  = ext3_permission,\r\n};\r\n```\r\nJFS: [Link to source](https://elixir.bootlin.com/linux/v2.6.11/source/fs/jfs/file.c#L102)\r\n\r\n\r\n```\r\nstruct inode_operations jfs_file_inode_operations = {\r\n    .truncate    = jfs_truncate,\r\n    .setxattr    = jfs_setxattr,\r\n    .getxattr    = jfs_getxattr,\r\n    .listxattr   = jfs_listxattr,\r\n    .removexattr = jfs_removexattr,\r\n#ifdef CONFIG_JFS_POSIX_ACL\r\n    .setattr     = jfs_setattr,\r\n    .permission  = jfs_permission,\r\n#endif\r\n};\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-23T07:12:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 1193,
+          "diff_hunk": "@@ -1189,6 +1189,17 @@ impl Inode for RamInode {\n     fn extension(&self) -> Option<&Extension> {\n         Some(&self.extension)\n     }\n+\n+    fn check_permission(&self, req: crate::fs::utils::RequestPermission) -> Result<()> {",
+          "body": "Yes, it's not consistent with Linux. The main reason is that we can't use current macro to obtain user information [here.](https://github.com/asterinas/asterinas/blob/1e3403e756ced989ddd44c9f0c81cf71557e962a/kernel/src/fs/rootfs.rs#L18) Do you have any good suggestions? I can submit a separate PR to enable ramfs to support permission checks based on user groups."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-23T10:08:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 1193,
+          "diff_hunk": "@@ -1189,6 +1189,17 @@ impl Inode for RamInode {\n     fn extension(&self) -> Option<&Extension> {\n         Some(&self.extension)\n     }\n+\n+    fn check_permission(&self, req: crate::fs::utils::RequestPermission) -> Result<()> {",
+          "body": "I think another reason might be that the case in `rootfs::init()` differs from the current default implementation of `check_permission()`. At this early stage, the multi-user module isn't fully developed. Perhaps we could modify `check_permission()` by adding another parameter to accommodate these situations, although I'm not certain. My instinct is that once the kernel is fully initialized, ramfs should have the same permission checks as other file systems. What do you think?"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-25T02:54:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 1193,
+          "diff_hunk": "@@ -1189,6 +1189,17 @@ impl Inode for RamInode {\n     fn extension(&self) -> Option<&Extension> {\n         Some(&self.extension)\n     }\n+\n+    fn check_permission(&self, req: crate::fs::utils::RequestPermission) -> Result<()> {",
+          "body": "The issue has been addressed. File permission checks are now bypassed during the bootstrap context."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-25T09:55:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_resolver.rs",
+          "line": 145,
+          "diff_hunk": "@@ -134,7 +137,12 @@ impl FsResolver {\n         let parent = lookup_ctx\n             .parent()\n             .ok_or_else(|| Error::with_message(Errno::ENOENT, \"parent not found\"))?;\n-        if !parent.mode()?.is_writable() {\n+\n+        if parent\n+            .inode()\n+            .check_permission(Permission::MAY_WRITE)\n+            .is_err()\n+        {",
+          "body": "Is this check redundant given that a similar check is going to be performed in `Dentry::new_fs_child` at L151?"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-26T01:33:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_resolver.rs",
+          "line": 145,
+          "diff_hunk": "@@ -134,7 +137,12 @@ impl FsResolver {\n         let parent = lookup_ctx\n             .parent()\n             .ok_or_else(|| Error::with_message(Errno::ENOENT, \"parent not found\"))?;\n-        if !parent.mode()?.is_writable() {\n+\n+        if parent\n+            .inode()\n+            .check_permission(Permission::MAY_WRITE)\n+            .is_err()\n+        {",
+          "body": "Yes, I forgot to make the change. Thank you for your nice review"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-26T09:07:48Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

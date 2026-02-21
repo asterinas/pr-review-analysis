@@ -1,0 +1,486 @@
+{
+  "number": 702,
+  "title": "Add syscall sendmsg and recvmsg",
+  "url": "https://github.com/asterinas/asterinas/pull/702",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-03-21T07:43:59Z",
+  "merged_at": "2024-06-25T05:40:59Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-18T18:29:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 79,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::mem;\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+impl IoVec {\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    pub fn read_from_user(&self, buffer: &mut [u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"the length of buffer is not equal to the length of io vec\"\n+            );\n+        }\n+\n+        read_bytes_from_user(self.base, buffer)\n+    }\n+\n+    pub fn write_to_user(&self, buffer: &[u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"the length of buffer is not equal to the length of io vec\"\n+            );\n+        }\n+\n+        write_bytes_to_user(self.base, buffer)\n+    }\n+}\n+\n+/// Iterator over user provided Io Vectors\n+#[derive(Debug, Clone)]\n+pub struct IoVecIter {\n+    start_addr: Vaddr,\n+    iovec_count: usize,\n+    current: usize,\n+}\n+\n+impl IoVecIter {\n+    /// Creates a new `IoVecIter`\n+    pub const fn new(start_addr: Vaddr, iovec_count: usize) -> Self {\n+        Self {\n+            start_addr,\n+            iovec_count,\n+            current: 0,\n+        }\n+    }\n+}\n+\n+impl Iterator for IoVecIter {\n+    type Item = Result<IoVec>;\n+\n+    fn next(&mut self) -> Option<Self::Item> {\n+        while self.current < self.iovec_count {\n+            let addr = self.start_addr + self.current * mem::size_of::<IoVec>();\n+            self.current += 1;\n+\n+            let res = read_val_from_user::<IoVec>(addr);",
+          "body": "The current implementation of `IoVecIter` is wrong, as far as I can tell from [the Linux implementation](https://elixir.bootlin.com/linux/v6.8.7/source/lib/iov_iter.c#L1145). Instead of trying to copy them one by one when it is used, we need to copy all the `IoVec`s into kernel space at the beginning.\r\n - The latter approach actually causes problems. What error code should we return to the user application when `EFAULT` happens? The answer is inconsistent if the `EFAULT` happens on the first `IoVec` or in the middle."
+        },
+        {
+          "path": "framework/aster-frame/src/vm/memory_set.rs",
+          "line": 12,
+          "diff_hunk": "@@ -8,8 +8,8 @@ use crate::{\n     arch::mm::{PageTableEntry, PageTableFlags},\n     prelude::*,\n     vm::{\n-        is_page_aligned, VmAllocOptions, VmFrame, VmFrameVec, VmReader, VmWriter,\n-        PHYS_MEM_BASE_VADDR, PAGE_SIZE,\n+        is_page_aligned, VmAllocOptions, VmFrame, VmFrameVec, VmReader, VmWriter, PAGE_SIZE,\n+        PHYS_MEM_BASE_VADDR,",
+          "body": "Could you please remove the unrelated changes from this PR? I think rebasing the PR and resolving the conflicts will solve this directly."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-23T00:12:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 57,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::mem;\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+impl IoVec {\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    pub fn read_from_user(&self, buffer: &mut [u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,",
+          "body": "There is a `debug_assert`, but I still want to ask, do we really want to expose kernel implementation bugs as (random) user-facing error codes?\r\n\r\nTo resolve this issue, how do you feel about revising the APIs as following:\r\n```rust\r\npub fn read_from_user<R>(&self, consumer: FnOnce(&[u8]) -> Result<R>) -> Result <R> {\r\n    /* ... */\r\n}\r\n\r\npub fn write_from_user<R>(&self, producer: FnOnce(&mut [u8]) -> Result<R>) -> Result<R> {\r\n    /* ... */\r\n}\r\n```\r\nwhere the `consumer` consumes the data (e.g., by calling `try_sendto`) and the `producer` produces the data (e.g., by calling `try_recvfrom`)."
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/datagram/mod.rs",
+          "line": 326,
+          "diff_hunk": "@@ -284,6 +284,68 @@ impl Socket for DatagramSocket {\n         poll_ifaces();\n         Ok(sent_bytes)\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vec_iter,\n+            control_message,\n+        } = msg_hdr;\n+\n+        if control_message.is_some() {\n+            // TODO: support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let remote_endpoint = match addr {\n+            None => None,\n+            Some(remote_addr) => Some(remote_addr.try_into()?),\n+        };\n+\n+        if let Some(endpoint) = remote_endpoint {\n+            self.try_bind_empheral(&endpoint)?;\n+        }\n+\n+        let mut total_bytes = 0;\n+        for io_vec in io_vec_iter {\n+            let buffer = {\n+                let io_vec = io_vec?;\n+                let mut buffer = vec![0u8; io_vec.len()];\n+                io_vec.read_from_user(&mut buffer)?;\n+                buffer\n+            };\n+\n+            // TODO: Block if the send buffer is full\n+            let sent_bytes = self.try_sendto(&buffer, remote_endpoint, flags)?;\n+            total_bytes += sent_bytes;\n+        }\n+\n+        Ok(total_bytes)\n+    }\n+\n+    fn recvmsg(&self, msg_hdr: &mut MessageHeader, flags: SendRecvFlags) -> Result<usize> {",
+          "body": "I don't think it's clear which fields in `msg_hdr: &mut MessageHeader` are input and which are output.\r\n\r\nMaybe we can have a better API for this function? Is it possible to put output fields into the return type?"
+        },
+        {
+          "path": "kernel/aster-nix/src/util/net/socket.rs",
+          "line": 104,
+          "diff_hunk": "@@ -68,3 +69,33 @@ bitflags! {\n         const SOCK_CLOEXEC = 1 << 19;\n     }\n }\n+\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+pub struct CUserMsgHdr {\n+    /// Pointer to socket address structure\n+    pub msg_name: Vaddr,\n+    /// Size of socket address\n+    pub msg_namelen: i32,\n+    /// Scatter/Gather iov array\n+    pub msg_iov: Vaddr,\n+    /// The # of elements in msg_iov\n+    pub msg_iovlen: u32,\n+    /// Ancillary data\n+    pub msg_control: Vaddr,\n+    /// Ancillary data buffer length\n+    pub msg_controllen: u32,\n+    /// Flags on received message\n+    pub msg_flags: u32,\n+}\n+\n+impl CUserMsgHdr {\n+    pub fn read_socket_addr(&self) -> Result<Option<SocketAddr>> {\n+        if self.msg_name == 0 {\n+            return Ok(None);\n+        }\n+\n+        let socket_addr = read_socket_addr_from_user(self.msg_name, self.msg_namelen as usize)?;\n+        Ok(Some(socket_addr))\n+    }",
+          "body": "Perhaps we have a method that creates the `IoVecIter` here? We invoke the long expression `IoVecIter::new(c_user_msghdr.msg_iov, c_user_msghdr.msg_iovlen as usize)` multiple times."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-23T11:42:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/datagram/mod.rs",
+          "line": 326,
+          "diff_hunk": "@@ -284,6 +284,68 @@ impl Socket for DatagramSocket {\n         poll_ifaces();\n         Ok(sent_bytes)\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vec_iter,\n+            control_message,\n+        } = msg_hdr;\n+\n+        if control_message.is_some() {\n+            // TODO: support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let remote_endpoint = match addr {\n+            None => None,\n+            Some(remote_addr) => Some(remote_addr.try_into()?),\n+        };\n+\n+        if let Some(endpoint) = remote_endpoint {\n+            self.try_bind_empheral(&endpoint)?;\n+        }\n+\n+        let mut total_bytes = 0;\n+        for io_vec in io_vec_iter {\n+            let buffer = {\n+                let io_vec = io_vec?;\n+                let mut buffer = vec![0u8; io_vec.len()];\n+                io_vec.read_from_user(&mut buffer)?;\n+                buffer\n+            };\n+\n+            // TODO: Block if the send buffer is full\n+            let sent_bytes = self.try_sendto(&buffer, remote_endpoint, flags)?;\n+            total_bytes += sent_bytes;\n+        }\n+\n+        Ok(total_bytes)\n+    }\n+\n+    fn recvmsg(&self, msg_hdr: &mut MessageHeader, flags: SendRecvFlags) -> Result<usize> {",
+          "body": "This API has been refactored to return `(usize, MessageHeader)`"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-23T11:42:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 57,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::mem;\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+impl IoVec {\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    pub fn read_from_user(&self, buffer: &mut [u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,",
+          "body": "> do we really want to expose kernel implementation bugs as (random) user-facing error codes?\r\n\r\nI think we should not expose these errors to users. I have refactored the code, use `assert_eq` instead of `debug_assert`, so we don't need to return error code.\r\n\r\nAs for your suggesting API changes, it's mostly reasonable to me. But I have one concern:\r\n\r\nThese APIs suggest the kernel buffer should be allocated by `IoVec` itself, and then the buffer can be used by `producer` or `consumer`. But indeed, `IoVec` may not have enough information to decide which type of memory to allocate, for example, allocate heap memory, or `VmFrames`, or DMA-capable memory. Only the API user knows what the exact memory type they do need."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-23T11:44:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 79,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::mem;\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+impl IoVec {\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    pub fn read_from_user(&self, buffer: &mut [u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"the length of buffer is not equal to the length of io vec\"\n+            );\n+        }\n+\n+        read_bytes_from_user(self.base, buffer)\n+    }\n+\n+    pub fn write_to_user(&self, buffer: &[u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"the length of buffer is not equal to the length of io vec\"\n+            );\n+        }\n+\n+        write_bytes_to_user(self.base, buffer)\n+    }\n+}\n+\n+/// Iterator over user provided Io Vectors\n+#[derive(Debug, Clone)]\n+pub struct IoVecIter {\n+    start_addr: Vaddr,\n+    iovec_count: usize,\n+    current: usize,\n+}\n+\n+impl IoVecIter {\n+    /// Creates a new `IoVecIter`\n+    pub const fn new(start_addr: Vaddr, iovec_count: usize) -> Self {\n+        Self {\n+            start_addr,\n+            iovec_count,\n+            current: 0,\n+        }\n+    }\n+}\n+\n+impl Iterator for IoVecIter {\n+    type Item = Result<IoVec>;\n+\n+    fn next(&mut self) -> Option<Self::Item> {\n+        while self.current < self.iovec_count {\n+            let addr = self.start_addr + self.current * mem::size_of::<IoVec>();\n+            self.current += 1;\n+\n+            let res = read_val_from_user::<IoVec>(addr);",
+          "body": "I have refactored the implementation to read all `IoVec`s at beginning. But I didn't find any error number other than `EFAULT`. (The only exception is that we return `EINVAL` if iovec.len < 0). "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T02:54:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 79,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::mem;\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+impl IoVec {\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    pub fn read_from_user(&self, buffer: &mut [u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"the length of buffer is not equal to the length of io vec\"\n+            );\n+        }\n+\n+        read_bytes_from_user(self.base, buffer)\n+    }\n+\n+    pub fn write_to_user(&self, buffer: &[u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"the length of buffer is not equal to the length of io vec\"\n+            );\n+        }\n+\n+        write_bytes_to_user(self.base, buffer)\n+    }\n+}\n+\n+/// Iterator over user provided Io Vectors\n+#[derive(Debug, Clone)]\n+pub struct IoVecIter {\n+    start_addr: Vaddr,\n+    iovec_count: usize,\n+    current: usize,\n+}\n+\n+impl IoVecIter {\n+    /// Creates a new `IoVecIter`\n+    pub const fn new(start_addr: Vaddr, iovec_count: usize) -> Self {\n+        Self {\n+            start_addr,\n+            iovec_count,\n+            current: 0,\n+        }\n+    }\n+}\n+\n+impl Iterator for IoVecIter {\n+    type Item = Result<IoVec>;\n+\n+    fn next(&mut self) -> Option<Self::Item> {\n+        while self.current < self.iovec_count {\n+            let addr = self.start_addr + self.current * mem::size_of::<IoVec>();\n+            self.current += 1;\n+\n+            let res = read_val_from_user::<IoVec>(addr);",
+          "body": "> The latter approach actually causes problems.\r\n\r\nSorry, there is a typo. I want to mean the _former_ approach (which copies `IoVec`s one by one when they are used) causes problems, not the latter approach.\r\n\r\n> But I didn't find any error number other than EFAULT.\r\n\r\nYes. If any `IoVec` cannot be accessed, we should directly fail with `EFAULT`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T03:34:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 57,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::mem;\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+impl IoVec {\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    pub fn read_from_user(&self, buffer: &mut [u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,",
+          "body": "Thank you for your opinion. Your point makes sense to me. After more thought, I completely agree that `IoVec` should not allocate the kernel buffer.\r\n\r\nBut after more thought, I also think that the APIs of `IoVec` probably need to  be better revised in another direction to solve https://github.com/asterinas/asterinas/issues/711. Solving #711 can be outside the scope of this PR, but it has some implications on the API design.\r\n\r\nHere, `IoVec` is essentially a slice to user memory  (containing the address to the user buffer and the size of the user buffer), so it can be directly passed to smoltcp (e.g., through the closure in [`Socket::recv`](https://docs.rs/smoltcp/latest/smoltcp/socket/tcp/struct.Socket.html#method.recv)) to detect `EFAULT`s occurred in the middle of the user buffer. If we want to do this, we need flexible APIs for the `IoVec`. For example:\r\n - we need different APIs for truncatable data (e.g., TCP streams)  and non-truncatable data (e.g., UDP datagrams), perhaps with methods like `read`/`write` and `read_exact`/`write_exact`.\r\n - we should not require the size of the kernel buffer (e.g., the size of a UDP message) to be the same as the size of the user buffer;\r\n - we should take `&mut self` and advance the pointer to the user message whenever necessary.\r\n\r\nI don't think you want to do that in this PR, do you? If the answer is negative, I think we can also accept the current APIs of `IoVec` as a temporary solution to support `sendmsg` and `recvmsg`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T04:00:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 112,
+          "diff_hunk": "@@ -0,0 +1,134 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panic\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty` is `true`.\n+    pub fn read_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        debug_assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Reads bytes from `src` to the user buffer pointed by\n+    /// the `IoVec`.\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panic\n+    ///\n+    /// This method will panic if\n+    /// 1. `src.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn write_to_user(&self, src: &[u8]) -> Result<()> {\n+        assert_eq!(src.len(), self.len);\n+        debug_assert!(!self.is_empty());\n+\n+        write_bytes_to_user(self.base, src)\n+    }\n+}\n+\n+/// Copies IO vectors from user space\n+pub fn copy_iovs_from_user(start_addr: Vaddr, count: usize) -> Result<Box<[IoVec]>> {\n+    let mut io_vecs = Vec::with_capacity(count);\n+\n+    if count == 0 {\n+        return Ok(io_vecs.into_boxed_slice());\n+    }\n+\n+    for idx in 0..count {\n+        let addr = start_addr + idx * core::mem::size_of::<UserIoVec>();\n+        let uiov = read_val_from_user::<UserIoVec>(addr)?;\n+        let iov = IoVec::try_from(uiov)?;\n+        io_vecs.push(iov);\n+    }\n+\n+    Ok(io_vecs.into_boxed_slice())\n+}\n+\n+/// Iterator over io vecs\n+#[derive(Debug, Clone)]\n+pub struct IoVecIter<'a> {",
+          "body": "We can use [`slice::iter`](https://doc.rust-lang.org/std/primitive.slice.html#method.iter) directly for the same purpose. Right?"
+        },
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 98,
+          "diff_hunk": "@@ -0,0 +1,134 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panic\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty` is `true`.\n+    pub fn read_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        debug_assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Reads bytes from `src` to the user buffer pointed by\n+    /// the `IoVec`.\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panic\n+    ///\n+    /// This method will panic if\n+    /// 1. `src.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn write_to_user(&self, src: &[u8]) -> Result<()> {\n+        assert_eq!(src.len(), self.len);\n+        debug_assert!(!self.is_empty());\n+\n+        write_bytes_to_user(self.base, src)\n+    }\n+}\n+\n+/// Copies IO vectors from user space\n+pub fn copy_iovs_from_user(start_addr: Vaddr, count: usize) -> Result<Box<[IoVec]>> {\n+    let mut io_vecs = Vec::with_capacity(count);\n+\n+    if count == 0 {\n+        return Ok(io_vecs.into_boxed_slice());\n+    }",
+          "body": "I don't think this optimization makes sense. After all, the following loop is empty if `count` is zero."
+        },
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 67,
+          "diff_hunk": "@@ -0,0 +1,134 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panic\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty` is `true`.",
+          "body": "```suggestion\r\n    /// 2. `self.is_empty()` is `true`.\r\n```\r\n\r\nAlso, since you write `debug_assert!(!self.is_empty());`, are you sure that this method will panic if the condition is true even in the release mode? If not, say that the behavior is not specified instead of saying that the method will panic."
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 638,
+          "diff_hunk": "@@ -589,6 +591,63 @@ impl Socket for StreamSocket {\n         });\n         Ok(())\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vecs,\n+            control_message,\n+        } = msg_hdr;\n+\n+        if control_message.is_some() {\n+            // TODO: support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let mut total_bytes = 0;\n+        for io_vec in IoVecIter::new(&io_vecs) {\n+            if io_vec.is_empty() {\n+                continue;\n+            }\n+\n+            let buffer = {\n+                let mut buffer = vec![0u8; io_vec.len()];\n+                io_vec.read_from_user(&mut buffer)?;\n+                buffer\n+            };\n+\n+            // Remote address is ignored\n+            let sent_bytes = self.sendto(&buffer, None, flags)?;\n+            total_bytes += sent_bytes;\n+        }\n+\n+        Ok(total_bytes)\n+    }\n+\n+    fn recvmsg(&self, dst: Box<[IoVec]>, flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {\n+        let mut total_bytes = 0;\n+        let peer_addr = self.peer_addr()?;\n+\n+        for io_vec in IoVecIter::new(&dst) {\n+            if io_vec.is_empty() {\n+                continue;\n+            }\n+\n+            let (recv_bytes, addr) = {\n+                let mut buffer = vec![0u8; io_vec.len()];\n+                let (recv_bytes, addr) = self.recvfrom(&mut buffer, flags)?;",
+          "body": "As far as I can know,\r\n - Call `recvfrom` only if `total_bytes == 0`, and call `try_recvfrom` otherwise.\r\n - If `recv_bytes != io_vec.len()`, we need to break the loop and return.\r\n - If `self.recvfrom()` fails but `total_bytes != 0`, we should ignore the error code and return `total_bytes`.\r\n\r\nI think that you need to check the Linux behavior more carefully to avoid these issues."
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 620,
+          "diff_hunk": "@@ -589,6 +591,63 @@ impl Socket for StreamSocket {\n         });\n         Ok(())\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vecs,\n+            control_message,\n+        } = msg_hdr;\n+\n+        if control_message.is_some() {\n+            // TODO: support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let mut total_bytes = 0;\n+        for io_vec in IoVecIter::new(&io_vecs) {\n+            if io_vec.is_empty() {\n+                continue;\n+            }\n+\n+            let buffer = {\n+                let mut buffer = vec![0u8; io_vec.len()];\n+                io_vec.read_from_user(&mut buffer)?;\n+                buffer\n+            };\n+\n+            // Remote address is ignored\n+            let sent_bytes = self.sendto(&buffer, None, flags)?;",
+          "body": "There should be issues that are similar to `recvmsg`, please also check and fix them."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T04:42:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/datagram/mod.rs",
+          "line": 357,
+          "diff_hunk": "@@ -296,6 +297,85 @@ impl Socket for DatagramSocket {\n         poll_ifaces();\n         Ok(sent_bytes)\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vecs,\n+            control_message,\n+        } = msg_hdr;\n+\n+        if control_message.is_some() {\n+            // TODO: support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let remote_endpoint = match addr {\n+            Some(remote_addr) => {\n+                let endpoint = remote_addr.try_into()?;\n+                self.try_bind_empheral(&endpoint)?;\n+                endpoint\n+            }\n+            None => self.remote_endpoint().ok_or_else(|| {\n+                Error::with_message(\n+                    Errno::EDESTADDRREQ,\n+                    \"the destination address is not specified\",\n+                )\n+            })?,\n+        };\n+\n+        let mut total_bytes = 0;\n+        for io_vec in IoVecIter::new(&io_vecs) {\n+            if io_vec.is_empty() {\n+                continue;\n+            }\n+\n+            let buffer = {\n+                let mut buffer = vec![0u8; io_vec.len()];\n+                io_vec.read_from_user(&mut buffer)?;\n+                buffer\n+            };\n+\n+            // TODO: Block if the send buffer is full\n+            let sent_bytes = self.try_sendto(&buffer, &remote_endpoint, flags)?;\n+            total_bytes += sent_bytes;\n+        }\n+\n+        Ok(total_bytes)\n+    }\n+\n+    fn recvmsg(&self, dst: Box<[IoVec]>, flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {\n+        let mut total_bytes = 0;\n+        let mut peer_addr = None;\n+        for io_vec in IoVecIter::new(&dst) {\n+            if io_vec.is_empty() {\n+                continue;\n+            }\n+\n+            let (recv_bytes, addr) = {\n+                let mut buffer = vec![0u8; io_vec.len()];\n+                let (recv_bytes, addr) = self.recvfrom(&mut buffer, flags)?;",
+          "body": "For UDP datagrams, `sendmsg`/`recvmsg` should send/receive only _one_ message. But the current implementation sends/receives multiple messages, which is the behavior of `sendmmsg`/`recvmmsg`, not `sendmsg`/`recvmsg`.\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 620,
+          "diff_hunk": "@@ -589,6 +591,63 @@ impl Socket for StreamSocket {\n         });\n         Ok(())\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vecs,\n+            control_message,\n+        } = msg_hdr;\n+\n+        if control_message.is_some() {\n+            // TODO: support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let mut total_bytes = 0;\n+        for io_vec in IoVecIter::new(&io_vecs) {\n+            if io_vec.is_empty() {\n+                continue;\n+            }\n+\n+            let buffer = {\n+                let mut buffer = vec![0u8; io_vec.len()];\n+                io_vec.read_from_user(&mut buffer)?;\n+                buffer\n+            };\n+\n+            // Remote address is ignored\n+            let sent_bytes = self.sendto(&buffer, None, flags)?;",
+          "body": "Not sure whether `sendmsg`/`recvmsg` should be atomic. If it needs to be atomic, we cannot invoke `try_recvfrom`/`try_sendto` multiple times for both TCP streams and UDP datagrams, unfortunately.\r\n\r\nNote that `readv`/`writev` must be atomic, according to their [man pages](https://man7.org/linux/man-pages/man2/readv.2.html), as quoted below. But I didn't find similar words for `sendmsg`/`recvmsg`.\r\n> The data transfers performed by readv() and writev() are atomic: [ .. ]"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-25T08:11:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 57,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::mem;\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+impl IoVec {\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    pub fn read_from_user(&self, buffer: &mut [u8]) -> Result<()> {\n+        debug_assert!(buffer.len() == self.len);\n+        if buffer.len() != self.len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,",
+          "body": "Thanks for your advice!\r\n\r\n> I don't think you want to do that in this PR, do you?\r\n\r\nYes, the problem seems to be out of the scope of this PR. It may require a lot of API changes and I don't want to include them in this PR.\r\n\r\n> Here, IoVec is essentially a slice to user memory (containing the address to the user buffer and the size of the user buffer), so it can be directly passed to smoltcp (e.g., through the closure in [Socket::recv](https://docs.rs/smoltcp/latest/smoltcp/socket/tcp/struct.Socket.html#method.recv))\r\n\r\nQuite agree. If so, we can directly copy data from user buffer to the socket buffer, instead of creating temporary kernel buffers and do two redundant data copy. But I can't think up of a suitable abstraction for smoltcp to accept user buffer. If you have some idea, we can open a seperate issue to discuss about it."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T15:24:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 70,
+          "diff_hunk": "@@ -63,6 +66,20 @@ enum State {\n     Listen(ListenStream),\n }\n \n+impl State {\n+    fn get_connected(&self) -> Result<&ConnectedStream> {",
+          "body": "I think we should name this method as `connected`, just like [`Result::ok`](https://doc.rust-lang.org/nightly/core/result/enum.Result.html#method.ok) and [`Result::err`](https://doc.rust-lang.org/nightly/core/result/enum.Result.html#method.ok).\r\n\r\nAnd it seems that this method is used only once?"
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 105,
+          "diff_hunk": "@@ -84,8 +101,8 @@ impl StreamSocket {\n             let pollee = Pollee::new(IoEvents::empty());\n             init_stream.init_pollee(&pollee);\n             Self {\n-                options: RwLock::new(OptionSet::new()),\n-                state: RwLock::new(Takeable::new(State::Init(init_stream))),\n+                options: RwMutex::new(OptionSet::new()),\n+                state: RwMutex::new(Takeable::new(State::Init(init_stream))),",
+          "body": "While I agree that changing this to mutex might be right (and unavoidable if we want to copy from the user buffer directly to the socket buffer), I don't see the value of changing it in this PR?"
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 507,
+          "diff_hunk": "@@ -489,12 +498,13 @@ impl Socket for StreamSocket {\n     fn recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {\n         debug_assert!(flags.is_all_supported());\n \n-        poll_ifaces();\n-        if self.is_nonblocking() {\n-            self.try_recvfrom(buf, flags)\n+        let recv_bytes = if self.is_nonblocking() {\n+            self.try_recvfrom(buf, flags)?\n         } else {\n-            self.wait_events(IoEvents::IN, || self.try_recvfrom(buf, flags))\n-        }\n+            self.wait_events(IoEvents::IN, || self.try_recvfrom(buf, flags))?\n+        };\n+\n+        Ok(recv_bytes)",
+          "body": "Well, I don't understand why this PR removes `poll_ifaces()` and defines `recv_bytes`. Neither change makes sense in the context of this PR.\r\n\r\nFor the `poll_ifaces()`-related change, I think we can do it in https://github.com/asterinas/asterinas/pull/815. So this PR does not need to touch this method, right?"
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 698,
+          "diff_hunk": "@@ -651,6 +661,45 @@ impl Socket for StreamSocket {\n \n         Ok(())\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vecs,\n+            control_message,\n+        } = msg_hdr;\n+\n+        if control_message.is_some() {\n+            // TODO: support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let packet = copy_packet_from_user(&io_vecs);\n+        let sent_bytes = self.sendto(&packet, addr, flags)?;\n+        Ok(sent_bytes)\n+    }\n+\n+    fn recvmsg(&self, dst: Box<[IoVec]>, flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {\n+        // FIXME: We may be able to avoid creating this temporary buffer\n+        // if we send small buffers corresponding to a single `IoVec`.\n+        // However, if we were to do so,\n+        // we would not be able to reuse the current code.\n+        let mut packet_buffer = create_packet_buffer(&dst);\n+\n+        let (recv_bytes, _) = self.recvfrom(&mut packet_buffer, flags)?;\n+        let copied_bytes = {\n+            let packet = &packet_buffer[..recv_bytes];\n+            copy_packet_to_user(&dst, packet)\n+        };\n+\n+        // TODO: support receiving control message\n+\n+        // According to <https://elixir.bootlin.com/linux/v6.0.9/source/net/ipv4/tcp.c#L2645>,\n+        // peer address is ignored for connected socket, so we set peer addr as `None``.",
+          "body": "```suggestion\r\n        // peer address is ignored for connected socket, so we set peer addr as `None`.\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 68,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panic\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn read_exactly_from_user(&self, dst: &mut [u8]) -> Result<()> {",
+          "body": "I think to be consistent with [`Read::read_exact`](https://doc.rust-lang.org/std/io/trait.Read.html#method.read_exact) provided by the Rust standard library, we should call this method `read_exact_from_user`."
+        },
+        {
+          "path": "regression/apps/network/udp_err.c",
+          "line": 203,
+          "diff_hunk": "@@ -198,3 +199,70 @@ FN_TEST(connect)\n \tTEST_SUCC(connect(sk_connected, psaddr, addrlen));\n }\n END_TEST()\n+\n+int set_blocking(int sockfd)",
+          "body": "I think we can write:\r\n```c\r\nvoid set_blocking(int sockfd)\r\n{\r\n\tint flags = CHECK(fcntl(sockfd, F_GETFL, 0));\r\n\tCHECK(fcntl(sockfd, F_SETFL, flags & (~O_NONBLOCK)));\r\n}\r\n```"
+        },
+        {
+          "path": "regression/apps/network/udp_err.c",
+          "line": 223,
+          "diff_hunk": "@@ -198,3 +199,70 @@ FN_TEST(connect)\n \tTEST_SUCC(connect(sk_connected, psaddr, addrlen));\n }\n END_TEST()\n+\n+int set_blocking(int sockfd)\n+{\n+\tint flags = fcntl(sockfd, F_GETFL, 0);\n+\n+\tif (flags == -1) {\n+\t\tperror(\"fcntl get\");\n+\t\treturn -1;\n+\t}\n+\n+\tif (fcntl(sockfd, F_SETFL, flags & (~O_NONBLOCK)) == -1) {\n+\t\tperror(\"fcntl set\");\n+\t\treturn -1;\n+\t}\n+\n+\treturn 0;\n+}\n+\n+FN_TEST(sendmsg_and_recvmsg)\n+{\n+\tCHECK(set_blocking(sk_connected));\n+\tCHECK(set_blocking(sk_bound));",
+          "body": "This changes the global state, so I prefer to add a new setup function right before this test:\r\n\r\n```c\r\nFN_SETUP(enter_blocking_mode)\r\n{\r\n\tset_blocking(sk_connected);\r\n\tset_blocking(sk_bound);\r\n}\r\nEND_SETUP()\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-13T06:19:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 507,
+          "diff_hunk": "@@ -489,12 +498,13 @@ impl Socket for StreamSocket {\n     fn recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {\n         debug_assert!(flags.is_all_supported());\n \n-        poll_ifaces();\n-        if self.is_nonblocking() {\n-            self.try_recvfrom(buf, flags)\n+        let recv_bytes = if self.is_nonblocking() {\n+            self.try_recvfrom(buf, flags)?\n         } else {\n-            self.wait_events(IoEvents::IN, || self.try_recvfrom(buf, flags))\n-        }\n+            self.wait_events(IoEvents::IN, || self.try_recvfrom(buf, flags))?\n+        };\n+\n+        Ok(recv_bytes)",
+          "body": "The `poll_ifaces()`-related change was removed from this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-13T06:22:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 105,
+          "diff_hunk": "@@ -84,8 +101,8 @@ impl StreamSocket {\n             let pollee = Pollee::new(IoEvents::empty());\n             init_stream.init_pollee(&pollee);\n             Self {\n-                options: RwLock::new(OptionSet::new()),\n-                state: RwLock::new(Takeable::new(State::Init(init_stream))),\n+                options: RwMutex::new(OptionSet::new()),\n+                state: RwMutex::new(Takeable::new(State::Init(init_stream))),",
+          "body": "I have removed the change from this PR.\r\n\r\nI used to want hold the read lock when `wait_events`, just like what linux does. But since this change is not covered by this PR, the lock change should also not be included."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-13T06:31:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 70,
+          "diff_hunk": "@@ -63,6 +66,20 @@ enum State {\n     Listen(ListenStream),\n }\n \n+impl State {\n+    fn get_connected(&self) -> Result<&ConnectedStream> {",
+          "body": "The method has been renamed.\r\n\r\nYes, the method is used only once. I just think extracting the code to a seperate method makes it look more clear."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-13T10:27:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/datagram/mod.rs",
+          "line": 345,
+          "diff_hunk": "@@ -313,6 +317,44 @@ impl Socket for DatagramSocket {\n         poll_ifaces();\n         Ok(sent_bytes)\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vecs,\n+            control_message,\n+        } = msg_hdr;\n+\n+        if control_message.is_some() {\n+            // TODO: support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let packet = copy_packet_from_user(&io_vecs);\n+\n+        let sent_bytes = self.sendto(&packet, addr, flags)?;\n+        poll_ifaces();",
+          "body": "This line should be removed because `sendto` will poll interfaces."
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/socket.rs",
+          "line": 304,
+          "diff_hunk": "@@ -273,6 +277,36 @@ impl Socket for UnixStreamSocket {\n \n         connected.write(buf)\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vecs,\n+            control_message,\n+        } = msg_hdr;\n+\n+        let packet = copy_packet_from_user(&io_vecs);\n+        let sent_len = self.sendto(&packet, addr, flags)?;\n+\n+        Ok(sent_len)\n+    }\n+\n+    fn recvmsg(&self, dst: Box<[IoVec]>, flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {\n+        debug_assert!(flags.is_all_supported());",
+          "body": "I have found a number of consistency issues between different implementations of `sendmsg/recvmsg`, including but not limited to the following\r\n - `debug_assert!(flags.is_all_supported());`\r\n - `warn!(\"receiving control message is not supported\");`\r\n - not really important, but how you put empty lines between function calls really varies a lot.\r\n\r\nFor the current implementation, I propose to unify all these implementations into two methods, regardless of whether the socket is TCP/UDP/Unix. How would you like to just make them the default implementations of `Socket`?\r\n\r\nIn fact, I think we will eventually do the reverse: make `sendto()`/`recvto()` call `sendmsg()`/`recvmsg()` by default, since the functionality of the latter is a superset of the former (and I think Linux already does this, though I have not checked the source). I think it's okay to do it in this PR, how do you feel about it?"
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/socket.rs",
+          "line": 41,
+          "diff_hunk": "@@ -15,26 +15,30 @@ use crate::{\n     },\n     net::socket::{\n         unix::{addr::UnixSocketAddrBound, UnixSocketAddr},\n-        util::{send_recv_flags::SendRecvFlags, socket_addr::SocketAddr},\n+        util::{\n+            copy_packet_from_user, copy_packet_to_user, create_packet_buffer,\n+            send_recv_flags::SendRecvFlags, socket_addr::SocketAddr, MessageHeader,\n+        },\n         SockShutdownCmd, Socket,\n     },\n     prelude::*,\n     process::signal::Poller,\n+    util::IoVec,\n };\n \n-pub struct UnixStreamSocket(RwLock<State>);\n+pub struct UnixStreamSocket(RwMutex<State>);\n \n impl UnixStreamSocket {\n     pub(super) fn new_init(init: Init) -> Self {\n-        Self(RwLock::new(State::Init(Arc::new(init))))\n+        Self(RwMutex::new(State::Init(Arc::new(init))))\n     }\n \n     pub(super) fn new_listen(listen: Listener) -> Self {\n-        Self(RwLock::new(State::Listen(Arc::new(listen))))\n+        Self(RwMutex::new(State::Listen(Arc::new(listen))))\n     }\n \n     pub(super) fn new_connected(connected: Connected) -> Self {\n-        Self(RwLock::new(State::Connected(Arc::new(connected))))\n+        Self(RwMutex::new(State::Connected(Arc::new(connected))))",
+          "body": "Well, it seems that the Unix socket implementation is a copy of the early TCP/UDP implementation, and has diverged greatly as TCP/UDP sockets have been heavily refactored.\r\n\r\nI'm not familiar with this, so is this change desired and what's the reason for it?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-13T11:16:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/socket.rs",
+          "line": 304,
+          "diff_hunk": "@@ -273,6 +277,36 @@ impl Socket for UnixStreamSocket {\n \n         connected.write(buf)\n     }\n+\n+    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {\n+        let MessageHeader {\n+            addr,\n+            io_vecs,\n+            control_message,\n+        } = msg_hdr;\n+\n+        let packet = copy_packet_from_user(&io_vecs);\n+        let sent_len = self.sendto(&packet, addr, flags)?;\n+\n+        Ok(sent_len)\n+    }\n+\n+    fn recvmsg(&self, dst: Box<[IoVec]>, flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {\n+        debug_assert!(flags.is_all_supported());",
+          "body": "> In fact, I think we will eventually do the reverse: make sendto()/recvto() call sendmsg()/recvmsg() by default, since the functionality of the latter is a superset of the former (and I think Linux already does this, though I have not checked the source). I think it's okay to do it in this PR, how do you feel about it?\r\n\r\nSure, the latter makes more sense. `sendto()`/`recvto()` should call `sendmsg()`/`recvmsg()` by default. I will refactor the code accordingly."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-18T11:15:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/socket.rs",
+          "line": 41,
+          "diff_hunk": "@@ -15,26 +15,30 @@ use crate::{\n     },\n     net::socket::{\n         unix::{addr::UnixSocketAddrBound, UnixSocketAddr},\n-        util::{send_recv_flags::SendRecvFlags, socket_addr::SocketAddr},\n+        util::{\n+            copy_packet_from_user, copy_packet_to_user, create_packet_buffer,\n+            send_recv_flags::SendRecvFlags, socket_addr::SocketAddr, MessageHeader,\n+        },\n         SockShutdownCmd, Socket,\n     },\n     prelude::*,\n     process::signal::Poller,\n+    util::IoVec,\n };\n \n-pub struct UnixStreamSocket(RwLock<State>);\n+pub struct UnixStreamSocket(RwMutex<State>);\n \n impl UnixStreamSocket {\n     pub(super) fn new_init(init: Init) -> Self {\n-        Self(RwLock::new(State::Init(Arc::new(init))))\n+        Self(RwMutex::new(State::Init(Arc::new(init))))\n     }\n \n     pub(super) fn new_listen(listen: Listener) -> Self {\n-        Self(RwLock::new(State::Listen(Arc::new(listen))))\n+        Self(RwMutex::new(State::Listen(Arc::new(listen))))\n     }\n \n     pub(super) fn new_connected(connected: Connected) -> Self {\n-        Self(RwLock::new(State::Connected(Arc::new(connected))))\n+        Self(RwMutex::new(State::Connected(Arc::new(connected))))",
+          "body": "It is undesired and is removed from this PR"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-18T16:42:03Z",
+      "body": "Thanks for your efforts on this PR. Most of the changes look good to me. Below are the final comments, hopefully.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/util/message_header.rs",
+          "line": 11,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::socket_addr::SocketAddr;\n+use crate::{prelude::*, util::IoVec};\n+\n+/// Message header used for sendmsg/recvmsg\n+#[derive(Debug)]\n+pub struct MessageHeader {\n+    pub(in crate::net) addr: Option<SocketAddr>,\n+    pub(in crate::net) io_vecs: Box<[IoVec]>,\n+    pub(in crate::net) control_message: Option<ControlMessage>,\n+}",
+          "body": "I think we should have\r\n```rust\r\n#[derive(Debug)]\r\npub struct MessageHeader {\r\n    pub(in crate::net) addr: Option<SocketAddr>,\r\n    pub(in crate::net) control_message: Option<ControlMessage>,\r\n}\r\n```\r\nand\r\n```rust\r\nfn sendmsg(&self, io_vecs: &[IoVec], msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize>;\r\nfn recvmsg(&self, io_vecs: &mut [IoVec], flags: SendRecvFlags) -> Result<(usize, MessageHeader)>;\r\n```\r\n\r\nThis way,\r\n - The input and output arguments of `sendmsg` and `recvmsg` are clearer (`io_vecs` should not be included in the return value of `recvmsg`).\r\n - The extra heap allocation when implementing `recvfrom` and `sendto` (`vec![user_buf].into_boxed_slice()`) can be avoided."
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/mod.rs",
+          "line": 67,
+          "diff_hunk": "@@ -63,18 +63,39 @@ pub trait Socket: FileLike + Send + Sync {\n         return_errno_with_message!(Errno::EOPNOTSUPP, \"setsockopt() is not supported\");\n     }\n \n-    /// Receive a message from a socket\n-    fn recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {\n-        return_errno_with_message!(Errno::EOPNOTSUPP, \"recvfrom() is not supported\");\n-    }\n-\n-    /// Send a message on a socket\n+    /// Sends a message on a socket\n     fn sendto(",
+          "body": "Just realized that maybe we should just move the `sendto`/`recvfrom` logic in this file to `syscall/sendto.rs` and `syscall/recvfrom.rs`?\r\n\r\nAs strong evidence, [the `struct proto` in the Linux kernel](https://elixir.bootlin.com/linux/v6.9.5/source/include/net/sock.h#L1200) has only `recvmsg` and `sendmsg` methods and _no_ `recvfrom` and `sendto` methods, which means that no protocol can override the default behavior of `recvfrom` and `sendto`. So it is safe for us to do the same.\r\n\r\nAlso, `` FIXME: peer_addr should be `None` for recvmsg `` can be addressed. I don't think the Linux implementation writes the remote address in `recvfrom` for TCP sockets (maybe you can write a test case to verify this)."
+        },
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 102,
+          "diff_hunk": "@@ -0,0 +1,127 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Creates a new `IoVec`\n+    pub const fn new(base: Vaddr, len: usize) -> Self {\n+        Self { base, len }\n+    }\n+\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn read_exact_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`,\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1. `src.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn write_exact_to_user(&self, src: &[u8]) -> Result<()> {\n+        assert_eq!(src.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        write_bytes_to_user(self.base, src)\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, returns the length of actually read bytes.\n+    pub fn read_from_user(&self, dst: &mut [u8]) -> Result<usize> {",
+          "body": "Are `read_from_user` and `write_to_user` useful? It seems that they are not used in this PR?"
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/connected.rs",
+          "line": 71,
+          "diff_hunk": "@@ -67,10 +68,11 @@ impl ConnectedStream {\n         }\n     }\n \n-    pub fn try_sendto(&self, buf: &[u8], flags: SendRecvFlags) -> Result<usize> {\n+    pub fn try_send(&self, packet: &[u8], flags: SendRecvFlags) -> Result<usize> {",
+          "body": "My sense is that universally converting the name of the buffer argument in `{try_,}send` to `packet` looks a bit odd, because:\r\n - We are not necessarily sending a packet. In TCP stream, the user data of multiple system calls can be combined into one packet, and the user data of one system call can be split into multiple packets.\r\n - So the concept of \"packet\" does not exist at this point. It will only exist when smoltcp creates outgoing packets from the buffered data.\r\n\r\nIt _might_ be appropriate to call this argument \"packet\" in UDP sockets, if emphasizing that they are packets outweighs consistency with TCP sockets. But changing only `send` and skipping `recv` creates another sense of oddity, IMO."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-19T03:38:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/mod.rs",
+          "line": 67,
+          "diff_hunk": "@@ -63,18 +63,39 @@ pub trait Socket: FileLike + Send + Sync {\n         return_errno_with_message!(Errno::EOPNOTSUPP, \"setsockopt() is not supported\");\n     }\n \n-    /// Receive a message from a socket\n-    fn recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {\n-        return_errno_with_message!(Errno::EOPNOTSUPP, \"recvfrom() is not supported\");\n-    }\n-\n-    /// Send a message on a socket\n+    /// Sends a message on a socket\n     fn sendto(",
+          "body": "> Just realized that maybe we should just move the sendto/recvfrom logic in this file to syscall/sendto.rs and syscall/recvfrom.rs?\r\n\r\nIt makes sense to me. The problem is fixed.\r\n\r\n> Also, FIXME: peer_addr should be `None` for recvmsg can be addressed. I don't think the Linux implementation writes the remote address in recvfrom for TCP sockets (maybe you can write a test case to verify this).\r\n\r\nYes, I verified that recvfrom does not writes remote address. The FIXME is removed."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-19T05:00:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 102,
+          "diff_hunk": "@@ -0,0 +1,127 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Creates a new `IoVec`\n+    pub const fn new(base: Vaddr, len: usize) -> Self {\n+        Self { base, len }\n+    }\n+\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn read_exact_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`,\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1. `src.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn write_exact_to_user(&self, src: &[u8]) -> Result<()> {\n+        assert_eq!(src.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        write_bytes_to_user(self.base, src)\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, returns the length of actually read bytes.\n+    pub fn read_from_user(&self, dst: &mut [u8]) -> Result<usize> {",
+          "body": "The `write_to_user` is used in the function `copy_message_to_user` (originally named `copy_packet_to_user`)\r\n\r\n```rust\r\npub fn copy_message_to_user(io_vecs: &[IoVec], message: &[u8]) -> usize {\r\n    let mut total_bytes = 0;\r\n\r\n    for io_vec in io_vecs {\r\n        if io_vec.is_empty() {\r\n            continue;\r\n        }\r\n\r\n        let len = io_vec.len().min(message.len() - total_bytes);\r\n        if len == 0 {\r\n            break;\r\n        }\r\n\r\n        let src = &message[total_bytes..total_bytes + len];\r\n        match io_vec.write_to_user(src) {\r\n            Ok(len) => total_bytes += len,\r\n            Err(e) => {\r\n                warn!(\"fails to copy message to user\");\r\n                break;\r\n            }\r\n        }\r\n    }\r\n\r\n    total_bytes\r\n}\r\n```\r\n\r\n`read_from_user` was added as a counterpart function to `write_to_user` but `read_from_user` is never used."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-19T14:15:09Z",
+      "body": "Just a few minor style comments.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 102,
+          "diff_hunk": "@@ -0,0 +1,127 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Creates a new `IoVec`\n+    pub const fn new(base: Vaddr, len: usize) -> Self {\n+        Self { base, len }\n+    }\n+\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn read_exact_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`,\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1. `src.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn write_exact_to_user(&self, src: &[u8]) -> Result<()> {\n+        assert_eq!(src.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        write_bytes_to_user(self.base, src)\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, returns the length of actually read bytes.\n+    pub fn read_from_user(&self, dst: &mut [u8]) -> Result<usize> {",
+          "body": "OK, I think it is acceptable to allow dead code because of a simple, well-documented counterpart function."
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/datagram/mod.rs",
+          "line": 353,
+          "diff_hunk": "@@ -326,8 +340,37 @@ impl Socket for DatagramSocket {\n             })?,\n         };\n \n+        if control_message.is_some() {\n+            // TODO: Support sending control message\n+            warn!(\"sending control message is not supported\");\n+        }\n+\n+        let buf = copy_message_from_user(io_vecs);\n+\n         // TODO: Block if the send buffer is full\n-        self.try_sendto(buf, &remote_endpoint, flags)\n+        let sent_bytes = self.try_send(&buf, &remote_endpoint, flags)?;\n+\n+        Ok(sent_bytes)",
+          "body": "```suggestion\r\n        self.try_send(&buf, &remote_endpoint, flags)\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 117,
+          "diff_hunk": "@@ -0,0 +1,129 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Creates a new `IoVec`\n+    pub const fn new(base: Vaddr, len: usize) -> Self {\n+        Self { base, len }\n+    }\n+\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn read_exact_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`,\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1. `src.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn write_exact_to_user(&self, src: &[u8]) -> Result<()> {\n+        assert_eq!(src.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        write_bytes_to_user(self.base, src)\n+    }\n+\n+    /// Reads bytes to the `dst` buffer\n+    /// from the user space buffer pointed by the `IoVec`.\n+    ///\n+    /// If successful, returns the length of actually read bytes.\n+    pub fn read_from_user(&self, dst: &mut [u8]) -> Result<usize> {\n+        let len = self.len.min(dst.len());\n+        read_bytes_from_user(self.base, &mut dst[..len])?;\n+        Ok(len)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`.\n+    ///\n+    /// If successful, returns the length of actually written bytes.\n+    pub fn write_to_user(&self, src: &[u8]) -> Result<usize> {\n+        let len = self.len.min(src.len());\n+        write_bytes_to_user(self.base, &src[..len])?;\n+        Ok(len)\n+    }\n+}\n+\n+/// Copies IO vectors from user space",
+          "body": "Should one-sentence doc comments end with periods?"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/writev.rs",
+          "line": 44,
+          "diff_hunk": "@@ -33,19 +20,21 @@ fn do_sys_writev(fd: FileDesc, io_vec_ptr: Vaddr, io_vec_count: usize) -> Result\n         let filetable = current.file_table().lock();\n         filetable.get_file(fd)?.clone()\n     };\n+\n     let mut total_len = 0;\n-    for i in 0..io_vec_count {\n-        let io_vec = read_val_from_user::<IoVec>(io_vec_ptr + i * core::mem::size_of::<IoVec>())?;\n-        if io_vec.base == 0 || io_vec.len == 0 {\n+\n+    let io_vecs = copy_iovs_from_user(io_vec_ptr, io_vec_count)?;\n+    for io_vec in io_vecs.as_ref() {\n+        if io_vec.is_empty() {\n             continue;\n         }\n+\n         let buffer = {\n-            let base = io_vec.base;\n-            let len = io_vec.len;\n-            let mut buffer = vec![0u8; len];\n-            read_bytes_from_user(base, &mut buffer)?;\n+            let mut buffer = vec![0u8; io_vec.len()];\n+            io_vec.read_exact_from_user(&mut buffer)?;\n             buffer\n         };\n+\n         let write_len = file.write(&buffer)?;",
+          "body": "In case that the https://github.com/asterinas/asterinas/pull/702#issuecomment-2100167547 comment is forgotten, add a FIXME comment about atomicity."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-20T03:34:33Z",
+      "body": "LGTM, except for some annoying short read/write problems. These issues are being tracked separately at https://github.com/asterinas/asterinas/issues/711, and this PR is not appropriate to address them.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 90,
+          "diff_hunk": "@@ -0,0 +1,131 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Creates a new `IoVec`.\n+    pub const fn new(base: Vaddr, len: usize) -> Self {\n+        Self { base, len }\n+    }\n+\n+    /// Returns the base address.\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length.\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer.\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    ///\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if  \n+    /// 1.`dst.len()` is not the same as `self.len()`;  \n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn read_exact_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`.\n+    ///\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if  \n+    /// 1. `src.len()` is not the same as `self.len()`;  \n+    /// 2. `self.is_empty()` is `true`.  ",
+          "body": "Trailing spaces should be removed. I'm surprised CI doesn't seem to complain about this.\r\n\r\n```suggestion\r\n    /// This method will panic if\r\n    /// 1. `src.len()` is not the same as `self.len()`;\r\n    /// 2. `self.is_empty()` is `true`.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-20T03:36:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 117,
+          "diff_hunk": "@@ -0,0 +1,129 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Creates a new `IoVec`\n+    pub const fn new(base: Vaddr, len: usize) -> Self {\n+        Self { base, len }\n+    }\n+\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn read_exact_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`,\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1. `src.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn write_exact_to_user(&self, src: &[u8]) -> Result<()> {\n+        assert_eq!(src.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        write_bytes_to_user(self.base, src)\n+    }\n+\n+    /// Reads bytes to the `dst` buffer\n+    /// from the user space buffer pointed by the `IoVec`.\n+    ///\n+    /// If successful, returns the length of actually read bytes.\n+    pub fn read_from_user(&self, dst: &mut [u8]) -> Result<usize> {\n+        let len = self.len.min(dst.len());\n+        read_bytes_from_user(self.base, &mut dst[..len])?;\n+        Ok(len)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`.\n+    ///\n+    /// If successful, returns the length of actually written bytes.\n+    pub fn write_to_user(&self, src: &[u8]) -> Result<usize> {\n+        let len = self.len.min(src.len());\n+        write_bytes_to_user(self.base, &src[..len])?;\n+        Ok(len)\n+    }\n+}\n+\n+/// Copies IO vectors from user space",
+          "body": "I scan the usage in Rust std, I think that one-sentence doc comments for methods and structs should end with periods. This problem is fixed in this PR.\r\n\r\nWhile it comes for the doc comments for enum variants(or maybe struct fields), the Rust std does not adopt a consistent style. For example, the comments of [std::option::Option](https://doc.rust-lang.org/src/core/option.rs.html#571) end with periods.\r\n```rust\r\npub enum Option<T> {\r\n    /// No value.\r\n    None,\r\n    /// Some value of type `T`.\r\n    Some(T),\r\n}\r\n```\r\n\r\nWhile the doc comments of [std::result::Result](https://doc.rust-lang.org/src/core/result.rs.html#502) do not\r\n```rust\r\npub enum Result<T, E> {\r\n    /// Contains the success value\r\n    Ok(T),\r\n    /// Contains the error value\r\n    Err(E),\r\n}\r\n```\r\n\r\nSo the doc comments of enum variants and struct fields are left unchanged.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-20T03:39:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/iovec.rs",
+          "line": 117,
+          "diff_hunk": "@@ -0,0 +1,129 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::read_val_from_user;\n+use crate::{\n+    prelude::*,\n+    util::{read_bytes_from_user, write_bytes_to_user},\n+};\n+\n+/// A kernel space IO vector.\n+#[derive(Debug, Clone, Copy)]\n+pub struct IoVec {\n+    base: Vaddr,\n+    len: usize,\n+}\n+\n+/// A user space IO vector.\n+///\n+/// The difference between `IoVec` and `UserIoVec`\n+/// is that `UserIoVec` uses `isize` as the length type,\n+/// while `IoVec` uses `usize`.\n+#[repr(C)]\n+#[derive(Debug, Clone, Copy, Pod)]\n+struct UserIoVec {\n+    base: Vaddr,\n+    len: isize,\n+}\n+\n+impl TryFrom<UserIoVec> for IoVec {\n+    type Error = Error;\n+\n+    fn try_from(value: UserIoVec) -> Result<Self> {\n+        if value.len < 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"the length of IO vector cannot be negative\");\n+        }\n+\n+        Ok(IoVec {\n+            base: value.base,\n+            len: value.len as usize,\n+        })\n+    }\n+}\n+\n+impl IoVec {\n+    /// Creates a new `IoVec`\n+    pub const fn new(base: Vaddr, len: usize) -> Self {\n+        Self { base, len }\n+    }\n+\n+    /// Returns the base address\n+    pub const fn base(&self) -> Vaddr {\n+        self.base\n+    }\n+\n+    /// Returns the length\n+    pub const fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// Returns whether the `IoVec` points to an empty user buffer\n+    pub const fn is_empty(&self) -> bool {\n+        self.len == 0 || self.base == 0\n+    }\n+\n+    /// Reads bytes from the user space buffer pointed by\n+    /// the `IoVec` to `dst`.\n+    /// If successful, the read length will be equal to `dst.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1.`dst.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn read_exact_from_user(&self, dst: &mut [u8]) -> Result<()> {\n+        assert_eq!(dst.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        read_bytes_from_user(self.base, dst)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`,\n+    /// If successful, the written length will be equal to `src.len()`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if\n+    /// 1. `src.len()` is not the same as `self.len()`;\n+    /// 2. `self.is_empty()` is `true`.\n+    pub fn write_exact_to_user(&self, src: &[u8]) -> Result<()> {\n+        assert_eq!(src.len(), self.len);\n+        assert!(!self.is_empty());\n+\n+        write_bytes_to_user(self.base, src)\n+    }\n+\n+    /// Reads bytes to the `dst` buffer\n+    /// from the user space buffer pointed by the `IoVec`.\n+    ///\n+    /// If successful, returns the length of actually read bytes.\n+    pub fn read_from_user(&self, dst: &mut [u8]) -> Result<usize> {\n+        let len = self.len.min(dst.len());\n+        read_bytes_from_user(self.base, &mut dst[..len])?;\n+        Ok(len)\n+    }\n+\n+    /// Writes bytes from the `src` buffer\n+    /// to the user space buffer pointed by the `IoVec`.\n+    ///\n+    /// If successful, returns the length of actually written bytes.\n+    pub fn write_to_user(&self, src: &[u8]) -> Result<usize> {\n+        let len = self.len.min(src.len());\n+        write_bytes_to_user(self.base, &src[..len])?;\n+        Ok(len)\n+    }\n+}\n+\n+/// Copies IO vectors from user space",
+          "body": "Thanks for the explanation! :+1: "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-25T05:40:53Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

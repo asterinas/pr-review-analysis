@@ -1,0 +1,211 @@
+{
+  "number": 2151,
+  "title": "Add the `pidfd_open` system call along with the `CLONE_PIDFD` flag",
+  "url": "https://github.com/asterinas/asterinas/pull/2151",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2025-06-10T09:35:00Z",
+  "merged_at": "2025-07-24T13:11:24Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-17T06:26:59Z",
+      "body": "It's good to see the PIDFD support. I only have a few minor comments.",
+      "comments": [
+        {
+          "path": "test/syscall_test/ltp/testcases/all.txt",
+          "line": 1018,
+          "diff_hunk": "@@ -1014,10 +1014,10 @@ pathconf01\n # pidfd_getfd01\n # pidfd_getfd02\n \n-# pidfd_open01\n+pidfd_open01\n # pidfd_open02",
+          "body": "[`pidfd_open2`](https://github.com/linux-test-project/ltp/blob/aa5a6fcdcd16bbdc5581777f34ed4129edbbde99/testcases/kernel/syscalls/pidfd_open/pidfd_open02.c) looks innocent. Are there any reasons for not enabling it?\r\n\r\nIt tests the following two error codes in [`pidfd_open`](https://man7.org/linux/man-pages/man2/pidfd_open.2.html). I don't think the current implementation is correct.\r\n```\r\n       EINVAL flags is not valid.\r\n       EINVAL pid is not valid.\r\n```"
+        },
+        {
+          "path": "kernel/src/process/wait.rs",
+          "line": 73,
+          "diff_hunk": "@@ -43,19 +43,27 @@ pub fn wait_child_exit(\n     ctx: &Context,\n ) -> Result<Option<Arc<Process>>> {\n     let current = ctx.process;\n+    let is_nonblocking = if let ProcessFilter::WithPidfd(pid_file) = &child_filter {\n+        pid_file.is_nonblocking()\n+    } else {\n+        false\n+    };",
+          "body": "Insert a blank line below this line since the `zombie_child = with_sigmask_changed(..)` part contains multiple code blocks?"
+        },
+        {
+          "path": "kernel/src/process/process_filter.rs",
+          "line": 33,
+          "diff_hunk": "@@ -25,11 +26,15 @@ impl ProcessFilter {\n             P_PID => Ok(ProcessFilter::WithPid(id)),\n             P_PGID => Ok(ProcessFilter::WithPgid(id)),\n             P_PIDFD => {\n-                warn!(\"the process filter `P_PIDFD` is not supported\");\n-                return_errno_with_message!(\n-                    Errno::EINVAL,\n-                    \"the process filter `P_PIDFD` is not supported\"\n-                );\n+                let file = {\n+                    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+                    get_file_fast!(&mut file_table, id.cast_signed()).into_owned()\n+                };\n+",
+          "body": "Remove this blank line since it seems okay for the `match which` part to be within a single code block?"
+        },
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,110 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use crate::{\n+    events::IoEvents,\n+    fs::{\n+        file_handle::FileLike,\n+        utils::{InodeMode, InodeType, Metadata, StatusFlags},\n+    },\n+    prelude::*,\n+    process::{\n+        signal::{PollHandle, Pollable, Pollee},\n+        Gid, Process, Uid,\n+    },\n+    time::clocks::RealTimeClock,\n+};\n+\n+pub struct PidFile {\n+    process: Arc<Process>,\n+    is_nonblocking: AtomicBool,\n+    pollee: Pollee,\n+}\n+\n+impl Debug for PidFile {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        f.debug_struct(\"PidFile\")\n+            .field(\"process\", &self.process.pid())\n+            .field(\n+                \"is_nonblocking\",\n+                &self.is_nonblocking.load(Ordering::Relaxed),\n+            )\n+            .finish_non_exhaustive()\n+    }\n+}\n+\n+impl PidFile {\n+    pub fn new(process: Arc<Process>, is_nonblocking: bool) -> Self {\n+        let pollee = process.pidfile_pollee.clone();",
+          "body": "I don't think we need to clone the pollee. We can access it directly via `process.pidfile_pollee`, right? Or if it's not very convenient, maybe we can have a `fn pollee(&self) -> &Pollee` method."
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 541,
+          "diff_hunk": "@@ -515,6 +528,40 @@ fn clone_sysvsem(clone_flags: CloneFlags) -> Result<()> {\n     Ok(())\n }\n \n+fn clone_pidfd(\n+    ctx: &Context,\n+    child: &Arc<Process>,\n+    clone_flags: CloneFlags,\n+    pidfd_addr: Option<Vaddr>,\n+) -> Result<()> {\n+    if !clone_flags.contains(CloneFlags::CLONE_PIDFD) {\n+        return Ok(());\n+    }\n+\n+    let Some(pidfd_addr) = pidfd_addr else {",
+          "body": "Why `pidfd_addr` is a `Option`? The current implementation is quite odd:\r\n - In `CloneArgs::for_clone`, `pidfd_addr` is `None` if there is no `CLONE_PIDFD` flag\r\n - In `<CloneArgs as From<Clone3Args>>::from`, `pidfd_addr` is `Some(_)` regardless whether there is the `CLONE_PIDFD` flag."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_open.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,33 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{file_table::FdFlags, utils::StatusFlags},\n+    prelude::*,\n+    process::{process_table, Pid, PidFile},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_open(pid: Pid, flags: u32, ctx: &Context) -> Result<SyscallReturn> {\n+    let is_nonblocking = {\n+        let flags = PidfdFlags::from_bits_truncate(flags);\n+        flags.contains(PidfdFlags::PIDFD_NONBLOCK)\n+    };\n+\n+    let process = process_table::get_process(pid)\n+        .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the process does not exist\"))?;\n+\n+    let pid_fd = {\n+        let pid_file = Arc::new(PidFile::new(process, is_nonblocking));\n+        let file_table = ctx.thread_local.borrow_file_table();\n+        let mut file_table_locked = file_table.unwrap().write();\n+        file_table_locked.insert(pid_file, FdFlags::CLOEXEC)",
+          "body": "```suggestion\r\n        // \"the close-on-exec flag is set on the file descriptor.\"\r\n        // Reference: <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>.\r\n        file_table_locked.insert(pid_file, FdFlags::CLOEXEC)\r\n```"
+        },
+        {
+          "path": "kernel/src/process/wait.rs",
+          "line": 101,
+          "diff_hunk": "@@ -87,6 +95,13 @@ pub fn wait_child_exit(\n                     return Some(Ok(None));\n                 }\n \n+                if is_nonblocking {\n+                    return Some(Err(Error::with_message(\n+                        Errno::EAGAIN,\n+                        \"The process has no child to wait and the PID file is nonblocking\",",
+          "body": "What do you want to mean by saying \"the process has no child to wait\"? It has been checked before:\r\n```rust\r\n                if unwaited_children.is_empty() {\r\n                    return Some(Err(Error::with_message(\r\n                        Errno::ECHILD,\r\n                        \"the process has no child to wait\",\r\n                    )));\r\n                }\r\n```\r\n\r\n```suggestion\r\n                        \"the PID file is nonblocking and the child has not terminated\",\r\n```"
+        },
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 49,
+          "diff_hunk": "@@ -0,0 +1,110 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use crate::{\n+    events::IoEvents,\n+    fs::{\n+        file_handle::FileLike,\n+        utils::{InodeMode, InodeType, Metadata, StatusFlags},\n+    },\n+    prelude::*,\n+    process::{\n+        signal::{PollHandle, Pollable, Pollee},\n+        Gid, Process, Uid,\n+    },\n+    time::clocks::RealTimeClock,\n+};\n+\n+pub struct PidFile {\n+    process: Arc<Process>,\n+    is_nonblocking: AtomicBool,\n+    pollee: Pollee,\n+}\n+\n+impl Debug for PidFile {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        f.debug_struct(\"PidFile\")\n+            .field(\"process\", &self.process.pid())\n+            .field(\n+                \"is_nonblocking\",\n+                &self.is_nonblocking.load(Ordering::Relaxed),\n+            )\n+            .finish_non_exhaustive()\n+    }\n+}\n+\n+impl PidFile {\n+    pub fn new(process: Arc<Process>, is_nonblocking: bool) -> Self {\n+        let pollee = process.pidfile_pollee.clone();\n+        Self {\n+            process,\n+            is_nonblocking: AtomicBool::new(is_nonblocking),\n+            pollee,\n+        }\n+    }\n+\n+    fn check_io_events(&self) -> IoEvents {\n+        if self.process.status().is_zombie() {",
+          "body": "```suggestion\r\n\t// \"A PID file descriptor can be monitored using poll(2), select(2),\r\n\t// and epoll(7).  When the process that it refers to terminates, these\r\n\t// interfaces indicate the file descriptor as readable.\"\r\n\t// Reference: <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>\r\n        if self.process.status().is_zombie() {\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T06:22:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/syscall_test/ltp/testcases/all.txt",
+          "line": 1018,
+          "diff_hunk": "@@ -1014,10 +1014,10 @@ pathconf01\n # pidfd_getfd01\n # pidfd_getfd02\n \n-# pidfd_open01\n+pidfd_open01\n # pidfd_open02",
+          "body": "The problem is that `pidfd_open2` requires `/proc/sys/kernel/pid_max`, which is not supported yet. \r\n\r\n```plain\r\n/opt/ltp/testcases/bin # ./pidfd_open02\r\ntst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment\r\ntst_test.c:1898: TINFO: LTP version: 20250130-1-gfe8938186\r\ntst_test.c:1902: TINFO: Tested kernel: 5.13.0 5.13.0 x86_64\r\ntst_kconfig.c:71: TINFO: Couldn't locate kernel config!\r\ntst_test.c:1720: TINFO: Overall timeout per run is 0h 00m 30s\r\ntst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment\r\ntst_pid.c:46: TBROK: Failed to open FILE '/proc/sys/kernel/pid_max' for reading: ENOENT (2)\r\n```\r\n\r\nBut adding such a file is trivial. I will add this file in a new commit and try to enable this test."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T07:46:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 541,
+          "diff_hunk": "@@ -515,6 +528,40 @@ fn clone_sysvsem(clone_flags: CloneFlags) -> Result<()> {\n     Ok(())\n }\n \n+fn clone_pidfd(\n+    ctx: &Context,\n+    child: &Arc<Process>,\n+    clone_flags: CloneFlags,\n+    pidfd_addr: Option<Vaddr>,\n+) -> Result<()> {\n+    if !clone_flags.contains(CloneFlags::CLONE_PIDFD) {\n+        return Ok(());\n+    }\n+\n+    let Some(pidfd_addr) = pidfd_addr else {",
+          "body": "For Clone3Args, the `pidfd_addr` is always `Some(_)`, since it is a field passed from user space, although the address can be 0.\r\n\r\nFor `CloneArgs::for_clone`, the `pidfd_addr` can be `None`. This is because `pidfd_addr` and `parent_set_tid` share the same field from the user space. If `CLONE_PARENT_SETTID` is present, then `idfd_addr` will be `None`. If `CLONE_PIDFD` is present, then `pidfd_addr` will be `Some(_)`. If neither flag is present, then `pidfd_addr` is also `None`.\r\n\r\nI also feel the `pidfd_addr` field is hard to understand, do you have any ideas about improving it?\r\n\r\nThe condition has been refactored, as `pidfd_addr` can never be `None` based on the previous checks. I have used `unwrap` here."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T09:32:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 331,
+          "diff_hunk": "@@ -304,10 +304,28 @@ static POSIX_TID_ALLOCATOR: AtomicU32 = AtomicU32::new(1);\n \n /// Allocates a new tid for the new posix thread\n pub fn allocate_posix_tid() -> Tid {\n-    POSIX_TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)\n+    let tid = POSIX_TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst);\n+    if tid >= PID_MAX.load(Ordering::Acquire) {\n+        // When the kernel's next PID value reaches `PID_MAX`,\n+        // it should wrap back to a minimum PID value.\n+        // PIDs with a value of `PID_MAX` or larger should not be allocated.\n+        // Reference: <https://docs.kernel.org/admin-guide/sysctl/kernel.html#pid-max>.\n+        //\n+        // FIXME: Currently, we cannot determine which PID is recycled,\n+        // so we are unable to allocate smaller PIDs.\n+        warn!(\"the allocated ID is greater than the maximum allowed PID\");\n+    }\n+    tid\n }\n \n /// Returns the last allocated tid\n pub fn last_tid() -> Tid {\n     POSIX_TID_ALLOCATOR.load(Ordering::SeqCst) - 1\n }\n+\n+/// The maximum allowed process ID.\n+///\n+/// This value can be modified by the user by writing to `/proc/sys/kernel/pid_max`.\n+///\n+/// FIXME: The current value is chosen arbitrarily.\n+pub static PID_MAX: AtomicU32 = AtomicU32::new(u32::MAX / 2);",
+          "body": "I think it should be a constant, at least for now. It doesn't seem like you're adding support for assigning a new value to it?"
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_open.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,43 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::Ordering;\n+\n+use crate::{\n+    fs::{file_table::FdFlags, utils::StatusFlags},\n+    prelude::*,\n+    process::{posix_thread::PID_MAX, process_table, Pid, PidFile},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_open(pid: Pid, flags: u32, ctx: &Context) -> Result<SyscallReturn> {\n+    let is_nonblocking = {\n+        let flags = PidfdFlags::from_bits(flags)\n+            .ok_or_else(|| Error::with_message(Errno::EINVAL, \"invalid flags\"))?;\n+        debug!(\"pid = {}, flags = {:?}\", pid, flags);\n+        flags.contains(PidfdFlags::PIDFD_NONBLOCK)\n+    };\n+\n+    if pid > PID_MAX.load(Ordering::Acquire) {",
+          "body": "I guess this is unrelated. PID can be larger than `/proc/sys/kernel/pid_max`, otherwise, what happens if you reduce `pid_max` to a lower value?\r\n\r\nThis may be something like:\r\nhttps://github.com/asterinas/asterinas/blob/00e6905d93b19784cdd04585b1360f95b3c8540f/kernel/src/syscall/setpgid.rs#L15-L17"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T09:37:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 541,
+          "diff_hunk": "@@ -515,6 +528,40 @@ fn clone_sysvsem(clone_flags: CloneFlags) -> Result<()> {\n     Ok(())\n }\n \n+fn clone_pidfd(\n+    ctx: &Context,\n+    child: &Arc<Process>,\n+    clone_flags: CloneFlags,\n+    pidfd_addr: Option<Vaddr>,\n+) -> Result<()> {\n+    if !clone_flags.contains(CloneFlags::CLONE_PIDFD) {\n+        return Ok(());\n+    }\n+\n+    let Some(pidfd_addr) = pidfd_addr else {",
+          "body": "OK, thanks for your detailed explanation! I see the difference between `CloneArgs::for_clone` and `Clone3Args`. It seems to be reasonable and I didn't come up with a better idea to fix it. Since it is not introduced in this PR, maybe we can consider this problem in the future."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T09:59:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 331,
+          "diff_hunk": "@@ -304,10 +304,28 @@ static POSIX_TID_ALLOCATOR: AtomicU32 = AtomicU32::new(1);\n \n /// Allocates a new tid for the new posix thread\n pub fn allocate_posix_tid() -> Tid {\n-    POSIX_TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)\n+    let tid = POSIX_TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst);\n+    if tid >= PID_MAX.load(Ordering::Acquire) {\n+        // When the kernel's next PID value reaches `PID_MAX`,\n+        // it should wrap back to a minimum PID value.\n+        // PIDs with a value of `PID_MAX` or larger should not be allocated.\n+        // Reference: <https://docs.kernel.org/admin-guide/sysctl/kernel.html#pid-max>.\n+        //\n+        // FIXME: Currently, we cannot determine which PID is recycled,\n+        // so we are unable to allocate smaller PIDs.\n+        warn!(\"the allocated ID is greater than the maximum allowed PID\");\n+    }\n+    tid\n }\n \n /// Returns the last allocated tid\n pub fn last_tid() -> Tid {\n     POSIX_TID_ALLOCATOR.load(Ordering::SeqCst) - 1\n }\n+\n+/// The maximum allowed process ID.\n+///\n+/// This value can be modified by the user by writing to `/proc/sys/kernel/pid_max`.\n+///\n+/// FIXME: The current value is chosen arbitrarily.\n+pub static PID_MAX: AtomicU32 = AtomicU32::new(u32::MAX / 2);",
+          "body": "Refactor now.\r\n\r\nThe problem is that currently procfs does not support written to any file, so the value cannot be changed by user space programs."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-18T15:55:28Z",
+      "body": "The changes look good to me! Thanks for your contribution.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_open.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{file_table::FdFlags, utils::StatusFlags},\n+    prelude::*,\n+    process::{process_table, Pid, PidFile},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_open(pid: Pid, flags: u32, ctx: &Context) -> Result<SyscallReturn> {\n+    let is_nonblocking = {\n+        let flags = PidfdFlags::from_bits(flags)\n+            .ok_or_else(|| Error::with_message(Errno::EINVAL, \"invalid flags\"))?;\n+        debug!(\"pid = {}, flags = {:?}\", pid, flags);\n+        flags.contains(PidfdFlags::PIDFD_NONBLOCK)\n+    };\n+\n+    if pid.cast_signed() < 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"negative PIDs or PGIDs are not valid\");",
+          "body": "I think this has nothing to do with PGIDs? Maybe just say `negative PIDs are not valid`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-19T06:20:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_open.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{file_table::FdFlags, utils::StatusFlags},\n+    prelude::*,\n+    process::{process_table, Pid, PidFile},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_open(pid: Pid, flags: u32, ctx: &Context) -> Result<SyscallReturn> {\n+    let is_nonblocking = {\n+        let flags = PidfdFlags::from_bits(flags)\n+            .ok_or_else(|| Error::with_message(Errno::EINVAL, \"invalid flags\"))?;\n+        debug!(\"pid = {}, flags = {:?}\", pid, flags);\n+        flags.contains(PidfdFlags::PIDFD_NONBLOCK)\n+    };\n+\n+    if pid.cast_signed() < 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"negative PID is not valid\");",
+          "body": "https://github.com/asterinas/asterinas/blob/a00358ed0d9e312a7ac2e13ec6ab09e833c06d20/kernel/src/process/process/terminal.rs#L29\r\n\r\nFor consistency, the plural form should be used here.\r\n\r\nWhen I wrote it, I thought the plural form meant something like `all negative PIDs are invalid`. However, I'm not sure whether the singular form is more appropriate?"
+        },
+        {
+          "path": "test/apps/process/pidfd.c",
+          "line": 63,
+          "diff_hunk": "@@ -0,0 +1,92 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include \"../network/test.h\"\n+\n+#include <unistd.h>\n+#include <sys/wait.h>\n+#include <sys/stat.h>\n+#include <sys/syscall.h>\n+#include <sys/poll.h>\n+#include <fcntl.h>\n+#include <signal.h>\n+\n+static int child_pid;\n+static int pid_fd;\n+\n+FN_SETUP(create_child)\n+{\n+\tchild_pid = CHECK(fork());\n+\n+\tif (child_pid == 0) {\n+\t\twhile (1) {\n+\t\t\tusleep(100);\n+\t\t}\n+\t\texit(EXIT_SUCCESS);\n+\t}\n+}\n+END_SETUP()\n+\n+FN_TEST(pidfd_open)\n+{\n+\tpid_fd = TEST_SUCC(syscall(SYS_pidfd_open, child_pid, 0));\n+}\n+END_TEST()\n+\n+FN_TEST(read_write)\n+{\n+\tchar buf[1] = {};\n+\tTEST_ERRNO(read(pid_fd, buf, 1), EINVAL);\n+\tTEST_ERRNO(pread(pid_fd, buf, 1, 0), ESPIPE);\n+\tTEST_ERRNO(write(pid_fd, \"a\", 1), EINVAL);\n+\tTEST_ERRNO(pwrite(pid_fd, \"b\", 1, 0), ESPIPE);\n+}\n+END_TEST()\n+\n+FN_TEST(set_nonblocking)\n+{\n+\tint flags =\n+\t\tTEST_RES(fcntl(pid_fd, F_GETFL, 0), (_ret & O_NONBLOCK) == 0);\n+\tTEST_SUCC(fcntl(pid_fd, F_SETFL, flags | O_NONBLOCK));\n+\tTEST_RES(fcntl(pid_fd, F_GETFL, 0), (_ret & O_NONBLOCK) != 0);\n+}\n+END_TEST()\n+\n+FN_TEST(file_stat)\n+{\n+\tstruct stat file_info;\n+\tTEST_RES(fstat(pid_fd, &file_info),\n+\t\t file_info.st_mode == 0600 && file_info.st_size == 0 &&\n+\t\t\t file_info.st_blksize == 4096);\n+}\n+END_TEST()\n+\n+static int poll_events = POLLIN | POLLOUT | POLLHUP | POLLERR;",
+          "body": "```suggestion\r\n#define POLL_EVENTS (POLLIN | POLLOUT | POLLHUP | POLLERR)\r\n```"
+        },
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 67,
+          "diff_hunk": "@@ -0,0 +1,120 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use crate::{\n+    events::IoEvents,\n+    fs::{\n+        file_handle::FileLike,\n+        utils::{InodeMode, InodeType, Metadata, StatusFlags},\n+    },\n+    prelude::*,\n+    process::{\n+        signal::{PollHandle, Pollable},\n+        Gid, Process, Uid,\n+    },\n+    time::clocks::RealTimeClock,\n+};\n+\n+pub struct PidFile {\n+    process: Arc<Process>,\n+    is_nonblocking: AtomicBool,\n+}\n+\n+impl Debug for PidFile {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        f.debug_struct(\"PidFile\")\n+            .field(\"process\", &self.process.pid())\n+            .field(\n+                \"is_nonblocking\",\n+                &self.is_nonblocking.load(Ordering::Relaxed),\n+            )\n+            .finish_non_exhaustive()\n+    }\n+}\n+\n+impl PidFile {\n+    pub fn new(process: Arc<Process>, is_nonblocking: bool) -> Self {\n+        Self {\n+            process,\n+            is_nonblocking: AtomicBool::new(is_nonblocking),\n+        }\n+    }\n+\n+    fn check_io_events(&self) -> IoEvents {\n+        // \"A PID file descriptor can be monitored using poll(2), select(2),\n+        // and epoll(7).  When the process that it refers to terminates, these\n+        // interfaces indicate the file descriptor as readable.\"\n+        // Reference: <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>.\n+        if self.process.status().is_zombie() {\n+            IoEvents::IN\n+        } else {\n+            IoEvents::empty()\n+        }\n+    }\n+\n+    pub(super) fn is_nonblocking(&self) -> bool {\n+        self.is_nonblocking.load(Ordering::Relaxed)\n+    }\n+\n+    pub(super) fn process(&self) -> &Arc<Process> {\n+        &self.process\n+    }\n+}\n+\n+impl FileLike for PidFile {\n+    fn read(&self, _writer: &mut VmWriter) -> Result<usize> {\n+        return_errno_with_message!(Errno::EINVAL, \"pid file cannot be read\");",
+          "body": "```suggestion\r\n        return_errno_with_message!(Errno::EINVAL, \"PID files cannot be read\");\r\n```\r\n\r\nSame for `fn write`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-19T06:38:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_open.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{file_table::FdFlags, utils::StatusFlags},\n+    prelude::*,\n+    process::{process_table, Pid, PidFile},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_open(pid: Pid, flags: u32, ctx: &Context) -> Result<SyscallReturn> {\n+    let is_nonblocking = {\n+        let flags = PidfdFlags::from_bits(flags)\n+            .ok_or_else(|| Error::with_message(Errno::EINVAL, \"invalid flags\"))?;\n+        debug!(\"pid = {}, flags = {:?}\", pid, flags);\n+        flags.contains(PidfdFlags::PIDFD_NONBLOCK)\n+    };\n+\n+    if pid.cast_signed() < 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"negative PID is not valid\");",
+          "body": "Refactored for consistency.\r\n\r\nI used the singular form because it can refer to the passed PID. However, I also find the plural form acceptable when referring to all PIDs."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-19T06:59:20Z",
+      "body": "Thanks, LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-07-23T11:55:24Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,390 @@
+{
+  "number": 1852,
+  "title": "Remove `UserSpace` and make `ProcessVm` mutable",
+  "url": "https://github.com/asterinas/asterinas/pull/1852",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-02-24T06:33:13Z",
+  "merged_at": "2025-03-20T06:20:47Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-13T00:07:46Z",
+      "body": "Sorry for the delay. I don't have major comments on the changes, but we might want to make some adjustments to `UserMode`/`UserContext` together, as I think its current form is quite wired.",
+      "comments": [
+        {
+          "path": "kernel/src/util/net/socket.rs",
+          "line": 120,
+          "diff_hunk": "@@ -112,11 +115,17 @@ impl CUserMsgHdr {\n         Ok(())\n     }\n \n-    pub fn copy_reader_array_from_user<'a>(&self, ctx: &'a Context) -> Result<VmReaderArray<'a>> {\n-        VmReaderArray::from_user_io_vecs(ctx, self.msg_iov, self.msg_iovlen as usize)\n+    pub fn copy_reader_array_from_user<'a>(\n+        &self,\n+        root_vmar: &'a Vmar<Full>,",
+          "body": "I am not in favor of the changes to the signatures of `from_user_io_vecs`, `copy_reader_array_from_user`, etc.\r\n\r\nMy main concern is: `Context` is something associated with the current thread, but `Vmar` can theoretically come from another process.\r\n\r\nPerhaps you have other reasons to justify the changes? "
+        },
+        {
+          "path": "ostd/src/user.rs",
+          "line": 76,
+          "diff_hunk": "@@ -133,10 +74,10 @@ impl !Send for UserMode<'_> {}\n \n impl<'a> UserMode<'a> {\n     /// Creates a new `UserMode`.\n-    pub fn new(user_space: &'a Arc<UserSpace>) -> Self {\n+    pub fn new(context: &'a UserContext) -> Self {\n         Self {\n-            user_space,\n-            context: user_space.init_ctx.clone(),\n+            context: context.clone(),",
+          "body": "Not really a problem introduced by this PR, though. But since we're changing the definitions of `UserMode` and `UserSpace`, I'd like to think more about their fields together.\r\n\r\n - If `UserMode` owns `UserContext`, why is there still a lifetime `'a`?\r\n - Why not just use `context: UserContext::new()` or take a `UserContext` directly from the caller (so there is no need to clone the context)? Taking a reference and cloning the data does not seem to make sense."
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 33,
+          "diff_hunk": "@@ -30,13 +30,26 @@ use crate::{\n     Error,\n };\n \n-/// Virtual memory space.\n+/// Represents a virtual address space for user-mode tasks, enabling safe manipulation",
+          "body": "Using a noun to describe a type is fine and should be preferred. So we can remove the verb \"Represents\". "
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 184,
+          "diff_hunk": "@@ -159,10 +173,10 @@ impl VmSpace {\n         self.pt.activate();\n     }\n \n-    pub(crate) fn handle_page_fault(\n-        &self,\n-        info: &CpuExceptionInfo,\n-    ) -> core::result::Result<(), ()> {\n+    /// Handles the page fault occurs in this `VmSpace`.\n+    ///\n+    /// If there is not a registered page fault handler, returns `Err` directly.\n+    pub fn handle_page_fault(&self, info: &CpuExceptionInfo) -> core::result::Result<(), ()> {",
+          "body": "I suppose `handle_page_fault` and `register_page_fault_handler` won't be needed anymore. The kernel's handler can be called directly in the injected user page fault handler."
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 40,
+          "diff_hunk": "@@ -30,13 +30,26 @@ use crate::{\n     Error,\n };\n \n-/// Virtual memory space.\n+/// Represents a virtual address space for user-mode tasks, enabling safe manipulation\n+/// of user-space memory.\n ///\n-/// A virtual memory space (`VmSpace`) can be created and assigned to a user\n-/// space so that the virtual memory of the user space can be manipulated\n-/// safely. For example,  given an arbitrary user-space pointer, one can read\n-/// and write the memory location referred to by the user-space pointer without\n-/// the risk of breaking the memory safety of the kernel space.\n+/// The `VmSpace` type provides memory isolation guarantees between user-space and\n+/// kernel-space. For example, given an arbitrary user-space pointer, one can read and\n+/// write the memory location referred to by the user-space pointer without the risk of\n+/// breaking the memory safety of the kernel space.\n+///\n+/// # Task Association Semantics",
+          "body": "This section should describe how `VmSpace` works from the perspective of OSTD. It should not deal with how Asterinas uses `VmSpace` to implement Linux behavior.\r\n\r\nI expect to see something like:\r\n```rust\r\n    /// As far as OSTD is concerned, a `VmSpace` is not necessarily associated with a task. Once a\r\n    /// `VmSpace` is activated (see [`VmSpace::activate`]), it remains activated until another\r\n    /// `VmSpace` is activated **possibly by another task running on the same CPU**.\r\n    ///\r\n    /// This means that it's up to the kernel to ensure that a task's `VmSpace` is always activated\r\n    /// while the task is running. This can be done by using the injected post schedule handler\r\n    /// (see [`inject_post_schedule_handler`]) to always activate the correct `VmSpace` after each\r\n    /// context switch.\r\n    ///\r\n    /// If the kernel otherwise decides not to ensure that the running task's `VmSpace` is always\r\n    /// activated, the kernel must deal with race conditions when calling methods that require the\r\n    /// `VmSpace` to be activated, e.g., [`UserMode::execute`], [`VmSpace::reader`],\r\n    /// [`VmSpace::writer`]. Otherwise, the behavior is unspecified, though it's guaranteed _not_ to\r\n    /// compromise the kernel's memory safety.\r\n```"
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 60,
+          "diff_hunk": "@@ -54,8 +56,8 @@ macro_rules! current_userspace {\n impl<'a> CurrentUserSpace<'a> {\n     /// Creates a new `CurrentUserSpace` from the specified task.\n     ///\n-    /// This method is _not_ recommended for use, as it does not verify whether the provided\n-    /// `task` is the current task in release builds.\n+    /// This method is _not_ recommended for use, as it does not verify whether the current\n+    /// task has a binding `Vmar`.",
+          "body": "This sentence should be removed because this method accepts `CurrentTask`, which is guaranteed to be the current task.\r\n\r\nI don't understand your changes at all. Why should we check if the current task has a bound `Vmar`? We get it from `ThreadLocal`, so of course it is the `Vmar` bound to the current task."
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 69,
+          "diff_hunk": "@@ -65,27 +67,33 @@ impl<'a> CurrentUserSpace<'a> {\n     /// # Panics\n     ///\n     /// This method will panic in debug builds if the specified `task` is not the current task.",
+          "body": "Remove the outdated panic conditions."
+        },
+        {
+          "path": "ostd/src/user.rs",
+          "line": 67,
+          "diff_hunk": "@@ -112,18 +51,20 @@ pub trait UserContextApi {\n /// use ostd::task::Task;\n ///\n /// let current = Task::current();\n-/// let user_space = current.user_space()\n-///     .expect(\"the current task is not associated with a user space\");\n-/// let mut user_mode = user_space.user_mode();\n+/// let user_ctx = current.user_ctx()\n+///     .expect(\"the current task is not associated with a user context\");\n+/// let mut user_mode = UserMode::new(&user_ctx);\n /// loop {\n ///     // Execute in the user space until some interesting events occur.\n+///     // Note: users should activate a suitable `VmSpace` before to support\n+///     // user-mode execution.\n ///     let return_reason = user_mode.execute(|| false);\n ///     todo!(\"handle the event, e.g., syscall\");\n /// }\n /// ```\n pub struct UserMode<'a> {\n-    user_space: &'a Arc<UserSpace>,\n     context: UserContext,\n+    _marker: PhantomData<&'a ()>,\n }\n \n // An instance of `UserMode` is bound to the current task. So it must not be sent to other tasks.",
+          "body": "This is simply not valid. I suppose it is always possible to send `UserContext` to another task and create `UserMode` for the context."
+        },
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 259,
+          "diff_hunk": "@@ -252,20 +252,30 @@ extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n     }\n }\n \n+#[expect(clippy::type_complexity)]\n+static USER_PAGE_FAULT_HANDLER: Once<fn(&CpuExceptionInfo) -> core::result::Result<(), ()>> =\n+    Once::new();\n+\n+/// Injects a custom handler for page fault occurs in user-space.",
+          "body": "This isn't legal English. It should be something like \"page faults _that_ occur in ...\", right?\r\n\r\nAs for semantics, I think this is really about page faults that occur in the kernel but are caused by userspace addresses. They're not page faults that occurs in the user space, honestly."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-13T03:44:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/util/net/socket.rs",
+          "line": 120,
+          "diff_hunk": "@@ -112,11 +115,17 @@ impl CUserMsgHdr {\n         Ok(())\n     }\n \n-    pub fn copy_reader_array_from_user<'a>(&self, ctx: &'a Context) -> Result<VmReaderArray<'a>> {\n-        VmReaderArray::from_user_io_vecs(ctx, self.msg_iov, self.msg_iovlen as usize)\n+    pub fn copy_reader_array_from_user<'a>(\n+        &self,\n+        root_vmar: &'a Vmar<Full>,",
+          "body": "> Perhaps you have other reasons to justify the changes?\r\n\r\nI do these changes because `copy_reader_array_from_user` will finally invoke `copy_iovs_and_convert`, which is:\r\n```rust\r\nfn copy_iovs_and_convert<'a, T: 'a>(\r\n    ctx: &'a Context,\r\n    start_addr: Vaddr,\r\n    count: usize,\r\n    convert_iovec: impl Fn(&IoVec, &'a VmSpace) -> Result<T>,\r\n) -> Result<Box<[T]>> {\r\n...\r\n}\r\n```\r\nIt requires a `&VmSpace` with lifetime `'a`. Yet currently a `Context` needs to do `borrow` to its `Vmar` to get a `VmSpace`. This makes the lifetime of `VmSpace` is equal to the `Ref<_>`, smaller than `'a`.\r\n\r\nPerhaps we can change the parameter `&'a Context` to `&'a CurrentUserSpace`? I think this can work and also address your concern \"Context is something associated with the current thread, but Vmar can theoretically come from another process.\""
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-13T05:44:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/util/net/socket.rs",
+          "line": 120,
+          "diff_hunk": "@@ -112,11 +115,17 @@ impl CUserMsgHdr {\n         Ok(())\n     }\n \n-    pub fn copy_reader_array_from_user<'a>(&self, ctx: &'a Context) -> Result<VmReaderArray<'a>> {\n-        VmReaderArray::from_user_io_vecs(ctx, self.msg_iov, self.msg_iovlen as usize)\n+    pub fn copy_reader_array_from_user<'a>(\n+        &self,\n+        root_vmar: &'a Vmar<Full>,",
+          "body": "Thanks for the explanation!\r\n\r\n> Perhaps we can change the parameter `&'a Context` to `&'a CurrentUserSpace`? I think this can work and also address your concern \"Context is something associated with the current thread, but Vmar can theoretically come from another process.\"\r\n\r\nYes. I totally agree."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-13T06:24:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 184,
+          "diff_hunk": "@@ -159,10 +173,10 @@ impl VmSpace {\n         self.pt.activate();\n     }\n \n-    pub(crate) fn handle_page_fault(\n-        &self,\n-        info: &CpuExceptionInfo,\n-    ) -> core::result::Result<(), ()> {\n+    /// Handles the page fault occurs in this `VmSpace`.\n+    ///\n+    /// If there is not a registered page fault handler, returns `Err` directly.\n+    pub fn handle_page_fault(&self, info: &CpuExceptionInfo) -> core::result::Result<(), ()> {",
+          "body": "Previously registering the page fault handler on `VmSpace` was intended to allow different `VmSpace` instances to have distinct behaviors for handling page faults. After removing the handler in `VmSpace`, the kernel will handles page faults with a unified behavior. \r\n\r\nWhile this is entirely feasible with the current code, I am just uncertain whether there might be future requirements for differentiated handling of page faults. What do you think?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-13T07:21:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/user.rs",
+          "line": 76,
+          "diff_hunk": "@@ -133,10 +74,10 @@ impl !Send for UserMode<'_> {}\n \n impl<'a> UserMode<'a> {\n     /// Creates a new `UserMode`.\n-    pub fn new(user_space: &'a Arc<UserSpace>) -> Self {\n+    pub fn new(context: &'a UserContext) -> Self {\n         Self {\n-            user_space,\n-            context: user_space.init_ctx.clone(),\n+            context: context.clone(),",
+          "body": "> Why not just use context: UserContext::new() or take a UserContext directly from the caller (so there is no need to clone the context)? Taking a reference and cloning the data does not seem to make sense.\r\n\r\nI agree this point and the current implementation does seem a bit unusual. Originally, an `Arc<UserContext>` was stored in the `Task`, and when entering a user task, another `UserContext` was cloned during the creation of `UserMode`.  \r\n\r\nAs a result, when a task is running, there are actually two `UserContext` instances. The `Arc<UserContext>` in the Task is accessed during the `switch_to_task` for saving and restoring FPU registers, which clearly introduces redundancy and potential inconsistencies. \r\n\r\nPR #1792 attempts to address this issue, but in this PR, a `clone` operation might still be necessary, as the `UserContext` in the Task cannot be directly consumed since it is still in use. I have also discussed this with @cqs21 , and the fundamental issue might still need to be resolved in #1792."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-13T11:36:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 184,
+          "diff_hunk": "@@ -159,10 +173,10 @@ impl VmSpace {\n         self.pt.activate();\n     }\n \n-    pub(crate) fn handle_page_fault(\n-        &self,\n-        info: &CpuExceptionInfo,\n-    ) -> core::result::Result<(), ()> {\n+    /// Handles the page fault occurs in this `VmSpace`.\n+    ///\n+    /// If there is not a registered page fault handler, returns `Err` directly.\n+    pub fn handle_page_fault(&self, info: &CpuExceptionInfo) -> core::result::Result<(), ()> {",
+          "body": "Yes, the kernel can have different page fault behavior for different `VmSpace`, but the kernel should do that work itself. For example, in Asterinas, we can register the handler on `Vmar`.\r\n\r\n\r\n\r\n> I am just uncertain whether there might be future requirements for differentiated handling of page faults\r\n\r\nI'm not sure why we need to register the handler on the OSTD type (i.e. `VmSpace`). Am I missing something?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-13T11:36:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/user.rs",
+          "line": 76,
+          "diff_hunk": "@@ -133,10 +74,10 @@ impl !Send for UserMode<'_> {}\n \n impl<'a> UserMode<'a> {\n     /// Creates a new `UserMode`.\n-    pub fn new(user_space: &'a Arc<UserSpace>) -> Self {\n+    pub fn new(context: &'a UserContext) -> Self {\n         Self {\n-            user_space,\n-            context: user_space.init_ctx.clone(),\n+            context: context.clone(),",
+          "body": "Thanks for pointing this out. I've found that the FPU state issue and the VM space issue are very similar (after careful consideration, I think they're even exactly the same!). I should have come up with a unified approach to address both issues. Give me some time to think about it and write the text, let's discuss it tomorrow afternoon.\r\n\r\nAssuming I'm right, it's still an approach that follows what's done in this PR, so this PR shouldn't be affected much."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-14T04:50:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 48,
+          "diff_hunk": "@@ -30,25 +30,41 @@ use crate::{\n     Error,\n };\n \n-/// Virtual memory space.\n+/// A virtual address space for user-mode tasks, enabling safe manipulation of user-space memory.\n ///\n-/// A virtual memory space (`VmSpace`) can be created and assigned to a user\n-/// space so that the virtual memory of the user space can be manipulated\n-/// safely. For example,  given an arbitrary user-space pointer, one can read\n-/// and write the memory location referred to by the user-space pointer without\n-/// the risk of breaking the memory safety of the kernel space.\n+/// The `VmSpace` type provides memory isolation guarantees between user-space and\n+/// kernel-space. For example, given an arbitrary user-space pointer, one can read and\n+/// write the memory location referred to by the user-space pointer without the risk of\n+/// breaking the memory safety of the kernel space.\n+///\n+/// # Task Association Semantics\n+///\n+/// As far as OSTD is concerned, a `VmSpace` is not necessarily associated with a task. Once a\n+/// `VmSpace` is activated (see [`VmSpace::activate`]), it remains activated until another\n+/// `VmSpace` is activated **possibly by another task running on the same CPU**.\n+///\n+/// This means that it's up to the kernel to ensure that a task's `VmSpace` is always activated\n+/// while the task is running. This can be done by using the injected post schedule handler\n+/// (see [`inject_post_schedule_handler`](crate::task)) to always activate the correct `VmSpace` after each",
+          "body": "Are your sure that `` [`inject_post_schedule_handler`](crate::task) `` works and points to the correct method?\r\n\r\nShouldn't it be something like this?\r\n```rust\r\n/// (see [`inject_post_schedule_handler`]) to always activate the correct `VmSpace` after each\r\n/// [..]\r\n///\r\n/// [`inject_post_schedule_handler`]: crate::task::inject_post_schedule_handler\r\n```"
+        },
+        {
+          "path": "ostd/src/user.rs",
+          "line": 74,
+          "diff_hunk": "@@ -112,31 +49,31 @@ pub trait UserContextApi {\n /// use ostd::task::Task;\n ///\n /// let current = Task::current();\n-/// let user_space = current.user_space()\n-///     .expect(\"the current task is not associated with a user space\");\n-/// let mut user_mode = user_space.user_mode();\n+/// let user_ctx = current.user_ctx()\n+///     .expect(\"the current task is not associated with a user context\");\n+/// let mut user_mode = UserMode::new(&user_ctx);\n /// loop {\n ///     // Execute in the user space until some interesting events occur.\n+///     // Note: users should activate a suitable `VmSpace` before to support\n+///     // user-mode execution.\n ///     let return_reason = user_mode.execute(|| false);\n ///     todo!(\"handle the event, e.g., syscall\");\n /// }\n /// ```\n-pub struct UserMode<'a> {\n-    user_space: &'a Arc<UserSpace>,\n+pub struct UserMode {\n     context: UserContext,\n }\n \n // An instance of `UserMode` is bound to the current task. So it must not be sent to other tasks.\n-impl !Send for UserMode<'_> {}\n+impl !Send for UserMode {}\n // Note that implementing `!Sync` is unnecessary\n // because entering the user space via `UserMode` requires taking a mutable reference.\n \n-impl<'a> UserMode<'a> {\n+impl UserMode {\n     /// Creates a new `UserMode`.\n-    pub fn new(user_space: &'a Arc<UserSpace>) -> Self {\n+    pub fn new(context: &UserContext) -> Self {",
+          "body": "In this PR, perhaps we can change the `new` signature from `fn new(context: &UserContext) -> Self` to `fn new(context: UserContext) -> Self` and let the caller to clone the context? I think that's at least slightly more correct."
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 82,
+          "diff_hunk": "@@ -52,40 +54,39 @@ macro_rules! current_userspace {\n }\n \n impl<'a> CurrentUserSpace<'a> {\n-    /// Creates a new `CurrentUserSpace` from the specified task.\n-    ///\n-    /// This method is _not_ recommended for use, as it does not verify whether the provided\n-    /// `task` is the current task in release builds.\n+    /// Creates a new `CurrentUserSpace` from the current task.\n     ///\n     /// If you have access to a [`Context`], it is preferable to call [`Context::user_space`].\n     ///\n     /// Otherwise, you can use the `current_userspace` macro\n     /// to obtain an instance of `CurrentUserSpace` if it will only be used once.\n+    pub fn new(current_task: &'a CurrentTask) -> Self {\n+        let thread_local = current_task.as_thread_local().unwrap();\n+        let vmar_ref = thread_local.root_vmar().borrow();\n+        Self(vmar_ref)\n+    }\n+\n+    /// Returns the root `Vmar` of the current userspace.\n     ///\n     /// # Panics\n     ///\n-    /// This method will panic in debug builds if the specified `task` is not the current task.\n-    pub fn new(task: &'a Task) -> Self {\n-        let user_space = task.user_space().unwrap();\n-        debug_assert!(Arc::ptr_eq(\n-            task.user_space().unwrap(),\n-            Task::current().unwrap().user_space().unwrap()\n-        ));\n-        Self(user_space.vm_space())\n+    /// This method will panic if the current process has cleared its `Vmar`.\n+    pub fn root_vmar(&self) -> &Vmar<Full> {\n+        self.0.as_ref().unwrap()\n     }\n \n     /// Creates a reader to read data from the user space of the current task.\n     ///\n     /// Returns `Err` if the `vaddr` and `len` do not represent a user space memory range.\n     pub fn reader(&self, vaddr: Vaddr, len: usize) -> Result<VmReader<'_, Fallible>> {\n-        Ok(self.0.reader(vaddr, len)?)\n+        Ok(self.0.as_ref().unwrap().vm_space().reader(vaddr, len)?)",
+          "body": "Use `self.root_vmar`?"
+        },
+        {
+          "path": "kernel/src/process/posix_thread/builder.rs",
+          "line": 160,
+          "diff_hunk": "@@ -149,10 +153,11 @@ impl PosixThreadBuilder {\n                 sched_policy,\n             ));\n \n-            let thread_local = ThreadLocal::new(set_child_tid, clear_child_tid, file_table);\n+            let thread_local =\n+                ThreadLocal::new(set_child_tid, clear_child_tid, file_table, root_vmar);\n \n             thread_table::add_thread(tid, thread.clone());\n-            task::create_new_user_task(user_space, thread, thread_local)\n+            task::create_new_user_task(user_ctx, thread, thread_local)",
+          "body": "This change should belong to the first commit, not the second."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/exit.rs",
+          "line": 82,
+          "diff_hunk": "@@ -79,6 +79,7 @@ fn exit_internal(term_status: TermStatus, is_exiting_group: bool) {\n         thread_table::remove_thread(posix_thread.tid());\n     }\n \n+    *thread_local.root_vmar().borrow_mut() = None;",
+          "body": "I am not sure why it is related to `exit_process` though. If it is not indented, add a blank line below it."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/thread_local.rs",
+          "line": 41,
+          "diff_hunk": "@@ -35,10 +39,12 @@ impl ThreadLocal {\n         set_child_tid: Vaddr,\n         clear_child_tid: Vaddr,\n         file_table: RwArc<FileTable>,\n+        root_vmar: Option<Vmar<Full>>,",
+          "body": "Please put this argument above `file_table` to make the argument order match the field order."
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 87,
+          "diff_hunk": "@@ -61,17 +62,43 @@ use crate::{prelude::*, vm::vmar::Vmar};\n  *  (low address)\n  */\n \n-// The process user space virtual memory\n+/// The process user space virtual memory\n pub struct ProcessVm {\n-    root_vmar: Vmar<Full>,\n+    root_vmar: Mutex<Option<Vmar<Full>>>,\n     init_stack: InitStack,\n     heap: Heap,\n }\n \n+/// A handle to the [`Vmar`] used by a process.\n+///\n+/// It is bound to a [`ProcessVm`] and can only be accessed through\n+/// the [`ProcessVm::root_vmar`] method.\n+pub struct ProcessVmar<'a> {\n+    inner: MutexGuard<'a, Option<Vmar<Full>>>,\n+}\n+\n+impl ProcessVmar<'_> {\n+    /// Gets a reference to the process VMAR.\n+    pub fn get(&self) -> &Vmar<Full> {\n+        self.inner.as_ref().unwrap()\n+    }\n+\n+    /// Sets a new VMAR for the binding process.\n+    pub fn set_new_vmar(&mut self, new_vmar: Vmar<Full>) {",
+          "body": "`set_new_vmar` and `clear` are probably not `pub`. Maybe we should remove `pub` or restrict it to `pub(super)`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-14T10:17:48Z",
+      "body": "https://github.com/asterinas/asterinas/pull/1852#discussion_r1995196971 How about calling `inject_post_schedule_handler` and `inject_user_page_fault_handler` under the `thread` module (e.g., `thread::init`)?\r\n\r\nThis way:\r\n - `inject_post_schedule_handler` comes from `ostd::task`, which aligns with `aster_nix::thread`.\r\n - `inject_user_page_fault_handler` comes from `ostd::arch::trap` which aligns well with `aster_nix::thread::exception`.",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 208,
+          "diff_hunk": "@@ -204,7 +205,7 @@ impl InitStack {\n         self.pos() != self.initial_top\n     }\n \n-    fn set_uninitialized(&self) {\n+    pub fn set_uninitialized(&self) {",
+          "body": "I don't see any new uses for this method. Why does it need to be `pub` now?"
+        },
+        {
+          "path": "kernel/src/process/process_vm/heap.rs",
+          "line": 69,
+          "diff_hunk": "@@ -65,9 +65,9 @@ impl Heap {\n         Ok(())\n     }\n \n-    pub fn brk(&self, new_heap_end: Option<Vaddr>) -> Result<Vaddr> {\n-        let current = current!();\n-        let root_vmar = current.root_vmar();\n+    pub fn brk(&self, new_heap_end: Option<Vaddr>, ctx: &Context) -> Result<Vaddr> {\n+        let root_vmar_ref = ctx.thread_local.root_vmar().borrow();",
+          "body": "Use `ctx.user_space()` instead."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 60,
+          "diff_hunk": "@@ -41,7 +44,21 @@ pub use self::{\n \n type SchedEntity = (Arc<Task>, Arc<Thread>);\n \n+fn post_schedule_handler() {\n+    let task = Task::current().unwrap();\n+    let Some(thread_local) = task.as_thread_local() else {\n+        return;\n+    };\n+\n+    let root_vmar = thread_local.root_vmar().borrow();\n+    if let Some(vmar) = root_vmar.as_ref() {\n+        vmar.vm_space().activate()\n+    }\n+}\n+\n pub fn init() {\n+    ostd::task::inject_post_schedule_handler(post_schedule_handler);",
+          "body": "It's not clear why it belongs in `shed_class`. It seems to be completely unrelated."
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 136,
+          "diff_hunk": "@@ -96,22 +123,26 @@ impl ProcessVm {\n     ///\n     /// The returned `ProcessVm` will have a forked `Vmar`.\n     pub fn fork_from(other: &ProcessVm) -> Result<Self> {\n-        let root_vmar = Vmar::<Full>::fork_from(&other.root_vmar)?;\n+        let process_vmar = other.root_vmar();\n+        let root_vmar = Mutex::new(Some(Vmar::<Full>::fork_from(process_vmar.get())?));\n         Ok(Self {\n             root_vmar,\n             heap: other.heap.clone(),\n             init_stack: other.init_stack.clone(),\n         })\n     }\n \n-    pub fn root_vmar(&self) -> &Vmar<Full> {\n-        &self.root_vmar\n+    /// Gets a handler to the root VMAR.\n+    pub fn root_vmar(&self) -> ProcessVmar {",
+          "body": "`Process::root_vmar`/`ProcessVm::root_vmar` seem to be better as `fn lock_root_vmar(&self) -> ProcessVmarGuard`. It is probaby worth making the \"lock\" word explicit.\r\n\r\n`ProcessVmarGuard` is a guard instead of a handler/handle."
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 171,
+          "diff_hunk": "@@ -135,7 +167,7 @@ impl ProcessVm {\n \n     /// Clears existing mappings and then maps stack and heap vmo.\n     pub(super) fn clear_and_map(&self) {\n-        self.root_vmar.clear().unwrap();\n-        self.heap.alloc_and_map_vm(&self.root_vmar).unwrap();\n+        self.root_vmar().get().clear().unwrap();\n+        self.heap.alloc_and_map_vm(&self.root_vmar().get()).unwrap();",
+          "body": "```rust\r\n        let root_vmar = self.root_vmar();\r\n```\r\nAvoid locking the same mutex twice."
+        },
+        {
+          "path": "kernel/src/syscall/pwrite64.rs",
+          "line": 36,
+          "diff_hunk": "@@ -33,11 +33,8 @@ pub fn sys_pwrite64(\n         return_errno_with_message!(Errno::EINVAL, \"offset + user_buf_len overflow\");\n     }\n \n-    let mut reader = ctx\n-        .process\n-        .root_vmar()\n-        .vm_space()\n-        .reader(user_buf_ptr, user_buf_len)?;\n+    let current_userspace = ctx.user_space();",
+          "body": "Can we make the naming more consistent by replacing all `current_userspace` with `user_space`? Both occur multiple times in this PR, and I don't think using two terms really makes sense (though I admit it's just a minor problem).\r\n```rust\r\n    let current_userspace = ctx.user_space();\r\n```\r\n```rust\r\n    let user_space = ctx.user_space();\r\n```"
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 33,
+          "diff_hunk": "@@ -25,7 +27,7 @@ pub struct Context<'a> {\n     pub thread_local: &'a ThreadLocal,\n     pub posix_thread: &'a PosixThread,\n     pub thread: &'a Thread,\n-    pub task: &'a Task,\n+    pub task: &'a CurrentTask,\n }\n \n impl Context<'_> {",
+          "body": "Optimize the `Context::user_space` implementation with\r\n```rust\r\n    pub fn user_space(&self) -> CurrentUserSpace {\r\n        CurrentUserSpace(self.thread_local.root_vmar.borrow())\r\n    }\r\n```\r\n\r\nEDIT: `&'a CurrentTask` seems to be a pointer to another pointer (i.e., `CurrentTask` itself is a pointer), which is not really good. I think we can convert it back to `Task`."
+        },
+        {
+          "path": "kernel/src/vm/mod.rs",
+          "line": 50,
+          "diff_hunk": "@@ -40,3 +43,13 @@ pub fn mem_total() -> usize {\n \n     total\n }\n+\n+fn page_fault_handler(info: &CpuExceptionInfo) -> core::result::Result<(), ()> {\n+    let task = Task::current().unwrap();\n+    let root_vmar = task.as_thread_local().unwrap().root_vmar().borrow();\n+    handle_page_fault_from_vmar(root_vmar.as_ref().unwrap(), &info.try_into().unwrap())",
+          "body": "This seems to be simpler:\r\n```rust\r\n    handle_page_fault_from_vmar(current_userspace!().root_vmar(), &info.try_into().unwrap())\r\n```"
+        },
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 34,
+          "diff_hunk": "@@ -28,12 +28,21 @@ use ostd::user::{ReturnReason, UserMode, UserSpace};\n #[ostd::main]\n pub fn main() {\n     let program_binary = include_bytes!(\"../hello\");\n-    let user_space = create_user_space(program_binary);\n-    let user_task = create_user_task(Arc::new(user_space));\n+    let (user_space, user_ctx) = create_user_space_and_context(program_binary);\n+    let user_task = create_user_task(Arc::new(user_space), Arc::new(user_ctx));\n+    // Injects post schedule handler to activate the user-space when switching\n+    // to it.",
+          "body": "```suggestion\r\n    // Inject a post-schedule handler to activate the user space when switching to it.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-14T10:20:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 74,
+          "diff_hunk": "@@ -61,17 +62,43 @@ use crate::{prelude::*, vm::vmar::Vmar};\n  *  (low address)\n  */\n \n-// The process user space virtual memory\n+/// The process user space virtual memory\n pub struct ProcessVm {\n-    root_vmar: Vmar<Full>,\n+    root_vmar: Mutex<Option<Vmar<Full>>>,\n     init_stack: InitStack,\n     heap: Heap,\n }\n \n+/// A handle to the [`Vmar`] used by a process.\n+///\n+/// It is bound to a [`ProcessVm`] and can only be accessed through",
+          "body": "What does \"accessed through\" means? Perhaps you mean \"obtained from\"."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-17T05:30:24Z",
+      "body": "Thanks for your efforts! The current changes look good to me. Comments below are only trivial.",
+      "comments": [
+        {
+          "path": "ostd/src/user.rs",
+          "line": 54,
+          "diff_hunk": "@@ -112,32 +49,30 @@ pub trait UserContextApi {\n /// use ostd::task::Task;\n ///\n /// let current = Task::current();\n-/// let user_space = current.user_space()\n-///     .expect(\"the current task is not associated with a user space\");\n-/// let mut user_mode = user_space.user_mode();\n+/// let user_ctx = current.user_ctx()\n+///     .expect(\"the current task is not associated with a user context\");\n+/// let mut user_mode = UserMode::new(&user_ctx);",
+          "body": "The example should be updated to match the signature of the `new` method."
+        },
+        {
+          "path": "kernel/src/thread/exception.rs",
+          "line": 46,
+          "diff_hunk": "@@ -31,31 +32,16 @@ pub fn handle_exception(ctx: &Context, context: &UserContext) {\n     log_trap_info(trap_info);\n \n     if let Ok(page_fault_info) = PageFaultInfo::try_from(trap_info) {\n-        if handle_page_fault_from_vmar(ctx.process.root_vmar(), &page_fault_info).is_ok() {\n+        let user_space = ctx.user_space();\n+        let root_vmar = user_space.root_vmar();\n+        if handle_page_fault_from_vmar(root_vmar, &page_fault_info).is_ok() {\n             return;\n         }\n     }\n \n     generate_fault_signal(trap_info, ctx);\n }\n \n-/// Handles the page fault occurs in the input `VmSpace`.\n-pub(crate) fn handle_page_fault_from_vm_space(\n-    vm_space: &VmSpace,\n-    page_fault_info: &PageFaultInfo,\n-) -> core::result::Result<(), ()> {\n-    let current = current!();\n-    let root_vmar = current.root_vmar();\n-\n-    // If page is not present or due to write access, we should ask the vmar try to commit this page\n-    debug_assert_eq!(\n-        Arc::as_ptr(root_vmar.vm_space()),\n-        vm_space as *const VmSpace\n-    );\n-\n-    handle_page_fault_from_vmar(root_vmar, page_fault_info)\n-}\n-\n /// Handles the page fault occurs in the input `Vmar`.\n pub(crate) fn handle_page_fault_from_vmar(",
+          "body": "Remove `pub(crate)`."
+        },
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 33,
+          "diff_hunk": "@@ -28,12 +28,20 @@ use ostd::user::{ReturnReason, UserMode, UserSpace};\n #[ostd::main]\n pub fn main() {\n     let program_binary = include_bytes!(\"../hello\");\n-    let user_space = create_user_space(program_binary);\n-    let user_task = create_user_task(Arc::new(user_space));\n+    let (user_space, user_ctx) = create_user_space_and_context(program_binary);\n+    let user_task = create_user_task(Arc::new(user_space), Arc::new(user_ctx));\n+    // Injects post schedule handler to activate the user-space when switching to it.",
+          "body": "\"post schedule handler\" -> \"a post-schedule handler\""
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-18T09:46:04Z",
+      "body": "This PR looks in a great shape. I really appreciate your hard work.",
+      "comments": [
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 83,
+          "diff_hunk": "@@ -57,29 +65,29 @@ fn create_user_space(program: &[u8]) -> UserSpace {\n             cursor.map(frame.into(), map_prop);\n         }\n         drop(cursor);\n-        Arc::new(vm_space)\n+        vm_space\n     };\n-    let user_cpu_state = {\n+    let user_ctx = {\n         const ENTRY_POINT: Vaddr = 0x0040_1000; // The entry point for statically-linked executable\n \n         // The user-space CPU states can be initialized\n-        // to arbitrary values via the UserContext\n+        // to arbitrary values via the `UserContext`\n         // abstraction.\n-        let mut user_cpu_state = UserContext::default();\n-        user_cpu_state.set_rip(ENTRY_POINT);\n-        user_cpu_state\n+        let mut user_ctx = UserContext::default();\n+        user_ctx.set_rip(ENTRY_POINT);\n+        user_ctx\n     };\n-    UserSpace::new(user_address_space, user_cpu_state)\n+    (user_space, user_ctx)\n }\n \n-fn create_user_task(user_space: Arc<UserSpace>) -> Arc<Task> {\n+fn create_user_task(user_space: Arc<VmSpace>, user_ctx: Arc<UserContext>) -> Arc<Task> {",
+          "body": "This `user_space` variable should be renamed to `vm_space` in order to avoid confusion."
+        },
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 115,
+          "diff_hunk": "@@ -103,14 +112,14 @@ fn create_user_task(user_space: Arc<UserSpace>) -> Arc<Task> {\n     // determined by the users of the Framework.\n     Arc::new(\n         TaskOptions::new(user_task)\n-            .user_space(Some(user_space))\n-            .data(0)\n+            .user_ctx(Some(user_ctx))",
+          "body": "In the original mental model, the `UserSpace` is attached to a task. This is why `TaskOptions` should take an argument of `UserSpace`. But now the `UserSpace` type is gone. Do we still want to attach a `UserContext` to it? I don't think so. In our new mental model, both the `UserMode` and `VmSpace` is not bound to tasks. Theoretically, a task may use multiple `UserMode` and `VmSpace` instances to enter different user worlds. Here, the `user_ctx` method takes a `UserContext` argument that represents the initial state. This information is not _inherently bound_ to the task. So I don't think it should be treated as a field of `Task` and thus an argument of `TaskOptions`."
+        },
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 34,
+          "diff_hunk": "@@ -28,12 +28,20 @@ use ostd::user::{ReturnReason, UserMode, UserSpace};\n #[ostd::main]\n pub fn main() {\n     let program_binary = include_bytes!(\"../hello\");\n-    let user_space = create_user_space(program_binary);\n-    let user_task = create_user_task(Arc::new(user_space));\n+    let (user_space, user_ctx) = create_user_space_and_context(program_binary);\n+    let user_task = create_user_task(Arc::new(user_space), Arc::new(user_ctx));\n+    // Injects a post-schedule handler to activate the user-space when switching to it.\n+    ostd::task::inject_post_schedule_handler(post_schedule_handler);",
+          "body": "I suggest that we remove this injection method. Our Hello World kernel can work without it. Just invoking `UserSpace::activate` once is enough.  Let's try to keep the learning curve as flat as possible in this sample project."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-18T11:38:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 115,
+          "diff_hunk": "@@ -103,14 +112,14 @@ fn create_user_task(user_space: Arc<UserSpace>) -> Arc<Task> {\n     // determined by the users of the Framework.\n     Arc::new(\n         TaskOptions::new(user_task)\n-            .user_space(Some(user_space))\n-            .data(0)\n+            .user_ctx(Some(user_ctx))",
+          "body": "Currently, I have only made modifications to the example. As for the source code, it might need to wait for the PR related to `fpustate`. This is because many parts of the current source code still rely on the `user_ctx` field of the task for `fpustate`-related functionality."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-20T04:24:12Z",
+      "body": "This write-a-kernel-in-100-line example is highlighted in the Asterinas book and thus has high visibility. I want to make sure that this example is written in the most readable way. So here is some suggestions to the example code.",
+      "comments": [
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 49,
+          "diff_hunk": "@@ -44,42 +45,41 @@ fn create_user_space(program: &[u8]) -> UserSpace {\n         segment.write_bytes(0, program).unwrap();\n         segment\n     };\n-    let user_address_space = {\n-        const MAP_ADDR: Vaddr = 0x0040_0000; // The map addr for statically-linked executable\n-\n-        // The page table of the user space can be\n-        // created and manipulated safely through\n-        // the `VmSpace` abstraction.\n-        let vm_space = VmSpace::new();\n-        let mut cursor = vm_space.cursor_mut(&(MAP_ADDR..MAP_ADDR + nbytes)).unwrap();\n-        let map_prop = PageProperty::new(PageFlags::RWX, CachePolicy::Writeback);\n-        for frame in user_pages {\n-            cursor.map(frame.into(), map_prop);\n-        }\n-        drop(cursor);\n-        Arc::new(vm_space)\n-    };\n-    let user_cpu_state = {\n-        const ENTRY_POINT: Vaddr = 0x0040_1000; // The entry point for statically-linked executable\n-\n-        // The user-space CPU states can be initialized\n-        // to arbitrary values via the UserContext\n-        // abstraction.\n-        let mut user_cpu_state = UserContext::default();\n-        user_cpu_state.set_rip(ENTRY_POINT);\n-        user_cpu_state\n-    };\n-    UserSpace::new(user_address_space, user_cpu_state)\n+\n+    const MAP_ADDR: Vaddr = 0x0040_0000; // The map addr for statically-linked executable",
+          "body": "This const definition does not deserve a separate code block. Moving it close to the only line that refers to it is a better style.\r\n\r\n```rust\r\n    const MAP_ADDR: Vaddr = 0x0040_0000; // The map addr for statically-linked executable\r\n    let mut cursor = vm_space.cursor_mut(&(MAP_ADDR..MAP_ADDR + nbytes)).unwrap();\r\n```"
+        },
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 64,
+          "diff_hunk": "@@ -44,42 +45,41 @@ fn create_user_space(program: &[u8]) -> UserSpace {\n         segment.write_bytes(0, program).unwrap();\n         segment\n     };\n-    let user_address_space = {\n-        const MAP_ADDR: Vaddr = 0x0040_0000; // The map addr for statically-linked executable\n-\n-        // The page table of the user space can be\n-        // created and manipulated safely through\n-        // the `VmSpace` abstraction.\n-        let vm_space = VmSpace::new();\n-        let mut cursor = vm_space.cursor_mut(&(MAP_ADDR..MAP_ADDR + nbytes)).unwrap();\n-        let map_prop = PageProperty::new(PageFlags::RWX, CachePolicy::Writeback);\n-        for frame in user_pages {\n-            cursor.map(frame.into(), map_prop);\n-        }\n-        drop(cursor);\n-        Arc::new(vm_space)\n-    };\n-    let user_cpu_state = {\n-        const ENTRY_POINT: Vaddr = 0x0040_1000; // The entry point for statically-linked executable\n-\n-        // The user-space CPU states can be initialized\n-        // to arbitrary values via the UserContext\n-        // abstraction.\n-        let mut user_cpu_state = UserContext::default();\n-        user_cpu_state.set_rip(ENTRY_POINT);\n-        user_cpu_state\n-    };\n-    UserSpace::new(user_address_space, user_cpu_state)\n+\n+    const MAP_ADDR: Vaddr = 0x0040_0000; // The map addr for statically-linked executable\n+\n+    // The page table of the user space can be\n+    // created and manipulated safely through\n+    // the `VmSpace` abstraction.\n+    let vm_space = VmSpace::new();\n+    let mut cursor = vm_space.cursor_mut(&(MAP_ADDR..MAP_ADDR + nbytes)).unwrap();\n+    let map_prop = PageProperty::new(PageFlags::RWX, CachePolicy::Writeback);\n+    for frame in user_pages {\n+        cursor.map(frame.into(), map_prop);\n+    }\n+    drop(cursor);\n+    vm_space\n+}\n+\n+fn create_user_context() -> UserContext {",
+          "body": "This entire file is written in a top-down approach. The hierarchy of these functions is as follows.\r\n\r\n* `main`\r\n    * `create_vm_space`\r\n        * `create_user_context`\r\n    * `create_user_task`\r\n        * `create_user_context`\r\n        * `handle_syscall`\r\n\r\nSo this `create_user_context` function should be put _after_ `create_user_task`, not _before_ it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-20T04:24:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs",
+          "line": 115,
+          "diff_hunk": "@@ -103,14 +112,14 @@ fn create_user_task(user_space: Arc<UserSpace>) -> Arc<Task> {\n     // determined by the users of the Framework.\n     Arc::new(\n         TaskOptions::new(user_task)\n-            .user_space(Some(user_space))\n-            .data(0)\n+            .user_ctx(Some(user_ctx))",
+          "body": "Ok. You explanation makes sense."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-20T06:20:39Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

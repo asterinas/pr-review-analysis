@@ -1,0 +1,120 @@
+{
+  "number": 192,
+  "title": "Use MMIO instead of VmFrame to access physical address.",
+  "url": "https://github.com/asterinas/asterinas/pull/192",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2023-04-18T07:21:42Z",
+  "merged_at": "2023-05-06T08:51:52Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-23T09:34:31Z",
+      "body": "Good job on separating MMIO memory pages from physical memory pages. This PR looks good for the most part.\r\n\r\nMy biggest concern is about `InFramePtr` because it does not behave like a pointer (only objects or memory regions are allocated, pointers are not), and is not part of a `VmFrame` (it may refer to a MMIO region). In short, the new `InFramePtr` is not well-designed. I am ok with accepting this PR. But `InFramePtr` should be replaced with `SafePtr` really soon.",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/vm/frame_allocator.rs",
+          "line": 61,
+          "diff_hunk": "@@ -58,18 +58,13 @@ pub fn alloc_with_paddr(paddr: Paddr) -> Option<VmFrame> {\n fn is_paddr_valid(range: Range<usize>) -> bool {\n     // special area in x86\n     #[cfg(target_arch = \"x86_64\")]\n-    if range.start >= 0xFE00_0000 && range.end <= 0xFFFF_FFFF {\n+    if range.start >= 0xFE00_0000 && range.end <= 0xFEC0_0000 {",
+          "body": "Add comments to explain why this range makes sense. We have gained some valuable knowledge from our study, Intel, and some experiments. We need to write the knowledge down so that future readers and developers can also gain this knowledge."
+        },
+        {
+          "path": "services/libs/jinux-std/src/driver/mod.rs",
+          "line": 11,
+          "diff_hunk": "@@ -8,6 +8,7 @@ pub fn init() {\n     for comp in INPUT_COMPONENT.get().unwrap().get_input_device() {\n         info!(\"input device name:{}\", comp.name());\n     }\n+    block_device_test();",
+          "body": "Why a test function is invoked inside an init function? Should this line be removed or this function name is misleading?"
+        },
+        {
+          "path": "services/libs/jinux-util/src/frame_ptr.rs",
+          "line": 39,
+          "diff_hunk": "@@ -22,11 +25,40 @@ impl<T: Pod> InFramePtr<T> {\n             let page_paddr = paddr & !(PAGE_SIZE - 1);\n             let mut options = VmAllocOptions::new(1);\n             options.paddr(Some(page_paddr));\n-            VmFrameVec::allocate(&options)?.remove(0)\n+            VmFrameVec::allocate(&options)?\n         };\n-        let offset = paddr - frame.start_paddr();\n+        let offset = paddr - frame.get(0).unwrap().start_paddr();\n+        Ok(Self {\n+            frame: Arc::new(frame),\n+            offset,\n+            marker: PhantomData,\n+        })\n+    }\n+\n+    /// Alloc a VmFrame and use InFramePtr to acess. Offset is 0.\n+    pub fn alloc() -> Result<Self> {",
+          "body": "The alloc methods contradict with the mental model of pointers. In Rust, pointers usually refer to raw pointers, `*const T` or `*mut T`. They do not claim ownership to the value it refers to. So pointers can be created out of thin air or obtained from existing objects, but they are never _allocated_. One can allocate memory, and then get a pointer to it. But not the other way around. `InFramePtr`, as its name suggest, should behave like raw pointers. So they should not have alloc methods."
+        },
+        {
+          "path": "services/libs/jinux-util/src/frame_ptr.rs",
+          "line": 109,
+          "diff_hunk": "@@ -49,6 +81,44 @@ impl<T: Pod> InFramePtr<T> {\n     }\n \n     pub fn paddr(&self) -> usize {\n-        self.offset + self.frame.start_paddr()\n+        self.offset + self.frame.get(0).unwrap().start_paddr()\n+    }\n+\n+    /// Clone self and then change the offset to next one.\n+    ///\n+    /// User can use this function to easily visit POD array. For example:\n+    ///\n+    /// ```rust\n+    /// use pod::Pod\n+    ///\n+    /// #[derive(Pod)]\n+    /// struct Foo{\n+    ///     value1: usize,\n+    ///     value2: usize,\n+    /// }\n+    ///\n+    /// fn visit(){\n+    ///     // visit array [Foo1, Foo2, Foo3]\n+    ///     let Foo1 : InFramePtr<Foo> = InFramePtr::alloc().unwrap();\n+    ///     let Foo2 = Foo1.next();\n+    ///     let Foo3 = Foo2.next();\n+    /// }\n+    ///\n+    /// ```\n+    ///\n+    pub fn next(&self) -> Self {",
+          "body": "This new `next` method satisfies a well-justified demand. I agree with adding this method.\r\n\r\nBut we should look a the bigger picture. `InFramePtr` mimics raw pointers. And for raw pointers, Rust provides many useful methods to manipulate them. For example, there is an [`add`](https://doc.rust-lang.org/std/primitive.pointer.html#method.add) method, which takes a `count` argument to transform an existing pointer into a new one. So the proposed `next` method is equivalent to the `add` method with the `count` argument set to `1`. The `add` method is more general and flexible. We may find it useful to add more such methods. So let's follow raw pointers and add an `add` method, instead of a `next` method."
+        },
+        {
+          "path": "framework/jinux-frame/src/mmio.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,79 @@\n+// jinux-frame/src/mmio.rs\n+\n+use core::ops::Range;\n+use spin::Once;\n+\n+use crate::{\n+    vm::{Paddr, Vaddr, VmIo},\n+    Error,\n+};\n+\n+static CHECKER: Once<MmioChecker> = Once::new();\n+\n+pub(crate) fn init() {\n+    CHECKER.call_once(|| MmioChecker {\n+        start: crate::arch::mmio::start_address(),\n+        end: crate::arch::mmio::end_address(),\n+    });\n+    log::info!(\n+        \"MMIO start: 0x{:x}, end: 0x{:x}\",\n+        CHECKER.get().unwrap().start,\n+        CHECKER.get().unwrap().end\n+    );\n+}\n+\n+pub fn new_with_range(range: Range<Paddr>) -> Option<Mmio> {\n+    if CHECKER.get().unwrap().check(&range) {\n+        Some(Mmio {\n+            virtual_address: crate::vm::paddr_to_vaddr(range.start),\n+            limit: range.len(),\n+        })\n+    } else {\n+        None\n+    }\n+}\n+\n+pub struct Mmio {\n+    virtual_address: Vaddr,\n+    limit: usize,\n+}\n+\n+impl VmIo for Mmio {\n+    fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::Result<()> {",
+          "body": "My understanding is that MMIO has strict aligned requirements for memory access. Reading MMIO in byte granularity is undefined. Remember the weird, memory access bug that we fixed by implementing `read_val` and `write_val` specially for `VmFrame` rather than using the default implementation based on `read_bytes`? I think `Mmio` should, too, have special implementations for `read_val` and `write_val`. And return errors for `read_bytes` and `write_bytes` directly."
+        },
+        {
+          "path": "framework/jinux-frame/src/mmio.rs",
+          "line": 25,
+          "diff_hunk": "@@ -0,0 +1,79 @@\n+// jinux-frame/src/mmio.rs\n+\n+use core::ops::Range;\n+use spin::Once;\n+\n+use crate::{\n+    vm::{Paddr, Vaddr, VmIo},\n+    Error,\n+};\n+\n+static CHECKER: Once<MmioChecker> = Once::new();\n+\n+pub(crate) fn init() {\n+    CHECKER.call_once(|| MmioChecker {\n+        start: crate::arch::mmio::start_address(),\n+        end: crate::arch::mmio::end_address(),\n+    });\n+    log::info!(\n+        \"MMIO start: 0x{:x}, end: 0x{:x}\",\n+        CHECKER.get().unwrap().start,\n+        CHECKER.get().unwrap().end\n+    );\n+}\n+\n+pub fn new_with_range(range: Range<Paddr>) -> Option<Mmio> {",
+          "body": "This is essentially a constructor function for `Mmio`. So it should be an associated method of it."
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmo/options.rs",
+          "line": 180,
+          "diff_hunk": "@@ -176,7 +176,8 @@ fn committed_pages_if_continuous(\n         let frames_num = size / PAGE_SIZE;\n         let mut vm_alloc_option = VmAllocOptions::new(frames_num);\n         vm_alloc_option.is_contiguous(true);\n-        vm_alloc_option.paddr(paddr);\n+        // Since the paddr function in VmAllocOptions is removed, the paddr should be None.\n+        assert!(paddr.is_none());",
+          "body": "Instead of adding assertion, all user and interface code that allows specifying `paddr` should be removed."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-26T07:00:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/mmio.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,79 @@\n+// jinux-frame/src/mmio.rs\n+\n+use core::ops::Range;\n+use spin::Once;\n+\n+use crate::{\n+    vm::{Paddr, Vaddr, VmIo},\n+    Error,\n+};\n+\n+static CHECKER: Once<MmioChecker> = Once::new();\n+\n+pub(crate) fn init() {\n+    CHECKER.call_once(|| MmioChecker {\n+        start: crate::arch::mmio::start_address(),\n+        end: crate::arch::mmio::end_address(),\n+    });\n+    log::info!(\n+        \"MMIO start: 0x{:x}, end: 0x{:x}\",\n+        CHECKER.get().unwrap().start,\n+        CHECKER.get().unwrap().end\n+    );\n+}\n+\n+pub fn new_with_range(range: Range<Paddr>) -> Option<Mmio> {\n+    if CHECKER.get().unwrap().check(&range) {\n+        Some(Mmio {\n+            virtual_address: crate::vm::paddr_to_vaddr(range.start),\n+            limit: range.len(),\n+        })\n+    } else {\n+        None\n+    }\n+}\n+\n+pub struct Mmio {\n+    virtual_address: Vaddr,\n+    limit: usize,\n+}\n+\n+impl VmIo for Mmio {\n+    fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::Result<()> {",
+          "body": "If `read_bytes` and `write_bytes` return errors directly, framebuffer driver is difficult to write because it has to go through many bytes. But I agree with `read_val` and `write_val` rewrite."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-05-03T12:29:59Z",
+      "body": "Good job on the second revision. But there are still some minor issues to fix.",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/mmio.rs",
+          "line": 46,
+          "diff_hunk": "@@ -29,39 +29,36 @@ pub struct Mmio {\n \n impl VmIo for Mmio {\n     fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::Result<()> {\n-        Err(Error::InvalidArgs)\n+        self.check_address(buf.len() + offset)?;\n+\n+        let dst = unsafe {\n+            &core::slice::from_raw_parts_mut(self.virtual_address as *mut u8, self.limit)\n+                [offset..buf.len() + offset]\n+        };\n+        buf.copy_from_slice(dst);\n+        Ok(())\n     }\n \n     fn write_bytes(&self, offset: usize, buf: &[u8]) -> crate::Result<()> {\n-        Err(Error::InvalidArgs)\n+        self.check_address(buf.len() + offset)?;\n+\n+        let dst = unsafe {\n+            &mut core::slice::from_raw_parts_mut(self.virtual_address as *mut u8, self.limit)",
+          "body": "Getting a reference from a MMIO pointer is unsound in general. As a workround, we can simply use [core::ptr::copy](https://doc.rust-lang.org/std/ptr/fn.copy.html), which allows us to copy the memory without creating a reference first."
+        },
+        {
+          "path": "framework/jinux-frame/src/mmio.rs",
+          "line": 81,
+          "diff_hunk": "@@ -80,6 +77,19 @@ impl Mmio {\n     pub fn paddr(&self) -> Paddr {\n         crate::vm::vaddr_to_paddr(self.virtual_address).unwrap()\n     }\n+\n+    fn check_address(&self, address: usize) -> crate::Result<()> {",
+          "body": "Refactor this function to the following form.\r\n\r\n```rust\r\nfn check_range(&self, offset: usize, len: usize) -> crate::Result<()> { ... }\r\n```\r\n\r\nAnd in this function, handle the (rare yet possible) case of integer overflow (caused by `offset + len`)."
+        },
+        {
+          "path": "framework/jinux-frame/src/mmio.rs",
+          "line": 60,
+          "diff_hunk": "@@ -29,39 +29,36 @@ pub struct Mmio {\n \n impl VmIo for Mmio {\n     fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::Result<()> {\n-        Err(Error::InvalidArgs)\n+        self.check_address(buf.len() + offset)?;\n+\n+        let dst = unsafe {\n+            &core::slice::from_raw_parts_mut(self.virtual_address as *mut u8, self.limit)\n+                [offset..buf.len() + offset]\n+        };\n+        buf.copy_from_slice(dst);\n+        Ok(())\n     }\n \n     fn write_bytes(&self, offset: usize, buf: &[u8]) -> crate::Result<()> {\n-        Err(Error::InvalidArgs)\n+        self.check_address(buf.len() + offset)?;\n+\n+        let dst = unsafe {\n+            &mut core::slice::from_raw_parts_mut(self.virtual_address as *mut u8, self.limit)\n+                [offset..buf.len() + offset]\n+        };\n+        dst.copy_from_slice(buf);\n+        Ok(())\n     }\n \n     fn read_val<T: Pod>(&self, offset: usize) -> crate::Result<T> {\n-        if size_of::<T>() + offset > self.limit {\n-            log::error!(\n-                \"attempt to read bytes out of bounds, limit:0x{:x}, read position:0x{:x}\",\n-                self.limit,\n-                (size_of::<T>() + offset)\n-            );\n-            Err(Error::InvalidArgs)\n-        } else {\n-            let val = unsafe { &mut *((self.virtual_address + offset) as *mut T) };\n-            Ok(*val)\n-        }\n+        self.check_address(size_of::<T>() + offset)?;\n+        Ok(unsafe { *((self.virtual_address + offset) as *const T) })\n     }\n \n     fn write_val<T: Pod>(&self, offset: usize, new_val: &T) -> crate::Result<()> {\n-        if size_of::<T>() + offset > self.limit {\n-            log::error!(\n-                \"attempt to write bytes out of bounds, limit:0x{:x}, write position:0x{:x}\",\n-                self.limit,\n-                (size_of::<T>() + offset)\n-            );\n-            Err(Error::InvalidArgs)\n-        } else {\n-            unsafe { ((self.virtual_address + offset) as *mut T).write(*new_val) };\n-            Ok(())\n-        }\n+        self.check_address(size_of::<T>() + offset)?;\n+        unsafe { ((self.virtual_address + offset) as *mut T).write(*new_val) };",
+          "body": "Using `core::ptr::write` instead to avoid creating references."
+        },
+        {
+          "path": "framework/jinux-frame/src/mmio.rs",
+          "line": 55,
+          "diff_hunk": "@@ -29,39 +29,36 @@ pub struct Mmio {\n \n impl VmIo for Mmio {\n     fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::Result<()> {\n-        Err(Error::InvalidArgs)\n+        self.check_address(buf.len() + offset)?;\n+\n+        let dst = unsafe {\n+            &core::slice::from_raw_parts_mut(self.virtual_address as *mut u8, self.limit)\n+                [offset..buf.len() + offset]\n+        };\n+        buf.copy_from_slice(dst);\n+        Ok(())\n     }\n \n     fn write_bytes(&self, offset: usize, buf: &[u8]) -> crate::Result<()> {\n-        Err(Error::InvalidArgs)\n+        self.check_address(buf.len() + offset)?;\n+\n+        let dst = unsafe {\n+            &mut core::slice::from_raw_parts_mut(self.virtual_address as *mut u8, self.limit)\n+                [offset..buf.len() + offset]\n+        };\n+        dst.copy_from_slice(buf);\n+        Ok(())\n     }\n \n     fn read_val<T: Pod>(&self, offset: usize) -> crate::Result<T> {\n-        if size_of::<T>() + offset > self.limit {\n-            log::error!(\n-                \"attempt to read bytes out of bounds, limit:0x{:x}, read position:0x{:x}\",\n-                self.limit,\n-                (size_of::<T>() + offset)\n-            );\n-            Err(Error::InvalidArgs)\n-        } else {\n-            let val = unsafe { &mut *((self.virtual_address + offset) as *mut T) };\n-            Ok(*val)\n-        }\n+        self.check_address(size_of::<T>() + offset)?;\n+        Ok(unsafe { *((self.virtual_address + offset) as *const T) })",
+          "body": "Using `core::ptr::read` instead to avoid creating references."
+        },
+        {
+          "path": "framework/jinux-frame/src/mmio.rs",
+          "line": 35,
+          "diff_hunk": "@@ -29,39 +29,36 @@ pub struct Mmio {\n \n impl VmIo for Mmio {\n     fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::Result<()> {\n-        Err(Error::InvalidArgs)\n+        self.check_address(buf.len() + offset)?;\n+\n+        let dst = unsafe {\n+            &core::slice::from_raw_parts_mut(self.virtual_address as *mut u8, self.limit)",
+          "body": "Getting a reference from a MMIO pointer is unsound in general. As a workround, we can simply use [core::ptr::copy](https://doc.rust-lang.org/std/ptr/fn.copy.html), which allows us to copy the memory without creating a reference first."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-05-06T08:51:46Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

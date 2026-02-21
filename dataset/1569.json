@@ -1,0 +1,114 @@
+{
+  "number": 1569,
+  "title": "Optimize virtio-net sending bandwidth",
+  "url": "https://github.com/asterinas/asterinas/pull/1569",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-11-07T11:29:15Z",
+  "merged_at": "2024-11-12T09:47:40Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-10T01:50:03Z",
+      "body": "Still a bit surprised by the cost of the EOI, but it should be reasonable given the experimental data. I just have some questions.",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 123,
+          "diff_hunk": "@@ -115,11 +116,11 @@ impl NetworkDevice {\n             .unwrap();\n         device\n             .transport\n-            .register_queue_callback(QUEUE_SEND, Box::new(handle_send_event), false)\n+            .register_queue_callback(QUEUE_SEND, Box::new(handle_send_event), true)\n             .unwrap();\n         device\n             .transport\n-            .register_queue_callback(QUEUE_RECV, Box::new(handle_recv_event), false)\n+            .register_queue_callback(QUEUE_RECV, Box::new(handle_recv_event), true)",
+          "body": "Does this change (using standalone IRQs for sending/receiving queues) affect the performance?"
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 200,
+          "diff_hunk": "@@ -185,6 +186,19 @@ impl NetworkDevice {\n         debug_assert!(self.tx_buffers[token as usize].is_none());\n         self.tx_buffers[token as usize] = Some(tx_buffer);\n \n+        self.free_processed_tx_buffers();\n+\n+        // If the send queue is not full, we can free the send buffers during the next sending process.\n+        // Therefore, there is no need to free the used buffers in the IRQ handlers.\n+        // This allows us to temporarily disable the send queue interrupt.\n+        // Conversely, if the send queue is full, the send queue interrupt should remain enabled\n+        // to free the send buffers as quickly as possible.\n+        if !self.can_send() {\n+            self.send_queue.enable_callback();\n+        } else {\n+            self.send_queue.disable_callback();\n+        }",
+          "body": "It seems that this mechanism also makes sense for the receive path, e.g. if there is something left in the receive queue, we can disable the receive IRQ/callback.\r\n\r\nHowever, currently we poll the interfaces directly in the IRQ handler, and the interface polling will always consume all packets from the device, so we will never leave the receive queue in a non-empty state. So doing the same thing for the receive path becomes unnecessary, at least in our current codebase, right?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T09:08:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 200,
+          "diff_hunk": "@@ -185,6 +186,19 @@ impl NetworkDevice {\n         debug_assert!(self.tx_buffers[token as usize].is_none());\n         self.tx_buffers[token as usize] = Some(tx_buffer);\n \n+        self.free_processed_tx_buffers();\n+\n+        // If the send queue is not full, we can free the send buffers during the next sending process.\n+        // Therefore, there is no need to free the used buffers in the IRQ handlers.\n+        // This allows us to temporarily disable the send queue interrupt.\n+        // Conversely, if the send queue is full, the send queue interrupt should remain enabled\n+        // to free the send buffers as quickly as possible.\n+        if !self.can_send() {\n+            self.send_queue.enable_callback();\n+        } else {\n+            self.send_queue.disable_callback();\n+        }",
+          "body": "> It seems that this mechanism also makes sense for the receive path, e.g. if there is something left in the receive queue, we can disable the receive IRQ/callback.\r\n\r\nYes, I agree that the optimization makes sense. If there are more packets remaining in the receive queue, we can enter a busy polling mode until all packets are received, allowing us to temporarily disable interrupts. However, if I implement this mechanism, there wouldn't be any observable performance benefits.\r\n\r\n> However, currently we poll the interfaces directly in the IRQ handler, and the interface polling will always consume all packets from the device, so we will never leave the receive queue in a non-empty state. So doing the same thing for the receive path becomes unnecessary, at least in our current codebase, right?\r\n\r\nI think you are correct. As it stands, we are effectively performing busy polling in the IRQ handler, so the optimization does not make sense. If we were to move the polling logic to another context, such as the softirq context, and limit the IRQ handler to only transferring packets from the virtual queue, then the optimization could be adopted.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T09:45:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 123,
+          "diff_hunk": "@@ -115,11 +116,11 @@ impl NetworkDevice {\n             .unwrap();\n         device\n             .transport\n-            .register_queue_callback(QUEUE_SEND, Box::new(handle_send_event), false)\n+            .register_queue_callback(QUEUE_SEND, Box::new(handle_send_event), true)\n             .unwrap();\n         device\n             .transport\n-            .register_queue_callback(QUEUE_RECV, Box::new(handle_recv_event), false)\n+            .register_queue_callback(QUEUE_RECV, Box::new(handle_recv_event), true)",
+          "body": "Yes, it has a few effects on the performance. Below are the results on CI machine. (But the results are not consistent on my local machine, in my local test, setting unique interrupt contributes the most to the performance. I can't tell why....)\r\n\r\n  | Asterinas(MB/sec) \r\n-- | -- \r\nBefore optimized | 232 \r\nOnly set unique interrupt | 239 \r\nOptimized | 255 "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T10:41:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 123,
+          "diff_hunk": "@@ -115,11 +116,11 @@ impl NetworkDevice {\n             .unwrap();\n         device\n             .transport\n-            .register_queue_callback(QUEUE_SEND, Box::new(handle_send_event), false)\n+            .register_queue_callback(QUEUE_SEND, Box::new(handle_send_event), true)\n             .unwrap();\n         device\n             .transport\n-            .register_queue_callback(QUEUE_RECV, Box::new(handle_recv_event), false)\n+            .register_queue_callback(QUEUE_RECV, Box::new(handle_recv_event), true)",
+          "body": "I checked the Linux settings and think the changes here are reasonable:\r\n```\r\n~ # ls -al sys/devices/pci0000:00/0000:00:02.0/virtio0/driver -al\r\nlrwxrwxrwx    1 root     root             0 Nov 11 10:36 sys/devices/pci0000:00/0000:00:02.0/virtio0/driver -> ../../../../bus/virtio/drivers/virtio_net\r\n~ # cat proc/interrupts | grep 'virtio0'\r\n 26:          0   PCI-MSI 32768-edge      virtio0-config\r\n 27:          0   PCI-MSI 32769-edge      virtio0-input.0\r\n 28:          0   PCI-MSI 32770-edge      virtio0-output.0\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-11T10:42:15Z",
+      "body": "The changes look good to me!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-11T11:21:49Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-12T06:32:35Z",
+      "body": "LGTM, but the warnings can be made clearer.",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/device.rs",
+          "line": 276,
+          "diff_hunk": "@@ -273,7 +273,7 @@ impl VirtioTransport for VirtioMmioTransport {\n         single_interrupt: bool,\n     ) -> Result<(), VirtioTransportError> {\n         if single_interrupt {\n-            return Err(VirtioTransportError::NotEnoughResources);\n+            warn!(\"`single_interrupt` is not supported for mmio device\");",
+          "body": "```suggestion\r\n            warn!(\"{:?}: `single_interrupt` ignored: no support for virtio-mmio devices\", self.device_type());\r\n``"
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/pci/device.rs",
+          "line": 214,
+          "diff_hunk": "@@ -208,11 +208,14 @@ impl VirtioTransport for VirtioPciTransport {\n             return Err(VirtioTransportError::InvalidArgs);\n         }\n         let (vector, irq) = if single_interrupt {\n-            self.msix_manager\n-                .pop_unused_irq()\n-                .ok_or(VirtioTransportError::NotEnoughResources)?\n+            if let Some(unused_irq) = self.msix_manager.pop_unused_irq() {\n+                unused_irq\n+            } else {\n+                warn!(\"no more IRQ lines available for `single_interrupt`, using shared IRQ line instead\");",
+          "body": "```suggestion\r\n                warn!(\"{:?}: `single_interrupt` ignored: no more IRQ lines available\", self.device_type());\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-12T09:47:33Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

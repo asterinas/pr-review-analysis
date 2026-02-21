@@ -1,0 +1,149 @@
+{
+  "number": 1415,
+  "title": "Fix IRQ-related socket locks",
+  "url": "https://github.com/asterinas/asterinas/pull/1415",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-10-05T03:25:04Z",
+  "merged_at": "2024-10-10T12:36:23Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T12:09:23Z",
+      "body": "This PR looks fine to me! I only have minor comments!",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connecting.rs",
+          "line": 112,
+          "diff_hunk": "@@ -80,35 +77,39 @@ impl ConnectingStream {\n         pollee.reset_events();\n     }\n \n-    /// Returns `true` when `conn_result` becomes ready, which indicates that the caller should\n-    /// invoke the `into_result()` method as soon as possible.\n-    ///\n-    /// Since `into_result()` needs to be called only once, this method will return `true`\n-    /// _exactly_ once. The caller is responsible for not missing this event.\n-    #[must_use]\n-    pub(super) fn update_io_events(&self) -> bool {\n-        if self.conn_result.read().is_some() {\n-            return false;\n+    pub(super) fn update_io_events(&self, pollee: &Pollee) {\n+        if self.conn_result.lock().is_some() {\n+            return;\n         }\n \n         self.bound_socket.raw_with(|socket| {\n-            let mut result = self.conn_result.write();\n+            let mut result = self.conn_result.lock();\n             if result.is_some() {\n-                return false;\n+                return;\n             }\n \n             // Connected\n             if socket.can_send() {\n                 *result = Some(ConnResult::Connected);\n-                return true;\n+                pollee.add_events(IoEvents::OUT);\n+                return;\n             }\n             // Connecting\n             if socket.is_open() {\n-                return false;\n+                return;\n             }\n             // Refused\n             *result = Some(ConnResult::Refused);\n-            true\n+            pollee.add_events(IoEvents::OUT);\n+\n+            // Add `IoEvents::OUT` because the man pages say \"EINPROGRESS [..] It is possible to\n+            // select(2) or poll(2) for completion by selecting the socket for writing\". For\n+            // details, see <https://man7.org/linux/man-pages/man2/connect.2.html>.\n+            //\n+            // TODO: It is better to do the state transition and let `ConnectedStream` or\n+            // `InitStream` set the correct I/O events. However, the state transition is delayed\n+            // because we're probably in IRQ handlers. Maybe mark the `pollee` as obsolete and\n+            // re-calculate the I/O events in `poll`.",
+          "body": "This comments may be better put in front of `pollee.add_events(IoEvents::OUT);`"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 145,
+          "diff_hunk": "@@ -111,11 +111,78 @@ impl StreamSocket {\n         self.is_nonblocking.store(nonblocking, Ordering::Relaxed);\n     }\n \n+    /// Ensures that the socket state is up to date and obtains a read lock on it.\n+    ///\n+    /// For a description of what \"up-to-date\" means, see [`Self::update_options_and_state`].\n+    fn read_updated_state(&self) -> RwLockReadGuard<Takeable<State>> {\n+        loop {\n+            let state = self.state.read();\n+            match state.as_ref() {\n+                State::Connecting(connecting_stream) if connecting_stream.has_result() => (),\n+                _ => return state,\n+            };\n+            drop(state);\n+\n+            self.update_options_and_state();\n+        }\n+    }\n+\n+    /// Ensures that the socket state is up to date and obtains a write lock on it.\n+    ///\n+    /// For a description of what \"up-to-date\" means, see [`Self::update_options_and_state`].\n+    fn write_updated_state(&self) -> RwLockWriteGuard<Takeable<State>> {\n+        self.update_options_and_state().1\n+    }\n+\n+    /// Ensures that the socket options and state are up to date.\n+    ///\n+    /// A connecting socket can become obsolete because some network events can set the socket to\n+    /// connected state (if the connection succeeds) or initial state (if the connection is\n+    /// refused) in [`Self::update_io_events`], but the state transition is delayed until the user\n+    /// operates on the socket to avoid too many locks in the interrupt handler.\n+    ///\n+    /// This method performs the delayed state transition to ensure that the state is up to date.\n+    fn update_options_and_state(",
+          "body": "This method may be better named as `update_connecting`, as it only manages state transition for connecting sockets."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 614,
+          "diff_hunk": "@@ -570,14 +608,7 @@ impl Socket for StreamSocket {\n                 tcp_congestion.set(congestion);\n             },\n             tcp_maxseg: MaxSegment => {\n-                // It will always return the default MSS value defined above for an unconnected socket\n-                // and always return the actual current MSS for a connected one.\n-\n-                // FIXME: how to get the current MSS?\n-                let maxseg = match self.state.read().as_ref() {\n-                    State::Init(_) | State::Listen(_) | State::Connecting(_) => DEFAULT_MAXSEG,\n-                    State::Connected(_) => options.tcp.maxseg(),\n-                };\n+                let maxseg = options.tcp.maxseg();",
+          "body": "Why changing the maxseg option here? It seems unrelated to the bug?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-09T10:20:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connecting.rs",
+          "line": 112,
+          "diff_hunk": "@@ -80,35 +77,39 @@ impl ConnectingStream {\n         pollee.reset_events();\n     }\n \n-    /// Returns `true` when `conn_result` becomes ready, which indicates that the caller should\n-    /// invoke the `into_result()` method as soon as possible.\n-    ///\n-    /// Since `into_result()` needs to be called only once, this method will return `true`\n-    /// _exactly_ once. The caller is responsible for not missing this event.\n-    #[must_use]\n-    pub(super) fn update_io_events(&self) -> bool {\n-        if self.conn_result.read().is_some() {\n-            return false;\n+    pub(super) fn update_io_events(&self, pollee: &Pollee) {\n+        if self.conn_result.lock().is_some() {\n+            return;\n         }\n \n         self.bound_socket.raw_with(|socket| {\n-            let mut result = self.conn_result.write();\n+            let mut result = self.conn_result.lock();\n             if result.is_some() {\n-                return false;\n+                return;\n             }\n \n             // Connected\n             if socket.can_send() {\n                 *result = Some(ConnResult::Connected);\n-                return true;\n+                pollee.add_events(IoEvents::OUT);\n+                return;\n             }\n             // Connecting\n             if socket.is_open() {\n-                return false;\n+                return;\n             }\n             // Refused\n             *result = Some(ConnResult::Refused);\n-            true\n+            pollee.add_events(IoEvents::OUT);\n+\n+            // Add `IoEvents::OUT` because the man pages say \"EINPROGRESS [..] It is possible to\n+            // select(2) or poll(2) for completion by selecting the socket for writing\". For\n+            // details, see <https://man7.org/linux/man-pages/man2/connect.2.html>.\n+            //\n+            // TODO: It is better to do the state transition and let `ConnectedStream` or\n+            // `InitStream` set the correct I/O events. However, the state transition is delayed\n+            // because we're probably in IRQ handlers. Maybe mark the `pollee` as obsolete and\n+            // re-calculate the I/O events in `poll`.",
+          "body": "Yes, but there are two occurrences of `polee.add_events(IoEvents::OUT)`. I just don't know which one to put the comments before."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-09T10:28:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 614,
+          "diff_hunk": "@@ -570,14 +608,7 @@ impl Socket for StreamSocket {\n                 tcp_congestion.set(congestion);\n             },\n             tcp_maxseg: MaxSegment => {\n-                // It will always return the default MSS value defined above for an unconnected socket\n-                // and always return the actual current MSS for a connected one.\n-\n-                // FIXME: how to get the current MSS?\n-                let maxseg = match self.state.read().as_ref() {\n-                    State::Init(_) | State::Listen(_) | State::Connecting(_) => DEFAULT_MAXSEG,\n-                    State::Connected(_) => options.tcp.maxseg(),\n-                };\n+                let maxseg = options.tcp.maxseg();",
+          "body": "I have checked the [Linux implementation](https://elixir.bootlin.com/linux/v6.11.2/source/net/ipv4/tcp.c#L4054). Nowhere does it implement the original comments:\r\n```rust\r\n// It will always return the default MSS value defined above for an unconnected socket\r\n// and always return the actual current MSS for a connected one.\r\n```\r\n\"It will always return the default MSS value defined above for an unconnected socket\" This just looks like a false claim, and it is _not_ the Linux behavior. So I'm confused as to how this code is introduced.\r\n\r\nThe reason I change this is because I searched all `state.read()` and tried to replace it with `read_updated_state()`. However, I can't replace this with the MAXSEG option because if I replace it, there will be a chance of a deadlock (note that we have already held the write lock of `option` at this point)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-10T02:18:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 614,
+          "diff_hunk": "@@ -570,14 +608,7 @@ impl Socket for StreamSocket {\n                 tcp_congestion.set(congestion);\n             },\n             tcp_maxseg: MaxSegment => {\n-                // It will always return the default MSS value defined above for an unconnected socket\n-                // and always return the actual current MSS for a connected one.\n-\n-                // FIXME: how to get the current MSS?\n-                let maxseg = match self.state.read().as_ref() {\n-                    State::Init(_) | State::Listen(_) | State::Connecting(_) => DEFAULT_MAXSEG,\n-                    State::Connected(_) => options.tcp.maxseg(),\n-                };\n+                let maxseg = options.tcp.maxseg();",
+          "body": "> So I'm confused as to how this code is introduced.\r\n\r\nI remember this code is introduced to pass a gvisor test, but I haven't checked the exact Linux behavior at that time.\r\n\r\nBut since the gvisor socket test is not added now, the change is acceptable for me since CI is not broken."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-10T02:25:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connecting.rs",
+          "line": 112,
+          "diff_hunk": "@@ -80,35 +77,39 @@ impl ConnectingStream {\n         pollee.reset_events();\n     }\n \n-    /// Returns `true` when `conn_result` becomes ready, which indicates that the caller should\n-    /// invoke the `into_result()` method as soon as possible.\n-    ///\n-    /// Since `into_result()` needs to be called only once, this method will return `true`\n-    /// _exactly_ once. The caller is responsible for not missing this event.\n-    #[must_use]\n-    pub(super) fn update_io_events(&self) -> bool {\n-        if self.conn_result.read().is_some() {\n-            return false;\n+    pub(super) fn update_io_events(&self, pollee: &Pollee) {\n+        if self.conn_result.lock().is_some() {\n+            return;\n         }\n \n         self.bound_socket.raw_with(|socket| {\n-            let mut result = self.conn_result.write();\n+            let mut result = self.conn_result.lock();\n             if result.is_some() {\n-                return false;\n+                return;\n             }\n \n             // Connected\n             if socket.can_send() {\n                 *result = Some(ConnResult::Connected);\n-                return true;\n+                pollee.add_events(IoEvents::OUT);\n+                return;\n             }\n             // Connecting\n             if socket.is_open() {\n-                return false;\n+                return;\n             }\n             // Refused\n             *result = Some(ConnResult::Refused);\n-            true\n+            pollee.add_events(IoEvents::OUT);\n+\n+            // Add `IoEvents::OUT` because the man pages say \"EINPROGRESS [..] It is possible to\n+            // select(2) or poll(2) for completion by selecting the socket for writing\". For\n+            // details, see <https://man7.org/linux/man-pages/man2/connect.2.html>.\n+            //\n+            // TODO: It is better to do the state transition and let `ConnectedStream` or\n+            // `InitStream` set the correct I/O events. However, the state transition is delayed\n+            // because we're probably in IRQ handlers. Maybe mark the `pollee` as obsolete and\n+            // re-calculate the I/O events in `poll`.",
+          "body": "I used to think that these comments were meant to explain `pollee.add_events(IoEvents::OUT)` on line 103. Line 94 is quite intuitive; by definition, we should be adding OUT events for sockets that can send data, so additional explanation seems unnecessary.\r\n\r\nIf the comments are intended for both line 103 and line 94, it might be helpful to include an introductory line to clarify this, such as:\r\n\r\n```rust\r\n// The following comment applies to both line 94 and line 103:\r\n```\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-10T09:54:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connecting.rs",
+          "line": 112,
+          "diff_hunk": "@@ -80,35 +77,39 @@ impl ConnectingStream {\n         pollee.reset_events();\n     }\n \n-    /// Returns `true` when `conn_result` becomes ready, which indicates that the caller should\n-    /// invoke the `into_result()` method as soon as possible.\n-    ///\n-    /// Since `into_result()` needs to be called only once, this method will return `true`\n-    /// _exactly_ once. The caller is responsible for not missing this event.\n-    #[must_use]\n-    pub(super) fn update_io_events(&self) -> bool {\n-        if self.conn_result.read().is_some() {\n-            return false;\n+    pub(super) fn update_io_events(&self, pollee: &Pollee) {\n+        if self.conn_result.lock().is_some() {\n+            return;\n         }\n \n         self.bound_socket.raw_with(|socket| {\n-            let mut result = self.conn_result.write();\n+            let mut result = self.conn_result.lock();\n             if result.is_some() {\n-                return false;\n+                return;\n             }\n \n             // Connected\n             if socket.can_send() {\n                 *result = Some(ConnResult::Connected);\n-                return true;\n+                pollee.add_events(IoEvents::OUT);\n+                return;\n             }\n             // Connecting\n             if socket.is_open() {\n-                return false;\n+                return;\n             }\n             // Refused\n             *result = Some(ConnResult::Refused);\n-            true\n+            pollee.add_events(IoEvents::OUT);\n+\n+            // Add `IoEvents::OUT` because the man pages say \"EINPROGRESS [..] It is possible to\n+            // select(2) or poll(2) for completion by selecting the socket for writing\". For\n+            // details, see <https://man7.org/linux/man-pages/man2/connect.2.html>.\n+            //\n+            // TODO: It is better to do the state transition and let `ConnectedStream` or\n+            // `InitStream` set the correct I/O events. However, the state transition is delayed\n+            // because we're probably in IRQ handlers. Maybe mark the `pollee` as obsolete and\n+            // re-calculate the I/O events in `poll`.",
+          "body": "> The following comment applies to both line 94 and line 103:\r\n\r\nHaving line numbers here won't work, they are too easy to break (e.g. inserting a line in the same file but not around the `update_io_events`).\r\n\r\n> If the comments are intended for both line 103 and line 94, it might be helpful to include an introductory line to clarify this\r\n\r\nWell, I think the wording in the man pages is clear enough, it is not specific to a successful `connect()` or a failed `connect()`. Moreover, I additionally wrote \"let **`ConnectedStream` or `InitStream`** set the correct I/O events\"."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-10T09:58:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 614,
+          "diff_hunk": "@@ -570,14 +608,7 @@ impl Socket for StreamSocket {\n                 tcp_congestion.set(congestion);\n             },\n             tcp_maxseg: MaxSegment => {\n-                // It will always return the default MSS value defined above for an unconnected socket\n-                // and always return the actual current MSS for a connected one.\n-\n-                // FIXME: how to get the current MSS?\n-                let maxseg = match self.state.read().as_ref() {\n-                    State::Init(_) | State::Listen(_) | State::Connecting(_) => DEFAULT_MAXSEG,\n-                    State::Connected(_) => options.tcp.maxseg(),\n-                };\n+                let maxseg = options.tcp.maxseg();",
+          "body": "> But since the gvisor socket test is not added now, the change is acceptable for me since CI is not broken.\r\n\r\nEven if the original logic is correct (but again, [_it isn't_](https://elixir.bootlin.com/linux/v6.11.2/source/net/ipv4/tcp.c#L4054)), as a long-term solution we need to reorder the locking order of `state` and `options`. This is because `state` needs to be a mutex, but we might want to keep `options` a spin lock.\r\n\r\nHowever, it's a bigger and irrelevant problem, let's leave this as future work."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-10T12:15:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connecting.rs",
+          "line": 112,
+          "diff_hunk": "@@ -80,35 +77,39 @@ impl ConnectingStream {\n         pollee.reset_events();\n     }\n \n-    /// Returns `true` when `conn_result` becomes ready, which indicates that the caller should\n-    /// invoke the `into_result()` method as soon as possible.\n-    ///\n-    /// Since `into_result()` needs to be called only once, this method will return `true`\n-    /// _exactly_ once. The caller is responsible for not missing this event.\n-    #[must_use]\n-    pub(super) fn update_io_events(&self) -> bool {\n-        if self.conn_result.read().is_some() {\n-            return false;\n+    pub(super) fn update_io_events(&self, pollee: &Pollee) {\n+        if self.conn_result.lock().is_some() {\n+            return;\n         }\n \n         self.bound_socket.raw_with(|socket| {\n-            let mut result = self.conn_result.write();\n+            let mut result = self.conn_result.lock();\n             if result.is_some() {\n-                return false;\n+                return;\n             }\n \n             // Connected\n             if socket.can_send() {\n                 *result = Some(ConnResult::Connected);\n-                return true;\n+                pollee.add_events(IoEvents::OUT);\n+                return;\n             }\n             // Connecting\n             if socket.is_open() {\n-                return false;\n+                return;\n             }\n             // Refused\n             *result = Some(ConnResult::Refused);\n-            true\n+            pollee.add_events(IoEvents::OUT);\n+\n+            // Add `IoEvents::OUT` because the man pages say \"EINPROGRESS [..] It is possible to\n+            // select(2) or poll(2) for completion by selecting the socket for writing\". For\n+            // details, see <https://man7.org/linux/man-pages/man2/connect.2.html>.\n+            //\n+            // TODO: It is better to do the state transition and let `ConnectedStream` or\n+            // `InitStream` set the correct I/O events. However, the state transition is delayed\n+            // because we're probably in IRQ handlers. Maybe mark the `pollee` as obsolete and\n+            // re-calculate the I/O events in `poll`.",
+          "body": "Thanks for your explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-10T12:16:13Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-10T12:36:16Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

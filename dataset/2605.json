@@ -1,0 +1,395 @@
+{
+  "number": 2605,
+  "title": "Add a page table item reference type",
+  "url": "https://github.com/asterinas/asterinas/pull/2605",
+  "author": "junyang-zh",
+  "state": "OPEN",
+  "created_at": "2025-11-22T06:11:06Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-22T06:13:54Z",
+      "body": "## Pull request overview\n\nThis PR refactors the page table implementation by introducing a reference type for page table items (`PageTableConfig::ItemRef`), which allows query operations to return references instead of cloned values. This change improves performance by avoiding unnecessary `Frame::clone` calls when querying page table entries.\n\n### Key Changes\n- Renamed `Child`/`ChildRef` types to `PteState`/`PteStateRef` to better reflect their purpose\n- Replaced raw physical address representation with `PageTableConfig::Item` in `PteState`, enabling full ownership tracking\n- Added `PageTableConfig::ItemRef<'a>` type and `item_ref_from_raw` method to support borrowed access to page table items\n- Introduced `item_raw_info` method to query item information without consuming ownership, with a default `item_into_raw` implementation based on it\n- Updated `VmQueriedItem` to use lifetime parameter and contain `FrameRef` instead of owned `UFrame`\n- Converted `Cursor::query()` to return references, removing the `Iterator` implementation\n- Fixed reference count check in COW logic from `== 2` to `== 1` to account for `FrameRef` not owning a reference\n\n### Reviewed changes\n\nCopilot reviewed 24 out of 24 changed files in this pull request and generated 1 comment.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| `ostd/src/mm/page_table/mod.rs` | Added `ItemRef` associated type, `item_raw_info` method, and `item_ref_from_raw` to `PageTableConfig` trait; introduced `PteScalar` enum and refactored `PteTrait` |\r\n| `ostd/src/mm/page_table/node/pte_state.rs` | New file replacing `child.rs`, renamed types and updated to use `C::Item` instead of raw representation |\r\n| `ostd/src/mm/page_table/node/entry.rs` | Updated to use `PteState`/`PteStateRef` instead of `Child`/`ChildRef` |\r\n| `ostd/src/mm/page_table/cursor/mod.rs` | Changed `query()` to return `ItemRef`, removed `Iterator` implementation from `Cursor` |\r\n| `ostd/src/mm/vm_space.rs` | Added `VmItemRef` type and updated `UserPtConfig` to implement new trait methods; `VmQueriedItem` now uses lifetimes |\r\n| `ostd/src/mm/test.rs` | Updated tests to use `matches!` patterns with references instead of equality checks |\r\n| `ostd/src/mm/frame/frame_ref.rs` | Added `Debug` implementation for `FrameRef` |\r\n| `ostd/src/arch/x86/mm/mod.rs` | Refactored `PageTableEntry` to implement `PteTrait` with `from_repr`/`to_repr` methods |\r\n| `ostd/src/arch/riscv/mm/mod.rs` | Similar refactoring for RISC-V architecture |\r\n| `ostd/src/arch/loongarch/mm/mod.rs` | Similar refactoring for LoongArch architecture |\r\n| `ostd/src/arch/x86/iommu/dma_remapping/second_stage.rs` | Updated IOMMU page table config to implement new trait methods |\r\n| `kernel/src/vm/vmar/vm_mapping.rs` | Fixed COW reference count check from `== 2` to `== 1` for `FrameRef` |\r\n| `kernel/src/vm/vmar/mod.rs` | Added explicit cloning when mapping frames from query results |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/pte_state.rs",
+          "line": 53,
+          "diff_hunk": "@@ -0,0 +1,121 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module specifies the type of the children of a page table node.\n+\n+use core::mem::ManuallyDrop;\n+\n+use ostd_pod::Pod;\n+\n+use super::{PageTableNode, PageTableNodeRef, PteTrait};\n+use crate::{\n+    mm::{\n+        page_table::{PageTableConfig, PteScalar},\n+        HasPaddr, PageTableFlags, PagingLevel,\n+    },\n+    sync::RcuDrop,\n+};\n+\n+/// A page table entry that owns the child of a page table node if present.\n+#[derive(Debug)]\n+pub(in crate::mm) enum PteState<C: PageTableConfig> {\n+    /// A child page table node.\n+    PageTable(RcuDrop<PageTableNode<C>>),\n+    /// A mapped item, often a mapped physical frame. The actual type is\n+    /// defined by the page table configuration.\n+    Mapped(C::Item),\n+    Absent,\n+}\n+\n+impl<C: PageTableConfig> PteState<C> {\n+    /// Returns whether the child is not present.\n+    pub(in crate::mm) fn is_absent(&self) -> bool {\n+        matches!(self, PteState::Absent)\n+    }\n+\n+    pub(super) fn into_pte(self) -> C::E {\n+        match self {\n+            PteState::PageTable(node) => {\n+                let paddr = node.paddr();\n+                let level = node.level();\n+                let _ = ManuallyDrop::new(node);\n+                C::E::from_repr(&PteScalar::PageTable(paddr, level, PageTableFlags::empty()))\n+            }\n+            PteState::Mapped(item) => {\n+                let (paddr, level, prop) = C::item_into_raw(item);\n+                C::E::from_repr(&PteScalar::Mapped(paddr, level, prop))\n+            }\n+            PteState::Absent => C::E::new_zeroed(),",
+          "body": "[nitpick] The `new_zeroed()` method is called here but doesn't appear to be defined in the `PteTrait` trait. While this likely compiles due to some implicit trait implementation (possibly from `Pod` or `Default`), it would be clearer to either:\n1. Add `new_zeroed()` to the `PteTrait` trait definition, or\n2. Use `C::E::from_repr(&PteScalar::Absent)` for consistency with the pattern used elsewhere in the code.\n```suggestion\n            PteState::Absent => C::E::from_repr(&PteScalar::Absent),\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-22T06:01:02Z",
+      "body": "Thanks for your work. Overall, I think this PR is good.\r\n\r\nPerhaps we should wrap the `Frame` in the `RcuDrop` at the `PteState::Mapped` (https://github.com/asterinas/asterinas/pull/2605#discussion_r2715366583). Then we can simplify some safety requirements and also make the safety condition self-contained in the `node` module, e.g, the following code snippet require that the item outlives `'rcu`:\r\n```rust\r\n    pub(in crate::mm) fn to_ref(&self) -> PteStateRef<'rcu, C> {\r\n        // SAFETY:\r\n        //  - The child pointed to by the PTE outlives the reference, since\r\n        //    either PTs and mapped items outlive `'rcu`.\r\n        //  - The level matches the current node.\r\n        unsafe { PteStateRef::from_pte(&self.pte, self.node.level()) }\r\n    }\r\n```\r\n\r\nThe other comments should be easy to address.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/iommu/dma_remapping/second_stage.rs",
+          "line": 52,
+          "diff_hunk": "@@ -26,17 +28,29 @@ unsafe impl PageTableConfig for IommuPtConfig {\n     type C = PagingConsts;\n \n     /// All mappings are untracked.\n-    type Item = (Paddr, PagingLevel, PageProperty);\n+    type Item = PtItem;\n+    type ItemRef<'a> = PtItemRef<'a>;\n \n-    fn item_into_raw(item: Self::Item) -> (Paddr, PagingLevel, PageProperty) {\n-        item\n+    fn item_raw_info(item: &Self::Item) -> (Paddr, PagingLevel, PageProperty) {\n+        (item.0, item.1, item.2)\n     }\n \n     unsafe fn item_from_raw(paddr: Paddr, level: PagingLevel, prop: PageProperty) -> Self::Item {\n         (paddr, level, prop)\n     }\n+\n+    unsafe fn item_ref_from_raw<'a>(\n+        paddr: Paddr,\n+        level: PagingLevel,\n+        prop: PageProperty,\n+    ) -> Self::ItemRef<'a> {\n+        PtItemRef((paddr, level, prop), PhantomData)\n+    }\n }\n \n+pub(crate) type PtItem = (Paddr, PagingLevel, PageProperty);\n+pub(crate) struct PtItemRef<'a>(#[expect(dead_code)] pub PtItem, PhantomData<&'a ()>);",
+          "body": "So by `#[expect(dead_code)]`, no one actually uses the reference type?\n\nAnother case is:\n```rust\n#[derive(Debug)]\npub(crate) enum MappedItemRef<'a> {\n    #[expect(dead_code)]\n    Tracked(FrameRef<'a, dyn AnyFrameMeta>, PageProperty),\n    #[expect(dead_code)]\n    Untracked(Paddr, PagingLevel, PageProperty),\n}\n```\n\nFor the two cases, what about doing something simpler:\n```rust\n    type Item = (Paddr, PagingLevel, PageProperty);\n    type ItemRef<'a> = PhantomData<'a>;\n\n    unsafe fn item_ref_from_raw<'a>(\n        _paddr: Paddr,\n        _level: PagingLevel,\n        _prop: PageProperty,\n    ) -> Self::ItemRef<'a> {\n        PhantomData\n    }\n```\n\nSo we can avoid these dead code warnings?"
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 29,
+          "diff_hunk": "@@ -24,6 +24,7 @@ use crate::{\n };\n \n mod node;\n+\n use node::*;\n mod cursor;",
+          "body": "Why inserting a blank line here? I suppose the following is more reasonable:\n```rust\nmod node;\nuse node::*;\n\nmod cursor;\n```\n\nBesides, we should avoid wildcard imports. However, we can address the issue later, since it's not introduced in this PR."
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 68,
+          "diff_hunk": "@@ -55,12 +56,16 @@ pub enum PageTableError {\n ///\n /// # Safety\n ///\n-/// The implementor must ensure that the `item_into_raw` and `item_from_raw`\n-/// are implemented correctly so that:\n-///  - `item_into_raw` consumes the ownership of the item;\n+/// The implementor must ensure that `item_raw_info`, `item_into_raw`,\n+/// `item_from_raw` and `item_ref_from_raw` are implemented correctly so that:\n+///  - `item_into_raw` is not overridden;\n+///  - `item_raw_info` returns the exact same values as if called with\n+///    `item_into_raw`;\n ///  - if the provided raw form matches the item that was consumed by\n ///    `item_into_raw`, `item_from_raw` restores the exact item that was\n ///    consumed by `item_into_raw`.\n+///  - `Item` and `ItemRef` can be converted to each other (by either borrowing\n+///    or cloning) without changing the raw form.",
+          "body": "Rewrite this sentence: \"If ... can be converted, ...\", as `PhantomData` cannot be converted to a page table item."
+        },
+        {
+          "path": "ostd/src/mm/page_table/cursor/mod.rs",
+          "line": 501,
+          "diff_hunk": "@@ -523,8 +495,10 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {\n     ///\n     /// # Safety\n     ///\n-    /// The caller should ensure that the range being unmapped does not affect\n-    /// kernel's memory safety.\n+    /// The caller should ensure that:\n+    ///  - the range being unmapped does not affect kernel's memory safety.\n+    ///  - the items mapped in `PageTableFrag` must outlive `'rcu` and any TLB\n+    ///    entries that caches the mappings in it.",
+          "body": "For the doc comments of `map` and `take_next`:\n```suggestion\n    ///    entries that cache the mappings.\n````\n\nI think you want to say \"TLB entries that cache the mappings\", right? However, \"entries\" is plural, so \"caches\" and \"in it\" are perhaps incorrect."
+        },
+        {
+          "path": "ostd/src/mm/page_table/node/pte_state.rs",
+          "line": 25,
+          "diff_hunk": "@@ -21,11 +20,9 @@ use crate::{\n pub(in crate::mm) enum PteState<C: PageTableConfig> {\n     /// A child page table node.\n     PageTable(RcuDrop<PageTableNode<C>>),\n-    /// Physical address of a mapped physical frame.\n-    ///\n-    /// It is associated with the virtual page property and the level of the\n-    /// mapping node, which decides the size of the frame.\n-    Mapped(Paddr, PagingLevel, PageProperty),\n+    /// A mapped item, often a mapped physical frame. The actual type is\n+    /// defined by the page table configuration.\n+    Mapped(C::Item),",
+          "body": "To avoid dropping the item too early, it should be changed to `RcuDrop(C::Item)`?\n\nThis allows us to remove the `'rcu` lifetime safety requirement at `map()`/`take_next()`.\n\nWe should still be able to group multiple frames to one `RcuDrop` in `TlbFlusher`, by adding a (unsafe) `RcuDrop::into_inner`."
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 697,
+          "diff_hunk": "@@ -691,28 +694,31 @@ impl From<VmItem> for VmQueriedItem {\n #[derive(Clone, Debug)]\n pub(crate) struct UserPtConfig {}\n \n-// SAFETY: `item_into_raw` and `item_from_raw` are implemented correctly,\n+// SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw` and",
+          "body": "```\nsed -i 's|`item_from_raw` and|`item_from_raw`, and|g' ostd/**/*.rs\n```\ngives:\n```patch\ndiff --git a/ostd/src/arch/x86/iommu/dma_remapping/second_stage.rs b/ostd/src/arch/x86/iommu/dma_remapping/second_stage.rs\nindex 10f32ed21..34c379cb1 100644\n--- a/ostd/src/arch/x86/iommu/dma_remapping/second_stage.rs\n+++ b/ostd/src/arch/x86/iommu/dma_remapping/second_stage.rs\n@@ -16,7 +16,7 @@ use crate::{\n #[derive(Clone, Debug)]\n pub struct IommuPtConfig {}\n \n-// SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw` and\n+// SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw`, and\n // `item_ref_from_raw` are correctly implemented with respect to the `Item` and\n // `ItemRef` types.\n unsafe impl PageTableConfig for IommuPtConfig {\ndiff --git a/ostd/src/mm/kspace/mod.rs b/ostd/src/mm/kspace/mod.rs\nindex f2fdc85c8..3ffc6872d 100644\n--- a/ostd/src/mm/kspace/mod.rs\n+++ b/ostd/src/mm/kspace/mod.rs\n@@ -141,7 +141,7 @@ pub(super) static KERNEL_PAGE_TABLE: Once<PageTable<KernelPtConfig>> = Once::new\n pub(super) struct KernelPtConfig {}\n \n // We use the first available PTE bit to mark the frame as tracked.\n-// SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw` and\n+// SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw`, and\n // `item_ref_from_raw` are correctly implemented with respect to the `Item` and\n // `ItemRef` types.\n unsafe impl PageTableConfig for KernelPtConfig {\ndiff --git a/ostd/src/mm/page_table/mod.rs b/ostd/src/mm/page_table/mod.rs\nindex 764b8bbee..eb6fdc926 100644\n--- a/ostd/src/mm/page_table/mod.rs\n+++ b/ostd/src/mm/page_table/mod.rs\n@@ -57,7 +57,7 @@ pub enum PageTableError {\n /// # Safety\n ///\n /// The implementor must ensure that `item_raw_info`, `item_into_raw`,\n-/// `item_from_raw` and `item_ref_from_raw` are implemented correctly so that:\n+/// `item_from_raw`, and `item_ref_from_raw` are implemented correctly so that:\n ///  - `item_into_raw` is not overridden;\n ///  - `item_raw_info` returns the exact same values as if called with\n ///    `item_into_raw`;\ndiff --git a/ostd/src/mm/page_table/test.rs b/ostd/src/mm/page_table/test.rs\nindex df2d50e3d..42ef92de4 100644\n--- a/ostd/src/mm/page_table/test.rs\n+++ b/ostd/src/mm/page_table/test.rs\n@@ -84,7 +84,7 @@ mod test_utils {\n     #[derive(Clone, Debug)]\n     pub struct TestPtConfig;\n \n-    // SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw` and\n+    // SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw`, and\n     // `item_ref_from_raw` are correctly implemented with respect to the `Item`\n     // and `ItemRef` types.\n     unsafe impl PageTableConfig for TestPtConfig {\ndiff --git a/ostd/src/mm/vm_space.rs b/ostd/src/mm/vm_space.rs\nindex 624d59e7d..6cf6930ef 100644\n--- a/ostd/src/mm/vm_space.rs\n+++ b/ostd/src/mm/vm_space.rs\n@@ -652,7 +652,7 @@ impl<'a> From<VmItemRef<'a>> for VmQueriedItem<'a> {\n #[derive(Clone, Debug)]\n pub(crate) struct UserPtConfig {}\n \n-// SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw` and\n+// SAFETY: `item_raw_info`, `item_into_raw`, `item_from_raw`, and\n // `item_ref_from_raw` are correctly implemented with respect to the `Item` and\n // `ItemRef` types.\n unsafe impl PageTableConfig for UserPtConfig {\n```\n"
+        },
+        {
+          "path": "ostd/src/mm/page_table/node/entry.rs",
+          "line": 188,
+          "diff_hunk": "@@ -178,7 +179,10 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {\n         for i in 0..nr_subpage_per_huge::<C>() {\n             let small_pa = pa + i * page_size::<C>(level - 1);\n             let mut entry = pt_lock_guard.entry(i);\n-            let old = entry.replace(PteState::Mapped(small_pa, level - 1, prop));\n+            // SAFETY: It's a part of the mapped item, and the ownership is\n+            // properly transferred to the new sub-entry.\n+            let small_item = unsafe { C::item_from_raw(small_pa, level - 1, prop) };",
+          "body": "This may not be a problem introduced by this PR, but it doesn't seem sound to panic in the middle of the `for` loop. We will drop `small_item` twice because it has not been taken out from the page table?"
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 751,
+          "diff_hunk": "@@ -729,4 +735,25 @@ unsafe impl PageTableConfig for UserPtConfig {\n             VmItem::new_tracked(frame, prop)\n         }\n     }\n+\n+    unsafe fn item_ref_from_raw<'a>(\n+        paddr: Paddr,\n+        level: PagingLevel,\n+        prop: PageProperty,\n+    ) -> Self::ItemRef<'a> {\n+        debug_assert_eq!(level, 1);\n+        if prop.priv_flags.contains(PrivilegedPageFlags::AVAIL1) {\n+            VmItemRef {\n+                prop,\n+                mapped_item: MappedItemRef::UntrackedIoMem { paddr, level },\n+            }\n+        } else {\n+            // SAFETY: The caller ensures that the lifetime is valid.",
+          "body": "```suggestion\n            // SAFETY: The caller ensures that the frame outlives `'a` and that\n            // the type matches the frame.\n```\n\nBesides, also add the following comments to be consistent with `item_from_raw`?\n```\n            // AVAIL1 is set, this is I/O memory.\n```\n```\n            // AVAIL1 is clear, this is tracked memory.\n```"
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 626,
+          "diff_hunk": "@@ -646,12 +638,23 @@ pub(crate) struct VmItem {\n     mapped_item: MappedItem,\n }\n \n+/// A reference to a VM item.\n+pub(crate) struct VmItemRef<'a> {\n+    prop: PageProperty,\n+    mapped_item: MappedItemRef<'a>,\n+}\n+\n #[derive(Debug, Clone, PartialEq)]\n enum MappedItem {\n     TrackedFrame(UFrame),\n     UntrackedIoMem { paddr: Paddr, level: PagingLevel },\n }\n \n+enum MappedItemRef<'a> {",
+          "body": "Derive some traits like `VmItem` and `MappedItem`?\n\nI think `Debug`/`Clone` is feasible. Not sure about `PartialEq`."
+        },
+        {
+          "path": "ostd/src/mm/tlb.rs",
+          "line": 391,
+          "diff_hunk": "@@ -381,7 +388,7 @@ impl OpsStack {\n     fn clear_without_flush(&mut self) {\n         self.num_pages_to_flush = 0;\n         self.num_ops = 0;\n-        self.page_keeper.clear();\n+        let _ = RcuDrop::new(core::mem::take(&mut self.frame_keeper));",
+          "body": "Note that we also need to do this in `Drop` if we change `TlbFlusher` to accept `RcuDrop`. However, we may want to check `self.frame_keeper.is_empty()` to avoid unnecessary `RcuDrop` instance creation."
+        },
+        {
+          "path": "ostd/src/mm/page_table/test.rs",
+          "line": 440,
+          "diff_hunk": "@@ -438,6 +437,7 @@ mod overlapping_mappings {\n     use super::{test_utils::*, *};\n \n     #[ktest]\n+    #[should_panic]",
+          "body": "Add a panic message to test here? (If it is feasible, I am not sure).\n\nSame to another `#[should_panic]` in `mm/test.rs`."
+        },
+        {
+          "path": "ostd/src/mm/page_table/cursor/mod.rs",
+          "line": 396,
+          "diff_hunk": "@@ -406,29 +393,22 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {\n \n     /// Maps the item starting from the current address to a physical address range.\n     ///\n-    /// If the current address has already mapped pages, it will do a re-map,\n-    /// taking out the old physical address and replacing it with the new one.\n-    /// This function will return [`Err`] with a [`PageTableFrag`], the not\n-    /// mapped item. The caller should drop it after TLB coherence.\n-    ///\n-    /// If there is no mapped pages in the specified virtual address range,\n-    /// the function will return [`None`].\n+    /// The current virtual address must not be mapped.",
+          "body": "```suggestion\n    /// The current virtual address should not be mapped.\n```\n\nI think we should use `must` in the `# Safety` section. However, since this file uses `should` in that section, I doubt we should use `must` outside of it."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-23T07:51:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 626,
+          "diff_hunk": "@@ -646,12 +638,23 @@ pub(crate) struct VmItem {\n     mapped_item: MappedItem,\n }\n \n+/// A reference to a VM item.\n+pub(crate) struct VmItemRef<'a> {\n+    prop: PageProperty,\n+    mapped_item: MappedItemRef<'a>,\n+}\n+\n #[derive(Debug, Clone, PartialEq)]\n enum MappedItem {\n     TrackedFrame(UFrame),\n     UntrackedIoMem { paddr: Paddr, level: PagingLevel },\n }\n \n+enum MappedItemRef<'a> {",
+          "body": "`FrameRef` can be `Clone`, but we chose not to implement it. So I add `Debug` here."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-23T08:04:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/entry.rs",
+          "line": 188,
+          "diff_hunk": "@@ -178,7 +179,10 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {\n         for i in 0..nr_subpage_per_huge::<C>() {\n             let small_pa = pa + i * page_size::<C>(level - 1);\n             let mut entry = pt_lock_guard.entry(i);\n-            let old = entry.replace(PteState::Mapped(small_pa, level - 1, prop));\n+            // SAFETY: It's a part of the mapped item, and the ownership is\n+            // properly transferred to the new sub-entry.\n+            let small_item = unsafe { C::item_from_raw(small_pa, level - 1, prop) };",
+          "body": "`debug_assert!(old.is_absent());` may panic. `Entry::replace` also checks the level and may panic. But they should never panic since the page table is newly allocated and the level is correct. I wonder if we should remove the `debug_assert`. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-23T13:59:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor/mod.rs",
+          "line": 498,
+          "diff_hunk": "@@ -523,8 +493,10 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {\n     ///\n     /// # Safety\n     ///\n-    /// The caller should ensure that the range being unmapped does not affect\n-    /// kernel's memory safety.\n+    /// The caller should ensure that:\n+    ///  - the range being unmapped does not affect kernel's memory safety.\n+    ///  - the items mapped in `PageTableFrag` must outlive `'rcu` and any TLB",
+          "body": "No need to mention `'rcu` here as the item is already in `RcuDrop`?"
+        },
+        {
+          "path": "ostd/src/sync/rcu/mod.rs",
+          "line": 473,
+          "diff_hunk": "@@ -465,6 +465,19 @@ impl<T: Send + 'static> RcuDrop<T> {\n             value: ManuallyDrop::new(value),\n         }\n     }\n+\n+    /// Extracts the value from the `RcuDrop` container.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The caller must ensure that the returned value will be moved or dropped",
+          "body": "> be moved\n\nNo idea why it cannot be moved? We certainly move `Frame` to the TLB flusher in practice."
+        },
+        {
+          "path": "ostd/src/mm/page_table/node/mod.rs",
+          "line": 265,
+          "diff_hunk": "@@ -262,7 +262,7 @@ impl<C: PageTableConfig> Drop for PageTableGuard<'_, C> {\n /// The metadata of any kinds of page table pages.\n /// Make sure the the generic parameters don't effect the memory layout.\n #[derive(Debug)]\n-pub(in crate::mm) struct PageTablePageMeta<C: PageTableConfig> {\n+pub(crate) struct PageTablePageMeta<C: PageTableConfig> {",
+          "body": "I am not sure why your lastest commits change visibility here? The reason is not obvious to me. Not sure if I'm missing anything:\n```patch\n-pub(super) type PageTableNode<C> = Frame<PageTablePageMeta<C>>;\n+pub(crate) type PageTableNode<C> = Frame<PageTablePageMeta<C>>;\n```\n```patch\n-pub(in crate::mm) struct PageTablePageMeta<C: PageTableConfig> {\n+pub(crate) struct PageTablePageMeta<C: PageTableConfig> {\n```"
+        },
+        {
+          "path": "ostd/src/mm/kspace/mod.rs",
+          "line": 192,
+          "diff_hunk": "@@ -178,6 +181,21 @@ unsafe impl PageTableConfig for KernelPtConfig {\n             MappedItem::Untracked(paddr, level, prop)\n         }\n     }\n+\n+    unsafe fn item_ref_from_raw<'a>(\n+        paddr: Paddr,\n+        level: PagingLevel,\n+        prop: PageProperty,\n+    ) -> Self::ItemRef<'a> {\n+        if prop.priv_flags.contains(PrivilegedPageFlags::AVAIL1) {\n+            debug_assert_eq!(level, 1);\n+            // SAFETY: The caller ensures that the lifetime is valid.",
+          "body": "```rust\n            // SAFETY: The caller ensures that the frame outlives `'a` and that\n            // the type matches the frame.\n```"
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 614,
+          "diff_hunk": "@@ -646,12 +648,24 @@ pub(crate) struct VmItem {\n     mapped_item: MappedItem,\n }\n \n+/// A reference to a VM item.\n+pub(crate) struct VmItemRef<'a> {",
+          "body": "Also add `#[dervie(Debug)]` to this type?"
+        },
+        {
+          "path": "ostd/src/mm/page_table/node/entry.rs",
+          "line": 188,
+          "diff_hunk": "@@ -178,7 +179,10 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {\n         for i in 0..nr_subpage_per_huge::<C>() {\n             let small_pa = pa + i * page_size::<C>(level - 1);\n             let mut entry = pt_lock_guard.entry(i);\n-            let old = entry.replace(PteState::Mapped(small_pa, level - 1, prop));\n+            // SAFETY: It's a part of the mapped item, and the ownership is\n+            // properly transferred to the new sub-entry.\n+            let small_item = unsafe { C::item_from_raw(small_pa, level - 1, prop) };",
+          "body": "> But they should never panic\n\nIt seems to be the case. I can't think of an elegant solution to the problem. I'm fine with the current form, especially since this PR didn't introduce the problem."
+        },
+        {
+          "path": "ostd/src/mm/page_table/cursor/mod.rs",
+          "line": 452,
+          "diff_hunk": "@@ -445,7 +449,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {\n         }\n \n         if !matches!(self.0.cur_entry().to_ref(), PteStateRef::Absent) {\n-            panic!(\"Mapping over an already mapped page at {:#x}\", self.0.va);\n+            panic!(\"mapping over an already mapped page\");",
+          "body": "Update these messages as well:\n```\n> grep -R \"\\\"[A-Z]\" \"ostd/src/mm/page_table/cursor/mod.rs\"\n                        .expect(\"The entry must be a huge page\");\n            .expect(\"Popping a level without a lock\");\n                    panic!(\"Unmapping shared kernel page table nodes\");\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-23T14:06:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/mod.rs",
+          "line": 265,
+          "diff_hunk": "@@ -262,7 +262,7 @@ impl<C: PageTableConfig> Drop for PageTableGuard<'_, C> {\n /// The metadata of any kinds of page table pages.\n /// Make sure the the generic parameters don't effect the memory layout.\n #[derive(Debug)]\n-pub(in crate::mm) struct PageTablePageMeta<C: PageTableConfig> {\n+pub(crate) struct PageTablePageMeta<C: PageTableConfig> {",
+          "body": "Oh, I just noticed that it's because the type is used in `PageTableFrag`.\r\n\r\nPerhaps you want to restrict the methods/the fields' visibility:\r\nhttps://github.com/asterinas/asterinas/blob/b7ae7383102800529a079f00f92178511d35b8f3/ostd/src/mm/page_table/node/mod.rs#L94\r\nhttps://github.com/asterinas/asterinas/blob/b7ae7383102800529a079f00f92178511d35b8f3/ostd/src/mm/page_table/node/mod.rs#L283\r\nhttps://github.com/asterinas/asterinas/blob/b7ae7383102800529a079f00f92178511d35b8f3/ostd/src/mm/page_table/node/mod.rs#L266-L278\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-25T19:00:36Z",
+      "body": "Thanks for the revision!",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/entry.rs",
+          "line": 188,
+          "diff_hunk": "@@ -178,7 +179,10 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {\n         for i in 0..nr_subpage_per_huge::<C>() {\n             let small_pa = pa + i * page_size::<C>(level - 1);\n             let mut entry = pt_lock_guard.entry(i);\n-            let old = entry.replace(PteState::Mapped(small_pa, level - 1, prop));\n+            // SAFETY: It's a part of the mapped item, and the ownership is\n+            // properly transferred to the new sub-entry.\n+            let small_item = unsafe { C::item_from_raw(small_pa, level - 1, prop) };",
+          "body": "Perhaps we could add a panic guard here.\n```rust\nstruct PanicGuard;\nimpl Drop for PanicGuard {\n   fn drop(&mut self) {\n       // This prevents page table items from being dropped twice during the\n       // transfer of ownership.\n       crate::panic::abort();\n   }\n}\n```\n\nAn infinite loop would also help if `abort` is considered too aggressive.\n\nIt's similar to what was done in the Rust standard library.\nhttps://github.com/rust-lang/rust/blob/9415853279dda1394c1f7d4114e1fe1e3ced76ec/library/alloc/src/collections/btree/mem.rs#L19-L24\n"
+        },
+        {
+          "path": "ostd/src/mm/page_table/node/mod.rs",
+          "line": 265,
+          "diff_hunk": "@@ -262,7 +262,7 @@ impl<C: PageTableConfig> Drop for PageTableGuard<'_, C> {\n /// The metadata of any kinds of page table pages.\n /// Make sure the the generic parameters don't effect the memory layout.\n #[derive(Debug)]\n-pub(in crate::mm) struct PageTablePageMeta<C: PageTableConfig> {\n+pub(crate) struct PageTablePageMeta<C: PageTableConfig> {",
+          "body": "Perhaps you don't really address https://github.com/asterinas/asterinas/pull/2605#discussion_r2721337624, I guess."
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 506,
+          "diff_hunk": "@@ -507,15 +501,20 @@ impl<'a> CursorMut<'a> {\n         let end_va = self.virt_addr() + len;\n         let mut num_unmapped: usize = 0;\n         loop {\n-            // SAFETY: It is safe to un-map memory in the userspace.\n+            // SAFETY: It is safe to un-map memory in the userspace. And the\n+            // un-mapped items are dropped after TLB flushes. So they outlive\n+            // the current RCU lifetime `'a`.",
+          "body": "No need to mention the RCU grace period for `take_next` anymore.\n```rust\n            // SAFETY: It is safe to un-map memory in the userspace. The\n            // un-mapped items are dropped after TLB flushes.\n```"
+        },
+        {
+          "path": "ostd/src/mm/tlb.rs",
+          "line": 337,
+          "diff_hunk": "@@ -324,7 +331,7 @@ impl OpsStack {\n \n     fn push(&mut self, op: TlbFlushOp, drop_after_flush: Option<Frame<dyn AnyFrameMeta>>) {\n         if let Some(frame) = drop_after_flush {\n-            self.page_keeper.push(frame);\n+            self.frame_keeper.push(frame);",
+          "body": "If this `push` pancis (e.g., because there is no memory?), `frame` will be dropped immediately.\n\nI think we may want to change `issue_tlb_flush_with` and `push` to accept `RcuDrop<>`. Then we want the something like:\n```rust\nlet panic_guard = PanicGuard;\nself.frame_keeper.push(RcuDrop::into_inner(...));\ncore::mem::forget(panic_guard);\n```"
+        },
+        {
+          "path": "ostd/src/sync/rcu/mod.rs",
+          "line": 475,
+          "diff_hunk": "@@ -465,6 +465,19 @@ impl<T: Send + 'static> RcuDrop<T> {\n             value: ManuallyDrop::new(value),\n         }\n     }\n+\n+    /// Extracts the value from the `RcuDrop` container.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The caller must ensure that the returned value will be dropped after\n+    /// all the threads cannot access it anymore. Specifically, dropping it\n+    /// after the RCU grace period must be safe.",
+          "body": "Not sure why we cannot simplify this to:\n```rust\n    /// The caller must ensure that the returned value will be dropped after\n    /// after the RCU grace period.\n```\n\nIf the current form is preferred, I think \"must be safe\" should be replaced with \"is guaranteed to be safe.\" It tells something that the caller can do instead of requiring the caller to do something.\n\nIn addition, add a note about the panics:\n```rust\n    /// Note that panic unwinding may cause the returned value to be dropped\n    /// immediately, which is not sound. Therefore, the caller must pay extra\n    /// attention to panics when using this method.\n```"
+        },
+        {
+          "path": "ostd/src/sync/rcu/mod.rs",
+          "line": 476,
+          "diff_hunk": "@@ -465,6 +465,19 @@ impl<T: Send + 'static> RcuDrop<T> {\n             value: ManuallyDrop::new(value),\n         }\n     }\n+\n+    /// Extracts the value from the `RcuDrop` container.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The caller must ensure that the returned value will be dropped after\n+    /// all the threads cannot access it anymore. Specifically, dropping it\n+    /// after the RCU grace period must be safe.\n+    pub unsafe fn into_inner(slot: RcuDrop<T>) -> T {",
+          "body": "`pub(crate)` since it's unsafe?"
+        },
+        {
+          "path": "ostd/src/mm/page_table/test.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "Missed updates in the last commit for the two `test.rs` files:\n```patch\ndiff --git a/ostd/src/mm/page_table/test.rs b/ostd/src/mm/page_table/test.rs\nindex 1b2930cae..6ef5e9356 100644\n--- a/ostd/src/mm/page_table/test.rs\n+++ b/ostd/src/mm/page_table/test.rs\n@@ -218,12 +218,12 @@ mod create_page_table {\n             let user_entry = user_root.entry(i);\n \n             let PteStateRef::PageTable(kernel_node) = kernel_entry.to_ref() else {\n-                panic!(\"Expected a node reference at {} of kernel root PT\", i);\n+                panic!(\"expected a node reference at {} of kernel root PT\", i);\n             };\n             assert_eq!(kernel_node.level(), PagingConsts::NR_LEVELS - 1);\n \n             let PteStateRef::PageTable(user_node) = user_entry.to_ref() else {\n-                panic!(\"Expected a node reference at {} of user root PT\", i);\n+                panic!(\"expected a node reference at {} of user root PT\", i);\n             };\n             assert_eq!(user_node.level(), PagingConsts::NR_LEVELS - 1);\n \n@@ -534,7 +534,7 @@ mod navigation {\n         cursor.jump(FIRST_MAP_ADDR).unwrap();\n         assert_eq!(cursor.virt_addr(), FIRST_MAP_ADDR);\n         let (queried_va, Some(queried_item)) = cursor.query().unwrap() else {\n-            panic!(\"Expected a mapped item at the first address\");\n+            panic!(\"expected a mapped item at the first address\");\n         };\n         assert_eq!(queried_va, FIRST_MAP_ADDR..FIRST_MAP_ADDR + PAGE_SIZE);\n         let TestPtItemRef((pa, _, prop), _) = queried_item;\n@@ -615,7 +615,7 @@ mod navigation {\n         assert_eq!(cursor.virt_addr(), 0);\n \n         let Some(va) = cursor.find_next(FIRST_MAP_ADDR + PAGE_SIZE) else {\n-            panic!(\"Expected to find the next mapping\");\n+            panic!(\"expected to find the next mapping\");\n         };\n         assert_eq!(va, FIRST_MAP_ADDR);\n         assert_eq!(cursor.virt_addr(), FIRST_MAP_ADDR);\n@@ -623,7 +623,7 @@ mod navigation {\n         cursor.jump(FIRST_MAP_ADDR + PAGE_SIZE).unwrap();\n \n         let Some(va) = cursor.find_next(SECOND_MAP_ADDR - FIRST_MAP_ADDR) else {\n-            panic!(\"Expected to find the next mapping\");\n+            panic!(\"expected to find the next mapping\");\n         };\n         assert_eq!(va, SECOND_MAP_ADDR);\n         assert_eq!(cursor.virt_addr(), SECOND_MAP_ADDR);\n@@ -654,7 +654,7 @@ mod unmap {\n         let Some(PageTableFrag::Mapped { va, item }) =\n             (unsafe { cursor.take_next(virt_range.len()) })\n         else {\n-            panic!(\"Expected to take a mapped item\");\n+            panic!(\"expected to take a mapped item\");\n         };\n \n         assert_eq!(va, virt_range.start);\n@@ -688,7 +688,7 @@ mod unmap {\n             num_frames,\n         }) = (unsafe { cursor.take_next(large_range.len()) })\n         else {\n-            panic!(\"Expected to take a stray page table\");\n+            panic!(\"expected to take a stray page table\");\n         };\n \n         // Should take a level-2 page table with 512 entries.\n@@ -741,7 +741,7 @@ mod mapping {\n             let Some(PageTableFrag::Mapped { va: frag_va, item }) =\n                 (unsafe { cursor.take_next(unmap_len) })\n             else {\n-                panic!(\"Expected to unmap a page, but got `None`\");\n+                panic!(\"expected to unmap a page, but got `None`\");\n             };\n \n             // Calculates the expected PA for the unmapped item.\n@@ -799,7 +799,7 @@ mod mapping {\n                 let (va, item) = cursor.query().unwrap();\n \n                 let Some(TestPtItemRef((pa, level, prop), _)) = item else {\n-                    panic!(\"Expected mapped untracked physical address, got `None`\");\n+                    panic!(\"expected mapped untracked physical address, got `None`\");\n                 };\n \n                 assert_eq!(pa, mapped_pa_of_va(va.start));\n@@ -841,7 +841,7 @@ mod mapping {\n             let va_low = protect_va_range.start - PAGE_SIZE;\n             let (va_low_pa, prop_low) = pt\n                 .page_walk(va_low)\n-                .expect(\"Page should be mapped before protection\");\n+                .expect(\"page should be mapped before protection\");\n             assert_eq!(va_low_pa, mapped_pa_of_va(va_low));\n             assert_eq!(\n                 prop_low,\n@@ -856,7 +856,7 @@ mod mapping {\n                 let (va, item) = cursor.query().unwrap();\n \n                 let Some(TestPtItemRef((pa, level, prop), _)) = item else {\n-                    panic!(\"Expected mapped untracked physical address, got `None`\");\n+                    panic!(\"expected mapped untracked physical address, got `None`\");\n                 };\n \n                 assert_eq!(pa, mapped_pa_of_va(va.start));\n@@ -875,7 +875,7 @@ mod mapping {\n             let va_high = protect_va_range.end;\n             let (va_high_pa, prop_high) = pt\n                 .page_walk(va_high)\n-                .expect(\"Page should be mapped after protection\");\n+                .expect(\"page should be mapped after protection\");\n             assert_eq!(va_high_pa, mapped_pa_of_va(va_high));\n             assert_eq!(\n                 prop_high,\n@@ -910,7 +910,7 @@ mod protection_and_query {\n             let va_to_check = PAGE_SIZE * i;\n             let (_, prop) = page_table\n                 .page_walk(va_to_check)\n-                .expect(\"Mapping should exist\");\n+                .expect(\"mapping should exist\");\n             assert_eq!(prop.flags, PageFlags::RW);\n             assert_eq!(prop.cache, CachePolicy::Writeback);\n         }\n@@ -926,7 +926,7 @@ mod protection_and_query {\n             let va_to_check = PAGE_SIZE * i;\n             let (_, prop) = page_table\n                 .page_walk(va_to_check)\n-                .expect(\"Mapping should exist\");\n+                .expect(\"mapping should exist\");\n             assert_eq!(prop.flags, PageFlags::R);\n             assert_eq!(prop.cache, CachePolicy::Writeback);\n         }\ndiff --git a/ostd/src/mm/test.rs b/ostd/src/mm/test.rs\nindex 58d9bd007..d9577bcd8 100644\n--- a/ostd/src/mm/test.rs\n+++ b/ostd/src/mm/test.rs\n@@ -763,7 +763,7 @@ mod vmspace {\n         // Creates the first cursor.\n         let _cursor1 = vmspace\n             .cursor(&preempt_guard, &range1)\n-            .expect(\"Failed to create first cursor\");\n+            .expect(\"failed to create first cursor\");\n \n         // Attempts to create the second overlapping cursor.\n         let cursor2_result = vmspace.cursor(&preempt_guard, &range2);\n@@ -783,7 +783,7 @@ mod vmspace {\n                 .expect(\"failed to create the mutable cursor\");\n             let prop = PageProperty::new_user(PageFlags::RW, CachePolicy::Writeback);\n             cursor_mut.map(frame.clone(), prop);\n-            cursor_mut.jump(range.start).expect(\"Failed to jump cursor\");\n+            cursor_mut.jump(range.start).expect(\"failed to jump cursor\");\n             let protected_range = cursor_mut.protect_next(0x1000, |flags, _cache| {\n                 *flags = PageFlags::R;\n             });\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T07:33:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/mod.rs",
+          "line": 265,
+          "diff_hunk": "@@ -262,7 +262,7 @@ impl<C: PageTableConfig> Drop for PageTableGuard<'_, C> {\n /// The metadata of any kinds of page table pages.\n /// Make sure the the generic parameters don't effect the memory layout.\n #[derive(Debug)]\n-pub(in crate::mm) struct PageTablePageMeta<C: PageTableConfig> {\n+pub(crate) struct PageTablePageMeta<C: PageTableConfig> {",
+          "body": "Sorry. I missed that."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T07:46:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/tlb.rs",
+          "line": 337,
+          "diff_hunk": "@@ -324,7 +331,7 @@ impl OpsStack {\n \n     fn push(&mut self, op: TlbFlushOp, drop_after_flush: Option<Frame<dyn AnyFrameMeta>>) {\n         if let Some(frame) = drop_after_flush {\n-            self.page_keeper.push(frame);\n+            self.frame_keeper.push(frame);",
+          "body": "Accepting `RcuDrop<>` would lead to some extra complexity since the user may have `RcuDrop<Frame<()>>` and the function accepts `RcuDrop<Frame<dyn AnyFrameMeta>>`. We should write some casting utilities for that.\r\n\r\nAnother solution is just to use [fallible push](https://doc.rust-lang.org/beta/alloc/vec/struct.Vec.html#method.push_within_capacity). But it requires a nightly feature."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T07:55:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/tlb.rs",
+          "line": 337,
+          "diff_hunk": "@@ -324,7 +331,7 @@ impl OpsStack {\n \n     fn push(&mut self, op: TlbFlushOp, drop_after_flush: Option<Frame<dyn AnyFrameMeta>>) {\n         if let Some(frame) = drop_after_flush {\n-            self.page_keeper.push(frame);\n+            self.frame_keeper.push(frame);",
+          "body": "There seem to be two problems:\r\n 1. Whether to accept a `RcuDrop<Frame>` instead of a `Frame`.\r\n 2. How to resolve the panicking problem.\r\n\r\nIf \"1\" is not realistic, we can add a comment to indicate that we need to be careful about panicking when modifying the code around.\r\n\r\nFor \"2\", we can use a panic guard instead of the fallible push since it's unlikely to panic anyway.\r\n\r\n> Another solution is just to use\r\n\r\nI think we should address the two problems separately and not mix them together."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T08:35:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/entry.rs",
+          "line": 200,
+          "diff_hunk": "@@ -177,13 +179,25 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {\n         let mut pt_lock_guard = pt_ref.lock(guard);\n \n         for i in 0..nr_subpage_per_huge::<C>() {\n+            struct PanicGuard;\n+            impl Drop for PanicGuard {\n+                fn drop(&mut self) {\n+                    // This prevents page table items from being dropped twice\n+                    // during the transfer of ownership.\n+                    crate::panic::abort();\n+                }\n+            }\n+            let panic_guard = PanicGuard;\n+\n             let small_pa = pa + i * page_size::<C>(level - 1);\n             let mut entry = pt_lock_guard.entry(i);\n             // SAFETY: It's a part of the mapped item, and the ownership is\n             // properly transferred to the new sub-entry.\n             let small_item = unsafe { C::item_from_raw(small_pa, level - 1, prop) };\n             let old = entry.replace(PteState::Mapped(RcuDrop::new(small_item)));\n             debug_assert!(old.is_absent());\n+\n+            let _ = ManuallyDrop::new(panic_guard);",
+          "body": "I think we can only forget the guard after:\n```rust\n        unsafe { self.node.write_pte(self.idx, self.pte) };\n```\n\nI'm not sure if we're on the same page about the problem. I think the double `Drop` will happen because we will drop\n 1. small items and the new page (which contains small items), and\n 2. the old page table, which contains the huge item.\n\nCorrect me if I'm wrong?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T08:46:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/tlb.rs",
+          "line": 337,
+          "diff_hunk": "@@ -324,7 +331,7 @@ impl OpsStack {\n \n     fn push(&mut self, op: TlbFlushOp, drop_after_flush: Option<Frame<dyn AnyFrameMeta>>) {\n         if let Some(frame) = drop_after_flush {\n-            self.page_keeper.push(frame);\n+            self.frame_keeper.push(frame);",
+          "body": "Honestly, given this is really error-prone, I was even thinking about:\r\n```rust\r\nimpl RcuDrop<T> {\r\n    /// Note that panic unwinding may cause the returned value to be dropped\r\n    /// immediately, which is not sound. Therefore, the caller must forget the\r\n    /// [`PanicGuard`] after it ensures that the value will be dropped at the\r\n    /// correct time.\r\n    unsafe fn into_inner(self) -> (T, PanicGuard) { todo!() }\r\n}\r\n```\r\n\r\nThen, `TlbFlusher` can accept a frame and a panic guard. `TlbFlusher` will forget the guard at the correct time. \r\nWhat do you think of this solution?\r\n\r\n(The downside is that we'll need to make `PanicGuard` a formal type, which requires documentation and perhaps more associated methods, e.g., `PanicGuard::new`/`PanicGuard::forget`, for flexibility reasons? But it should worth it?)"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-28T13:51:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 462,
+          "diff_hunk": "@@ -460,11 +452,17 @@ impl<'a> CursorMut<'a> {\n         match frag {\n             PageTableFrag::Mapped { va, item } => {\n                 debug_assert_eq!(va, start_va);\n+                // SAFETY: If the item is not a scalar (e.g., a frame\n+                // pointer), we will drop it after the RCU grace period\n+                // (see `issue_tlb_flush_with`).\n+                let (item, panic_guard) = unsafe { RcuDrop::into_inner(item) };\n+\n                 match item.mapped_item {\n                     MappedItem::TrackedFrame(old_frame) => {\n+                        let drop_after_flush = Frame::rcu_from_unsized(RcuDrop::new(old_frame));",
+          "body": "Should this be converted to:\n```rust\n                        let drop_after_flush =  RcuDrop::new(old_frame);\n                        panic_guard.forget();\n                        self.flusher.issue_tlb_flush_with(\n                            TlbFlushOp::for_single(start_va),\n                            Frame::rcu_from_unsized(drop_after_flush),\n                        );\n```\n\nSince we should forget the panic guard once we create a new `RcuDrop`?"
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 533,
+          "diff_hunk": "@@ -507,27 +507,37 @@ impl<'a> CursorMut<'a> {\n         let end_va = self.virt_addr() + len;\n         let mut num_unmapped: usize = 0;\n         loop {\n-            // SAFETY: It is safe to un-map memory in the userspace.\n+            // SAFETY: It is safe to un-map memory in the userspace. And the\n+            // un-mapped items are dropped after TLB flushes.\n             let Some(frag) = (unsafe { self.pt_cursor.take_next(end_va - self.virt_addr()) })\n             else {\n                 break; // No more mappings in the range.\n             };\n \n             match frag {\n                 PageTableFrag::Mapped { va, item, .. } => {\n+                    // SAFETY: If the item is not a scalar (e.g., a frame\n+                    // pointer), we will drop it after the RCU grace period\n+                    // (see `issue_tlb_flush_with`).\n+                    let (item, panic_guard) = unsafe { RcuDrop::into_inner(item) };\n+\n                     match item {\n                         VmItem {\n                             mapped_item: MappedItem::TrackedFrame(old_frame),\n                             ..\n                         } => {\n                             num_unmapped += 1;\n+\n+                            let drop_after_flush = Frame::rcu_from_unsized(RcuDrop::new(old_frame));\n                             self.flusher\n-                                .issue_tlb_flush_with(TlbFlushOp::for_single(va), old_frame.into());\n+                                .issue_tlb_flush_with(TlbFlushOp::for_single(va), drop_after_flush);",
+          "body": "Same."
+        },
+        {
+          "path": "ostd/src/mm/tlb.rs",
+          "line": 334,
+          "diff_hunk": "@@ -322,9 +329,13 @@ impl OpsStack {\n         self.num_pages_to_flush == u32::MAX\n     }\n \n-    fn push(&mut self, op: TlbFlushOp, drop_after_flush: Option<Frame<dyn AnyFrameMeta>>) {\n+    fn push(&mut self, op: TlbFlushOp, drop_after_flush: Option<RcuDrop<Frame<dyn AnyFrameMeta>>>) {\n         if let Some(frame) = drop_after_flush {\n-            self.page_keeper.push(frame);\n+            // SAFETY: by pushing into the `frame_keeper`, the frame will be",
+          "body": "```suggestion\n            // SAFETY: By pushing into the `frame_keeper`, the frame will be\n```"
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 539,
+          "diff_hunk": "@@ -507,27 +507,37 @@ impl<'a> CursorMut<'a> {\n         let end_va = self.virt_addr() + len;\n         let mut num_unmapped: usize = 0;\n         loop {\n-            // SAFETY: It is safe to un-map memory in the userspace.\n+            // SAFETY: It is safe to un-map memory in the userspace. And the\n+            // un-mapped items are dropped after TLB flushes.\n             let Some(frag) = (unsafe { self.pt_cursor.take_next(end_va - self.virt_addr()) })\n             else {\n                 break; // No more mappings in the range.\n             };\n \n             match frag {\n                 PageTableFrag::Mapped { va, item, .. } => {\n+                    // SAFETY: If the item is not a scalar (e.g., a frame\n+                    // pointer), we will drop it after the RCU grace period\n+                    // (see `issue_tlb_flush_with`).\n+                    let (item, panic_guard) = unsafe { RcuDrop::into_inner(item) };\n+\n                     match item {\n                         VmItem {\n                             mapped_item: MappedItem::TrackedFrame(old_frame),\n                             ..\n                         } => {\n                             num_unmapped += 1;\n+\n+                            let drop_after_flush = Frame::rcu_from_unsized(RcuDrop::new(old_frame));\n                             self.flusher\n-                                .issue_tlb_flush_with(TlbFlushOp::for_single(va), old_frame.into());\n+                                .issue_tlb_flush_with(TlbFlushOp::for_single(va), drop_after_flush);\n                         }\n                         VmItem {\n-                            mapped_item: MappedItem::UntrackedIoMem { .. },\n+                            mapped_item: MappedItem::UntrackedIoMem { level, .. },\n                             ..\n                         } => {\n+                            num_unmapped += nr_base_per_page::<UserPtConfig>(level);",
+          "body": "I don't think we currently count `IoMem` as frames in the RSS?\nhttps://github.com/asterinas/asterinas/blob/a599a2c563b857c8c69ab512d3405c8fa6a12932/kernel/src/vm/vmar/vm_mapping.rs#L197-L213"
+        },
+        {
+          "path": "ostd/src/panic.rs",
+          "line": 64,
+          "diff_hunk": "@@ -44,6 +46,34 @@ pub fn abort() -> ! {\n     crate::power::poweroff(crate::power::ExitCode::Failure);\n }\n \n+/// A guard that aborts the system if dropped.\n+///\n+/// This is useful to ensure that certain objects will not be dropped during\n+/// panic handling.\n+#[derive(Debug, Default)]\n+pub struct PanicGuard(());\n+\n+impl Drop for PanicGuard {\n+    fn drop(&mut self) {\n+        crate::panic::abort();\n+    }\n+}\n+\n+impl PanicGuard {\n+    /// Creates a panic guard that aborts the system if dropped.\n+    pub fn new() -> Self {",
+          "body": "I think the type and the methods should be `pub(crate)`. It does not seem very useful for the kernel part especially given that the kernel cannot write unsafe code."
+        },
+        {
+          "path": "ostd/src/panic.rs",
+          "line": 73,
+          "diff_hunk": "@@ -44,6 +46,34 @@ pub fn abort() -> ! {\n     crate::power::poweroff(crate::power::ExitCode::Failure);\n }\n \n+/// A guard that aborts the system if dropped.\n+///\n+/// This is useful to ensure that certain objects will not be dropped during\n+/// panic handling.\n+#[derive(Debug, Default)]\n+pub struct PanicGuard(());\n+\n+impl Drop for PanicGuard {\n+    fn drop(&mut self) {\n+        crate::panic::abort();\n+    }\n+}\n+\n+impl PanicGuard {\n+    /// Creates a panic guard that aborts the system if dropped.\n+    pub fn new() -> Self {\n+        PanicGuard(())\n+    }\n+\n+    /// Finishes panic guarding by forgetting the guard.\n+    ///\n+    /// After the panic guarding finishes, it no longer aborts the system\n+    /// when panic happens.\n+    pub fn forget(self) {\n+        let _ = ManuallyDrop::new(self);",
+          "body": "As discussed in https://github.com/asterinas/asterinas/pull/2052#discussion_r2118827714, I think should just use `core::mem::forget` here."
+        },
+        {
+          "path": "ostd/src/panic.rs",
+          "line": 58,
+          "diff_hunk": "@@ -44,6 +46,34 @@ pub fn abort() -> ! {\n     crate::power::poweroff(crate::power::ExitCode::Failure);\n }\n \n+/// A guard that aborts the system if dropped.\n+///\n+/// This is useful to ensure that certain objects will not be dropped during\n+/// panic handling.\n+#[derive(Debug, Default)]\n+pub struct PanicGuard(());\n+\n+impl Drop for PanicGuard {\n+    fn drop(&mut self) {\n+        crate::panic::abort();",
+          "body": "Add a message here? Something like:\r\n```rust\r\nearly_println!(\"Panicked in `PanicGuard`, aborting the system\")\r\n```\r\n\r\nAlso this `Drop` impl is now in `panic.rs`, so `abort()` can be used directly without the full path `crate::panic`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-29T04:09:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/panic.rs",
+          "line": 52,
+          "diff_hunk": "@@ -50,27 +48,28 @@ pub fn abort() -> ! {\n ///\n /// This is useful to ensure that certain objects will not be dropped during\n /// panic handling.\n-#[derive(Debug, Default)]\n-pub struct PanicGuard(());\n+#[derive(Debug)]\n+pub(crate) struct PanicGuard(());",
+          "body": "Changes in `Query the page table item reference` made to `ostd/src/panic.rs` should be moved to commit `Add a panic guard at huge mapping splitting`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-29T09:30:14Z",
+      "body": "```rust\n    ///  - the items mapped in `PageTableFrag` must outlive any TLB entries\n    ///    that cache the mappings.\n```\n\nAlso, note that this suffers from the same problem I mentioned earlier regarding `RcuDrop`: if we panic in the middle, we will drop the item at the wrong time (i.e., before the TLB is flushed). Actually, we may never flush the TLB because we panicked in the middle.\n\nHowever, this PR did not introduce the problem. The problem existed before this PR, and I don't think this PR makes things worse.\n\nSo we can address the problem by introducing `TlbDrop` in another PR, which should just leak the frame on `Drop`. It could have a similar `into_inner` method, as we did in this PR, but for `RcuDrop::into_inner`.\n\nOtherwise the changes LGTM with one minor nit.",
+      "comments": [
+        {
+          "path": "ostd/src/panic.rs",
+          "line": 52,
+          "diff_hunk": "@@ -44,6 +44,35 @@ pub fn abort() -> ! {\n     crate::power::poweroff(crate::power::ExitCode::Failure);\n }\n \n+/// A guard that aborts the system if dropped.\n+///\n+/// This is useful to ensure that certain objects will not be dropped during\n+/// panic handling.\n+#[derive(Debug)]\n+pub(crate) struct PanicGuard(());",
+          "body": "Given:\n```\n> grep -R \"_private: ()\" ostd\nostd/src/arch/loongarch/irq/remapping.rs:    _private: (),\nostd/src/arch/loongarch/irq/remapping.rs:        Self { _private: () }\nostd/src/arch/riscv/irq/remapping.rs:    _private: (),\nostd/src/arch/riscv/irq/remapping.rs:        Self { _private: () }\nostd/src/arch/riscv/serial.rs:    _private: (),\nostd/src/arch/riscv/serial.rs:        Self { _private: () }\nostd/src/arch/x86/kernel/apic/x2apic.rs:    _private: (),\nostd/src/arch/x86/kernel/apic/x2apic.rs:        Some(Self { _private: () })\nostd/src/task/preempt/guard.rs:    _private: (),\nostd/src/task/preempt/guard.rs:        Self { _private: () }\n```\nAnd:\n```\n> grep -R \"struct.*(());\" ostd\nostd/src/panic.rs:pub(crate) struct PanicGuard(()););\n```\n\nUse the `_private: ()` format instead."
+        }
+      ]
+    }
+  ]
+}

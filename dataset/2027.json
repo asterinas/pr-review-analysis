@@ -1,0 +1,400 @@
+{
+  "number": 2027,
+  "title": "Move PCI bus out of the OSTD",
+  "url": "https://github.com/asterinas/asterinas/pull/2027",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2025-04-17T09:00:26Z",
+  "merged_at": "2025-09-21T02:32:23Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-04T06:30:33Z",
+      "body": "Thanks for rebasing such quickly. I see no major problems in this PR (though this PR seems incomplete as we still have some PCI files in the OSTD, see below).\r\n\r\nGiven there are some pending PCI PRs like ~~https://github.com/asterinas/asterinas/pull/2045~~, https://github.com/asterinas/asterinas/pull/2287, and https://github.com/asterinas/asterinas/pull/2309, I'm not sure what the best way to proceed is, but I'll be fine with most options.",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 241,
+          "diff_hunk": "@@ -234,7 +232,13 @@ impl MemoryBar {\n \n     /// Grants I/O memory access\n     pub fn io_mem(&self) -> &IoMem {\n-        &self.io_memory\n+        if !self.io_memory.is_completed() {\n+            self.io_memory.call_once(|| {\n+                IoMem::acquire((self.base as usize)..((self.base + self.size as u64) as usize))\n+                    .unwrap()\n+            });\n+        }\n+        self.io_memory.get().unwrap()",
+          "body": "`call_once` internally checks `if let Some(io_mem) = self.get()` and returns `&IoMem`. So you should write code like:\r\n```rust\r\npub fn io_mem(&self) -> &IoMem {\r\n    self.io_memory.call_once(|| ...)\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/bus/pci.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "Why should we still have `ostd/src/bus/pci.rs` and `ostd/src/arch/*/pci.rs`?\r\n\r\n - There is no unsafe code in `ostd/src/bus/pci.rs`.\r\n\r\n - There is still unsafe code in `ostd/src/arch/*/pci.rs`, but we should be able to remove them. (I originally plan to submit a PR to synchronize the RISC-V/LoongArch code after https://github.com/asterinas/asterinas/pull/2045 has been merged (there are some issues like https://github.com/asterinas/asterinas/pull/2045#discussion_r2250501941). But I'm not sure if we should just do the cleanup in this PR instead)."
+        },
+        {
+          "path": "ostd/src/bus/pci.rs",
+          "line": 14,
+          "diff_hunk": "@@ -1,54 +1,18 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI device Information\n+//! Helper functions or structures for PCI devices.\n \n use core::iter;\n \n-use super::cfg_space::PciDeviceCommonCfgOffset;\n-\n-/// PCI device ID\n-#[derive(Debug, Copy, Clone, PartialEq, Eq)]\n-pub struct PciDeviceId {\n-    /// Vendor ID\n-    pub vendor_id: u16,\n-    /// Device ID\n-    pub device_id: u16,\n-    /// Revision ID\n-    pub revision_id: u8,\n-    /// Programming Interface Byte\n-    pub prog_if: u8,\n-    /// Specifies the specific function the device performs.\n-    pub subclass: u8,\n-    /// Specifies the type of function the device performs.\n-    pub class: u8,\n-    /// Subsystem Vendor ID\n-    pub subsystem_vendor_id: u16,\n-    /// Subsystem ID\n-    pub subsystem_id: u16,\n+/// Checks if the system has a PCI bus.\n+pub fn has_pci_bus() -> bool {\n+    crate::arch::pci::has_pci_bus()\n }\n \n-impl PciDeviceId {\n-    pub(super) fn new(location: PciDeviceLocation) -> Self {\n-        let vendor_id = location.read16(PciDeviceCommonCfgOffset::VendorId as u16);\n-        let device_id = location.read16(PciDeviceCommonCfgOffset::DeviceId as u16);\n-        let revision_id = location.read8(PciDeviceCommonCfgOffset::RevisionId as u16);\n-        let prog_if = location.read8(PciDeviceCommonCfgOffset::ClassCode as u16);\n-        let subclass = location.read8(PciDeviceCommonCfgOffset::ClassCode as u16 + 1);\n-        let class = location.read8(PciDeviceCommonCfgOffset::ClassCode as u16 + 2);\n-        let subsystem_vendor_id =\n-            location.read16(PciDeviceCommonCfgOffset::SubsystemVendorId as u16);\n-        let subsystem_id = location.read16(PciDeviceCommonCfgOffset::SubsystemId as u16);\n-        Self {\n-            vendor_id,\n-            device_id,\n-            revision_id,\n-            prog_if,\n-            subclass,\n-            class,\n-            subsystem_vendor_id,\n-            subsystem_id,\n-        }\n-    }\n+#[cfg(target_arch = \"loongarch64\")]\n+/// Allocates an MMIO address range using the global allocator.\n+pub fn alloc_mmio(layout: core::alloc::Layout) -> Option<crate::prelude::Paddr> {",
+          "body": "Writing the doc comments before the attribute is more common in our current code base:\r\n```rust\r\n/// Allocates an MMIO address range using the global allocator.\r\n#[cfg(target_arch = \"loongarch64\")]\r\n```\r\n\r\n**EDIT:** Besides, the comment also needs to be rewritten. What do you mean by \"the global allocator\"? I don't think it's a global allocator. It's just an allocator that can only allocate the MMIO regions for PCI Memory Bars."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-12T10:18:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci.rs",
+          "line": 74,
+          "diff_hunk": "@@ -103,27 +67,36 @@ impl PciDeviceLocation {\n }\n \n impl PciDeviceLocation {\n-    pub(super) const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n+    const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n+\n+    /// Aligns the given pointer to a 32-bit boundary.\n+    pub const fn align_ptr(ptr: u16) -> u16 {\n+        ptr & Self::BIT32_ALIGN_MASK",
+          "body": "Remove this function from `PciDeviceLocation`. It has no strong connection with PCI. You can simply refactor all user code of `PciDeviceLocation::align_ptr(ptr)` with `ptr.align_down(align_of::<u32>())`."
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T01:42:40Z",
+      "body": "## Pull Request Overview\n\nThis PR removes PCI bus initialization from the OSTD (Operating System Template and Driver framework) and moves it to a separate aster-pci component. This is the first step in extracting PCI bus functionality from the core operating system framework.\n\nKey changes:\n- Removes PCI bus initialization from OSTD's main initialization flow\n- Creates a new aster-pci component with architecture-specific PCI implementations\n- Updates virtio components to use the new aster-pci dependency instead of OSTD's built-in PCI support\n\n### Reviewed Changes\n\nCopilot reviewed 32 out of 33 changed files in this pull request and generated 7 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| ostd/src/lib.rs | Removes bus::init() call from main initialization |\r\n| ostd/src/bus/mod.rs | Comments out PCI module and removes initialization function |\r\n| ostd/src/arch/*/mod.rs | Removes PCI module references from x86, riscv, and loongarch architectures |\r\n| kernel/comps/pci/ | New aster-pci component with extracted PCI functionality |\r\n| kernel/comps/virtio/ | Updates import statements to use aster-pci instead of ostd PCI |\r\n| *.toml | Configuration updates to include new aster-pci component |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 375,
+          "diff_hunk": "@@ -380,13 +370,13 @@ impl IoBar {\n         if self.size < size_of::<T>() as u32 || offset > self.size - size_of::<T>() as u32 {\n             return Err(Error::InvalidArgs);\n         }\n-        // SAFETY: The range of ports accessed is within the scope managed by the IoBar and\n-        // an out-of-bounds check is performed.\n-        unsafe { Ok(T::read_from_port((self.base + offset) as u16)) }\n+\n+        // TODO: Implement the read operation based on IoPortAllocator\n+        Err(Error::IoError)",
+          "body": "The IoBar::read method now returns an error instead of performing the actual read operation. This is a breaking change that will cause runtime failures for any code attempting to read from I/O ports. Consider implementing a fallback mechanism or providing a migration path.\n```suggestion\n        // Perform the actual I/O port read operation\n        T::read(self.base + offset).map_err(|_| Error::IoError)\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 390,
+          "diff_hunk": "@@ -395,10 +385,9 @@ impl IoBar {\n         if size_of::<T>() as u32 > self.size || offset > self.size - size_of::<T>() as u32 {\n             return Err(Error::InvalidArgs);\n         }\n-        // SAFETY: The range of ports accessed is within the scope managed by the IoBar and\n-        // an out-of-bounds check is performed.\n-        unsafe { T::write_to_port((self.base + offset) as u16, value) }\n-        Ok(())\n+\n+        // TODO: Implement the write operation based on IoPortAllocator\n+        Err(Error::IoError)",
+          "body": "The IoBar::write method now returns an error instead of performing the actual write operation. This is a breaking change that will cause runtime failures for any code attempting to write to I/O ports. Consider implementing a fallback mechanism or providing a migration path.\n```suggestion\n        // Perform the write operation to the I/O port\n        T::write_to_port((self.base + offset) as u16, _value).map_err(|_| Error::IoError)\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 198,
+          "diff_hunk": "@@ -198,13 +196,13 @@ impl Bar {\n }\n \n /// Memory BAR\n-#[derive(Debug, Clone)]\n+#[derive(Debug)]",
+          "body": "Removing the Clone trait from MemoryBar is a breaking change. If MemoryBar instances need to be cloned elsewhere in the codebase, this will cause compilation errors.\n```suggestion\n#[derive(Debug, Clone)]\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/device_info.rs",
+          "line": 74,
+          "diff_hunk": "@@ -111,51 +68,88 @@ impl PciDeviceLocation {\n }\n \n impl PciDeviceLocation {\n-    pub(super) const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n-\n-    pub(super) fn read8(&self, offset: u16) -> u8 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Reads a 8-bit value from the PCI configuration space at the specified offset.\n+    pub fn read8(&self, offset: u16) -> u8 {\n+        let val = self.read32(offset);",
+          "body": "The read8 method calls read32 with the unaligned offset, but read32 internally aligns the offset. This could lead to reading from the wrong 32-bit word when the offset is not 4-byte aligned, causing incorrect 8-bit values to be extracted.\n```suggestion\n        let align_offset = offset.align_down(core::mem::align_of::<u32>() as u16);\n        let val = self.read32(align_offset);\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/device_info.rs",
+          "line": 73,
+          "diff_hunk": "@@ -111,51 +68,88 @@ impl PciDeviceLocation {\n }\n \n impl PciDeviceLocation {\n-    pub(super) const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n-\n-    pub(super) fn read8(&self, offset: u16) -> u8 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Reads a 8-bit value from the PCI configuration space at the specified offset.\n+    pub fn read8(&self, offset: u16) -> u8 {\n+        let val = self.read32(offset);\n         ((val >> ((offset as usize & 0b11) << 3)) & 0xFF) as u8\n     }\n \n-    pub(super) fn read16(&self, offset: u16) -> u16 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Reads a 16-bit value from the PCI configuration space at the specified offset.\n+    pub fn read16(&self, offset: u16) -> u16 {\n+        let val = self.read32(offset);\n         ((val >> ((offset as usize & 0b10) << 3)) & 0xFFFF) as u16",
+          "body": "The read16 method calls read32 with the unaligned offset, but read32 internally aligns the offset. This could lead to reading from the wrong 32-bit word when the offset is not 4-byte aligned, causing incorrect 16-bit values to be extracted.\n```suggestion\n        let val = self.read32(offset & !0b11);\n        ((val >> ((offset as usize & 0b11) * 8)) & 0xFFFF) as u16\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/device_info.rs",
+          "line": 102,
+          "diff_hunk": "@@ -111,51 +68,88 @@ impl PciDeviceLocation {\n }\n \n impl PciDeviceLocation {\n-    pub(super) const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n-\n-    pub(super) fn read8(&self, offset: u16) -> u8 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Reads a 8-bit value from the PCI configuration space at the specified offset.\n+    pub fn read8(&self, offset: u16) -> u8 {\n+        let val = self.read32(offset);\n         ((val >> ((offset as usize & 0b11) << 3)) & 0xFF) as u8\n     }\n \n-    pub(super) fn read16(&self, offset: u16) -> u16 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Reads a 16-bit value from the PCI configuration space at the specified offset.\n+    pub fn read16(&self, offset: u16) -> u16 {\n+        let val = self.read32(offset);\n         ((val >> ((offset as usize & 0b10) << 3)) & 0xFFFF) as u16\n     }\n \n-    pub(super) fn read32(&self, offset: u16) -> u32 {\n-        debug_assert!(\n-            (offset & 0b11) == 0,\n-            \"misaligned PCI configuration dword u32 read\"\n-        );\n-        crate::arch::pci::read32(self, offset as u32).unwrap()\n+    /// Reads a 32-bit value from the PCI configuration space at the specified offset.\n+    pub fn read32(&self, offset: u16) -> u32 {\n+        let align_offset = offset.align_down(align_of::<u32>() as _);\n+        crate::arch::read32(self, align_offset as u32).unwrap()\n     }\n \n-    pub(super) fn write8(&self, offset: u16, val: u8) {\n-        let old = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Writes an 8-bit value to the PCI configuration space at the specified offset.\n+    pub fn write8(&self, offset: u16, val: u8) {\n+        let old = self.read32(offset);\n         let dest = (offset as usize & 0b11) << 3;\n         let mask = (0xFF << dest) as u32;\n-        self.write32(\n-            offset & Self::BIT32_ALIGN_MASK,\n-            (((val as u32) << dest) | (old & !mask)).to_le(),\n-        );\n+        self.write32(offset, (((val as u32) << dest) | (old & !mask)).to_le());\n     }\n \n-    pub(super) fn write16(&self, offset: u16, val: u16) {\n-        let old = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Writes an 16-bit value to the PCI configuration space at the specified offset.\n+    pub fn write16(&self, offset: u16, val: u16) {\n+        let old = self.read32(offset);\n         let dest = (offset as usize & 0b10) << 3;\n         let mask = (0xFFFF << dest) as u32;\n-        self.write32(\n-            offset & Self::BIT32_ALIGN_MASK,\n-            (((val as u32) << dest) | (old & !mask)).to_le(),\n-        );\n+        self.write32(offset, (((val as u32) << dest) | (old & !mask)).to_le());",
+          "body": "The write8 method calls read32 and write32 with the unaligned offset, but these methods internally align the offset. This could lead to reading from and writing to the wrong 32-bit word when the offset is not 4-byte aligned."
+        },
+        {
+          "path": "kernel/comps/pci/src/device_info.rs",
+          "line": 102,
+          "diff_hunk": "@@ -111,51 +68,88 @@ impl PciDeviceLocation {\n }\n \n impl PciDeviceLocation {\n-    pub(super) const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n-\n-    pub(super) fn read8(&self, offset: u16) -> u8 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Reads a 8-bit value from the PCI configuration space at the specified offset.\n+    pub fn read8(&self, offset: u16) -> u8 {\n+        let val = self.read32(offset);\n         ((val >> ((offset as usize & 0b11) << 3)) & 0xFF) as u8\n     }\n \n-    pub(super) fn read16(&self, offset: u16) -> u16 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Reads a 16-bit value from the PCI configuration space at the specified offset.\n+    pub fn read16(&self, offset: u16) -> u16 {\n+        let val = self.read32(offset);\n         ((val >> ((offset as usize & 0b10) << 3)) & 0xFFFF) as u16\n     }\n \n-    pub(super) fn read32(&self, offset: u16) -> u32 {\n-        debug_assert!(\n-            (offset & 0b11) == 0,\n-            \"misaligned PCI configuration dword u32 read\"\n-        );\n-        crate::arch::pci::read32(self, offset as u32).unwrap()\n+    /// Reads a 32-bit value from the PCI configuration space at the specified offset.\n+    pub fn read32(&self, offset: u16) -> u32 {\n+        let align_offset = offset.align_down(align_of::<u32>() as _);\n+        crate::arch::read32(self, align_offset as u32).unwrap()\n     }\n \n-    pub(super) fn write8(&self, offset: u16, val: u8) {\n-        let old = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Writes an 8-bit value to the PCI configuration space at the specified offset.\n+    pub fn write8(&self, offset: u16, val: u8) {\n+        let old = self.read32(offset);\n         let dest = (offset as usize & 0b11) << 3;\n         let mask = (0xFF << dest) as u32;\n-        self.write32(\n-            offset & Self::BIT32_ALIGN_MASK,\n-            (((val as u32) << dest) | (old & !mask)).to_le(),\n-        );\n+        self.write32(offset, (((val as u32) << dest) | (old & !mask)).to_le());\n     }\n \n-    pub(super) fn write16(&self, offset: u16, val: u16) {\n-        let old = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Writes an 16-bit value to the PCI configuration space at the specified offset.\n+    pub fn write16(&self, offset: u16, val: u16) {\n+        let old = self.read32(offset);\n         let dest = (offset as usize & 0b10) << 3;\n         let mask = (0xFFFF << dest) as u32;\n-        self.write32(\n-            offset & Self::BIT32_ALIGN_MASK,\n-            (((val as u32) << dest) | (old & !mask)).to_le(),\n-        );\n+        self.write32(offset, (((val as u32) << dest) | (old & !mask)).to_le());",
+          "body": "The write16 method calls read32 and write32 with the unaligned offset, but these methods internally align the offset. This could lead to reading from and writing to the wrong 32-bit word when the offset is not 4-byte aligned."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T01:43:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci.rs",
+          "line": 14,
+          "diff_hunk": "@@ -1,54 +1,18 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI device Information\n+//! Helper functions or structures for PCI devices.\n \n use core::iter;\n \n-use super::cfg_space::PciDeviceCommonCfgOffset;\n-\n-/// PCI device ID\n-#[derive(Debug, Copy, Clone, PartialEq, Eq)]\n-pub struct PciDeviceId {\n-    /// Vendor ID\n-    pub vendor_id: u16,\n-    /// Device ID\n-    pub device_id: u16,\n-    /// Revision ID\n-    pub revision_id: u8,\n-    /// Programming Interface Byte\n-    pub prog_if: u8,\n-    /// Specifies the specific function the device performs.\n-    pub subclass: u8,\n-    /// Specifies the type of function the device performs.\n-    pub class: u8,\n-    /// Subsystem Vendor ID\n-    pub subsystem_vendor_id: u16,\n-    /// Subsystem ID\n-    pub subsystem_id: u16,\n+/// Checks if the system has a PCI bus.\n+pub fn has_pci_bus() -> bool {\n+    crate::arch::pci::has_pci_bus()\n }\n \n-impl PciDeviceId {\n-    pub(super) fn new(location: PciDeviceLocation) -> Self {\n-        let vendor_id = location.read16(PciDeviceCommonCfgOffset::VendorId as u16);\n-        let device_id = location.read16(PciDeviceCommonCfgOffset::DeviceId as u16);\n-        let revision_id = location.read8(PciDeviceCommonCfgOffset::RevisionId as u16);\n-        let prog_if = location.read8(PciDeviceCommonCfgOffset::ClassCode as u16);\n-        let subclass = location.read8(PciDeviceCommonCfgOffset::ClassCode as u16 + 1);\n-        let class = location.read8(PciDeviceCommonCfgOffset::ClassCode as u16 + 2);\n-        let subsystem_vendor_id =\n-            location.read16(PciDeviceCommonCfgOffset::SubsystemVendorId as u16);\n-        let subsystem_id = location.read16(PciDeviceCommonCfgOffset::SubsystemId as u16);\n-        Self {\n-            vendor_id,\n-            device_id,\n-            revision_id,\n-            prog_if,\n-            subclass,\n-            class,\n-            subsystem_vendor_id,\n-            subsystem_id,\n-        }\n-    }\n+#[cfg(target_arch = \"loongarch64\")]\n+/// Allocates an MMIO address range using the global allocator.\n+pub fn alloc_mmio(layout: core::alloc::Layout) -> Option<crate::prelude::Paddr> {",
+          "body": "I have extracted the platform-specific code and `ostd/src/bus/pci.rs` into the PCI component, and this function was removed."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T01:44:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "Done, I have cleaned the unsafe code in `x86/pci`, and extracted the PCI code into the PCI component."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T02:54:22Z",
+      "body": "Almost perfect. Just one minor issue. Thanks!",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/iommu/dma_remapping/mod.rs",
+          "line": 39,
+          "diff_hunk": "@@ -21,6 +20,61 @@ pub fn has_dma_remapping() -> bool {\n     PAGE_TABLE.get().is_some()\n }\n \n+/// PCI device Location\n+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct PciDeviceLocation {\n+    /// Bus number\n+    pub bus: u8,\n+    /// Device number with max 31\n+    pub device: u8,\n+    /// Device number with max 7\n+    pub function: u8,\n+}\n+\n+impl PciDeviceLocation {\n+    // TODO: Find a proper way to obtain the bus range. For example, if the PCI bus is identified\n+    // from a device tree, this information can be obtained from the `bus-range` field (e.g.,\n+    // `bus-range = <0x00 0x7f>`).\n+    const MIN_BUS: u8 = 0;\n+    const MAX_BUS: u8 = 255;",
+          "body": "#2309 has changed these lines in parallel to this PR. Check out the changes and ensure they are not rolled back by this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T02:58:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/iommu/dma_remapping/mod.rs",
+          "line": 39,
+          "diff_hunk": "@@ -21,6 +20,61 @@ pub fn has_dma_remapping() -> bool {\n     PAGE_TABLE.get().is_some()\n }\n \n+/// PCI device Location\n+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct PciDeviceLocation {\n+    /// Bus number\n+    pub bus: u8,\n+    /// Device number with max 31\n+    pub device: u8,\n+    /// Device number with max 7\n+    pub function: u8,\n+}\n+\n+impl PciDeviceLocation {\n+    // TODO: Find a proper way to obtain the bus range. For example, if the PCI bus is identified\n+    // from a device tree, this information can be obtained from the `bus-range` field (e.g.,\n+    // `bus-range = <0x00 0x7f>`).\n+    const MIN_BUS: u8 = 0;\n+    const MAX_BUS: u8 = 255;",
+          "body": "The `PciDeviceLocation` in x86 iommu is only used in x86 architecture, so I remove the `#[cfg(not(target_arch=\"loongarch64))]`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-08-13T03:03:19Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T03:04:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 198,
+          "diff_hunk": "@@ -198,13 +196,13 @@ impl Bar {\n }\n \n /// Memory BAR\n-#[derive(Debug, Clone)]\n+#[derive(Debug)]",
+          "body": "The Clone method of 'MemoryBar' was wrongly implemented; No cloning is required."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T03:05:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 390,
+          "diff_hunk": "@@ -395,10 +385,9 @@ impl IoBar {\n         if size_of::<T>() as u32 > self.size || offset > self.size - size_of::<T>() as u32 {\n             return Err(Error::InvalidArgs);\n         }\n-        // SAFETY: The range of ports accessed is within the scope managed by the IoBar and\n-        // an out-of-bounds check is performed.\n-        unsafe { T::write_to_port((self.base + offset) as u16, value) }\n-        Ok(())\n+\n+        // TODO: Implement the write operation based on IoPortAllocator\n+        Err(Error::IoError)",
+          "body": "This code requires the `IoPortArray` to be implemented in ostd, which is beyond this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T03:05:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 375,
+          "diff_hunk": "@@ -380,13 +370,13 @@ impl IoBar {\n         if self.size < size_of::<T>() as u32 || offset > self.size - size_of::<T>() as u32 {\n             return Err(Error::InvalidArgs);\n         }\n-        // SAFETY: The range of ports accessed is within the scope managed by the IoBar and\n-        // an out-of-bounds check is performed.\n-        unsafe { Ok(T::read_from_port((self.base + offset) as u16)) }\n+\n+        // TODO: Implement the read operation based on IoPortAllocator\n+        Err(Error::IoError)",
+          "body": "This code requires the `IoPortArray` to be implemented in ostd, which is beyond this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T05:23:07Z",
+      "body": "Thanks for addressing the comments and completing the task of moving all the PCI code outside of OSTD. The changes mostly look good to me, too. There are just a few nits.\r\n\r\nHowever, I should mention that the commits are a bit messy because some changes should be combined with a previous commit. But I don't really mind and I don't plan to block because of this.",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/device_info.rs",
+          "line": 105,
+          "diff_hunk": "@@ -96,22 +93,24 @@ impl PciDeviceLocation {\n \n     /// Writes an 8-bit value to the PCI configuration space at the specified offset.\n     pub fn write8(&self, offset: u16, val: u8) {\n-        let old = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+        let align_offset = offset.align_down(align_of::<u32>() as _);\n+        let old = self.read32(align_offset);\n         let dest = (offset as usize & 0b11) << 3;\n         let mask = (0xFF << dest) as u32;\n         self.write32(\n-            offset & Self::BIT32_ALIGN_MASK,\n+            align_offset,\n             (((val as u32) << dest) | (old & !mask)).to_le(),\n         );\n     }\n \n     /// Writes an 16-bit value to the PCI configuration space at the specified offset.\n     pub fn write16(&self, offset: u16, val: u16) {\n-        let old = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+        let align_offset = offset.align_down(align_of::<u32>() as _);\n+        let old = self.read32(align_offset);\n         let dest = (offset as usize & 0b10) << 3;",
+          "body": "Using `align_down(align_of::<u32>() as _)` inside `PciDeviceLocation` does not seem necessary because you have to explicitly write `& 0b10` here anyway.\r\n\r\nSo I wonder if it is better to do something like:\r\n```rust\r\n        let old = self.read32(offset & !0b10);\r\n        let dest = (offset as usize & 0b10) << 3;\r\n```\r\nNote we'll have an additional benifit: This will trigger a `debug_assert` in `read32` if `offset` isn't aligned on a 2-byte boundary. The current implementation will silently ignore this and return wrong results instead."
+        },
+        {
+          "path": "kernel/comps/pci/src/arch/x86/mod.rs",
+          "line": 25,
+          "diff_hunk": "@@ -2,23 +2,38 @@\n \n //! PCI bus access\n \n-use super::device::io_port::{ReadWriteAccess, WriteOnlyAccess};\n-use crate::{bus::pci::PciDeviceLocation, io::IoPort, prelude::*};\n+use ostd::{\n+    arch::device::io_port::{ReadWriteAccess, WriteOnlyAccess},\n+    io::IoPort,\n+};\n+use spin::Once;\n \n-static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0CF8) };\n-static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0CFC) };\n+use crate::device_info::PciDeviceLocation;\n+\n+static PCI_ADDRESS_PORT: Once<IoPort<u32, WriteOnlyAccess>> = Once::new();\n+static PCI_DATA_PORT: Once<IoPort<u32, ReadWriteAccess>> = Once::new();\n \n const BIT32_ALIGN_MASK: u32 = 0xFFFC;\n \n-pub(crate) fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n-    PCI_ADDRESS_PORT.write(encode_as_port(location) | (offset & BIT32_ALIGN_MASK));\n-    PCI_DATA_PORT.write(value.to_le());\n+pub(crate) fn write32(\n+    location: &PciDeviceLocation,\n+    offset: u32,\n+    value: u32,\n+) -> Result<(), ostd::Error> {\n+    PCI_ADDRESS_PORT\n+        .get()\n+        .unwrap()",
+          "body": "Non-x86 behavior is to return `Error::Io` instead of panicking. I don't mind either way, but let's be consistent (if there are no good reasons to do otherwise):\r\n\r\n```rust\r\npub(crate) fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<(), Error> {\r\n    PCI_ECAM_CFG_SPACE.get().ok_or(Error::IoError)?.write_once(\r\n        (encode_as_address_offset(location) | (offset & 0xfc)) as usize,\r\n        &value,\r\n    )\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 384,
+          "diff_hunk": "@@ -380,13 +380,13 @@ impl IoBar {\n         if self.size < size_of::<T>() as u32 || offset > self.size - size_of::<T>() as u32 {\n             return Err(Error::InvalidArgs);\n         }\n-        // SAFETY: The range of ports accessed is within the scope managed by the IoBar and\n-        // an out-of-bounds check is performed.\n-        unsafe { Ok(T::read_from_port((self.base + offset) as u16)) }\n+\n+        // TODO: Implement the read operation based on IoPortAllocator",
+          "body": "```suggestion\r\n        // TODO: Implement the read operation based on `IoPortAllocator`.\r\n```\r\n\r\nSame to the comment in `fn write` below."
+        },
+        {
+          "path": "kernel/comps/pci/src/device_info.rs",
+          "line": 59,
+          "diff_hunk": "@@ -1,10 +1,131 @@\n // SPDX-License-Identifier: MPL-2.0\n \n //! PCI device Information\n-use ostd::bus::pci::PciDeviceLocation;\n+\n+use core::iter;\n \n use super::cfg_space::PciDeviceCommonCfgOffset;\n \n+/// PCI device Location\n+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct PciDeviceLocation {\n+    /// Bus number\n+    pub bus: u8,\n+    /// Device number with max 31\n+    pub device: u8,\n+    /// Device number with max 7\n+    pub function: u8,\n+}\n+\n+impl PciDeviceLocation {\n+    // TODO: Find a proper way to obtain the bus range. For example, if the PCI bus is identified\n+    // from a device tree, this information can be obtained from the `bus-range` field (e.g.,\n+    // `bus-range = <0x00 0x7f>`).\n+    const MIN_BUS: u8 = 0;\n+    #[cfg(not(target_arch = \"loongarch64\"))]\n+    const MAX_BUS: u8 = 255;\n+    #[cfg(target_arch = \"loongarch64\")]\n+    const MAX_BUS: u8 = 127;\n+\n+    const MIN_DEVICE: u8 = 0;\n+    const MAX_DEVICE: u8 = 31;\n+\n+    const MIN_FUNCTION: u8 = 0;\n+    const MAX_FUNCTION: u8 = 7;\n+\n+    /// Returns an iterator that enumerates all possible PCI device locations.\n+    pub fn all() -> impl Iterator<Item = PciDeviceLocation> {\n+        iter::from_coroutine(\n+            #[coroutine]\n+            || {\n+                for bus in Self::MIN_BUS..=Self::MAX_BUS {\n+                    for device in Self::MIN_DEVICE..=Self::MAX_DEVICE {\n+                        for function in Self::MIN_FUNCTION..=Self::MAX_FUNCTION {\n+                            let loc = PciDeviceLocation {\n+                                bus,\n+                                device,\n+                                function,\n+                            };\n+                            yield loc;\n+                        }\n+                    }\n+                }\n+            },\n+        )\n+    }\n+\n+    /// The page table of all devices is the same. So we can use any device ID.\n+    /// FIXME: distinguish different device id.\n+    pub fn zero() -> Self {",
+          "body": "Remove this method under `kernel/comps`. This method is only used by the IOMMU driver in OSTD."
+        },
+        {
+          "path": "ostd/src/arch/x86/iommu/dma_remapping/mod.rs",
+          "line": 69,
+          "diff_hunk": "@@ -21,6 +20,61 @@ pub fn has_dma_remapping() -> bool {\n     PAGE_TABLE.get().is_some()\n }\n \n+/// PCI device Location\n+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct PciDeviceLocation {\n+    /// Bus number\n+    pub bus: u8,\n+    /// Device number with max 31\n+    pub device: u8,\n+    /// Device number with max 7\n+    pub function: u8,\n+}\n+\n+impl PciDeviceLocation {\n+    // TODO: Find a proper way to obtain the bus range. For example, if the PCI bus is identified\n+    // from a device tree, this information can be obtained from the `bus-range` field (e.g.,\n+    // `bus-range = <0x00 0x7f>`).\n+    const MIN_BUS: u8 = 0;\n+    const MAX_BUS: u8 = 255;\n+\n+    const MIN_DEVICE: u8 = 0;\n+    const MAX_DEVICE: u8 = 31;\n+\n+    const MIN_FUNCTION: u8 = 0;\n+    const MAX_FUNCTION: u8 = 7;\n+\n+    /// Returns an iterator that enumerates all possible PCI device locations.\n+    pub fn all() -> impl Iterator<Item = PciDeviceLocation> {\n+        core::iter::from_coroutine(\n+            #[coroutine]\n+            || {\n+                for bus in Self::MIN_BUS..=Self::MAX_BUS {\n+                    for device in Self::MIN_DEVICE..=Self::MAX_DEVICE {\n+                        for function in Self::MIN_FUNCTION..=Self::MAX_FUNCTION {\n+                            let loc = PciDeviceLocation {\n+                                bus,\n+                                device,\n+                                function,\n+                            };\n+                            yield loc;\n+                        }\n+                    }\n+                }\n+            },\n+        )\n+    }\n+\n+    /// The page table of all devices is the same. So we can use any device ID.\n+    /// FIXME: distinguish different device id.",
+          "body": "Although this PR does not introduce the comment... It isn't valid doc comments becuase it does not describe what the method does. Since this method is no longer OSTD's public method, it would be better to make them normal comments (or you can fix this by properly writing doc comments, if you want):\r\n```suggestion\r\n    // The page table of all devices is the same. So we can use any device ID.\r\n    // FIXME: Distinguish different device IDs.\r\n```"
+        },
+        {
+          "path": "ostd/src/bus/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -2,7 +2,7 @@\n \n //! Bus operations\n \n-pub mod pci;\n+// TODO: Extract the bus operations into a separate module.",
+          "body": "This module only contains a `BusProbeError` now, what do you mean by saying \"bus operations\"?\r\n\r\nAlso, you don't move this to the PCI component. So I guess you think it could be useful for multiple bus types? Am I correct?"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-19T07:07:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -2,7 +2,7 @@\n \n //! Bus operations\n \n-pub mod pci;\n+// TODO: Extract the bus operations into a separate module.",
+          "body": "Yes, I think this module can be extracted into a separate module and implement a common bus trait."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-19T11:13:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/lib.rs",
+          "line": 66,
+          "diff_hunk": "@@ -50,22 +50,53 @@\n //! }\n //! ```\n \n+#![no_std]\n+#![deny(unsafe_code)]\n+#![feature(iter_from_coroutine)]\n+#![feature(coroutines)]\n+\n+#[cfg(target_arch = \"x86_64\")]\n+#[path = \"arch/x86/mod.rs\"]\n+pub mod arch;\n+#[cfg(target_arch = \"riscv64\")]\n+#[path = \"arch/riscv/mod.rs\"]\n+pub mod arch;\n+#[cfg(target_arch = \"loongarch64\")]\n+#[path = \"arch/loongarch/mod.rs\"]\n+pub mod arch;",
+          "body": "I don't think we need to make `arch` pub? I cannot find any users and it seems that all the types/methods inside the `arch` module is `pub(crate)`."
+        },
+        {
+          "path": "kernel/comps/pci/src/device_info.rs",
+          "line": 59,
+          "diff_hunk": "@@ -98,64 +53,103 @@ impl PciDeviceLocation {\n             },\n         )\n     }\n-\n-    /// The page table of all devices is the same. So we can use any device ID.\n-    /// FIXME: distinguish different device id.\n-    pub fn zero() -> Self {\n-        Self {\n-            bus: 0,\n-            device: 0,\n-            function: 0,\n-        }\n-    }\n }\n \n impl PciDeviceLocation {\n-    pub(super) const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n-\n-    pub(super) fn read8(&self, offset: u16) -> u8 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+    /// Reads a 8-bit value from the PCI configuration space at the specified offset.",
+          "body": "- `read8`: Reads **an** 8-bit ...\r\n- `read16`: Reads **a** 16-bit ...\r\n- `read32`: Reads **a** 32-bit ...\r\n- `write8`: Writes **an** 8-bit ...\r\n- `write16`: Writes **a** 16-bit ...\r\n- `write32`: Writes **a** 32-bit ...\r\n\r\nI don't think you're using \"a\"/\"an\" correctly."
+        },
+        {
+          "path": "ostd/src/arch/x86/iommu/dma_remapping/mod.rs",
+          "line": 78,
+          "diff_hunk": "@@ -21,6 +20,60 @@ pub fn has_dma_remapping() -> bool {\n     PAGE_TABLE.get().is_some()\n }\n \n+/// PCI device Location\n+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct PciDeviceLocation {\n+    /// Bus number\n+    pub bus: u8,\n+    /// Device number with max 31\n+    pub device: u8,\n+    /// Device number with max 7\n+    pub function: u8,\n+}\n+\n+impl PciDeviceLocation {\n+    // TODO: Find a proper way to obtain the bus range. For example, if the PCI bus is identified\n+    // from a device tree, this information can be obtained from the `bus-range` field (e.g.,\n+    // `bus-range = <0x00 0x7f>`).\n+    const MIN_BUS: u8 = 0;\n+    const MAX_BUS: u8 = 255;\n+\n+    const MIN_DEVICE: u8 = 0;\n+    const MAX_DEVICE: u8 = 31;\n+\n+    const MIN_FUNCTION: u8 = 0;\n+    const MAX_FUNCTION: u8 = 7;\n+\n+    /// Returns an iterator that enumerates all possible PCI device locations.\n+    fn all() -> impl Iterator<Item = PciDeviceLocation> {\n+        core::iter::from_coroutine(\n+            #[coroutine]\n+            || {\n+                for bus in Self::MIN_BUS..=Self::MAX_BUS {\n+                    for device in Self::MIN_DEVICE..=Self::MAX_DEVICE {\n+                        for function in Self::MIN_FUNCTION..=Self::MAX_FUNCTION {\n+                            let loc = PciDeviceLocation {\n+                                bus,\n+                                device,\n+                                function,\n+                            };\n+                            yield loc;\n+                        }\n+                    }\n+                }\n+            },\n+        )\n+    }\n+\n+    /// Returns the zero PCI device location.\n+    fn zero() -> Self {\n+        Self {\n+            bus: 0,\n+            device: 0,\n+            function: 0,\n+        }\n+    }\n+}\n /// Mapping device address to physical address.",
+          "body": "Add a blank line after the `impl` block."
+        },
+        {
+          "path": "kernel/comps/pci/src/arch/x86/mod.rs",
+          "line": 23,
+          "diff_hunk": "@@ -2,23 +2,42 @@\n \n //! PCI bus access\n \n-use super::device::io_port::{ReadWriteAccess, WriteOnlyAccess};\n-use crate::{bus::pci::PciDeviceLocation, io::IoPort, prelude::*};\n+use ostd::{\n+    arch::device::io_port::{ReadWriteAccess, WriteOnlyAccess},\n+    io::IoPort,\n+    Error,\n+};\n+use spin::Once;\n \n-static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0CF8) };\n-static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0CFC) };\n+use crate::device_info::PciDeviceLocation;\n+\n+static PCI_ADDRESS_PORT: Once<IoPort<u32, WriteOnlyAccess>> = Once::new();\n+static PCI_DATA_PORT: Once<IoPort<u32, ReadWriteAccess>> = Once::new();\n \n const BIT32_ALIGN_MASK: u32 = 0xFFFC;\n \n-pub(crate) fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n-    PCI_ADDRESS_PORT.write(encode_as_port(location) | (offset & BIT32_ALIGN_MASK));\n-    PCI_DATA_PORT.write(value.to_le());\n+pub(crate) fn write32(\n+    location: &PciDeviceLocation,\n+    offset: u32,\n+    value: u32,\n+) -> Result<(), ostd::Error> {",
+          "body": "Use `Error` in `read32`/`write32` to be consistent with the non-x86 architectures."
+        },
+        {
+          "path": "kernel/comps/pci/src/arch/x86/mod.rs",
+          "line": 52,
+          "diff_hunk": "@@ -30,6 +49,11 @@ fn encode_as_port(location: &PciDeviceLocation) -> u32 {\n         | (((location.function as u32) & 0b111) << 8)\n }\n \n+pub(crate) fn init() {",
+          "body": "Move `init` below `has_pci_bus` to be consistent with the non-x86 architectures."
+        },
+        {
+          "path": "ostd/src/bus/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -2,7 +2,7 @@\n \n //! Bus operations\n \n-pub mod pci;\n+// TODO: Extract the bus operations into a separate module.",
+          "body": "OK. Thanks for the explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-22T03:14:56Z",
+      "body": "Thanks for the revision. These should be my final comments.",
+      "comments": [
+        {
+          "path": "CODEOWNERS",
+          "line": 55,
+          "diff_hunk": "@@ -52,6 +52,7 @@\n /kernel/comps/softirq/          @cchanging\n /kernel/comps/time/             @cchanging\n /kernel/comps/virtio/           @sdww0\n+/kernel/comps/pci/              @sdww0",
+          "body": "Sort it:\r\n```\r\n# - In a sub-project, the rules are listed in alphabetical order\r\n#   based on their file paths.\r\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/lib.rs",
+          "line": 66,
+          "diff_hunk": "@@ -50,22 +50,53 @@\n //! }\n //! ```\n \n+#![no_std]\n+#![deny(unsafe_code)]\n+#![feature(iter_from_coroutine)]\n+#![feature(coroutines)]\n+\n+#[cfg(target_arch = \"x86_64\")]\n+#[path = \"arch/x86/mod.rs\"]\n+pub(crate) mod arch;\n+#[cfg(target_arch = \"riscv64\")]\n+#[path = \"arch/riscv/mod.rs\"]\n+pub(crate) mod arch;\n+#[cfg(target_arch = \"loongarch64\")]\n+#[path = \"arch/loongarch/mod.rs\"]\n+pub(crate) mod arch;",
+          "body": "Isn't `pub(crate)` redundant in `lib.rs`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-08-29T02:03:23Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-10T09:26:40Z",
+      "body": "This is great work! It would be nice if the following comments could be addressed.",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/lib.rs",
+          "line": 8,
+          "diff_hunk": "@@ -1,13 +1,94 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus in Asterinas\n+//! The PCI bus of Asterinas.\n+//!\n+//! Users can implement the bus under the `PciDriver` to the PCI bus to register devices,\n+//! when the physical device and the driver match successfully, it will be provided through the driver `construct` function\n+//! to construct a structure that implements the `PciDevice` trait. And in the end,\n+//! PCI bus will store a reference to the structure and finally call the driver's probe function to remind the driver of a new device access.",
+          "body": "There are a lot of typos here. Also, although there's no rule for line wrapping in Asterinas today, we should still avoid wrapping lines randomly. The character count of each line here varies a lot; most line breaks happen after punctuations, while the second line does not. I personally like the \"wrap whenever longer than 80 characters\" rule. So it should look like:\r\n\r\n```rust\r\n//! Users can implement the bus under the `PciDriver` to register devices to\r\n//! the PCI bus. When the physical device and the driver match successfully, it\r\n//! will be provided through the driver's `construct` function to construct a\r\n//! structure that implements the `PciDevice` trait. And in the end, the PCI\r\n//! bus will store a reference to the structure and finally call the driver's\r\n//! probe function to remind the driver of a new device access.\r\n```"
+        },
+        {
+          "path": "kernel/comps/pci/Cargo.toml",
+          "line": 15,
+          "diff_hunk": "@@ -10,6 +10,8 @@ ostd = { path = \"../../../ostd\" }\n component = { path = \"../../libs/comp-sys/component\" }\n log = \"0.4\"\n spin = \"0.9.4\"\n+cfg-if = \"1.0\"\n+bitflags = \"1.3\"",
+          "body": "I feel this commit should somehow be squashed into the 2nd commit."
+        },
+        {
+          "path": "ostd/src/bus/pci.rs",
+          "line": 74,
+          "diff_hunk": "@@ -103,27 +67,36 @@ impl PciDeviceLocation {\n }\n \n impl PciDeviceLocation {\n-    pub(super) const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n+    const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n+\n+    /// Aligns the given pointer to a 32-bit boundary.\n+    pub const fn align_ptr(ptr: u16) -> u16 {\n+        ptr & Self::BIT32_ALIGN_MASK",
+          "body": "Is it resolved?"
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/mod.rs",
+          "line": 6,
+          "diff_hunk": "@@ -3,10 +3,10 @@\n use alloc::{boxed::Box, sync::Arc};\n use core::fmt::Debug;\n \n+use aster_pci::cfg_space::Bar;",
+          "body": "Same feeling here. This commit could be merged into the 2nd commit."
+        },
+        {
+          "path": "kernel/comps/pci/src/lib.rs",
+          "line": 58,
+          "diff_hunk": "@@ -52,6 +52,8 @@\n \n #![no_std]\n #![deny(unsafe_code)]\n+#![feature(iter_from_coroutine)]\n+#![feature(coroutines)]",
+          "body": "Please double-check if these features are still needed in `ostd/src/lib.rs`. Remove them there if OSTD actually does not need them anymore."
+        },
+        {
+          "path": "kernel/comps/pci/src/device_info.rs",
+          "line": 67,
+          "diff_hunk": "@@ -56,22 +56,15 @@ impl PciDeviceLocation {\n }\n \n impl PciDeviceLocation {\n-    const BIT32_ALIGN_MASK: u16 = 0xFFFC;\n-\n-    /// Aligns the given pointer to a 32-bit boundary.\n-    pub const fn align_ptr(ptr: u16) -> u16 {\n-        ptr & Self::BIT32_ALIGN_MASK\n-    }\n-\n     /// Reads an 8-bit value from the PCI configuration space at the specified offset.\n     pub fn read8(&self, offset: u16) -> u8 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+        let val = self.read32(offset & !0b11);\n         ((val >> ((offset as usize & 0b11) << 3)) & 0xFF) as u8\n     }\n \n     /// Reads a 16-bit value from the PCI configuration space at the specified offset.\n     pub fn read16(&self, offset: u16) -> u16 {\n-        let val = self.read32(offset & Self::BIT32_ALIGN_MASK);\n+        let val = self.read32(offset & !0b10);",
+          "body": "`offset & !0b10` is identical to `offset & !0b11` iff offset is 16-bit aligned. If the offset is not aligned, it doesn't make any sense. I guess that you should `debug_assert!` alignment here. And use `& !0b11` to avoid confusion."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-10T10:25:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/lib.rs",
+          "line": 58,
+          "diff_hunk": "@@ -52,6 +52,8 @@\n \n #![no_std]\n #![deny(unsafe_code)]\n+#![feature(iter_from_coroutine)]\n+#![feature(coroutines)]",
+          "body": "I have double-checked these features, and they are still needed in OSTD since the `ostd/src/arc/x86/iommu/dma_remapping/mod.rs` file requires them to generate the iterator of `PciDeviceLocation`, which is used internally."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-11T03:44:20Z",
+      "body": "LGTM. I previously encountered such exfat errors when doing #2351 , and that PR also has little to do with exfat. The behavior is that some syscall tests will not be able to remove a tmp file because the file is not found. This wouldn't reproduce if running each test separately. I think there's something broken with exfat.\r\n\r\nMerging this PR in its current form is OK for me since it would break the CI and remind us that exfat needs to be fixed. I wonder what's the opinion of other reviewers @tatetian @lrh2000 . There seems no exfat maintainers as far.",
+      "comments": []
+    }
+  ]
+}

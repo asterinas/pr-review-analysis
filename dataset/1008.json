@@ -1,0 +1,333 @@
+{
+  "number": 1008,
+  "title": "Revise the pipe implementation and fix many wrong error codes",
+  "url": "https://github.com/asterinas/asterinas/pull/1008",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-07-01T01:42:08Z",
+  "merged_at": "2024-07-18T12:45:17Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T04:43:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/pollable.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,42 @@\n+use crate::{events::IoEvents, prelude::*, process::signal::Poller};\n+\n+pub trait Pollable {",
+          "body": "This trait is highly related to `Poller` and `Pollee`. So it is probably a good idea to define this trait alongside `Poller` and `Pollee` in the same module. And since this trait is going to get more users, it desires some proper documentation."
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "It seems that `FileLike` should be a sub-trait of `Pollable`."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T08:19:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 351,
+          "diff_hunk": "@@ -255,144 +231,118 @@ impl<T> Consumer<T> {\n     }\n \n     fn update_pollee(&self) {\n-        let this_end = self.this_end();\n-        let peer_end = self.peer_end();\n-\n-        // Update the event of pollee in a critical region so that pollee\n-        // always reflects the _true_ state of the underlying ring buffer\n-        // regardless of any race conditions.\n-        self.0.common.lock_event();\n+        // In theory, `rb.is_full()`/`rb.is_empty()`, where the `rb` is taken from either\n+        // `this_end` or `peer_end`, should reflect the same state. However, we need to take the\n+        // correct lock when updating the events to avoid races between the state check and the\n+        // event update.\n \n+        let this_end = self.this_end();\n         let rb = this_end.rb();\n         if rb.is_empty() {\n             this_end.pollee.del_events(IoEvents::IN);\n         }\n+        drop(rb);\n+\n+        let peer_end = self.peer_end();\n+        let rb = peer_end.rb();\n         if !rb.is_full() {\n             peer_end.pollee.add_events(IoEvents::OUT);\n         }\n+        drop(rb);\n     }\n \n     impl_common_methods_for_channel!();\n }\n \n+impl<T> Pollable for Consumer<T> {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        self.poll(mask, poller)\n+    }\n+}\n+\n impl<T: Copy> Consumer<T> {\n     pub fn read(&self, buf: &mut [T]) -> Result<usize> {\n-        let is_nonblocking = self.is_nonblocking();\n-\n-        // Fast path\n-        let res = self.try_read(buf);\n-        if should_io_return(&res, is_nonblocking) {\n-            return res;\n-        }\n-\n-        // Slow path\n-        let mask = IoEvents::IN;\n-        let poller = Poller::new();\n-        loop {\n-            let res = self.try_read(buf);\n-            if should_io_return(&res, is_nonblocking) {\n-                return res;\n-            }\n-            let events = self.poll(mask, Some(&poller));\n-            if events.is_empty() {\n-                // FIXME: should channel have timeout?\n-                poller.wait()?;\n-            }\n+        if self.is_nonblocking() {\n+            self.try_read(buf)\n+        } else {\n+            self.wait_events(IoEvents::IN, || self.try_read(buf))\n         }\n     }\n \n     fn try_read(&self, buf: &mut [T]) -> Result<usize> {\n-        if self.is_shutdown() {\n-            return_errno!(Errno::EPIPE);\n-        }\n         if buf.is_empty() {\n             return Ok(0);\n         }\n \n-        let read_len = self.0.read(buf);\n+        // This must be recorded before the actual operation to avoid race conditions.\n+        let is_shutdown = self.is_shutdown() || self.is_peer_shutdown();\n \n+        let read_len = self.0.read(buf);\n         self.update_pollee();\n \n-        if self.is_peer_shutdown() {\n-            return Ok(read_len);\n-        }\n-\n         if read_len > 0 {\n             Ok(read_len)\n+        } else if is_shutdown {\n+            Ok(0)\n         } else {\n             return_errno_with_message!(Errno::EAGAIN, \"try read later\");\n         }\n     }\n }\n \n impl<T> Consumer<T> {\n-    /// Pops an item from the consumer\n-    pub fn pop(&self) -> Result<T> {\n-        let is_nonblocking = self.is_nonblocking();\n-\n-        // Fast path\n-        let res = self.try_pop();\n-        if should_io_return(&res, is_nonblocking) {\n-            return res;\n-        }\n-\n-        // Slow path\n-        let mask = IoEvents::IN;\n-        let poller = Poller::new();\n-        loop {\n-            let res = self.try_pop();\n-            if should_io_return(&res, is_nonblocking) {\n-                return res;\n-            }\n-            let events = self.poll(mask, Some(&poller));\n-            if events.is_empty() {\n-                // FIXME: should channel have timeout?\n-                poller.wait()?;\n-            }\n+    /// Pops an item from the consumer.\n+    pub fn pop(&self) -> Result<Option<T>> {\n+        if self.is_nonblocking() {\n+            self.try_pop()\n+        } else {\n+            self.wait_events(IoEvents::IN, || self.try_pop())\n         }\n     }\n \n-    fn try_pop(&self) -> Result<T> {\n-        if self.is_shutdown() {\n-            return_errno_with_message!(Errno::EPIPE, \"this end is shut down\");\n-        }\n+    fn try_pop(&self) -> Result<Option<T>> {\n+        // This must be recorded before the actual operation to avoid race conditions.\n+        let is_shutdown = self.is_shutdown() || self.is_peer_shutdown();\n \n         let item = self.0.pop();\n-\n         self.update_pollee();\n \n         if let Some(item) = item {\n-            return Ok(item);\n-        }\n-\n-        if self.is_peer_shutdown() {\n-            return_errno_with_message!(Errno::EPIPE, \"remote end is shut down\");\n+            Ok(Some(item))\n+        } else if is_shutdown {\n+            Ok(None)\n+        } else {\n+            return_errno_with_message!(Errno::EAGAIN, \"try pop again\")\n         }\n-\n-        return_errno_with_message!(Errno::EAGAIN, \"try pop again\")\n     }\n }\n \n impl<T> Drop for Consumer<T> {\n     fn drop(&mut self) {\n         self.shutdown();\n \n-        self.0.common.lock_event();\n-\n-        // POLLERR is also set for a file descriptor referring to the write end of a pipe\n-        // when the read end has been closed.\n-        self.peer_end().pollee.add_events(IoEvents::ERR);\n+        // The POLLERR event indicates that the read end is closed (so any subsequent writes will\n+        // fail with an `EPIPE` error).\n+        //\n+        // The lock is taken because we are also adding the POLLOUT event, which may have races\n+        // with the event updates triggered by the writer.\n+        let peer_end = self.peer_end();\n+        let _rb = peer_end.rb();\n+        peer_end.pollee.add_events(IoEvents::ERR | IoEvents::OUT);\n     }\n }\n \n struct EndPoint<T, R: TRights> {\n     common: Arc<Common<T>>,\n-    rights: R,\n+    _phantom: PhantomData<R>,\n }",
+          "body": "Why use `PhantomData` to wrap `R`? Since `R: TRights` is always a zero-sized type.\r\n\r\nIs it because you want to change the signature of `EndPoint::new`? Although the original `EndPoint::new` method appears to be incorrect as it should _not_ accept a `rights` parameter. The `TRights` trait already has an associated  `new` method.\r\n\r\n```rust\r\nimpl<T, R: TRights> EndPoint<T, R> {\r\n    pub fn new(common: Arc<Common<T>>) -> Self {\r\n        Self { common, rights: R::new() }\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/util/pollable.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,42 @@\n+use crate::{events::IoEvents, prelude::*, process::signal::Poller};\n+\n+pub trait Pollable {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents;\n+\n+    fn wait_events<F, R>(&self, mask: IoEvents, mut cond: F) -> Result<R>\n+    where\n+        F: FnMut() -> Result<R>,\n+    {\n+        self.wait_events_with_state(mask, |_| cond().map_err(|err| (err, ())), ())\n+            .map_err(|(err, _)| err)\n+    }\n+\n+    // TODO: Support timeout\n+    fn wait_events_with_state<F, R, S>(",
+          "body": "Since `Pollable` is a newly-added trait, the trait itself and its methods should have some basic documentation.\r\n\r\nThe `state` parameters confuse me. Is this method used to support the `push` method?\r\n```rust\r\npub fn push(&self, item: T) -> core::result::Result<(), (Error, T)>\r\n```\r\nwhich will return the `item` if some error occurs.\r\n\r\nI think `item` or `data` may be more suitable than `state`, since it just represents something with ownership."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/write.rs",
+          "line": 26,
+          "diff_hunk": "@@ -20,10 +20,6 @@ pub fn sys_write(fd: FileDesc, user_buf_ptr: Vaddr, user_buf_len: usize) -> Resu\n         file_table.get_file(fd)?.clone()\n     };\n \n-    if user_buf_len == 0 {\n-        return Ok(SyscallReturn::Return(0));\n-    }\n-",
+          "body": "Why this check is removed?\r\n\r\nIf the check _does_ need to be removed, the similar check in `pwrite64`/`pwrite` should also be removed."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 1,
+          "diff_hunk": "@@ -1,8 +1,9 @@\n // SPDX-License-Identifier: MPL-2.0",
+          "body": "Not closely related to this PR.\r\n\r\nAfter reviewing the implementation of `Channel`, I find the current implementation to be quite confusing.\r\n\r\nBelow is the current definition of `Channel` and its internal structs.\r\n\r\n```rust\r\npub struct Channel<T> {\r\n    producer: Producer<T>,\r\n    consumer: Consumer<T>,\r\n}\r\n\r\npub struct Producer<T>(EndPoint<T, WriteOp>);\r\npub struct Consumer<T>(EndPoint<T, ReadOp>);\r\n\r\nstruct EndPoint<T, R: TRights> {\r\n    common: Arc<Common<T>>,\r\n    rights: R,\r\n}\r\n\r\nstruct Common<T> {\r\n    producer: EndPointInner<HeapRbProducer<T>>,\r\n    consumer: EndPointInner<HeapRbConsumer<T>>,\r\n    event_lock: Mutex<()>,\r\n}\r\n```\r\n\r\nThe `Channel` is for unidirectional communication, while the `Endpoint` is for bi-directional communition. But the `Channel` is implemented based on `Endpoint`, it is strange for me. \r\n\r\nThe `Channel` is intended for unidirectional communication, while the `Endpoint` is for bi-directional communication. However, the `Channel` is implemented based on the `Endpoint`, and this seems unusual to me.\r\n\r\n I think the implementation of `Channel` can be much simpler, to the point where the `Endpoint` is not even necessary.\r\n\r\n```rust\r\npub struct Channel<T> {\r\n    /// Just use producer and consumer from the ringbuf crate\r\n    producer: HeapRbProducer<T>,\r\n    consumer: HeapRbConsumer<T>,\r\n    // The `pollee` is shared between `Consumer` and `Producer`\r\n    pollee: Pollee,\r\n}\r\n\r\n/// File status\r\nstruct Status {\r\n    is_shutdown: AtomicBool,\r\n    status_flags: AtomicU32,\r\n    pollee: Pollee\r\n}\r\n\r\n// Cousumer and Producer should only be constructed by split channel\r\n\r\npub struct Consumer {\r\n    consumer: HeapRbConsumer<T>,\r\n    status: Status,\r\n}\r\n\r\npub struct Producer {\r\n    producer: HeapRbProducer<T>,\r\n    status: Status,\r\n}\r\n```\r\nHow do you like the change? (Of course, this may not be covered by this PR)"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-04T03:03:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/pollable.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,42 @@\n+use crate::{events::IoEvents, prelude::*, process::signal::Poller};\n+\n+pub trait Pollable {",
+          "body": "Yes, I originally put it in `net/utils/` because it only has users in the network module. But it turns out that it also has users outside the network module, so I just moved it to `utils/`. But this is not a wise decision as moving it closer to `Poller` and `Pollee` sounds more correct."
+        },
+        {
+          "path": "kernel/aster-nix/src/util/pollable.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,42 @@\n+use crate::{events::IoEvents, prelude::*, process::signal::Poller};\n+\n+pub trait Pollable {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents;\n+\n+    fn wait_events<F, R>(&self, mask: IoEvents, mut cond: F) -> Result<R>\n+    where\n+        F: FnMut() -> Result<R>,\n+    {\n+        self.wait_events_with_state(mask, |_| cond().map_err(|err| (err, ())), ())\n+            .map_err(|(err, _)| err)\n+    }\n+\n+    // TODO: Support timeout\n+    fn wait_events_with_state<F, R, S>(",
+          "body": "Well, I thought `state` might be a bit more generic. But since this API only has one user at the moment, it might be better to call it `item`/`data`.\r\n\r\nOr, again, since this API only has one user at the moment, how about just removing this API and doing the same thing with `Option` and `unwrap`? Something like that:\r\n```rust\r\n        let mut stored_item = Some(item);\r\n\r\n        let result = self.wait_events(IoEvents::OUT, || {\r\n            match self.try_push(stored_item.take().unwrap()) {\r\n                Ok(()) => Ok(()),\r\n                Err((err, item)) => {\r\n                    stored_item = Some(item);\r\n                    Err(err)\r\n                }\r\n            }\r\n        });\r\n\r\n        match result {\r\n            Ok(()) => Ok(()),\r\n            Err(err) => Err((err, stored_item.unwrap()))\r\n        }\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/write.rs",
+          "line": 26,
+          "diff_hunk": "@@ -20,10 +20,6 @@ pub fn sys_write(fd: FileDesc, user_buf_ptr: Vaddr, user_buf_len: usize) -> Resu\n         file_table.get_file(fd)?.clone()\n     };\n \n-    if user_buf_len == 0 {\n-        return Ok(SyscallReturn::Return(0));\n-    }\n-",
+          "body": "Because:\r\n```c\r\n       TEST_ERRNO(write(fildes[0], buf, 0), EBADF);\r\n       TEST_ERRNO(read(fildes[1], buf, 0), EBADF);\r\n```\r\n\r\nYes, we should remove the similar check."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 1,
+          "diff_hunk": "@@ -1,8 +1,9 @@\n // SPDX-License-Identifier: MPL-2.0",
+          "body": "I agree that the current design might be sub-optimal, and happy to see any new design. But I have some questions regarding to your design:\r\n\r\n> the `Endpoint` is for bi-directional communition\r\n\r\nHow do you arrive at this conclusion? I think that `Endpoint` cannot do bi-directional communication. You can have two `Endpoint`s which both allow reading and writing, but that's not bi-directional communication because the data being written gets mixed up. If you really want bi-directional communication, you need two separate `Endpoint`s, which is exactly what UNIX sockets have done.\r\n\r\n> ```rust\r\n> \r\n> pub struct Consumer {\r\n>     consumer: HeapRbConsumer<T>,\r\n>     status: Status,\r\n> }\r\n> \r\n> pub struct Producer {\r\n>     producer: HeapRbProducer<T>,\r\n>     status: Status,\r\n> }\r\n> ```\r\n\r\nHow can I update the `Pollee` of the `Consumer` when the user writes some data to the `Producer`? It seems that an `Arc` pointing to the remote side is unavoidable.\r\n\r\n> ```rust\r\n> // Cousumer and Producer should only be constructed by split channel\r\n> ```\r\n\r\nI think this leads to a problem: It forbids us to\r\n - Creating a new `Producer`/`Consumer` from the `Endpoint`, which can be useful if the user program creates a pipe by opening a FIFO file.\r\n - Creating multiple `Producer`s/`Consumer` for one `Endpoint`, which can be useful if the user program opens a FIFO file multiple times.\r\n\r\nTo address all the above concerns, I think we should always use `Arc<Producer>` and `Arc<Consumer>`, and keep `Weak<Producer>` and `Weak<Consumer>` in the two `Arc`s. But in principle it is just an `Endpoint` (which also has both `EndPointInner<HeapRbProducer<T>>` and `EndPointInner<HeapRbConsumer<T>>`), isn't it?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-04T03:41:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/pollable.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,42 @@\n+use crate::{events::IoEvents, prelude::*, process::signal::Poller};\n+\n+pub trait Pollable {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents;\n+\n+    fn wait_events<F, R>(&self, mask: IoEvents, mut cond: F) -> Result<R>\n+    where\n+        F: FnMut() -> Result<R>,\n+    {\n+        self.wait_events_with_state(mask, |_| cond().map_err(|err| (err, ())), ())\n+            .map_err(|(err, _)| err)\n+    }\n+\n+    // TODO: Support timeout\n+    fn wait_events_with_state<F, R, S>(",
+          "body": "> how about just removing this API and doing the same thing with Option and unwrap?\r\n\r\nI think it's ok to remove this API. Adding `item/data` as a parameter in the method is also strange."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-04T06:03:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 1,
+          "diff_hunk": "@@ -1,8 +1,9 @@\n // SPDX-License-Identifier: MPL-2.0",
+          "body": "> How do you arrive at this conclusion? I think that Endpoint cannot do bi-directional communication. You can have two Endpoints which both allow reading and writing, but that's not bi-directional communication because the data being written gets mixed up. If you really want bi-directional communication, you need two separate Endpoints, which is exactly what UNIX sockets have done.\r\n\r\nYes, my point is just that two endpoints can be used for bi-directional communication. A single endpoint cannot, obviously.\r\n\r\n> How can I update the `Pollee` of the `Consumer` when the user writes some data to the `Producer`?\r\n\r\nMy point is that `Producer` and `Cousumer` can share the same `Pollee`, if they are split from the same `Channel`. This is because `Producer` only cares about `IoEvents::OUT`, and `Cousumer` only cares about `IoEvents::IN`. Since their cared events are not overlapped, they can share the same `Pollee`. But I'm not sure whether `IoEvents::ERR` and `IoEvents::HUP` can be shared.\r\n\r\n> I think this leads to a problem: It forbids us to\r\n\r\n>> Creating a new Producer/Consumer from the Endpoint, which can be >> useful if the user program creates a pipe by opening a FIFO file.\r\n>> Creating multiple Producers/Consumer for one Endpoint, which can be >> useful if the user program opens a FIFO file multiple times.\r\n\r\nThis is actually the problem of current implementation. The `Endpoint` is private item in this module. The pipe implementation uses only `Channel`(and `Consumer`, `Producer`). So introducing `Endpoint` in this module seems useless."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-04T06:53:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 1,
+          "diff_hunk": "@@ -1,8 +1,9 @@\n // SPDX-License-Identifier: MPL-2.0",
+          "body": "> Yes, my point is just that two endpoints can be used for bi-directional communication. A single endpoint cannot, obviously.\r\n\r\nI don't understand this argument. Why is it \"strange\"? If we treat `endpoint` as the FIFO file itself, and `producer` and `consumer` as file descriptors opened for writing and reading, respectively, I think it makes perfect sense. (See the detailed explanation at the end of this comment.) \r\n\r\n> My point is that `Producer` and `Cousumer` can share the same `Pollee`, if they are split from the same `Channel`. This is because `Producer` only cares about `IoEvents::OUT`, and `Cousumer` only cares about `IoEvents::IN`. Since their cared events are not overlapped, they can share the same `Pollee`. But I'm not sure whether `IoEvents::ERR` and `IoEvents::HUP` can be shared.\r\n\r\nI'm currently neural to this change. Sharing the `Pollee` seems a bit risky to me (in case some events have different meanings in both sides). But I don't have a concrete example yet.\r\n\r\n> This is actually the problem of current implementation. The `Endpoint` is private item in this module. The pipe implementation uses only `Channel`(and `Consumer`, `Producer`). So introducing `Endpoint` in this module seems useless.\r\n\r\nObviously, the current implementation does not provide this functionality. But at the design level, I'm comparing the following two sets of APIs:\r\n\r\n - Based on the current implementation, we can implement a FIFO file as an `Endpoint<ReadWrite>`.\r\n   - When the user opens the FIFO file to write, we can create `Producer` (or equivalently `Endpoint<Write>`) from the FIFO file (or equivalently `Endpoint<ReadWrite>`).\r\n   - When the user opens the FIFO file for reading, we can create `Consumer` (or equivalently `Endpoint<Read>`) from the FIFO file (or equivalently `Endpoint<ReadWrite>`).\r\n - Based on your suggestion, we can implement a FIFO file as `Arc<Producer>` and `Arc<Consumer>`.\r\n   - When the user opens the FIFO file for writing, we need to clone the `Arc<Producer>`.\r\n   - When the user opens the FIFO file for reading, we need to clone the `Arc<Consumer>`.\r\n   - Note that we cannot treat a FIFO file as a `Channel` because the user can open the FIFO files multiple times for different purposes.\r\n\r\nBut the second approach does not look right to me, because in general it complicates the logic that keeps track of the number of live producers and consumers (which is necessary to generate the `POLLHUP` and `POLLERR` events).\r\n - We cannot use the reference count in `Arc<Producer>` and `Arc<Consumer>` because the FIFO file itself holds such a reference count. We can of course create another wrapper, but the solution seems to be more elegant if we use the first approach."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-04T11:15:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 1,
+          "diff_hunk": "@@ -1,8 +1,9 @@\n // SPDX-License-Identifier: MPL-2.0",
+          "body": "Your words make sense to me. I agree `Endpoint` can be used to implement FIFO, which is better than using `Arc<Producer>` and `Arc<Consumer>`. \r\n\r\nhttps://github.com/asterinas/asterinas/blob/52ce2dd5d1c2f1c4ebb5dbe50175c99d2ed09f23/kernel/aster-nix/src/net/socket/unix/stream/endpoint.rs#L11-L18\r\n\r\nThe `Endpoint` defined in `UnixStreamSocket` holds reader of peer end, and writer of local end, while the `Endpoint` defined in the `channel` module holds reader and writer for the same buffer. This is why I feel strange. They have the same name but actually have the different meanings. Maybe naming the `Endpoint` in the `channel` module as `Fifo` is better."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T03:03:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "`FileLike` provides a dummy implementation of `poll` by default. I don't think it is appropriate to add the `wait_events` method in this case (`wait_events` will become a busy loop if `poll` does not work as normal):\r\n```rust\r\n    fn poll(&self, _mask: IoEvents, _poller: Option<&Poller>) -> IoEvents {\r\n        IoEvents::empty()\r\n    }\r\n```\r\n\r\nSince the majority of the `FileLike` implementors do not use `wait_events` either, I do not think it is appropriate to make `FileLike` a sub-trait of `Pollable`, at least for now."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T03:18:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/write.rs",
+          "line": 26,
+          "diff_hunk": "@@ -20,10 +20,6 @@ pub fn sys_write(fd: FileDesc, user_buf_ptr: Vaddr, user_buf_len: usize) -> Resu\n         file_table.get_file(fd)?.clone()\n     };\n \n-    if user_buf_len == 0 {\n-        return Ok(SyscallReturn::Return(0));\n-    }\n-",
+          "body": "There is a TODO in `pwrite64`/`pwritev`:\r\nhttps://github.com/asterinas/asterinas/blob/52ce2dd5d1c2f1c4ebb5dbe50175c99d2ed09f23/kernel/aster-nix/src/syscall/pwrite64.rs#L24-L27\r\nhttps://github.com/asterinas/asterinas/blob/52ce2dd5d1c2f1c4ebb5dbe50175c99d2ed09f23/kernel/aster-nix/src/syscall/pwritev.rs#L60-L63\r\n\r\nThe case for `pwritev` is extremely tricky: If the user provides an empty `IoVec`, we have no way of knowing if the file descriptor is valid for writing, because we never call `FileLike::write` in that case:\r\n```rust\r\n    for io_vec in io_vecs.as_ref() {\r\n        // [..]\r\n        let write_len = file.write(&buffer)?;\r\n        total_len += write_len;\r\n    }\r\n```\r\nI think this is a separate issue, and just like `Socket` should only provide `sendmsg/recvmsg`, perhaps `FileLike` should only provide something like `preadv`/`pwritev`, i.e. the most powerful interface for reading and writing, so that the `FileLike` implementors can report errors like the method is not allowed or the given offset is not supported.\r\n\r\nHowever, this is beyond the scope of this PR.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T03:32:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 1,
+          "diff_hunk": "@@ -1,8 +1,9 @@\n // SPDX-License-Identifier: MPL-2.0",
+          "body": "The naming is confusing. I renamed the `Endpoint` in the `Channel` module to `Fifo` in the last commit, hopefully this will be better."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T05:33:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/write.rs",
+          "line": 26,
+          "diff_hunk": "@@ -20,10 +20,6 @@ pub fn sys_write(fd: FileDesc, user_buf_ptr: Vaddr, user_buf_len: usize) -> Resu\n         file_table.get_file(fd)?.clone()\n     };\n \n-    if user_buf_len == 0 {\n-        return Ok(SyscallReturn::Return(0));\n-    }\n-",
+          "body": "OK, since the writev/readv methods are not added on `FileLike` trait, we can leave it as future work."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-15T08:48:10Z",
+      "body": "This PR looks good to me!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-16T14:06:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "But having this `poll` method\r\n\r\n```rust\r\nfn poll(&self, _mask: IoEvents, _poller: Option<&Poller>) -> IoEvents\r\n```\r\n\r\nin both `FileLike` and `Pollable` traits is confusing as these two versions of `poll` methods share exactly the same semantics. People will scratch their heads about the rationale of keeping two versions of `poll`.\r\n\r\nYour concern is that if the `poll` method is implemented _incorrectly_, then `wait_events` will never return. In this case, I think we should blame the incorrect `poll` method, not `wait_events`. And any wait-for-event method (such as `wait_events`) has the inherent semantics of allowing the possibility of blocking indefinitely. To prevent such unfortunate situation, a timeout version of `wait_events` should be provided and used instead.\r\n\r\nIn fact, I think we should NOT provide the default implementation.\r\n\r\n```\r\n    fn poll(&self, _mask: IoEvents, _poller: Option<&Poller>) -> IoEvents {\r\n        IoEvents::empty()\r\n    }\r\n```\r\n\r\nThis default implementation is almost always wrong as a file should be at least readable or writable sometimes.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-16T14:23:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "OK, I am convinced by your argument, especially after getting a little more experience refactoring the UNIX sockets.\r\n\r\nA few notes on \"a little more experience\": I have found that the right place to implement `Pollable` is on `PipeReader`/`PipeWriter` and `UnixStreamSocket`, instead of the `Producer`/`Consumer` in `channel.rs`. There are several reasons for this decision, which I will explain in detail in future PRs. But one thing worth noting is that all these types are `FileLike`, so making `FileLike` a sub-trait makes things even simpler.\r\n\r\nSo let's make `FileLike` a sub-trait of `Pollable` in this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-16T14:35:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "Well, but unfortunately:\r\n```\r\nerror[E0038]: the trait `fs::file_handle::FileLike` cannot be made into an object\r\n   --> kernel/aster-nix/src/syscall/write.rs:30:21\r\n    |\r\n30  |     let write_len = file.write(&buffer)?;\r\n    |                     ^^^^^^^^^^^^^^^^^^^ `fs::file_handle::FileLike` cannot be made into an object\r\n    |\r\nnote: for a trait to be \"object safe\" it needs to allow building a vtable to allow the call to be resolvable dynamically; for more information visit <https://doc.rust-lang.org/reference/items/traits.html#object-safety>\r\n   --> kernel/aster-nix/src/process/signal/poll.rs:272:8\r\n    |\r\n272 |     fn wait_events<F, R>(&self, mask: IoEvents, mut cond: F) -> Result<R>\r\n    |        ^^^^^^^^^^^ ...because method `wait_events` has generic type parameters\r\n    |\r\n   ::: kernel/aster-nix/src/fs/file_handle.rs:22:11\r\n    |\r\n22  | pub trait FileLike: Pollable + Send + Sync + Any {\r\n    |           -------- this trait cannot be made into an object...\r\n    = help: consider moving `wait_events` to another trait\r\n    = note: `fs::file_handle::FileLike` can be implemented in other crates; if you want to support your users passing their own types here, you can't refer to a specific type\r\n```\r\n\r\nSo making `FileLike` a sub-trait of `Pollable` won't compile. Here is a minimal example ([Playground link](https://play.rust-lang.org/?version=stable&mode=debug&edition=2021&gist=e18b5e6eee5d231b7faefcad2f2d7ab2)):\r\n```rust\r\ntrait A {\r\n    fn work<T>(&self, t: T);\r\n    fn hello(&self);\r\n}\r\n\r\nfn foo(x: &dyn A) {\r\n    x.hello();\r\n}\r\n\r\nfn main() {\r\n    println!(\"Hello, world!\");\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-16T15:55:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "FYI, we can work around this problem by writing something like:\r\n\r\n```rust\r\npub trait Pollable {\r\n    fn poll(&self, _mask: IoEvents, _poller: Option<&Poller>) -> IoEvents;\r\n}\r\n\r\npub trait WaitEvents {\r\n    fn wait_events<F, R>(&self, mask: IoEvents, mut cond: F) -> Result<R>\r\n    where\r\n        F: FnMut() -> Result<R>;\r\n}\r\n\r\nimpl<T: Pollable> WaitEvents for T {\r\n    // [..]\r\n}\r\n```\r\n\r\nI don't have a preference between the current implementation and this one, because I think this one brings both pros (e.g., `FileLike` can be a sub-trait of `Pollable` and `wait_events` cannot be arbitrarily overridden for `T: Pollable`) and cons (e.g., the traits are more complex, since we need two traits `WaitEvents` and `Pollable` instead of one). What do you think?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-17T03:26:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "Maybe you don't need to introduce the trait `WaitEvents`, you can just implement `wait_events` on `dyn Pollable`.\r\n\r\n```rust\r\nimpl dyn Pollable {\r\n    pub fn wait_events(&self) {}\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-17T03:45:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "> Maybe you don't need to introduce the trait WaitEvents, you can just implement wait_events on dyn Pollable.\r\n\r\nThis will force us to write something like `(self as &dyn Pollable).wait_events(..)` instead of `self.wait_events(..)`. IMO this is ugly.\r\n\r\nA minimal example ([Playground link](https://play.rust-lang.org/?version=stable&mode=debug&edition=2021&gist=2c90e207b9530c8f2613744cadccdcb4)):\r\n```rust\r\n#![allow(dead_code)]\r\n\r\ntrait A {\r\n    fn read(&self);\r\n}\r\n\r\nimpl dyn A {\r\n    fn wait<T>(&self, _t: T) {}\r\n}\r\n\r\nimpl<T: 'static> A for T {\r\n    fn read(&self) {\r\n        println!(\"Hello, world!\");\r\n        \r\n        // self.wait(1usize); // This won't compile.\r\n        (self as &dyn A).wait(1usize);\r\n    }\r\n}\r\n\r\nfn main() {}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-18T10:05:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "Try this one.\r\n\r\n```rust\r\npub trait Pollable {\r\n    fn poll(&self, _mask: IoEvents, _poller: Option<&Poller>) -> IoEvents;\r\n\r\n    fn wait_events<F, R>(&self, mask: IoEvents, mut cond: F) -> Result<R>\r\n    where\r\n        Self: Sized,\r\n        F: FnMut() -> Result<R>;   \r\n}\r\n```\r\n\r\nThe revised minimal sample code is as follows.\r\n\r\n```rust\r\ntrait A {\r\n    fn work<T>(&self, t: T)\r\n    where\r\n        Self: Sized;\r\n    fn hello(&self);\r\n}\r\n\r\nfn foo(x: &dyn A) {\r\n    x.hello();\r\n}\r\n\r\nfn foo2<T: A>(x: T) {\r\n    x.work(0u32);\r\n}\r\n\r\nfn main() {\r\n    println!(\"Hello, world!\");\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-18T10:22:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/ip/stream/mod.rs",
+          "line": 397,
+          "diff_hunk": "@@ -414,6 +392,12 @@ impl FileLike for StreamSocket {\n     }\n }\n \n+impl Pollable for StreamSocket {\n+    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {\n+        <Self as FileLike>::poll(self, mask, poller)",
+          "body": "Great! I'll have a try latter.\r\n\r\nIt's surprising to me that the rust compiler isn't smart enough to suggest this solution, instead suggesting `` consider moving `wait_events` to another trait ``."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-18T12:45:11Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

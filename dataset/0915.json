@@ -1,0 +1,155 @@
+{
+  "number": 915,
+  "title": "Optimize write_bytes for Vmo",
+  "url": "https://github.com/asterinas/asterinas/pull/915",
+  "author": "Sun12551",
+  "state": "MERGED",
+  "created_at": "2024-06-05T13:18:30Z",
+  "merged_at": "2024-06-18T05:08:17Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-06T05:21:10Z",
+      "body": "Thank you for your improvements! Here are some comments for this PR.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 298,
+          "diff_hunk": "@@ -263,7 +264,17 @@ impl Vmo_ {\n                     return Ok(committed_page.clone());\n                 }\n \n-                (clone_page(&committed_page)?, true)\n+                if no_commit {\n+                    (FrameAllocOptions::new(1).alloc_single()?, true)\n+                } else {\n+                    (clone_page(&committed_page)?, true)\n+                }\n+            } else if no_commit {\n+                let page = FrameAllocOptions::new(1).alloc_single()?;\n+                if let Some(pager) = &self.pager {\n+                    pager.insert_page(cursor.index() as usize, page.clone())?;\n+                }",
+          "body": "Wouldn't there be some robustness issues here? Here, the new page is directly written to the pager, but this VMO might still be a copy-on-write VMO, in which case it shouldn't affect the pager."
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 365,
+          "diff_hunk": "@@ -311,6 +322,7 @@ impl Vmo_ {\n         range: &Range<usize>,\n         mut operate: F,\n         will_write: bool,\n+        no_commit: bool,\n     ) -> Result<()>",
+          "body": "After the current modifications, there are too many boolean variables in the parameters, which can easily affect the readability at the call site of this API. I suggest using a new abstraction like`CommitFlags`, which includes properties like `will_write`, `no_commit`, etc., and using it as a parameter."
+        }
+      ]
+    },
+    {
+      "reviewer": "Sun12551",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-07T02:22:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 298,
+          "diff_hunk": "@@ -263,7 +264,17 @@ impl Vmo_ {\n                     return Ok(committed_page.clone());\n                 }\n \n-                (clone_page(&committed_page)?, true)\n+                if no_commit {\n+                    (FrameAllocOptions::new(1).alloc_single()?, true)\n+                } else {\n+                    (clone_page(&committed_page)?, true)\n+                }\n+            } else if no_commit {\n+                let page = FrameAllocOptions::new(1).alloc_single()?;\n+                if let Some(pager) = &self.pager {\n+                    pager.insert_page(cursor.index() as usize, page.clone())?;\n+                }",
+          "body": "You are right. And I have fixed this."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-07T03:08:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 298,
+          "diff_hunk": "@@ -263,7 +264,17 @@ impl Vmo_ {\n                     return Ok(committed_page.clone());\n                 }\n \n-                (clone_page(&committed_page)?, true)\n+                if no_commit {\n+                    (FrameAllocOptions::new(1).alloc_single()?, true)\n+                } else {\n+                    (clone_page(&committed_page)?, true)\n+                }\n+            } else if no_commit {\n+                let page = FrameAllocOptions::new(1).alloc_single()?;\n+                if let Some(pager) = &self.pager {\n+                    pager.insert_page(cursor.index() as usize, page.clone())?;\n+                }",
+          "body": "Well, in fact I think there are still some problems. The main reason is that `insert_page` API is not sound. \r\n\r\nEven if the VMO is not a cow VMO, it shares this `pager` with other VMO, this instruction replace the page in the `pager` but the other VMOs that share this pager will still hold the old  page.\r\n\r\nI think `insert_page` API may work robustly only when this is a `no_commit`, shared situation and the pager still has not committed this page. At this point, I think we can rethink the API design."
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 298,
+          "diff_hunk": "@@ -263,7 +264,17 @@ impl Vmo_ {\n                     return Ok(committed_page.clone());\n                 }\n \n-                (clone_page(&committed_page)?, true)\n+                if no_commit {\n+                    (FrameAllocOptions::new(1).alloc_single()?, true)\n+                } else {\n+                    (clone_page(&committed_page)?, true)\n+                }\n+            } else if no_commit {\n+                let page = FrameAllocOptions::new(1).alloc_single()?;\n+                if let Some(pager) = &self.pager {\n+                    pager.insert_page(cursor.index() as usize, page.clone())?;\n+                }",
+          "body": "I suggest we can use an API in Pager called `commit_overwrite` like this:\r\n```rust\r\n/// Commits and returns the `Page` with the corresponding `idx`. This `Page` will be overwritten afterwards.\r\nfn commit_overwrite(&self, idx: usize) -> Result<Frame> {\r\n        if let Some(page) = self.pages.lock().get(&idx) {\r\n            Ok(page.frame.clone())\r\n        }\r\n        else {\r\n            let page = Page::alloc_zero()?;\r\n            let frame = page.frame().clone();\r\n            self.pages.lock().put(idx, page);\r\n            Ok(frame)\r\n        }\r\n}\r\n```\r\n\r\nWhat's more, the name `no_commit` may not be good enough to express its meaning; Perhaps `will_overwrite` would be better. \r\n\r\nEdit: Currently these pager APIs will have cocurrency bugs including existed APIs like `commit_page` . To be correct, we should hold the big lock of `pages` during the whole function, but it will also introduce some other problems. Of course this is out of range for this PR but we should still keep it in mind."
+        }
+      ]
+    },
+    {
+      "reviewer": "Sun12551",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-07T07:53:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 298,
+          "diff_hunk": "@@ -263,7 +264,17 @@ impl Vmo_ {\n                     return Ok(committed_page.clone());\n                 }\n \n-                (clone_page(&committed_page)?, true)\n+                if no_commit {\n+                    (FrameAllocOptions::new(1).alloc_single()?, true)\n+                } else {\n+                    (clone_page(&committed_page)?, true)\n+                }\n+            } else if no_commit {\n+                let page = FrameAllocOptions::new(1).alloc_single()?;\n+                if let Some(pager) = &self.pager {\n+                    pager.insert_page(cursor.index() as usize, page.clone())?;\n+                }",
+          "body": "Thank you for your correction. It is true that I overlooked the possible sharing situation earlier, and I have fixed this."
+        }
+      ]
+    },
+    {
+      "reviewer": "Sun12551",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-07T07:56:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 365,
+          "diff_hunk": "@@ -311,6 +322,7 @@ impl Vmo_ {\n         range: &Range<usize>,\n         mut operate: F,\n         will_write: bool,\n+        no_commit: bool,\n     ) -> Result<()>",
+          "body": "In the latest commit, I use `bitflags` to describe the parameter `CommitFlags`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-11T02:17:11Z",
+      "body": "Good job! Only a few minor problems left.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 270,
+          "diff_hunk": "@@ -245,27 +266,52 @@ impl Vmo_ {\n         Ok((page, should_mark_exclusive))\n     }\n \n+    /// Prepare a new `Frame` for the target index in pages, returning the new page.\n+    /// This function is only used when the new \"Frame\" will be completely overwritten",
+          "body": "\"Frame\" -> \\`Frame\\`"
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/utils/page_cache.rs",
+          "line": 210,
+          "diff_hunk": "@@ -198,6 +198,17 @@ impl Pager for PageCacheManager {\n \n         Ok(())\n     }\n+\n+    fn commit_overwrite(&self, idx: usize) -> Result<Frame> {\n+        if let Some(page) = self.pages.lock().get(&idx) {\n+            return Ok(page.frame.clone());\n+        }\n+\n+        let page = Page::alloc_zero()?;\n+        let frame = page.frame().clone();\n+        self.pages.lock().put(idx, page);\n+        Ok(frame)",
+          "body": "See #921 for the related concurrency bug fix and correct this."
+        }
+      ]
+    },
+    {
+      "reviewer": "Sun12551",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-11T07:52:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 270,
+          "diff_hunk": "@@ -245,27 +266,52 @@ impl Vmo_ {\n         Ok((page, should_mark_exclusive))\n     }\n \n+    /// Prepare a new `Frame` for the target index in pages, returning the new page.\n+    /// This function is only used when the new \"Frame\" will be completely overwritten",
+          "body": "Fixed."
+        }
+      ]
+    },
+    {
+      "reviewer": "Sun12551",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-11T07:53:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/page_cache.rs",
+          "line": 210,
+          "diff_hunk": "@@ -198,6 +198,17 @@ impl Pager for PageCacheManager {\n \n         Ok(())\n     }\n+\n+    fn commit_overwrite(&self, idx: usize) -> Result<Frame> {\n+        if let Some(page) = self.pages.lock().get(&idx) {\n+            return Ok(page.frame.clone());\n+        }\n+\n+        let page = Page::alloc_zero()?;\n+        let frame = page.frame().clone();\n+        self.pages.lock().put(idx, page);\n+        Ok(frame)",
+          "body": "Fixed."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-11T08:15:33Z",
+      "body": "LGTM! I wonder how is the performance improvement of this modified version. Is it the same as before?",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-18T05:08:09Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

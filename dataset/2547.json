@@ -1,0 +1,317 @@
+{
+  "number": 2547,
+  "title": "Full (<=32) RISC-V SMP support",
+  "url": "https://github.com/asterinas/asterinas/pull/2547",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2025-10-31T07:29:04Z",
+  "merged_at": "2025-11-14T02:14:03Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-31T07:31:30Z",
+      "body": "## Pull Request Overview\n\nThis PR implements SMP (Symmetric Multiprocessing) support for RISC-V architecture in the operating system. The major changes include refactoring the IPI (Inter-Processor Interrupt) system to be architecture-specific, implementing RISC-V AP (Application Processor) boot code, and updating dependencies.\n\nKey changes:\n- Refactored IPI handling to use architecture-specific `IpiGlobalData` structs instead of a generic implementation\n- Added full SMP support for RISC-V including AP boot assembly code and hart management\n- Updated the `riscv` crate from version 0.11.1 to 0.15.0 with corresponding API changes\n\n### Reviewed Changes\n\nCopilot reviewed 24 out of 25 changed files in this pull request and generated 4 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| ostd/src/smp.rs | Refactored to use architecture-specific IPI data and made `do_inter_processor_call` public for arch modules |\r\n| ostd/src/arch/x86/irq/ipi.rs | Moved IPI function into `IpiGlobalData` struct and integrated with IRQ line initialization |\r\n| ostd/src/arch/riscv/irq/ipi.rs | Implemented RISC-V IPI support using SBI runtime for sending IPIs between harts |\r\n| ostd/src/arch/riscv/boot/smp.rs | Added complete AP bring-up implementation including device tree parsing and SBI hart_start calls |\r\n| ostd/src/arch/riscv/boot/ap_boot.S | New assembly file implementing AP boot sequence for RISC-V |\r\n| ostd/src/arch/riscv/trap/mod.rs | Updated trap handling to use new riscv crate API with proper exception/interrupt types |\r\n| ostd/src/arch/riscv/mod.rs | Added `init_on_ap` function to initialize application processors |\r\n| ostd/Cargo.toml, kernel/Cargo.toml | Updated riscv crate dependency to version 0.15.0 |\r\n| OSDK.toml | Added configurable memory and SMP settings for RISC-V QEMU |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/trap/mod.rs",
+          "line": 64,
+          "diff_hunk": "@@ -47,14 +50,17 @@ extern \"C\" fn trap_handler(f: &mut TrapFrame) {\n     }\n \n     let scause = riscv::register::scause::read();\n-    let exception = match scause.cause() {\n+    let Ok(cause) = Trap::<Interrupt, Exception>::try_from(scause.cause()) else {\n+        panic!(\n+            \"Cannot handle unknown exception, scause: {:#x}, trapframe: {:#x?}.\",\n+            scause.bits(),\n+            f\n+        );\n+    };",
+          "body": "The panic message says 'Cannot handle unknown exception', but this can also trigger for unknown interrupts. The message should be more accurate, such as 'Cannot handle unknown trap (interrupt or exception)' to reflect that `Trap` encompasses both interrupts and exceptions."
+        },
+        {
+          "path": "ostd/src/arch/riscv/boot/ap_boot.S",
+          "line": 43,
+          "diff_hunk": "@@ -0,0 +1,115 @@\n+/* SPDX-License-Identifier: MPL-2.0 */\n+\n+// The boot routine executed by application processors (APs) on RISC-V.\n+\n+SATP_MODE_SV39         = 8 << 60\n+SATP_MODE_SV48         = 9 << 60\n+SATP_PPN_SHIFT         = 0\n+PAGE_SHIFT             = 12\n+KERNEL_VMA             = 0xffffffff00000000\n+\n+# This is to workaround <https://github.com/rust-lang/rust/issues/80608>.\n+.attribute arch, \"rv64imac\"\n+\n+.section \".ap_boot\", \"awx\", @progbits\n+.global ap_boot_start\n+.global __ap_boot_info_array_pointer\n+.global __ap_boot_page_table_pointer\n+\n+.balign 4096\n+ap_boot_start:\n+    # At this point:\n+    #  - a0 contains the hart ID;\n+    #  - a1 is the opaque parameter (not used here);\n+    #  - We're running in M-mode or S-mode depending on SBI implementation.\n+    \n+    # Save hart ID in t4 for later use (t4 is caller-saved but we'll be careful).\n+    mv      t4, a0\n+    \n+    # Load the page table address in SV48 mode and set SATP.\n+    la      t0, __ap_boot_page_table_pointer - KERNEL_VMA\n+    ld      t1, 0(t0)                   # Load page table physical address.\n+    li      t2, SATP_MODE_SV48          # SV48 mode.\n+    srli    t1, t1, PAGE_SHIFT - SATP_PPN_SHIFT\n+    or      t1, t1, t2\n+    csrw    satp, t1\n+\n+    # Check if the write to satp succeeds.\n+    # Reference: <https://riscv.github.io/riscv-isa-manual/snapshot/privileged/#satp>.\n+    csrr    t3, satp\n+    beq     t3, t1, flush_tlb\n+\n+    # The page table is not SV48, we assume that the AP supports the same mode\n+    # as the BSPs. So the `__ap_boot_page_table_pointer` should be in SV39 mode.",
+          "body": "Corrected 'BSPs' to 'BSP' in the comment for grammatical consistency (singular form to match 'the AP').\n```suggestion\n    # as the BSP. So the `__ap_boot_page_table_pointer` should be in SV39 mode.\n```"
+        },
+        {
+          "path": "ostd/src/arch/riscv/boot/smp.rs",
+          "line": 168,
+          "diff_hunk": "@@ -2,16 +2,203 @@\n \n //! Multiprocessor Boot Support\n \n-use crate::{boot::smp::PerApRawInfo, mm::Paddr};\n+use core::arch::global_asm;\n+\n+use crate::{\n+    boot::smp::PerApRawInfo,\n+    cpu_local_cell,\n+    mm::{Paddr, Vaddr},\n+};\n+\n+// Include the AP boot assembly code\n+global_asm!(include_str!(\"ap_boot.S\"));\n \n pub(crate) fn count_processors() -> Option<u32> {\n-    Some(1)\n+    let mut hart_count = 0;\n+\n+    for_each_hart_id(|_| hart_count += 1);\n+\n+    if hart_count == 0 {\n+        None\n+    } else {\n+        Some(hart_count)\n+    }\n+}\n+\n+/// Brings up all application processors.\n+///\n+/// Following the x86 naming, all the harts that are not the bootstrapping hart\n+/// are \"application processors\".\n+///\n+/// # Safety\n+///\n+/// The caller must ensure that\n+///  1. we're in the boot context of the BSP,\n+///  2. all APs have not yet been booted, and\n+///  3. the arguments are valid to boot APs.\n+pub(crate) unsafe fn bringup_all_aps(info_ptr: *const PerApRawInfo, pt_ptr: Paddr, num_cpus: u32) {\n+    if num_cpus <= 1 {\n+        return; // No APs to bring up\n+    }\n+\n+    // SAFETY: The caller ensures we're in the boot context and\n+    // the arguments are valid\n+    unsafe {\n+        fill_boot_info_ptr(info_ptr);\n+        fill_boot_page_table_ptr(pt_ptr);\n+    }\n+\n+    let bsp_id = get_bootstrap_hart_id();\n+\n+    log::info!(\"Bootstrapping hart is {}, booting all other harts\", bsp_id);\n+\n+    for_each_hart_id(|hart_id| {\n+        if hart_id != bsp_id {\n+            // SAFETY: Hart IDs cannot overlap so it hasn't booted.\n+            // Other safety constraints are upheld by the caller.\n+            unsafe { bringup_ap(hart_id) };\n+        }\n+    });\n+}\n+\n+fn for_each_hart_id(mut f: impl FnMut(u32)) {\n+    // Count CPU nodes in the device tree\n+    // RISC-V device trees typically have CPU nodes under /cpus\n+    let Some(device_tree) = super::DEVICE_TREE.get() else {\n+        f(0);\n+        return;\n+    };\n+    let Some(cpus_node) = device_tree.find_node(\"/cpus\") else {\n+        f(0);\n+        return;\n+    };\n+\n+    cpus_node.children().for_each(|cpu_node| {\n+        if let Some(device_type) = cpu_node.property(\"device_type\") {\n+            if device_type.as_str() == Some(\"cpu\") {\n+                if let Some(reg) = cpu_node.property(\"reg\") {\n+                    f(reg.as_usize().unwrap() as u32);\n+                }\n+            }\n+        }\n+    })\n+}\n+\n+/// # Safety\n+///\n+/// The caller must ensure that\n+///  1. we're in the boot context of the BSP,\n+///  2. and the `hart_id` hart hasn't booted.\n+unsafe fn bringup_ap(hart_id: u32) {\n+    log::info!(\"Starting hart {}\", hart_id);\n+\n+    // Use SBI to start the hart directly at the AP boot code\n+    let result = sbi_rt::hart_start(\n+        hart_id as usize,\n+        get_ap_boot_start_addr(),\n+        /* Unused */ 0,\n+    );\n+\n+    if result.error == 0 {\n+        log::debug!(\"Successfully started hart {}\", hart_id);\n+    } else {\n+        log::error!(\n+            \"Failed to start hart {}: error code {}\",\n+            hart_id,\n+            result.error\n+        );\n+    }\n+}\n+\n+/// Fills the AP boot info array pointer.\n+///\n+/// # Safety\n+///\n+/// The caller must ensure that the provided `info_ptr` is valid.\n+unsafe fn fill_boot_info_ptr(info_ptr: *const PerApRawInfo) {\n+    extern \"C\" {\n+        static mut __ap_boot_info_array_pointer: *const PerApRawInfo;\n+    }\n+\n+    // SAFETY: Caller ensures pointer validity\n+    // We can directly write to the symbol since we're not copying the code\n+    unsafe {\n+        __ap_boot_info_array_pointer = info_ptr;\n+    }\n+}\n+\n+/// Fills the AP boot page table pointer.\n+///\n+/// # Safety\n+///\n+/// The caller must ensure that the page table address is valid.\n+unsafe fn fill_boot_page_table_ptr(pt_ptr: Paddr) {\n+    extern \"C\" {\n+        static mut __ap_boot_page_table_pointer: Paddr;\n+    }\n+\n+    // SAFETY: Caller ensures page table validity\n+    // We can directly write to the symbol since we're not copying the code\n+    unsafe {\n+        __ap_boot_page_table_pointer = pt_ptr;\n+    }\n+}\n+\n+fn get_ap_boot_start_addr() -> Paddr {\n+    const KERNEL_VMA: Vaddr = 0xffffffff00000000;\n+\n+    let addr: Paddr;\n+\n+    // We need to load the address of the symbol in assembly to avoid the\n+    // linker relocation error. The symbol is not reachable using IP-offset\n+    // addressing without the virtual offset.\n+    unsafe {\n+        core::arch::asm!(\n+            \"la {0}, ap_boot_start + {1}\",\n+            out(reg) addr,\n+            const KERNEL_VMA,\n+        );\n+    }\n+\n+    addr - KERNEL_VMA\n+}\n+\n+fn get_bootstrap_hart_id() -> u32 {\n+    // SAFETY: This function is only called after `riscv_boot` has written the\n+    // ID. There must be a fence after the write if we are APs, and No other",
+          "body": "Corrected capitalization of 'No' to 'no' in the comment for grammatical consistency.\n```suggestion\n    // ID. There must be a fence after the write if we are APs, and no other\n```"
+        },
+        {
+          "path": "ostd/src/arch/riscv/boot/ap_boot.S",
+          "line": 6,
+          "diff_hunk": "@@ -0,0 +1,115 @@\n+/* SPDX-License-Identifier: MPL-2.0 */\n+\n+// The boot routine executed by application processors (APs) on RISC-V.\n+\n+SATP_MODE_SV39         = 8 << 60\n+SATP_MODE_SV48         = 9 << 60",
+          "body": "The bit shift operations `8 << 60` and `9 << 60` will result in 0 in the assembler because these constants are evaluated as 32-bit or 64-bit signed integers, and shifting by 60 bits exceeds the meaningful range. For RISC-V SATP mode bits, you should use hexadecimal constants instead: `SATP_MODE_SV39 = 0x8000000000000000` and `SATP_MODE_SV48 = 0x9000000000000000`.\n```suggestion\nSATP_MODE_SV39         = 0x8000000000000000\nSATP_MODE_SV48         = 0x9000000000000000\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-05T07:23:27Z",
+      "body": "Thanks for the great work on RISC-V SMP support. I have some comments on the current API design.\n\nAlso about the AP bootup logic, check https://github.com/asterinas/asterinas/pull/2547#issuecomment-3489233280.",
+      "comments": [
+        {
+          "path": ".github/workflows/test_riscv.yml",
+          "line": 43,
+          "diff_hunk": "@@ -34,9 +34,11 @@ jobs:\n       matrix:\n         include:\n           - test_id: 'boot-debug'\n+            smp: 4\n \n           - test_id: 'boot-release'\n             release: true\n+            smp: 4\n \n           - test_id: 'syscall-release'\n             release: true",
+          "body": "I tried the LTP test under `-smp=4` and it seems to work. We may want to have it in the CI as well."
+        },
+        {
+          "path": "ostd/src/arch/riscv/trap/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -47,14 +50,17 @@ extern \"C\" fn trap_handler(f: &mut TrapFrame) {\n     }\n \n     let scause = riscv::register::scause::read();\n-    let exception = match scause.cause() {\n+    let Ok(cause) = Trap::<Interrupt, Exception>::try_from(scause.cause()) else {\n+        panic!(\n+            \"Cannot handle unknown trap, scause: {:#x}, trapframe: {:#x?}.\",\n+            scause.bits(),\n+            f\n+        );\n+    };\n+\n+    let exception = match cause {\n         Trap::Interrupt(interrupt) => {\n-            call_irq_callback_functions_by_scause(\n-                f,\n-                scause.bits(),\n-                interrupt,\n-                PrivilegeLevel::Kernel,\n-            );\n+            call_timer_soft_or_ext_irq_callbacks(f, interrupt, PrivilegeLevel::Kernel);",
+          "body": "Maybe we don't need a wrapper for `call_irq_callback_functions` now that all interrupts are handled with the `HwIrqLine` abstraction. How about this?\r\n\r\n```rust\r\ncall_irq_callback_functions(\r\n    trap_frame,\r\n    &HwIrqLine::new(interrupt),\r\n    PrivilegeLevel::Kernel\r\n);\r\n```\r\nand here the `HwIrqLine::new` should be like\r\n```rust\r\n// in arch/irq/mod.rs\r\nimpl HwIrqLine {\r\n    fn new(interrupt: Interrupt) -> Self {\r\n        match interrupt {\r\n        // ....\r\n        }\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 25,
+          "diff_hunk": "@@ -15,13 +17,54 @@ impl HwCpuId {\n     }\n }\n \n-/// Sends a general inter-processor interrupt (IPI) to the specified CPU.\n-///\n-/// # Safety\n-///\n-/// The caller must ensure that the interrupt number is valid and that\n-/// the corresponding handler is configured correctly on the remote CPU.\n-/// Furthermore, invoking the interrupt handler must also be safe.\n-pub(crate) unsafe fn send_ipi(_hw_cpu_id: HwCpuId, _irq_num: u8, _guard: &dyn PinCurrentCpu) {\n-    unimplemented!()\n+const IPI_IRQ_NUM_UNINIT: usize = usize::MAX;\n+static IPI_IRQ_NUM: AtomicUsize = AtomicUsize::new(IPI_IRQ_NUM_UNINIT);\n+\n+pub(crate) struct IpiGlobalData {\n+    irq: IrqLine,\n+}",
+          "body": "For the existing three architectures' implementation, no information other than the `irq_num` is used (actually only x86 used that), right? So I don't really see the point of this `IpiGlobalData` struct. Even if some architectures do need some additional data for IPI, it should be separated from the IPI handling logics, i.e. the `IrqLine` stuff, I think.\n\nRISC-V timer's implementation may work here as well.\nhttps://github.com/asterinas/asterinas/blob/ff021e0b89811c92069950a5a96ef41f9860de0b/ostd/src/arch/riscv/timer/mod.rs#L18-L19\n"
+        },
+        {
+          "path": "ostd/src/arch/riscv/irq/chip/mod.rs",
+          "line": 53,
+          "diff_hunk": "@@ -46,6 +45,34 @@ pub(in crate::arch) unsafe fn init(io_mem_builder: &IoMemAllocatorBuilder) {\n     // initialization, and we ensure that only the external interrupt bit is\n     // set without affecting other interrupt sources.\n     unsafe { riscv::register::sie::set_sext() };\n+\n+    // SAFETY: Accessing the `sie` CSR to enable the software interrupt in the\n+    // BSP is safe here, with the same reasoning as above.\n+    unsafe {\n+        riscv::register::sie::set_ssoft();\n+    }",
+          "body": "Software interrupts are not managed by the `IrqChip` abstraction so maybe this should be done in a `arch::irq::ipi::init`. Also you can move the `IpiGlobalData::init`'s work to that function. Check https://github.com/asterinas/asterinas/pull/2547#discussion_r2493229169."
+        },
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 67,
+          "diff_hunk": "@@ -60,6 +60,16 @@ pub(super) unsafe fn init() {\n         timer_irq\n     });\n \n+    // SAFETY: The caller ensures that this is only called once on the boot hart.\n+    unsafe { init_current_hart() };\n+}\n+\n+/// Initializes the timer on the hart other than the initializing hart.",
+          "body": "It seems that the \"initializing hart\" also uses this function."
+        },
+        {
+          "path": "ostd/src/arch/riscv/mod.rs",
+          "line": 57,
+          "diff_hunk": "@@ -45,22 +45,42 @@ pub(crate) unsafe fn late_init_on_bsp() {\n     // operations having been performed.\n     unsafe { irq::chip::init(&io_mem_builder) };\n \n-    // SAFETY: We're on the BSP and we're ready to boot all APs.\n-    unsafe { crate::boot::smp::boot_all_aps() };\n-\n     // SAFETY: This function is called once and at most once at a proper timing\n     // in the boot context of the BSP, with no timer-related operations having\n     // been performed.\n     unsafe { timer::init() };\n \n+    // SAFETY:\n+    // 1. The caller ensures that the function is only called once in the\n+    //    boot context of the BSP.\n+    // 2. The caller ensures that the function is called after the kernel\n+    //    page table is activated on the BSP.",
+          "body": "This is not the safety requirement of the `boot_all_aps` function."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-05T09:37:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/trap/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -47,14 +50,17 @@ extern \"C\" fn trap_handler(f: &mut TrapFrame) {\n     }\n \n     let scause = riscv::register::scause::read();\n-    let exception = match scause.cause() {\n+    let Ok(cause) = Trap::<Interrupt, Exception>::try_from(scause.cause()) else {\n+        panic!(\n+            \"Cannot handle unknown trap, scause: {:#x}, trapframe: {:#x?}.\",\n+            scause.bits(),\n+            f\n+        );\n+    };\n+\n+    let exception = match cause {\n         Trap::Interrupt(interrupt) => {\n-            call_irq_callback_functions_by_scause(\n-                f,\n-                scause.bits(),\n-                interrupt,\n-                PrivilegeLevel::Kernel,\n-            );\n+            call_timer_soft_or_ext_irq_callbacks(f, interrupt, PrivilegeLevel::Kernel);",
+          "body": "The external interrupts' irq line are read from the `IRQ_CHIP`. And in the processing logic multiple IrqLines are involved. Seems not a trivial refactor here?\r\n\r\n```\r\nInterrupt::SupervisorExternal => {\r\n    // No races because we are in IRQs.\r\n    let current_cpu = CpuId::current_racy().into();\r\n    while let Some(hw_irq_line) = IRQ_CHIP.get().unwrap().claim_interrupt(current_cpu) {\r\n        call_irq_callback_functions(trap_frame, &hw_irq_line, priv_level);\r\n    }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-05T09:55:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 25,
+          "diff_hunk": "@@ -15,13 +17,54 @@ impl HwCpuId {\n     }\n }\n \n-/// Sends a general inter-processor interrupt (IPI) to the specified CPU.\n-///\n-/// # Safety\n-///\n-/// The caller must ensure that the interrupt number is valid and that\n-/// the corresponding handler is configured correctly on the remote CPU.\n-/// Furthermore, invoking the interrupt handler must also be safe.\n-pub(crate) unsafe fn send_ipi(_hw_cpu_id: HwCpuId, _irq_num: u8, _guard: &dyn PinCurrentCpu) {\n-    unimplemented!()\n+const IPI_IRQ_NUM_UNINIT: usize = usize::MAX;\n+static IPI_IRQ_NUM: AtomicUsize = AtomicUsize::new(IPI_IRQ_NUM_UNINIT);\n+\n+pub(crate) struct IpiGlobalData {\n+    irq: IrqLine,\n+}",
+          "body": "The point is, only RISC-V needs to know the IRQ number of the software interrupt when handling interrupts in arch-specific code. The `IrqLine` of IPI was originally initialized in an arch-agnostic code.\r\n\r\nAn alternative is to expose the API of getting the IRQ number of RISC-V in arch-agnostic code (`smp.rs`).\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-05T11:30:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 25,
+          "diff_hunk": "@@ -15,13 +17,54 @@ impl HwCpuId {\n     }\n }\n \n-/// Sends a general inter-processor interrupt (IPI) to the specified CPU.\n-///\n-/// # Safety\n-///\n-/// The caller must ensure that the interrupt number is valid and that\n-/// the corresponding handler is configured correctly on the remote CPU.\n-/// Furthermore, invoking the interrupt handler must also be safe.\n-pub(crate) unsafe fn send_ipi(_hw_cpu_id: HwCpuId, _irq_num: u8, _guard: &dyn PinCurrentCpu) {\n-    unimplemented!()\n+const IPI_IRQ_NUM_UNINIT: usize = usize::MAX;\n+static IPI_IRQ_NUM: AtomicUsize = AtomicUsize::new(IPI_IRQ_NUM_UNINIT);\n+\n+pub(crate) struct IpiGlobalData {\n+    irq: IrqLine,\n+}",
+          "body": "Or we can move `smp::init` into `arch` so it looks more like the timer."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-05T15:08:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/trap/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -47,14 +50,17 @@ extern \"C\" fn trap_handler(f: &mut TrapFrame) {\n     }\n \n     let scause = riscv::register::scause::read();\n-    let exception = match scause.cause() {\n+    let Ok(cause) = Trap::<Interrupt, Exception>::try_from(scause.cause()) else {\n+        panic!(\n+            \"Cannot handle unknown trap, scause: {:#x}, trapframe: {:#x?}.\",\n+            scause.bits(),\n+            f\n+        );\n+    };\n+\n+    let exception = match cause {\n         Trap::Interrupt(interrupt) => {\n-            call_irq_callback_functions_by_scause(\n-                f,\n-                scause.bits(),\n-                interrupt,\n-                PrivilegeLevel::Kernel,\n-            );\n+            call_timer_soft_or_ext_irq_callbacks(f, interrupt, PrivilegeLevel::Kernel);",
+          "body": "OK I guess we have to keep it as is now. Or we can handle one interrupt per trap but that would introduce additional overhead when there are multiple interrupts pending."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T05:42:15Z",
+      "body": "Thanks for the revision!",
+      "comments": [
+        {
+          "path": ".github/workflows/test_riscv.yml",
+          "line": 47,
+          "diff_hunk": "@@ -33,13 +33,15 @@ jobs:\n     strategy:\n       matrix:\n         include:\n-          - test_id: 'boot-debug'\n+          - test_id: 'boot-debug-smp4'\n+            smp: 4\n \n           - test_id: 'boot-release'\n             release: true\n \n-          - test_id: 'syscall-release'\n+          - test_id: 'syscall-release-smp4'\n             release: true\n+            smp: 4",
+          "body": "I guess we may want to keep a syscall test without smp as well."
+        },
+        {
+          "path": "ostd/src/smp.rs",
+          "line": 96,
+          "diff_hunk": "@@ -97,12 +93,11 @@ fn do_inter_processor_call(_trapframe: &TrapFrame) {\n }\n \n pub(super) fn init() {\n-    IPI_GLOBAL_DATA.call_once(|| {\n-        let mut irq = IrqLine::alloc().unwrap();\n-        irq.on_active(do_inter_processor_call);\n+    crate::arch::irq::ipi::init();",
+          "body": "How about calling this function in `arch::late_init_on_bsp` ao that  the `arch::irq::ipi` module can stay private?"
+        },
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 24,
+          "diff_hunk": "@@ -15,13 +19,67 @@ impl HwCpuId {\n     }\n }\n \n+static IPI_IRQ: Once<IrqLine> = Once::new();\n+const IPI_IRQ_NUM_UNINIT: usize = usize::MAX;\n+static IPI_IRQ_NUM: AtomicUsize = AtomicUsize::new(IPI_IRQ_NUM_UNINIT);",
+          "body": "Currently in our codebase we are assuming the `irq_num` to be an u8 integer. This should be enough in most cases and we'd better keep consistent with current implementation, at least in this PR.\nhttps://github.com/asterinas/asterinas/blob/e336882eee9d556480caafa267d097b7116c02c2/ostd/src/arch/riscv/timer/mod.rs#L18-L19\nhttps://github.com/asterinas/asterinas/blob/cdeb9ec5fd68603e48ec543c4f8ea88cfc97b2f4/ostd/src/irq/bottom_half.rs#L38-L40"
+        },
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 50,
+          "diff_hunk": "@@ -15,13 +19,67 @@ impl HwCpuId {\n     }\n }\n \n+static IPI_IRQ: Once<IrqLine> = Once::new();\n+const IPI_IRQ_NUM_UNINIT: usize = usize::MAX;\n+static IPI_IRQ_NUM: AtomicUsize = AtomicUsize::new(IPI_IRQ_NUM_UNINIT);\n+\n+/// Initializes global IPI state.\n+pub(crate) fn init() {\n+    let mut irq = IrqLine::alloc().unwrap();\n+    IPI_IRQ_NUM.store(irq.num() as usize, Ordering::Relaxed);\n+    // SAFETY: This will be called upon an inter-processor interrupt.\n+    irq.on_active(|f| unsafe { crate::smp::do_inter_processor_call(f) });\n+    IPI_IRQ.call_once(|| irq);\n+}\n+\n+/// Initializes the IPI-related state on this CPU.\n+///\n+/// # Safety\n+///\n+/// This function can only be called before any other IPI-related function is\n+/// called.\n+pub(in crate::arch) unsafe fn init_this_cpu() {\n+    // SAFETY: Enabling the software interrupts is safe here.\n+    unsafe {\n+        riscv::register::sie::set_ssoft();\n+    }\n+}\n+\n+pub(crate) struct IpiGlobalData {\n+    irq: IrqLine,\n+}",
+          "body": "This is no longer in use, right?"
+        },
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 85,
+          "diff_hunk": "@@ -15,13 +19,67 @@ impl HwCpuId {\n     }\n }\n \n+static IPI_IRQ: Once<IrqLine> = Once::new();\n+const IPI_IRQ_NUM_UNINIT: usize = usize::MAX;\n+static IPI_IRQ_NUM: AtomicUsize = AtomicUsize::new(IPI_IRQ_NUM_UNINIT);\n+\n+/// Initializes global IPI state.\n+pub(crate) fn init() {\n+    let mut irq = IrqLine::alloc().unwrap();\n+    IPI_IRQ_NUM.store(irq.num() as usize, Ordering::Relaxed);\n+    // SAFETY: This will be called upon an inter-processor interrupt.\n+    irq.on_active(|f| unsafe { crate::smp::do_inter_processor_call(f) });\n+    IPI_IRQ.call_once(|| irq);\n+}\n+\n+/// Initializes the IPI-related state on this CPU.\n+///\n+/// # Safety\n+///\n+/// This function can only be called before any other IPI-related function is\n+/// called.\n+pub(in crate::arch) unsafe fn init_this_cpu() {\n+    // SAFETY: Enabling the software interrupts is safe here.\n+    unsafe {\n+        riscv::register::sie::set_ssoft();\n+    }\n+}\n+\n+pub(crate) struct IpiGlobalData {\n+    irq: IrqLine,\n+}\n+\n /// Sends a general inter-processor interrupt (IPI) to the specified CPU.\n ///\n /// # Safety\n ///\n /// The caller must ensure that the interrupt number is valid and that\n /// the corresponding handler is configured correctly on the remote CPU.\n /// Furthermore, invoking the interrupt handler must also be safe.\n-pub(crate) unsafe fn send_ipi(_hw_cpu_id: HwCpuId, _irq_num: u8, _guard: &dyn PinCurrentCpu) {\n-    unimplemented!()\n+#[expect(unused_variables)]\n+pub(crate) unsafe fn send_ipi(hw_cpu_id: HwCpuId, guard: &dyn PinCurrentCpu) {\n+    const XLEN: usize = core::mem::size_of::<usize>() * 8;\n+    const XLEN_MASK: usize = XLEN - 1;\n+\n+    let hart_id = hw_cpu_id.0 as usize;\n+    let hart_mask_base = hart_id & !XLEN_MASK;\n+    let hart_mask = 1 << (hart_id & XLEN_MASK);\n+\n+    let ret = sbi_rt::send_ipi(sbi_rt::HartMask::from_mask_base(hart_mask, hart_mask_base));\n+\n+    if ret.error == 0 {\n+        log::debug!(\"Successfully sent IPI to hart {}\", hw_cpu_id.0);\n+    } else {\n+        log::error!(\n+            \"Failed to send IPI to hart {}: error code {}\",\n+            hw_cpu_id.0,\n+            ret.error\n+        );\n+    }\n+}\n+\n+pub(in crate::arch) fn get_ipi_irq_num() -> usize {\n+    let n = IPI_IRQ_NUM.load(Ordering::Relaxed);\n+    assert!(n != IPI_IRQ_NUM_UNINIT);\n+    n\n }",
+          "body": "This wrapper may not be that necessary? We `enable_local` at the very end of `ostd::init` and we must have initialized the IPI already by then."
+        },
+        {
+          "path": "ostd/src/arch/riscv/trap/mod.rs",
+          "line": 98,
+          "diff_hunk": "@@ -96,9 +95,8 @@ extern \"C\" fn trap_handler(f: &mut TrapFrame) {\n     disable_local_if(was_irq_enabled);\n }\n \n-pub(super) fn call_irq_callback_functions_by_scause(\n+pub(super) fn call_timer_soft_or_ext_irq_callbacks(",
+          "body": "Consider renaming this to `handle_irq`? There could be more kinds of interrupt in the future and we may want to handle all of them in this function."
+        },
+        {
+          "path": "ostd/src/arch/riscv/mod.rs",
+          "line": 87,
+          "diff_hunk": "@@ -45,22 +45,46 @@ pub(crate) unsafe fn late_init_on_bsp() {\n     // operations having been performed.\n     unsafe { irq::chip::init(&io_mem_builder) };\n \n-    // SAFETY: We're on the BSP and we're ready to boot all APs.\n-    unsafe { crate::boot::smp::boot_all_aps() };\n+    // SAFETY: This is called before any IPI-related operation is performed.\n+    unsafe { irq::ipi::init_this_cpu() };\n \n     // SAFETY: This function is called once and at most once at a proper timing\n     // in the boot context of the BSP, with no timer-related operations having\n     // been performed.\n     unsafe { timer::init() };\n \n+    // SAFETY: We're on the BSP and we're ready to boot all APs.\n+    unsafe { crate::boot::smp::boot_all_aps() };\n+\n     // SAFETY:\n     // 1. All the system device memory have been removed from the builder.\n     // 2. RISC-V platforms do not have port I/O.\n     unsafe { crate::io::init(io_mem_builder) };\n }\n \n+/// Initializes application-processor-specific state.\n+///\n+/// On RISC-V, Application Processors (APs) are harts that are not the\n+/// bootstrapping hart.\n+///\n+/// # Safety\n+///\n+/// This function must be called only once on each application processor.\n+/// And it should be called after the BSP's call to [`late_init_on_bsp`]\n+/// and before any other architecture-specific code in this module is called on\n+/// this AP.\n pub(crate) unsafe fn init_on_ap() {\n-    unimplemented!();\n+    // SAFETY: The safety is upheld by the caller.\n+    unsafe { trap::init() };\n+\n+    // SAFETY: The safety is upheld by the caller.\n+    unsafe { irq::chip::init_on_ap() };\n+\n+    // SAFETY: This is called before any IPI-related operation is performed.\n+    unsafe { irq::ipi::init_this_cpu() };\n+\n+    // SAFETY: The caller ensures that this function is only called once here.\n+    unsafe { timer::init_current_hart() };",
+          "body": "There are three names here. And the method of calling them is also confusing.\n\nI think we can find a unified way for naming and using these three. Would this kind of calling work?\n```\nlate_init_on_bsp -> init -> init_on_current_hart\ninit_on_ap -> init_on_current_hart\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-11T11:03:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 85,
+          "diff_hunk": "@@ -15,13 +19,67 @@ impl HwCpuId {\n     }\n }\n \n+static IPI_IRQ: Once<IrqLine> = Once::new();\n+const IPI_IRQ_NUM_UNINIT: usize = usize::MAX;\n+static IPI_IRQ_NUM: AtomicUsize = AtomicUsize::new(IPI_IRQ_NUM_UNINIT);\n+\n+/// Initializes global IPI state.\n+pub(crate) fn init() {\n+    let mut irq = IrqLine::alloc().unwrap();\n+    IPI_IRQ_NUM.store(irq.num() as usize, Ordering::Relaxed);\n+    // SAFETY: This will be called upon an inter-processor interrupt.\n+    irq.on_active(|f| unsafe { crate::smp::do_inter_processor_call(f) });\n+    IPI_IRQ.call_once(|| irq);\n+}\n+\n+/// Initializes the IPI-related state on this CPU.\n+///\n+/// # Safety\n+///\n+/// This function can only be called before any other IPI-related function is\n+/// called.\n+pub(in crate::arch) unsafe fn init_this_cpu() {\n+    // SAFETY: Enabling the software interrupts is safe here.\n+    unsafe {\n+        riscv::register::sie::set_ssoft();\n+    }\n+}\n+\n+pub(crate) struct IpiGlobalData {\n+    irq: IrqLine,\n+}\n+\n /// Sends a general inter-processor interrupt (IPI) to the specified CPU.\n ///\n /// # Safety\n ///\n /// The caller must ensure that the interrupt number is valid and that\n /// the corresponding handler is configured correctly on the remote CPU.\n /// Furthermore, invoking the interrupt handler must also be safe.\n-pub(crate) unsafe fn send_ipi(_hw_cpu_id: HwCpuId, _irq_num: u8, _guard: &dyn PinCurrentCpu) {\n-    unimplemented!()\n+#[expect(unused_variables)]\n+pub(crate) unsafe fn send_ipi(hw_cpu_id: HwCpuId, guard: &dyn PinCurrentCpu) {\n+    const XLEN: usize = core::mem::size_of::<usize>() * 8;\n+    const XLEN_MASK: usize = XLEN - 1;\n+\n+    let hart_id = hw_cpu_id.0 as usize;\n+    let hart_mask_base = hart_id & !XLEN_MASK;\n+    let hart_mask = 1 << (hart_id & XLEN_MASK);\n+\n+    let ret = sbi_rt::send_ipi(sbi_rt::HartMask::from_mask_base(hart_mask, hart_mask_base));\n+\n+    if ret.error == 0 {\n+        log::debug!(\"Successfully sent IPI to hart {}\", hw_cpu_id.0);\n+    } else {\n+        log::error!(\n+            \"Failed to send IPI to hart {}: error code {}\",\n+            hw_cpu_id.0,\n+            ret.error\n+        );\n+    }\n+}\n+\n+pub(in crate::arch) fn get_ipi_irq_num() -> usize {\n+    let n = IPI_IRQ_NUM.load(Ordering::Relaxed);\n+    assert!(n != IPI_IRQ_NUM_UNINIT);\n+    n\n }",
+          "body": "Otherwise we should make `IPI_IRQ_NUM`, `pub(in crate::arch)`, then there will be no way to prevent others from modifying it.\r\n\r\nNevertheless I have removed the logic since accessing through `IPI_IRQ` is efficient enough."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-11T11:28:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/mod.rs",
+          "line": 87,
+          "diff_hunk": "@@ -45,22 +45,46 @@ pub(crate) unsafe fn late_init_on_bsp() {\n     // operations having been performed.\n     unsafe { irq::chip::init(&io_mem_builder) };\n \n-    // SAFETY: We're on the BSP and we're ready to boot all APs.\n-    unsafe { crate::boot::smp::boot_all_aps() };\n+    // SAFETY: This is called before any IPI-related operation is performed.\n+    unsafe { irq::ipi::init_this_cpu() };\n \n     // SAFETY: This function is called once and at most once at a proper timing\n     // in the boot context of the BSP, with no timer-related operations having\n     // been performed.\n     unsafe { timer::init() };\n \n+    // SAFETY: We're on the BSP and we're ready to boot all APs.\n+    unsafe { crate::boot::smp::boot_all_aps() };\n+\n     // SAFETY:\n     // 1. All the system device memory have been removed from the builder.\n     // 2. RISC-V platforms do not have port I/O.\n     unsafe { crate::io::init(io_mem_builder) };\n }\n \n+/// Initializes application-processor-specific state.\n+///\n+/// On RISC-V, Application Processors (APs) are harts that are not the\n+/// bootstrapping hart.\n+///\n+/// # Safety\n+///\n+/// This function must be called only once on each application processor.\n+/// And it should be called after the BSP's call to [`late_init_on_bsp`]\n+/// and before any other architecture-specific code in this module is called on\n+/// this AP.\n pub(crate) unsafe fn init_on_ap() {\n-    unimplemented!();\n+    // SAFETY: The safety is upheld by the caller.\n+    unsafe { trap::init() };\n+\n+    // SAFETY: The safety is upheld by the caller.\n+    unsafe { irq::chip::init_on_ap() };\n+\n+    // SAFETY: This is called before any IPI-related operation is performed.\n+    unsafe { irq::ipi::init_this_cpu() };\n+\n+    // SAFETY: The caller ensures that this function is only called once here.\n+    unsafe { timer::init_current_hart() };",
+          "body": "init_on_ap and init_on_current_hart are different: current hart can be the bootstrapping hart.\r\n\r\nlet me avoid \"cpu\" in riscv code then."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-11T16:29:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/mod.rs",
+          "line": 87,
+          "diff_hunk": "@@ -45,22 +45,46 @@ pub(crate) unsafe fn late_init_on_bsp() {\n     // operations having been performed.\n     unsafe { irq::chip::init(&io_mem_builder) };\n \n-    // SAFETY: We're on the BSP and we're ready to boot all APs.\n-    unsafe { crate::boot::smp::boot_all_aps() };\n+    // SAFETY: This is called before any IPI-related operation is performed.\n+    unsafe { irq::ipi::init_this_cpu() };\n \n     // SAFETY: This function is called once and at most once at a proper timing\n     // in the boot context of the BSP, with no timer-related operations having\n     // been performed.\n     unsafe { timer::init() };\n \n+    // SAFETY: We're on the BSP and we're ready to boot all APs.\n+    unsafe { crate::boot::smp::boot_all_aps() };\n+\n     // SAFETY:\n     // 1. All the system device memory have been removed from the builder.\n     // 2. RISC-V platforms do not have port I/O.\n     unsafe { crate::io::init(io_mem_builder) };\n }\n \n+/// Initializes application-processor-specific state.\n+///\n+/// On RISC-V, Application Processors (APs) are harts that are not the\n+/// bootstrapping hart.\n+///\n+/// # Safety\n+///\n+/// This function must be called only once on each application processor.\n+/// And it should be called after the BSP's call to [`late_init_on_bsp`]\n+/// and before any other architecture-specific code in this module is called on\n+/// this AP.\n pub(crate) unsafe fn init_on_ap() {\n-    unimplemented!();\n+    // SAFETY: The safety is upheld by the caller.\n+    unsafe { trap::init() };\n+\n+    // SAFETY: The safety is upheld by the caller.\n+    unsafe { irq::chip::init_on_ap() };\n+\n+    // SAFETY: This is called before any IPI-related operation is performed.\n+    unsafe { irq::ipi::init_this_cpu() };\n+\n+    // SAFETY: The caller ensures that this function is only called once here.\n+    unsafe { timer::init_current_hart() };",
+          "body": "> let me avoid \"cpu\" in riscv code then.\r\n\r\nSo why should avoid \"cpu\"? Perhaps \"hart\" is more accurate?\r\n\r\nBut:\r\nhttps://github.com/asterinas/asterinas/blob/0615e6f6424ead8e12d73670428149fa7270571f/ostd/src/cpu/id.rs#L165\r\n\r\nA more serious architecture-specific case is:\r\nhttps://github.com/asterinas/asterinas/blob/0615e6f6424ead8e12d73670428149fa7270571f/ostd/src/arch/x86/trap/mod.rs#L119-L127\r\n\r\nFor clarity, I think we should rename them to:\r\n```rust\r\npub(crate) unsafe fn init_on_cpu() {\r\n    // SAFETY: We're in the boot context, so no preemption can occur.\r\n    unsafe { gdt::init_on_cpu() };\r\n\r\n    idt::init_on_cpu();\r\n\r\n    // SAFETY: `gdt::init_on_cpu` has been called before.\r\n    unsafe { syscall::init_on_cpu() };\r\n}\r\n```\r\nI think it's simpler to apply the same change to both the x86 and RISC-V architectures, so they will both have `trap::init_on_cpu` [^1]. Since we'll have `trap::init_on_cpu`, I think it would be best to give the other initialization methods the same name to maintain consistency.\r\n\r\n [^1]: Actually, we must do this now because it [is called from `boot/smp.rs`](https://github.com/asterinas/asterinas/blob/0615e6f6424ead8e12d73670428149fa7270571f/ostd/src/boot/smp.rs#L137), and it cannot have different names for different architectures unless we first move it to the `arch` module."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T03:22:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/mod.rs",
+          "line": 87,
+          "diff_hunk": "@@ -45,22 +45,46 @@ pub(crate) unsafe fn late_init_on_bsp() {\n     // operations having been performed.\n     unsafe { irq::chip::init(&io_mem_builder) };\n \n-    // SAFETY: We're on the BSP and we're ready to boot all APs.\n-    unsafe { crate::boot::smp::boot_all_aps() };\n+    // SAFETY: This is called before any IPI-related operation is performed.\n+    unsafe { irq::ipi::init_this_cpu() };\n \n     // SAFETY: This function is called once and at most once at a proper timing\n     // in the boot context of the BSP, with no timer-related operations having\n     // been performed.\n     unsafe { timer::init() };\n \n+    // SAFETY: We're on the BSP and we're ready to boot all APs.\n+    unsafe { crate::boot::smp::boot_all_aps() };\n+\n     // SAFETY:\n     // 1. All the system device memory have been removed from the builder.\n     // 2. RISC-V platforms do not have port I/O.\n     unsafe { crate::io::init(io_mem_builder) };\n }\n \n+/// Initializes application-processor-specific state.\n+///\n+/// On RISC-V, Application Processors (APs) are harts that are not the\n+/// bootstrapping hart.\n+///\n+/// # Safety\n+///\n+/// This function must be called only once on each application processor.\n+/// And it should be called after the BSP's call to [`late_init_on_bsp`]\n+/// and before any other architecture-specific code in this module is called on\n+/// this AP.\n pub(crate) unsafe fn init_on_ap() {\n-    unimplemented!();\n+    // SAFETY: The safety is upheld by the caller.\n+    unsafe { trap::init() };\n+\n+    // SAFETY: The safety is upheld by the caller.\n+    unsafe { irq::chip::init_on_ap() };\n+\n+    // SAFETY: This is called before any IPI-related operation is performed.\n+    unsafe { irq::ipi::init_this_cpu() };\n+\n+    // SAFETY: The caller ensures that this function is only called once here.\n+    unsafe { timer::init_current_hart() };",
+          "body": "Resolved by #2576 "
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T08:21:08Z",
+      "body": "Thanks for addressing the comments. This should be my final review.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/irq/chip/mod.rs",
+          "line": 62,
+          "diff_hunk": "@@ -41,10 +40,24 @@ pub(in crate::arch) unsafe fn init(io_mem_builder: &IoMemAllocatorBuilder) {\n     IRQ_CHIP.call_once(|| IrqChip {\n         plics: SpinLock::new(plics.into_boxed_slice()),\n     });\n-    // SAFETY: Accessing the `sie` CSR to enable the external interrupt is\n-    // safe here because this function is only called during PLIC\n-    // initialization, and we ensure that only the external interrupt bit is\n-    // set without affecting other interrupt sources.\n+    // SAFETY: Accessing the `sie` CSR to enable the external interrupt is safe\n+    // here because this function is only called during PLIC initialization,\n+    // and we ensure that only the external interrupt bit is set without\n+    // affecting other interrupt sources.\n+    unsafe { riscv::register::sie::set_sext() };\n+}\n+\n+/// Initializes application-processor-specific PLIC state.\n+///\n+/// # Safety\n+///\n+/// This function is safe to call on the following conditions:\n+/// 1. It is called once and at most once on this AP.\n+/// 2. It is called before any other public functions of this module is called\n+///    on this AP.\n+pub(in crate::arch) unsafe fn init_on_ap() {\n+    // SAFETY: Accessing the `sie` CSR to enable the external interrupt is safe\n+    // here due to the same reasons mentioned in `init`.\n     unsafe { riscv::register::sie::set_sext() };\n }",
+          "body": "Here it's basically the same pattern as in `arch::irq::ipi`. We'd better adopt a consistent way so that it won't confuse the caller. Maybe export an `init_current_hart` for both modules?\nhttps://github.com/junyang-zh/asterinas/blob/edfc04484a1e8944b554d3ac8fe841ea22ec2ae0/ostd/src/arch/riscv/irq/ipi.rs#L22-L49"
+        },
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 20,
+          "diff_hunk": "@@ -15,13 +17,62 @@ impl HwCpuId {\n     }\n }\n \n+pub(in crate::arch) static IPI_IRQ: Once<IrqLine> = Once::new();",
+          "body": "For the same reason why we remove the `IPI_IRQ_NUM`, should we remove `TIMER_IRQ_NUM` in a separate commit as well?"
+        },
+        {
+          "path": "ostd/src/arch/riscv/cpu/context.rs",
+          "line": 202,
+          "diff_hunk": "@@ -186,14 +188,13 @@ impl UserContextApiInternal for UserContext {\n             self.user_context.run();\n \n             let scause = riscv::register::scause::read();\n-            match scause.cause() {\n+            let Ok(cause) = Trap::<Interrupt, Exception>::try_from(scause.cause()) else {\n+                self.exception = Some(CpuException::Unknown);\n+                break ReturnReason::UserException;\n+            };",
+          "body": "Here we also rule out unknown interrupt types, right? In x86 we manually register interrupts so we can make sure there are no unknown interrupts. I'm not sure how we want to deal with unknown interrupts in RISC-V.\n\nIn current implementation it would emit a fault signal and terminate the user process. It should be okay for unknown exceptions since they are synchronous and caused by the instruction stream itself.\n\nBut interrupts are asynchronous and they're not directly related to the process so we shouldn't just terminate the process. Maybe we can add a fallback handler for unknown interrupts that adds a log line and does nothing else? Or we can just panic like we do in kernel trap handler."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T11:20:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/cpu/context.rs",
+          "line": 202,
+          "diff_hunk": "@@ -186,14 +188,13 @@ impl UserContextApiInternal for UserContext {\n             self.user_context.run();\n \n             let scause = riscv::register::scause::read();\n-            match scause.cause() {\n+            let Ok(cause) = Trap::<Interrupt, Exception>::try_from(scause.cause()) else {\n+                self.exception = Some(CpuException::Unknown);\n+                break ReturnReason::UserException;\n+            };",
+          "body": "~~I did not notice an API from the new `riscv` crate to tell if an unknown `scause` is a trap or interrupt. Let me take a look.~~\r\n\r\nSorry. I am stupid. This is an enum. Thank you for pointing it out."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T13:38:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/irq/ipi.rs",
+          "line": 20,
+          "diff_hunk": "@@ -15,13 +17,62 @@ impl HwCpuId {\n     }\n }\n \n+pub(in crate::arch) static IPI_IRQ: Once<IrqLine> = Once::new();",
+          "body": "I found if we do not use an `IPI_IRQ_NUM`, we can always panic on issuing IPI if the IPI module is not initialized (because we check using `Once`). And the check using `Once` is actually cheap (read-only operation on a shared cacheline), similar to the atomic variable approach. Therefore, there's no need to make `unsafe` the IPI's `init` function.\r\n\r\nMaintaining duplicate state is bad (but not quite a significant problem in this case).\r\n\r\nI will add another commit removing `TIMER_IRQ_NUM`."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-13T17:10:11Z",
+      "body": "All look good to me now. Thanks for the great work.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-14T02:13:52Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

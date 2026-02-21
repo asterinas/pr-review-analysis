@@ -1,0 +1,385 @@
+{
+  "number": 2215,
+  "title": "Add more fields in `/proc/*/stat` and `/proc/*/status`",
+  "url": "https://github.com/asterinas/asterinas/pull/2215",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-06-26T11:43:07Z",
+  "merged_at": "2025-07-02T12:13:47Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-30T03:10:37Z",
+      "body": "This PR looks good overall for me! I just have a few minor suggestions.",
+      "comments": [
+        {
+          "path": "ostd/src/timer/jiffies.rs",
+          "line": 52,
+          "diff_hunk": "@@ -36,10 +39,25 @@ impl Jiffies {\n     pub fn as_duration(self) -> Duration {\n         Duration::from_millis(self.0 * 1000 / TIMER_FREQ)\n     }\n+\n+    /// Gets the jiffies counts calculated from the [`Duration`].\n+    ///\n+    /// Returns a `Jiffies::MAX` on overflow.\n+    pub fn from_duration(duration: Duration) -> Self {",
+          "body": "I think there's some redundancy between`from_duration` and `From<Duration>`, also `as_duration` and `From<Jiffies>`.  Remove `from_duration` and `as_duration` or make them private may be better?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 818,
+          "diff_hunk": "@@ -813,6 +813,11 @@ impl<R> Vmar<R> {\n     pub fn get_rss_counter(&self, rss_type: RssType) -> usize {\n         self.0.get_rss_counter(rss_type)\n     }\n+\n+    /// Returns the virtual memory size in bytes.\n+    pub fn get_vsize(&self) -> usize {",
+          "body": "-> `get_vm_size`?\r\n\r\n`vsize` is the name in Linux, and we can have a more appropriate name in the `vmar` module."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 100,
+          "diff_hunk": "@@ -96,6 +97,13 @@ impl PosixThread {\n         &self.name\n     }\n \n+    pub fn thread_name_as_string(&self) -> Option<String> {",
+          "body": "I am not sure whether converting to `String` and releasing the lock afterwards will not cause race conditions, but the `thread_name_as_string` seems rather odd. \r\n\r\nPersonally, I think we can add `to_string` method to `ThreadName`, then we can do the converting at `ThreadName` level instead of at `PosixThread` level. By the way, I think the return type of `name()` in `ThreadName` can be converted to `Option<&CString>`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-30T03:15:59Z",
+      "body": "This is great work, making `ps` usable in Asterinas!",
+      "comments": [
+        {
+          "path": "ostd/src/timer/jiffies.rs",
+          "line": 60,
+          "diff_hunk": "@@ -36,10 +39,25 @@ impl Jiffies {\n     pub fn as_duration(self) -> Duration {\n         Duration::from_millis(self.0 * 1000 / TIMER_FREQ)\n     }\n+\n+    /// Gets the jiffies counts calculated from the [`Duration`].\n+    ///\n+    /// Returns a `Jiffies::MAX` on overflow.\n+    pub fn from_duration(duration: Duration) -> Self {\n+        let millis = duration.as_millis();\n+        let jiffies = (millis * TIMER_FREQ as u128).div_ceil(1000);\n+        jiffies.try_into().map(Self::new).unwrap_or(Self::MAX)\n+    }\n }\n \n impl From<Jiffies> for Duration {\n     fn from(value: Jiffies) -> Self {\n         value.as_duration()\n     }\n }\n+\n+impl From<Duration> for Jiffies {\n+    fn from(duration: Duration) -> Self {",
+          "body": " - First, this is not a correct use of the `From` trait.\r\n\r\nSee the [official documentations of the `From` trait](https://doc.rust-lang.org/std/convert/trait.From.html).\r\n> The From trait is intended for **perfect** conversions. If the conversion can fail or is not perfect, use [TryFrom](https://doc.rust-lang.org/std/convert/trait.TryFrom.html).\r\n> ...\r\n> The conversion is **lossless**: semantically, it should not lose or discard information. [..]\r\n\r\nThis is not a lossless conversion because you return `Jiffies::MAX` on overflow.\r\n\r\n - Second, it seems we should revise the clock API instead (see below). After that, I don't think you need to touch this file at all. If so, all changes in this file should be reverted."
+        },
+        {
+          "path": "kernel/src/time/clocks/cpu_clock.rs",
+          "line": 39,
+          "diff_hunk": "@@ -33,6 +33,12 @@ impl CpuClock {\n     pub fn add_time(&self, interval: Duration) {\n         *self.time.disable_irq().lock() += interval;\n     }\n+\n+    /// Returns the current time of this clock in jiffies, or `Jiffies::MAX`\n+    /// on overflow.\n+    pub fn read_time_in_jiffies(&self) -> Jiffies {",
+          "body": "Instead of adding this API, I suggest revising the existing APIs.\r\n\r\nWe should not record the duration in the `CpuClock` type. Instead, we should record the jiffies.\r\n```rust\r\n    // Remove this API.\r\n    pub fn add_time(&self, interval: Duration);\r\n\r\n    // Add this API instead.\r\n    pub fn add_jiffies(&self, jiffies: u64);\r\n```\r\n\r\nThen, we can revise the `Clock` trait to do something like:\r\n```rust\r\nimpl Clock {\r\n    fn read_jiffies(&self) -> Jiffies;\r\n\r\n    fn read_duration(&self) -> Duration {\r\n        self.read_jiffies().as_duration()\r\n    }\r\n}\r\n```\r\n\r\nI believe the new APIs are more reasonable as all current `add_time()` usages can be converted to `add_jiffies(1)`:\r\n```\r\n> grep -R \"add_time\" kernel\r\nkernel/src/process/process/timer_manager.rs:            .add_time(jiffies_interval);\r\nkernel/src/process/process/timer_manager.rs:            .add_time(jiffies_interval);\r\nkernel/src/process/process/timer_manager.rs:            .add_time(jiffies_interval);\r\nkernel/src/process/process/timer_manager.rs:        process.prof_clock().user_clock().add_time(jiffies_interval);\r\nkernel/src/time/clocks/cpu_clock.rs:    pub fn add_time(&self, interval: Duration) {\r\n```\r\nThe API in this PR introduces `jiffies -> duration -> jiffies` conversion which is just not necessary and may cause information loss."
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 586,
+          "diff_hunk": "@@ -577,6 +578,16 @@ impl Process {\n         Ok(())\n     }\n \n+    /// Returns the device id of the controlling terminal, if present.\n+    pub fn tty_id(&self) -> Option<DeviceId> {\n+        let main_thread = self.main_thread();\n+        let file_table = main_thread.as_posix_thread()?.file_table().lock();\n+        let file_table_guard = file_table.as_ref()?.read();\n+        let stdin = file_table_guard.get_file(0).ok()?;",
+          "body": "Use `Process::terminal` to get the controlling TTY. The controlling TTY is not necessary the STDIN file descriptor (e.g., `cat < some_file` won't affect the controlling TTY of the `cat` process at all).\r\n\r\nWell, but how to get the device number from the `Terminal` trait? I'm not sure, maybe make the existing `index` method a method of the `Terminal` trait and use it to compute the device number?\r\nhttps://github.com/asterinas/asterinas/blob/5e3e23bf7c5130a9251b265c5377d2e21769097c/kernel/src/device/tty/mod.rs#L76"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task.rs",
+          "line": 66,
+          "diff_hunk": "@@ -25,22 +26,44 @@ impl TaskDirOps {\n }\n \n /// Represents the inode at `/proc/[pid]/task/[tid]`.\n-struct ThreadDirOps(Arc<Process>);\n+struct TidDirOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+}\n \n-impl ThreadDirOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcDirBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+impl TidDirOps {\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcDirBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n-impl DirOps for ThreadDirOps {\n+impl DirOps for TidDirOps {\n     fn lookup_child(&self, this_ptr: Weak<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>> {\n         let inode = match name {\n-            \"fd\" => FdDirOps::new_inode(self.0.clone(), this_ptr.clone()),\n-            \"exe\" => ExeSymOps::new_inode(self.0.clone(), this_ptr.clone()),\n+            \"fd\" => FdDirOps::new_inode(self.process_ref.clone(), this_ptr.clone()),\n+            \"exe\" => ExeSymOps::new_inode(self.process_ref.clone(), this_ptr.clone()),\n+            \"stat\" => StatFileOps::new_inode(\n+                self.process_ref.clone(),\n+                self.thread_ref.clone(),\n+                false,\n+                this_ptr.clone(),\n+            ),\n+            \"status\" => StatusFileOps::new_inode(\n+                self.process_ref.clone(),\n+                self.thread_ref.clone(),\n+                this_ptr.clone(),\n+            ),\n+",
+          "body": "Remove this blank line."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/status.rs",
+          "line": 88,
+          "diff_hunk": "@@ -59,54 +60,84 @@ use crate::{\n /// - Mems_allowed_list: List of memory nodes allowed for this process.\n /// - voluntary_ctxt_switches: Number of voluntary context switches.\n /// - nonvoluntary_ctxt_switches: Number of nonvoluntary context switches.\n-pub struct StatusFileOps(Arc<Process>);\n+pub struct StatusFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+}\n \n impl StatusFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatusFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n-        let main_thread = process.main_thread();\n-        let file_table = main_thread.as_posix_thread().unwrap().file_table();\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().ok_or(Errno::ENOENT)?;",
+          "body": "Convert this back to `unwrap()`. Having a `Process` means that the threads are all POSIX threads.\r\n\r\nOf course, the code does not work for kernel threads. However, that's a different issue, and returning `ENOENT` is not the right way to handle it, either."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 107,
+          "diff_hunk": "@@ -68,36 +76,126 @@ use crate::{\n /// - env_start        : Start address of environment variables.\n /// - env_end          : End address of environment variables.\n /// - exit_code        : Process exit code as returned by waitpid(2).\n-pub struct StatFileOps(Arc<Process>);\n+pub struct StatFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+    is_pid_stat: bool,\n+}\n \n impl StatFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        is_pid_stat: bool,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+            is_pid_stat,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().ok_or(Errno::ENOENT)?;",
+          "body": "The same as above. This should be `unwrap()`."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 121,
+          "diff_hunk": "@@ -68,36 +76,126 @@ use crate::{\n /// - env_start        : Start address of environment variables.\n /// - env_end          : End address of environment variables.\n /// - exit_code        : Process exit code as returned by waitpid(2).\n-pub struct StatFileOps(Arc<Process>);\n+pub struct StatFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+    is_pid_stat: bool,\n+}\n \n impl StatFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        is_pid_stat: bool,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+            is_pid_stat,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().ok_or(Errno::ENOENT)?;\n \n-        let pid = process.pid();\n-        let comm = process.executable_path();\n-        let state = if process.status().is_zombie() {\n-            'Z'\n-        } else {\n-            'R'\n-        };\n+        let pid = posix_thread.tid();\n+        let comm = posix_thread\n+            .thread_name_as_string()\n+            .unwrap_or_else(|| process.executable_path());\n+        let state = if thread.is_exited() { 'Z' } else { 'R' };",
+          "body": "This isn't correct for the \"process\" case. A process becomes a zombie after all its threads exit, so the status of the main thread cannot be used here."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 139,
+          "diff_hunk": "@@ -68,36 +76,126 @@ use crate::{\n /// - env_start        : Start address of environment variables.\n /// - env_end          : End address of environment variables.\n /// - exit_code        : Process exit code as returned by waitpid(2).\n-pub struct StatFileOps(Arc<Process>);\n+pub struct StatFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+    is_pid_stat: bool,\n+}\n \n impl StatFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        is_pid_stat: bool,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+            is_pid_stat,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().ok_or(Errno::ENOENT)?;\n \n-        let pid = process.pid();\n-        let comm = process.executable_path();\n-        let state = if process.status().is_zombie() {\n-            'Z'\n-        } else {\n-            'R'\n-        };\n+        let pid = posix_thread.tid();\n+        let comm = posix_thread\n+            .thread_name_as_string()\n+            .unwrap_or_else(|| process.executable_path());\n+        let state = if thread.is_exited() { 'Z' } else { 'R' };\n         let ppid = process.parent().pid();\n         let pgrp = process.pgid();\n+        let session = process.sid();\n+        let tty_nr = process.tty_id().map(|id| id.to_dev_t()).unwrap_or(0);\n+        let tpgid = -1;\n+        let flags = 0;\n+        let min_flt = 0;\n+        let cmin_flt = 0;\n+        let maj_flt = 0;\n+        let cmaj_flt = 0;\n+\n+        let (utime, stime) = {\n+            let get_utime_and_stime = |posix_thread: &PosixThread| {\n+                let prof_clock = posix_thread.prof_clock();\n+                (\n+                    prof_clock.user_clock().read_time_in_jiffies().as_u64(),\n+                    prof_clock.kernel_clock().read_time_in_jiffies().as_u64(),\n+                )\n+            };\n+            if self.is_pid_stat {\n+                let tasks = process.tasks().lock();\n+                let threads = tasks\n+                    .as_slice()\n+                    .iter()\n+                    .map(|task| task.as_posix_thread().unwrap());\n+                threads.map(get_utime_and_stime).fold(",
+          "body": "There is a `ProfClock` for the whole process as well. Use it instead of folding the results from all its threads.\r\nhttps://github.com/asterinas/asterinas/blob/5e3e23bf7c5130a9251b265c5377d2e21769097c/kernel/src/process/process/mod.rs#L112-L113"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-30T03:16:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/timer/jiffies.rs",
+          "line": 52,
+          "diff_hunk": "@@ -36,10 +39,25 @@ impl Jiffies {\n     pub fn as_duration(self) -> Duration {\n         Duration::from_millis(self.0 * 1000 / TIMER_FREQ)\n     }\n+\n+    /// Gets the jiffies counts calculated from the [`Duration`].\n+    ///\n+    /// Returns a `Jiffies::MAX` on overflow.\n+    pub fn from_duration(duration: Duration) -> Self {",
+          "body": "See also https://github.com/asterinas/asterinas/pull/2215#discussion_r2173779236 and https://github.com/asterinas/asterinas/pull/2215#discussion_r2173782290."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-30T15:43:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 121,
+          "diff_hunk": "@@ -68,36 +76,126 @@ use crate::{\n /// - env_start        : Start address of environment variables.\n /// - env_end          : End address of environment variables.\n /// - exit_code        : Process exit code as returned by waitpid(2).\n-pub struct StatFileOps(Arc<Process>);\n+pub struct StatFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+    is_pid_stat: bool,\n+}\n \n impl StatFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        is_pid_stat: bool,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+            is_pid_stat,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().ok_or(Errno::ENOENT)?;\n \n-        let pid = process.pid();\n-        let comm = process.executable_path();\n-        let state = if process.status().is_zombie() {\n-            'Z'\n-        } else {\n-            'R'\n-        };\n+        let pid = posix_thread.tid();\n+        let comm = posix_thread\n+            .thread_name_as_string()\n+            .unwrap_or_else(|| process.executable_path());\n+        let state = if thread.is_exited() { 'Z' } else { 'R' };",
+          "body": "> I think we should stay consistent with the [Linux implementation](https://github.com/torvalds/linux/blob/ee88bddf7f2f5d1f1da87dd7bedc734048b70e88/fs/proc/array.c#L467-L681): a process's `/proc/<pid>/stat` should be almost identical to its main thread's `/proc/<pid>/task/<pid>/stat`, except for fields `exit_code`, `wchan`, `min_flt`, `maj_flt`, `gtime`, `utime`, and `stime`. For example, when the main thread has exited but other threads are still running, the `state` field of ` /proc/<pid>/stat` should be `Z` (zombie).\r\n\r\n```c\r\n#define _GNU_SOURCE\r\n#include <pthread.h>\r\n#include <stdio.h>\r\n#include <unistd.h>\r\n\r\nvoid *thread_func(void *arg)\r\n{\r\n\tint x;\r\n\twhile (1)\r\n\t\tx++;\r\n\treturn NULL;\r\n}\r\n\r\nint main()\r\n{\r\n\tpthread_t tid;\r\n\tpthread_create(&tid, NULL, thread_func, NULL);\r\n\tpthread_exit(NULL);\r\n}\r\n```\r\n\r\nAs mentioned earlier, if you run the code above on Linux, you will get:\r\n\r\n```bash\r\nvvsv@vvsv-XiaoXin:~/TMP$ cat /proc/309961/stat\r\n309961 (tmp) Z 309845 309961 309845 34830 310301 4227084 168 0 2 0 4808 10 0 0 20 0 2 0 13123100 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 2 0 0 0 0 0 0 0 0 0 0 0 0 0\r\nvvsv@vvsv-XiaoXin:~/TMP$ cat /proc/309961/task/309961/stat\r\n309961 (tmp) Z 309845 309961 309845 34830 310313 4227084 167 0 2 0 0 0 0 0 20 0 2 0 13123100 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 1 0 0 17 2 0 0 0 0 0 0 0 0 0 0 0 0 0\r\nvvsv@vvsv-XiaoXin:~/TMP$ cat /proc/309961/task/309963/stat\r\n309963 (tmp) R 309845 309961 309845 34830 310319 4194368 1 0 0 0 5050 11 0 0 20 0 2 0 13123100 11370496 360 18446744073709551615 101534776811520 101534776811981 140731353655392 0 0 0 0 0 0 0 0 0 -1 0 0 0 0 0 0 101534776823216 101534776823824 101535091425280 140731353657233 140731353657239 140731353657239 140731353661426 0\r\n```\r\n\r\nShould we stay consistent with Linux, although its behavior is a bit weird?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-01T14:49:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 121,
+          "diff_hunk": "@@ -68,36 +76,126 @@ use crate::{\n /// - env_start        : Start address of environment variables.\n /// - env_end          : End address of environment variables.\n /// - exit_code        : Process exit code as returned by waitpid(2).\n-pub struct StatFileOps(Arc<Process>);\n+pub struct StatFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+    is_pid_stat: bool,\n+}\n \n impl StatFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        is_pid_stat: bool,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+            is_pid_stat,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().ok_or(Errno::ENOENT)?;\n \n-        let pid = process.pid();\n-        let comm = process.executable_path();\n-        let state = if process.status().is_zombie() {\n-            'Z'\n-        } else {\n-            'R'\n-        };\n+        let pid = posix_thread.tid();\n+        let comm = posix_thread\n+            .thread_name_as_string()\n+            .unwrap_or_else(|| process.executable_path());\n+        let state = if thread.is_exited() { 'Z' } else { 'R' };",
+          "body": "> As mentioned earlier\r\n\r\nSorry for not catching that point earlier. It's a well-written summary of Linux behavior!\r\n\r\nI believe at this point the parent process cannot use the `wait` system call to reap the child. So the Linux behavior is a bit odd. But staying consistent with Linux should be preferred anyway."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T02:19:29Z",
+      "body": "Thanks for the revision!",
+      "comments": [
+        {
+          "path": "kernel/comps/logger/src/aster_logger.rs",
+          "line": 22,
+          "diff_hunk": "@@ -14,7 +16,10 @@ impl log::Log for AsterLogger {\n     }\n \n     fn log(&self, record: &Record) {\n-        let timestamp = Jiffies::elapsed().as_duration().as_secs_f64();\n+        let timestamp = {\n+            let duration: Duration = Jiffies::elapsed().into();\n+            duration.as_secs_f64()\n+        };",
+          "body": "So this is indeed less readable and less convenient than `.as_duration().as_secs_f64();`..."
+        },
+        {
+          "path": "ostd/src/timer/jiffies.rs",
+          "line": 65,
+          "diff_hunk": "@@ -32,14 +36,36 @@ impl Jiffies {\n         self.0\n     }\n \n+    /// Adds the given number of jiffies, saturating at [`Jiffies::MAX`] on overflow.\n+    pub fn add(&mut self, jiffies: u64) {\n+        self.0 = self.0.saturating_add(jiffies);\n+    }\n+\n     /// Gets the [`Duration`] calculated from the jiffies counts.\n-    pub fn as_duration(self) -> Duration {\n+    fn as_duration(self) -> Duration {\n         Duration::from_millis(self.0 * 1000 / TIMER_FREQ)\n     }\n+\n+    /// Gets the jiffies counts calculated from the [`Duration`].\n+    ///\n+    /// Returns a `Jiffies::MAX` on overflow.\n+    pub fn from_duration(duration: Duration) -> Self {\n+        let millis = duration.as_millis();\n+        let jiffies = (millis * TIMER_FREQ as u128).div_ceil(1000);\n+        jiffies.try_into().map(Self::new).unwrap_or(Self::MAX)\n+    }\n }\n \n impl From<Jiffies> for Duration {\n     fn from(value: Jiffies) -> Self {\n         value.as_duration()\n     }\n }\n+\n+impl Add for Jiffies {",
+          "body": "What does `Jiffies::elapsed() + Jiffies::elapsed()` suppose to mean? It seems mean nothing.\r\n\r\nIf `Jiffies` is more like an [`Instant`](https://doc.rust-lang.org/std/time/struct.Instant.html) (which also has an [`elapsed`](https://doc.rust-lang.org/std/time/struct.Instant.html#method.elapsed) method), perhaps it shouldn't implement `Add`."
+        },
+        {
+          "path": "kernel/src/time/clocks/system_wide.rs",
+          "line": 204,
+          "diff_hunk": "@@ -144,47 +144,75 @@ impl BootTimeClock {\n }\n \n impl Clock for JiffiesClock {\n-    fn read_time(&self) -> Duration {\n-        Jiffies::elapsed().as_duration()\n+    fn read_duration(&self) -> Duration {\n+        self.read_jiffies().into()\n+    }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::elapsed()\n     }\n }\n \n impl Clock for RealTimeClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         SystemTime::now()\n             .duration_since(&SystemTime::UNIX_EPOCH)\n             .unwrap()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())\n+    }\n }\n \n impl Clock for MonotonicClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         read_monotonic_time()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())\n+    }\n }\n \n impl Clock for RealTimeCoarseClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         *Self::current_ref().get().unwrap().disable_irq().lock()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())\n+    }\n }\n \n impl Clock for MonotonicCoarseClock {\n-    fn read_time(&self) -> Duration {\n-        RealTimeCoarseClock::get().read_time() - *START_TIME_AS_DURATION.get().unwrap()\n+    fn read_duration(&self) -> Duration {\n+        RealTimeCoarseClock::get().read_duration() - *START_TIME_AS_DURATION.get().unwrap()\n+    }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())\n     }\n }\n \n impl Clock for MonotonicRawClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         read_monotonic_time()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())",
+          "body": "It appears that modifying the `Clock` trait affects clocks other than `CpuClock` and `ProfClock`. This is not intended and seems unnecessary. If so, it would be better to follow the previous approach to implement `read_jiffies` only for the appropriate clock types (but of course, we should still use `add_jiffies` instead of `add_time` to avoid unnecessary conversion and information loss).\r\n\r\nSorry for the noise caused by my previous comment. I should have checked all `impl`s of the `Clock` trait before writing that."
+        },
+        {
+          "path": "kernel/src/time/clocks/system_wide.rs",
+          "line": 203,
+          "diff_hunk": "@@ -144,47 +144,75 @@ impl BootTimeClock {\n }\n \n impl Clock for JiffiesClock {\n-    fn read_time(&self) -> Duration {\n-        Jiffies::elapsed().as_duration()\n+    fn read_duration(&self) -> Duration {\n+        self.read_jiffies().into()\n+    }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::elapsed()\n     }\n }\n \n impl Clock for RealTimeClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         SystemTime::now()\n             .duration_since(&SystemTime::UNIX_EPOCH)\n             .unwrap()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())\n+    }\n }\n \n impl Clock for MonotonicClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         read_monotonic_time()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())\n+    }\n }\n \n impl Clock for RealTimeCoarseClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         *Self::current_ref().get().unwrap().disable_irq().lock()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())\n+    }\n }\n \n impl Clock for MonotonicCoarseClock {\n-    fn read_time(&self) -> Duration {\n-        RealTimeCoarseClock::get().read_time() - *START_TIME_AS_DURATION.get().unwrap()\n+    fn read_duration(&self) -> Duration {\n+        RealTimeCoarseClock::get().read_duration() - *START_TIME_AS_DURATION.get().unwrap()\n+    }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())\n     }\n }\n \n impl Clock for MonotonicRawClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         read_monotonic_time()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {",
+          "body": "Due to my previous comment:\r\n> If `Jiffies` is more like an [`Instant`](https://doc.rust-lang.org/std/time/struct.Instant.html) (which also has an [`elapsed`](https://doc.rust-lang.org/std/time/struct.Instant.html#method.elapsed) method), perhaps it shouldn't implement `Add`.\r\n\r\nI tend to avoid the use of `Jiffies` here. Maybe we can define a new type, `JiffiesCount` (in the Asterinas kernel so it's out of OSTD?), otherwise, we can just use `u64` (although it's certainly not ideal?)."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 107,
+          "diff_hunk": "@@ -68,36 +76,113 @@ use crate::{\n /// - env_start        : Start address of environment variables.\n /// - env_end          : End address of environment variables.\n /// - exit_code        : Process exit code as returned by waitpid(2).\n-pub struct StatFileOps(Arc<Process>);\n+pub struct StatFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+    is_pid_stat: bool,\n+}\n \n impl StatFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        is_pid_stat: bool,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+            is_pid_stat,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().unwrap();\n ",
+          "body": "The PR description has a well-written summary to explain the Linux implementation. I think they can be useful implementation notes here. Something like:\r\n```rust\r\n        // According to the Linux implementation, a process's `/proc/<pid>/stat` should be ...\r\n        //\r\n        // Reference: <http://...>\r\n\r\n        let pid = posix_thread.tid();\r\n        // ...\r\n```\r\n\r\nThe same applies for the case in `pid/status.rs`."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/status.rs",
+          "line": 113,
+          "diff_hunk": "@@ -59,54 +60,87 @@ use crate::{\n /// - Mems_allowed_list: List of memory nodes allowed for this process.\n /// - voluntary_ctxt_switches: Number of voluntary context switches.\n /// - nonvoluntary_ctxt_switches: Number of nonvoluntary context switches.\n-pub struct StatusFileOps(Arc<Process>);\n+pub struct StatusFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+}\n \n impl StatusFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatusFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n-        let main_thread = process.main_thread();\n-        let file_table = main_thread.as_posix_thread().unwrap().file_table();\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().unwrap();\n \n         let mut status_output = String::new();\n-        writeln!(status_output, \"Name:\\t{}\", process.executable_path()).unwrap();\n+        writeln!(\n+            status_output,\n+            \"Name:\\t{}\",\n+            posix_thread\n+                .thread_name()\n+                .lock()\n+                .as_ref()\n+                .and_then(|name| name.as_string())\n+                .unwrap_or_else(|| process.executable_path())\n+        )\n+        .unwrap();\n+\n+        let state = if thread.is_exited() {\n+            \"Z (zombie)\"\n+        } else {\n+            \"R (running)\"\n+        };\n+        writeln!(status_output, \"State:\\t{}\", state).unwrap();\n+\n         writeln!(status_output, \"Tgid:\\t{}\", process.pid()).unwrap();\n-        writeln!(status_output, \"Pid:\\t{}\", process.pid()).unwrap();\n+        writeln!(status_output, \"Pid:\\t{}\", posix_thread.tid()).unwrap();\n         writeln!(status_output, \"PPid:\\t{}\", process.parent().pid()).unwrap();\n         writeln!(status_output, \"TracerPid:\\t{}\", process.parent().pid()).unwrap(); // Assuming TracerPid is the same as PPid",
+          "body": "Well, it's not this PR's fault. We don't even have `ptrace` support, so why should we use the parent PID as the tracer PID? I think it should be zero to indicate that there are no tracers."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T02:48:32Z",
+      "body": "Good job. This PR looks most good. Just some minor issues.",
+      "comments": [
+        {
+          "path": "ostd/src/timer/jiffies.rs",
+          "line": 46,
+          "diff_hunk": "@@ -32,14 +36,36 @@ impl Jiffies {\n         self.0\n     }\n \n+    /// Adds the given number of jiffies, saturating at [`Jiffies::MAX`] on overflow.\n+    pub fn add(&mut self, jiffies: u64) {\n+        self.0 = self.0.saturating_add(jiffies);\n+    }\n+\n     /// Gets the [`Duration`] calculated from the jiffies counts.\n-    pub fn as_duration(self) -> Duration {\n+    fn as_duration(self) -> Duration {\n         Duration::from_millis(self.0 * 1000 / TIMER_FREQ)",
+          "body": "Could you make the code robust against integer overflow due to multiplication?\r\n\r\nA `Duration` consists of two `u64`s. So this conversion from `Jiffies` to `Duration` should be lossless and all potential integer overflows should and can be avoided during the conversion. One strategy is to break a jiffies number into a _seconds_ part and a _sub-second_ part, and use `Duration::new` to construct the `Duration`."
+        },
+        {
+          "path": "kernel/src/time/clocks/system_wide.rs",
+          "line": 164,
+          "diff_hunk": "@@ -144,47 +144,75 @@ impl BootTimeClock {\n }\n \n impl Clock for JiffiesClock {\n-    fn read_time(&self) -> Duration {\n-        Jiffies::elapsed().as_duration()\n+    fn read_duration(&self) -> Duration {\n+        self.read_jiffies().into()\n+    }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::elapsed()\n     }\n }\n \n impl Clock for RealTimeClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         SystemTime::now()\n             .duration_since(&SystemTime::UNIX_EPOCH)\n             .unwrap()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())",
+          "body": "It looks that you want to the `Clock` trait to have a default implementation for the `read_jiffies` method. This `Jiffies::from_duration(self.read_duration())` line has been repeated many times."
+        },
+        {
+          "path": "ostd/src/timer/jiffies.rs",
+          "line": 51,
+          "diff_hunk": "@@ -32,14 +36,36 @@ impl Jiffies {\n         self.0\n     }\n \n+    /// Adds the given number of jiffies, saturating at [`Jiffies::MAX`] on overflow.\n+    pub fn add(&mut self, jiffies: u64) {\n+        self.0 = self.0.saturating_add(jiffies);\n+    }\n+\n     /// Gets the [`Duration`] calculated from the jiffies counts.\n-    pub fn as_duration(self) -> Duration {\n+    fn as_duration(self) -> Duration {\n         Duration::from_millis(self.0 * 1000 / TIMER_FREQ)\n     }\n+\n+    /// Gets the jiffies counts calculated from the [`Duration`].\n+    ///\n+    /// Returns a `Jiffies::MAX` on overflow.",
+          "body": "It is not a good idea to return `Jiffies::MAX` on overflow. Whether this is a desirable behavior actually depends on the specific use case. This method should let the caller to decide what to do on overflow.\r\n\r\n```rust\r\npub fn try_from_duration(duration: Duration) -> Option<Self> { ... }\r\n```\r\n\r\nBut if this interface is refactored as the above form, then implementing `TryFrom<Duration>` for `Jiffies` would be more desirable."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 819,
+          "diff_hunk": "@@ -813,6 +813,11 @@ impl<R> Vmar<R> {\n     pub fn get_rss_counter(&self, rss_type: RssType) -> usize {\n         self.0.get_rss_counter(rss_type)\n     }\n+\n+    /// Returns the virtual memory size in bytes.\n+    pub fn get_vm_size(&self) -> usize {\n+        self.0.inner.read().total_vm",
+          "body": "Naming it `get_mapped_size` or `get_mappings_total_size` is probably more self-describing than `get_vm_size`. Having a longer time also implies that the method is more expensive (it takes a lock)."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 19,
+          "diff_hunk": "@@ -1,20 +1,28 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use core::fmt::Write;\n+use core::{fmt::Write, sync::atomic::Ordering};\n \n use crate::{\n     fs::{\n         procfs::template::{FileOps, ProcFileBuilder},\n         utils::Inode,\n     },\n     prelude::*,\n+    process::posix_thread::AsPosixThread,\n+    thread::Thread,\n+    vm::vmar::RssType,\n     Process,\n };\n \n-/// Represents the inode at `/proc/[pid]/stat`.\n-/// The fields are the same as the ones in `/proc/[pid]/status`. But the format is different.\n-/// See https://github.com/torvalds/linux/blob/ce1c54fdff7c4556b08f5b875a331d8952e8b6b7/fs/proc/array.c#L467\n-/// FIXME: Some fields are not implemented yet.\n+/// Represents the inode at either `/proc/[pid]/stat` or `/proc/[pid]/task/[tid]/stat`.\n+///\n+/// If `is_pid_stat` is true, it corresponds to the process-level `/proc/[pid]/stat`.",
+          "body": "Do not refer to any private fields in Rust docs. The users of a struct should not be aware of implementation details."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T03:00:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/time/clocks/system_wide.rs",
+          "line": 164,
+          "diff_hunk": "@@ -144,47 +144,75 @@ impl BootTimeClock {\n }\n \n impl Clock for JiffiesClock {\n-    fn read_time(&self) -> Duration {\n-        Jiffies::elapsed().as_duration()\n+    fn read_duration(&self) -> Duration {\n+        self.read_jiffies().into()\n+    }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::elapsed()\n     }\n }\n \n impl Clock for RealTimeClock {\n-    fn read_time(&self) -> Duration {\n+    fn read_duration(&self) -> Duration {\n         SystemTime::now()\n             .duration_since(&SystemTime::UNIX_EPOCH)\n             .unwrap()\n     }\n+\n+    fn read_jiffies(&self) -> Jiffies {\n+        Jiffies::from_duration(self.read_duration())",
+          "body": "As discussed in https://github.com/asterinas/asterinas/pull/2215#discussion_r2178835687, I will revert the modification to the `Clock` trait, so please ignore this change."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T04:22:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/status.rs",
+          "line": 94,
+          "diff_hunk": "@@ -59,54 +60,93 @@ use crate::{\n /// - Mems_allowed_list: List of memory nodes allowed for this process.\n /// - voluntary_ctxt_switches: Number of voluntary context switches.\n /// - nonvoluntary_ctxt_switches: Number of nonvoluntary context switches.\n-pub struct StatusFileOps(Arc<Process>);\n+pub struct StatusFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+}\n \n impl StatusFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatusFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n-        let main_thread = process.main_thread();\n-        let file_table = main_thread.as_posix_thread().unwrap().file_table();\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().unwrap();\n+\n+        // According to the Linux implementation, a process's `/proc/<pid>/status`\n+        // is exactly the same as its main thread's `/proc/<pid>/task/<pid>/status`.\n+        //\n+        // Reference: <https://github.com/torvalds/linux/blob/ee88bddf7f2f5d1f1da87dd7bedc734048b70e88/fs/proc/base.c#L3326>\n+        //            <https://github.com/torvalds/linux/blob/ee88bddf7f2f5d1f1da87dd7bedc734048b70e88/fs/proc/base.c#L3675>",
+          "body": "```suggestion\r\n        // Reference:\r\n        // <https://github.com/torvalds/linux/blob/ee88bddf7f2f5d1f1da87dd7bedc734048b70e88/fs/proc/base.c#L3326>\r\n        // <https://github.com/torvalds/linux/blob/ee88bddf7f2f5d1f1da87dd7bedc734048b70e88/fs/proc/base.c#L3675>\r\n```"
+        },
+        {
+          "path": "kernel/src/time/clocks/cpu_clock.rs",
+          "line": 45,
+          "diff_hunk": "@@ -25,19 +25,24 @@ impl CpuClock {\n     /// Creates a new `CpuClock`. The recorded time is initialized to 0.\n     pub fn new() -> Arc<Self> {\n         Arc::new(Self {\n-            time: SpinLock::new(Duration::ZERO),\n+            time: SpinLock::new(Jiffies::new(0)),\n         })\n     }\n \n-    /// Adds `interval` to the original recorded time to update the `CpuClock`.\n-    pub fn add_time(&self, interval: Duration) {\n-        *self.time.disable_irq().lock() += interval;\n+    /// Adds `jiffies` to the original recorded time to update the `CpuClock`.\n+    pub fn add_jiffies(&self, jiffies: u64) {\n+        self.time.disable_irq().lock().add(jiffies);\n+    }\n+\n+    /// Reads the current time of this clock in [`Jiffies`].\n+    pub fn read_jiffies(&self) -> Jiffies {\n+        *self.time.disable_irq().lock()\n     }\n }\n \n impl Clock for CpuClock {\n     fn read_time(&self) -> Duration {\n-        *self.time.disable_irq().lock()\n+        (*self.time.disable_irq().lock()).into()",
+          "body": "Use `self.read_jiffies().as_duration()` instead."
+        },
+        {
+          "path": "kernel/src/time/clocks/cpu_clock.rs",
+          "line": 34,
+          "diff_hunk": "@@ -25,19 +25,24 @@ impl CpuClock {\n     /// Creates a new `CpuClock`. The recorded time is initialized to 0.\n     pub fn new() -> Arc<Self> {\n         Arc::new(Self {\n-            time: SpinLock::new(Duration::ZERO),\n+            time: SpinLock::new(Jiffies::new(0)),\n         })\n     }\n \n-    /// Adds `interval` to the original recorded time to update the `CpuClock`.\n-    pub fn add_time(&self, interval: Duration) {\n-        *self.time.disable_irq().lock() += interval;\n+    /// Adds `jiffies` to the original recorded time to update the `CpuClock`.\n+    pub fn add_jiffies(&self, jiffies: u64) {\n+        self.time.disable_irq().lock().add(jiffies);",
+          "body": "```patch\r\n-    time: SpinLock<Jiffies>,\r\n+    time: SpinLock<Jiffies, LocalIrqDisabled>,\r\n```\r\nThen remove the `disable_irq()` here."
+        },
+        {
+          "path": "kernel/src/fs/device.rs",
+          "line": 71,
+          "diff_hunk": "@@ -64,6 +64,12 @@ impl DeviceId {\n     pub fn minor(&self) -> u32 {\n         ((self.0 >> 12) & 0xffff_ff00 | self.0 & 0x0000_00ff) as u32\n     }\n+\n+    pub fn to_dev_t(&self) -> u32 {",
+          "body": "```rust\r\n/// Converts to the `dev_t` type in Linux.\r\n///\r\n/// Reference: <...???>.\r\n```\r\nIs there an authoritative source for the `dev_t` encoding? I could not find one."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T04:39:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/time/clocks/cpu_clock.rs",
+          "line": 34,
+          "diff_hunk": "@@ -25,19 +25,24 @@ impl CpuClock {\n     /// Creates a new `CpuClock`. The recorded time is initialized to 0.\n     pub fn new() -> Arc<Self> {\n         Arc::new(Self {\n-            time: SpinLock::new(Duration::ZERO),\n+            time: SpinLock::new(Jiffies::new(0)),\n         })\n     }\n \n-    /// Adds `interval` to the original recorded time to update the `CpuClock`.\n-    pub fn add_time(&self, interval: Duration) {\n-        *self.time.disable_irq().lock() += interval;\n+    /// Adds `jiffies` to the original recorded time to update the `CpuClock`.\n+    pub fn add_jiffies(&self, jiffies: u64) {\n+        self.time.disable_irq().lock().add(jiffies);",
+          "body": "Why is `disable_irq()` not needed here? I think we call `add_jiffies` from an interrupt context.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T04:52:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/time/clocks/cpu_clock.rs",
+          "line": 34,
+          "diff_hunk": "@@ -25,19 +25,24 @@ impl CpuClock {\n     /// Creates a new `CpuClock`. The recorded time is initialized to 0.\n     pub fn new() -> Arc<Self> {\n         Arc::new(Self {\n-            time: SpinLock::new(Duration::ZERO),\n+            time: SpinLock::new(Jiffies::new(0)),\n         })\n     }\n \n-    /// Adds `interval` to the original recorded time to update the `CpuClock`.\n-    pub fn add_time(&self, interval: Duration) {\n-        *self.time.disable_irq().lock() += interval;\n+    /// Adds `jiffies` to the original recorded time to update the `CpuClock`.\n+    pub fn add_jiffies(&self, jiffies: u64) {\n+        self.time.disable_irq().lock().add(jiffies);",
+          "body": "It's needed. Just a `SpinLock<Something, LocalIrqDisabled>` will automatically perform that for you.\r\n\r\n>> ```patch\r\n>> -    time: SpinLock<Jiffies>,\r\n>> +    time: SpinLock<Jiffies, LocalIrqDisabled>,\r\n>> ```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T04:58:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/time/clocks/cpu_clock.rs",
+          "line": 34,
+          "diff_hunk": "@@ -25,19 +25,24 @@ impl CpuClock {\n     /// Creates a new `CpuClock`. The recorded time is initialized to 0.\n     pub fn new() -> Arc<Self> {\n         Arc::new(Self {\n-            time: SpinLock::new(Duration::ZERO),\n+            time: SpinLock::new(Jiffies::new(0)),\n         })\n     }\n \n-    /// Adds `interval` to the original recorded time to update the `CpuClock`.\n-    pub fn add_time(&self, interval: Duration) {\n-        *self.time.disable_irq().lock() += interval;\n+    /// Adds `jiffies` to the original recorded time to update the `CpuClock`.\n+    pub fn add_jiffies(&self, jiffies: u64) {\n+        self.time.disable_irq().lock().add(jiffies);",
+          "body": "Thanks! I understand now."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T05:04:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/device.rs",
+          "line": 71,
+          "diff_hunk": "@@ -64,6 +64,12 @@ impl DeviceId {\n     pub fn minor(&self) -> u32 {\n         ((self.0 >> 12) & 0xffff_ff00 | self.0 & 0x0000_00ff) as u32\n     }\n+\n+    pub fn to_dev_t(&self) -> u32 {",
+          "body": "The reference is [here](https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/include/linux/kdev_t.h#L39-L44). I just found my implementation was not accurate and fixed it. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T06:11:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/device.rs",
+          "line": 74,
+          "diff_hunk": "@@ -64,6 +64,15 @@ impl DeviceId {\n     pub fn minor(&self) -> u32 {\n         ((self.0 >> 12) & 0xffff_ff00 | self.0 & 0x0000_00ff) as u32\n     }\n+\n+    /// Converts to the `dev` type in Linux.\n+    ///\n+    /// Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/include/linux/kdev_t.h#L39-L44>\n+    pub fn to_linux_dev(&self) -> u32 {\n+        let major = self.major();\n+        let minor = self.minor();\n+        (minor & 0x0000_00ff) | ((major & 0x0000_0fff) << 8) | ((minor & 0xffff_ff00) << 12)",
+          "body": "Still confused by the `DeviceId` type. I think that if you compare this implementation with `DeviceId::new()`, you'll find out that it's just equivalent to `self.0 as u32`.\r\n\r\nBesides, I'm not sure if it's the \"`dev` type in Linux\"? There is no `dev` type in the reference:\r\n```c\r\nstatic __always_inline u32 new_encode_dev(dev_t dev)\r\n```\r\n\r\nSo storing the encoded values in `DeviceId` does not seem to make sense. How about:\r\n```rust\r\n/// A device ID, containing a major device number and a minor device number.\r\n#[derive(Clone, Copy)]\r\npub struct DeviceId {\r\n    major: u32,\r\n    minor: u32,\r\n}\r\n\r\nimpl DeviceId {\r\n    /// Creates a device ID from the major device number and the minor device number.\r\n    pub fn new(major: u32, minor: u32) -> Self {\r\n        Self { major, minor }\r\n    }\r\n\r\n    /// Returns the major device number.\r\n    pub fn major(&self) -> u32 {\r\n        self.major\r\n    }\r\n\r\n    /// Returns the minor device number.\r\n    pub fn minor(&self) -> u32 {\r\n        self.minor\r\n    }\r\n\r\n    /// Encodes the device ID as a `u32` value.\r\n    ///\r\n    /// The encoding strategy here is the same as in Linux. See the Linux implementation at:\r\n    /// <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/include/linux/kdev_t.h#L39-L44>.\r\n    pub fn as_encoded_u32(&self) -> u32 {\r\n        let Self { major, minor } = *self;\r\n        (minor & 0x0000_00ff) | ((major & 0x0000_0fff) << 8) | ((minor & 0xffff_ff00) << 12)\r\n    } \r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 129,
+          "diff_hunk": "@@ -68,36 +73,124 @@ use crate::{\n /// - env_start        : Start address of environment variables.\n /// - env_end          : End address of environment variables.\n /// - exit_code        : Process exit code as returned by waitpid(2).\n-pub struct StatFileOps(Arc<Process>);\n+pub struct StatFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+    /// If `is_pid_stat` is true, this file corresponds to a process-level `/proc/[pid]/stat`.\n+    /// Otherwise, this file corresponds to the thread-level `/proc/[pid]/task/[tid]/stat`.\n+    is_pid_stat: bool,\n+}\n \n impl StatFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        is_pid_stat: bool,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+            is_pid_stat,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().unwrap();\n \n-        let pid = process.pid();\n-        let comm = process.executable_path();\n-        let state = if process.status().is_zombie() {\n-            'Z'\n-        } else {\n-            'R'\n-        };\n+        // According to the Linux implementation, a process's `/proc/<pid>/stat` should be\n+        // almost identical to its main thread's `/proc/<pid>/task/<pid>/stat`, except for\n+        // fields `exit_code`, `wchan`, `min_flt`, `maj_flt`, `gtime`, `utime`, and `stime`.\n+        //\n+        // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/array.c#L467-L681>\n+\n+        let pid = posix_thread.tid();\n+        let comm = posix_thread\n+            .thread_name()\n+            .lock()\n+            .as_ref()\n+            .and_then(|name| name.as_string())\n+            .unwrap_or_else(|| process.executable_path());\n+        let state = if thread.is_exited() { 'Z' } else { 'R' };\n         let ppid = process.parent().pid();\n         let pgrp = process.pgid();\n+        let session = process.sid();\n+        let tty_nr = process\n+            .terminal()\n+            .map(|t| t.id().to_linux_dev())\n+            .unwrap_or(0);\n+        let tpgid = process.terminal().map_or(-1, |_| pgrp as i64);",
+          "body": "Are you sure that `tpgid` is always the same as `pgrp`? I think it should mean the foreground process group for the terminal (which may not be the current process group)?\r\n\r\nhttps://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/array.c#L517-L520\r\n\r\n```rust\r\n    let (tty_nr, tpgid) = if let Some(terminal) = process.terminal() {\r\n        (\r\n            terminal.id().to_linux_dev(),\r\n            terminal\r\n                .job_control()\r\n                .foregroud_process()\r\n                .map(|pgrp| pgrp.pgid())\r\n                .unwrap_or(-1),\r\n        )\r\n    } else {\r\n        (0, -1)\r\n    };"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-02T07:20:56Z",
+      "body": "I will approve this PR if you confirm that you don't plan to address the last comment (https://github.com/asterinas/asterinas/pull/2215#discussion_r2179302975) in this PR. All other code looks good, just some nits.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/status.rs",
+          "line": 97,
+          "diff_hunk": "@@ -59,54 +60,94 @@ use crate::{\n /// - Mems_allowed_list: List of memory nodes allowed for this process.\n /// - voluntary_ctxt_switches: Number of voluntary context switches.\n /// - nonvoluntary_ctxt_switches: Number of nonvoluntary context switches.\n-pub struct StatusFileOps(Arc<Process>);\n+pub struct StatusFileOps {\n+    process_ref: Arc<Process>,\n+    thread_ref: Arc<Thread>,\n+}\n \n impl StatusFileOps {\n-    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n-        ProcFileBuilder::new(Self(process_ref))\n-            .parent(parent)\n-            .build()\n-            .unwrap()\n+    pub fn new_inode(\n+        process_ref: Arc<Process>,\n+        thread_ref: Arc<Thread>,\n+        parent: Weak<dyn Inode>,\n+    ) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self {\n+            process_ref,\n+            thread_ref,\n+        })\n+        .parent(parent)\n+        .build()\n+        .unwrap()\n     }\n }\n \n impl FileOps for StatusFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let process = &self.0;\n-        let main_thread = process.main_thread();\n-        let file_table = main_thread.as_posix_thread().unwrap().file_table();\n+        let process = &self.process_ref;\n+        let thread = &self.thread_ref;\n+        let posix_thread = thread.as_posix_thread().unwrap();\n+\n+        // According to the Linux implementation, a process's `/proc/<pid>/status`\n+        // is exactly the same as its main thread's `/proc/<pid>/task/<pid>/status`.\n+        //\n+        // Reference:\n+        // <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3320>\n+        // <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3669>\n \n         let mut status_output = String::new();",
+          "body": "`status_output` is used in multiple code blocks below. Insert a blank line below the variable definition."
+        },
+        {
+          "path": "kernel/src/fs/device.rs",
+          "line": 92,
+          "diff_hunk": "@@ -41,28 +41,52 @@ pub enum DeviceType {\n     MiscDevice,\n }\n \n-/// Device Id\n+/// A device ID, containing a major device number and a minor device number.\n #[derive(Clone, Copy)]\n-pub struct DeviceId(u64);\n+pub struct DeviceId {\n+    major: u32,\n+    minor: u32,\n+}\n \n impl DeviceId {\n+    /// Creates a device ID from the major device number and the minor device number.\n     pub fn new(major: u32, minor: u32) -> Self {\n-        let major = major as u64;\n-        let minor = minor as u64;\n-        Self(\n-            ((major & 0xffff_f000) << 32)\n-                | ((major & 0x0000_0fff) << 8)\n-                | ((minor & 0xffff_ff00) << 12)\n-                | (minor & 0x0000_00ff),\n-        )\n+        Self { major, minor }\n     }\n \n+    /// Returns the major device number.\n     pub fn major(&self) -> u32 {\n-        ((self.0 >> 32) & 0xffff_f000 | (self.0 >> 8) & 0x0000_0fff) as u32\n+        self.major\n     }\n \n+    /// Returns the minor device number.\n     pub fn minor(&self) -> u32 {\n-        ((self.0 >> 12) & 0xffff_ff00 | self.0 & 0x0000_00ff) as u32\n+        self.minor\n+    }\n+\n+    /// Encodes the device ID as a `u32` value.\n+    ///\n+    /// The encoding strategy here is the same as in Linux. See the Linux implementation at:\n+    /// <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/include/linux/kdev_t.h#L39-L44>\n+    pub fn as_encoded_u32(&self) -> u32 {\n+        self.as_encoded_u64() as u32\n+    }\n+\n+    /// Encodes the device ID as a `u64` value.\n+    fn as_encoded_u64(&self) -> u64 {\n+        let major = self.major() as u64;\n+        let minor = self.minor() as u64;\n+        ((major & 0xffff_f000) << 32)\n+            | ((major & 0x0000_0fff) << 8)\n+            | ((minor & 0xffff_ff00) << 12)\n+            | (minor & 0x0000_00ff)\n+    }\n+\n+    /// Decodes the device ID from a `u64` value.\n+    fn decode_from_u64(raw: u64) -> Self {\n+        let major = ((raw >> 32) & 0xffff_f000 | (raw >> 8) & 0x0000_0fff) as u32;\n+        let minor = ((raw >> 12) & 0xffff_ff00 | raw & 0x0000_00ff) as u32;\n+        Self::new(major, minor)\n     }\n }\n ",
+          "body": "I think we can remove `impl Debug for DeviceId` below and add `#[dervie(Debug)]`."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/status.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "I think you can add something like `ps -T | grep ps` to `./test/apps/scripts/shell_cmd.sh`, so the CI will fail if future changes accidentally break `ps`."
+        },
+        {
+          "path": "kernel/src/fs/device.rs",
+          "line": 99,
+          "diff_hunk": "@@ -77,13 +101,13 @@ impl Debug for DeviceId {\n \n impl From<DeviceId> for u64 {\n     fn from(value: DeviceId) -> Self {\n-        value.0\n+        value.as_encoded_u64()\n     }\n }\n \n impl From<u64> for DeviceId {",
+          "body": "Okay, I think we should remove these trait usages and require that users employ methods such as `as_encoded_u64` and `from_encoded_u64` instead. These methods should be properly documented to explain where the encoding magic comes from, with proper references to the Linux implementation. The meanings of `.from()` and `.into()` are too obscure, and it's difficult to understand the code without first understanding the Linux implementation details.\r\n\r\nHowever, this is more of an existing issue and is not related to the changes in this PR. I won't comment further on the `DeviceId`. **At least as far as I'm concerned, you don't need to address this comment.**"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-07-02T07:40:01Z",
+      "body": "So let's leave https://github.com/asterinas/asterinas/pull/2215#discussion_r2179302975 to a future PR since it has little relationship to the changes in this PR.\r\n\r\nThe other changes look good to me. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2025-07-02T08:02:10Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

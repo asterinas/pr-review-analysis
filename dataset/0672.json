@@ -1,0 +1,219 @@
+{
+  "number": 672,
+  "title": "Implement kernel page fault handler",
+  "url": "https://github.com/asterinas/asterinas/pull/672",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2024-03-08T02:30:48Z",
+  "merged_at": "2024-04-03T05:34:20Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-08T07:21:11Z",
+      "body": "Thanks for your contribution to introduce a kernel page fault handler!",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 143,
+          "diff_hunk": "@@ -60,13 +74,22 @@ impl TdxTrapFrame for TrapFrame {\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n     if CpuException::is_cpu_exception(f.trap_num as u16) {\n-        #[cfg(feature = \"intel_tdx\")]\n-        if f.trap_num as u16 == 20 {\n-            let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n-            handle_virtual_exception(f, &ve_info);\n-            return;\n+        match CpuException::to_cpu_exception(f.trap_num as u16).unwrap() {\n+            #[cfg(feature = \"intel_tdx\")]\n+            &VIRTUALIZATION_EXCEPTION => {\n+                let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+                handle_virtual_exception(f, &ve_info);\n+            }\n+            &PAGE_FAULT => {\n+                kernel_page_fault_handler(f);\n+            }",
+          "body": "Naming suggestions: here `handle_virtual_exception` and `kernel_page_fault_handler` are better to be consistent. Using `handle_kernel_page_fault` may be better."
+        },
+        {
+          "path": "framework/aster-frame/src/vm/page_table.rs",
+          "line": 393,
+          "diff_hunk": "@@ -385,6 +385,26 @@ impl<T: PageTableEntryTrait, M> PageTable<T, M> {\n         Ok(old_flags)\n     }\n \n+    /// Construct a page table instance from root registers (CR3 in x86)\n+    ///\n+    /// # Safety\n+    ///\n+    /// This function bypasses Rust's ownership model and directly constructs an instance of a\n+    /// page table. Note that the operations performed on this page table instance should be add mappings\n+    /// rather than modify the original mappings.\n+    pub(crate) unsafe fn from_root_register() -> Self {\n+        #[cfg(target_arch = \"x86_64\")]",
+          "body": "This method can also be used in the construction of `KERNEL_PAGE_TABLE` (the init() method)"
+        },
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 187,
+          "diff_hunk": "@@ -102,3 +125,69 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn kernel_page_fault_handler(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    let kernel_region = MemoryRegion::kernel();\n+    debug_assert!(\n+        page_fault_vaddr < kernel_region.base() as u64\n+            || page_fault_vaddr > (kernel_region.base() + kernel_region.len()) as u64\n+    );\n+\n+    // Check error code and construct flags\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {\n+        flags = flags.set_writable(true);\n+    }\n+\n+    // Handle page fault\n+    let mut kernel_page_table = KERNEL_PAGE_TABLE.get().unwrap().lock_irq_disabled();\n+    if error_code.contains(PageFaultErrorCode::PRESENT) {\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        unsafe {\n+            kernel_page_table\n+                .protect(page_fault_vaddr as usize, flags)\n+                .unwrap();\n+        }\n+    } else {\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        let paddr = page_fault_vaddr as usize - PHYS_OFFSET;\n+        unsafe {\n+            kernel_page_table\n+                .map(page_fault_vaddr as usize, paddr, flags)\n+                .unwrap();\n+        }\n+\n+        // If the new mapping add one entry to p4, then we need to add the entry to ALL_MAPPED_PTE and the new page table\n+        // will benefit from the mapping.\n+        //\n+        // Safety: page_directory_base is read from kernel page table, the address is valid.\n+        let p4 = unsafe { table_of::<PageTableEntry>(kernel_page_table.root_paddr()).unwrap() };\n+        let pte_index = PageTableEntry::page_index(page_fault_vaddr as usize, 4);\n+        let mut map_pte = ALL_MAPPED_PTE.lock();\n+        map_pte.entry(pte_index).or_insert(p4[pte_index]);\n+\n+        // Although the mapping is constructed in the kernel page table, the mapping may not added to the current page table.\n+        //\n+        // Safety: The modification will not affect kernel safety and the virtual address doesn't belong to the user virtual address.\n+        unsafe {",
+          "body": "Here is confused for me.  The comment say \"the mapping **may** not added to the current page table\" but the code directly add the it to current page table.  Is this because tlb flush is not called here? So when will it be updated？"
+        },
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 177,
+          "diff_hunk": "@@ -102,3 +125,69 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn kernel_page_fault_handler(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    let kernel_region = MemoryRegion::kernel();\n+    debug_assert!(\n+        page_fault_vaddr < kernel_region.base() as u64\n+            || page_fault_vaddr > (kernel_region.base() + kernel_region.len()) as u64\n+    );\n+\n+    // Check error code and construct flags\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {\n+        flags = flags.set_writable(true);\n+    }\n+\n+    // Handle page fault\n+    let mut kernel_page_table = KERNEL_PAGE_TABLE.get().unwrap().lock_irq_disabled();\n+    if error_code.contains(PageFaultErrorCode::PRESENT) {\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        unsafe {\n+            kernel_page_table\n+                .protect(page_fault_vaddr as usize, flags)\n+                .unwrap();\n+        }\n+    } else {\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        let paddr = page_fault_vaddr as usize - PHYS_OFFSET;\n+        unsafe {\n+            kernel_page_table\n+                .map(page_fault_vaddr as usize, paddr, flags)\n+                .unwrap();\n+        }\n+\n+        // If the new mapping add one entry to p4, then we need to add the entry to ALL_MAPPED_PTE and the new page table\n+        // will benefit from the mapping.\n+        //",
+          "body": "Here the `benefit` is weird, maybe using `inherit` is better?"
+        },
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 218,
+          "diff_hunk": "@@ -102,3 +125,69 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn kernel_page_fault_handler(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    let kernel_region = MemoryRegion::kernel();\n+    debug_assert!(\n+        page_fault_vaddr < kernel_region.base() as u64\n+            || page_fault_vaddr > (kernel_region.base() + kernel_region.len()) as u64\n+    );\n+\n+    // Check error code and construct flags\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {",
+          "body": "Can directly use `let mut flags = PageTableFlags::PRESENT | PageTableFlags::EXECUTABLE`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "CHANGES_REQUESTED",
+      "submitted_at": "2024-03-08T15:00:00Z",
+      "body": "Here's the problem:\r\n\r\n`ALL_MAPPED_PTES` is a hack not to copy all page table frames when creating new processes. We just copy the uppermost page table frame. The rest is shared. We are talking about many megabytes per process, serious improvement!.\r\n\r\nSo when a kernel page fault happens, let's make sure that it is rare and process specific. In other words, we build just enough mappings int the inital phace that kernel page fault happens only when the process use a lot of memory or have exotic IoMem usage. Thus the newly mapped p4 PTE should not be added to `ALL_MAPPED_PTES`, making the newly added page table frames temporary. We can just add it to the per process page table. Then the additional page table frames will be recycled if the process is gone. (AFAIK Linux adopt a similar design for [high memory](https://www.kernel.org/doc/html/v5.0/vm/highmem.html))\r\n\r\nThen, keep running the kernel won't make the \"dead\" memory grow over time.",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/arch/x86/cpu.rs",
+          "line": 369,
+          "diff_hunk": "@@ -344,6 +345,33 @@ define_cpu_exception!(\n     [RESERVED_31 = 31, Reserved]\n );\n \n+bitflags! {\n+    /// Page Fault error code. Following the Intel Architectures Software Developer's Manual Volume 3\n+    pub struct PageFaultErrorCode : usize{\n+        /// 0 if no translation for the linear address.\n+        const PRESENT       = 1 << 0;\n+        /// 1 if the access was a write.\n+        const WRITE         = 1 << 1;\n+        /// 1 if the access was a user-mode access.\n+        const USER          = 1 << 2;\n+        /// 1 if there is no translation for the linear address\n+        /// because a reserved bit was set.\n+        const RESERVED      = 1 << 3;\n+        /// 1 if the access was an instruction fetch.\n+        const INSTRUCTION   = 1 << 4;\n+        /// 1 if the access was a data access to a linear address with a protection key for which\n+        /// the protection-key rights registers disallow access.\n+        const PROTECTION    = 1 << 5;\n+        /// 1 if the access was a shadow-stack access.\n+        const SHADOW_STACK  = 1 << 6;\n+        /// 1 if there is no translation for the linear address using HLAT paging.\n+        const HLAT          = 1 << 7;\n+        /// 1 if the exception is unrelated to paging and resultedfrom violation of SGX-specific",
+          "body": "typo: `resultedfrom`. Add a space between them."
+        },
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 225,
+          "diff_hunk": "@@ -102,3 +125,69 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn kernel_page_fault_handler(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    let kernel_region = MemoryRegion::kernel();\n+    debug_assert!(\n+        page_fault_vaddr < kernel_region.base() as u64\n+            || page_fault_vaddr > (kernel_region.base() + kernel_region.len()) as u64\n+    );\n+\n+    // Check error code and construct flags\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {\n+        flags = flags.set_writable(true);\n+    }\n+\n+    // Handle page fault\n+    let mut kernel_page_table = KERNEL_PAGE_TABLE.get().unwrap().lock_irq_disabled();\n+    if error_code.contains(PageFaultErrorCode::PRESENT) {",
+          "body": "1. As far as I know the kernel page table (or the kernel part of the processes' page tables) will have all permissions for kernel mode in our current implementations. But this invariant may not hold if we want an overhaul. Having this branch is fine.\r\n2. If we keep this branch and we indeed choose to modify `ALL_MAPPED_PTES`, maybe we should also check if we need the permission change of either `ALL_MAPPED_PTES` or the current page table, depending on whether it's a p4 change."
+        },
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 136,
+          "diff_hunk": "@@ -102,3 +125,69 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn kernel_page_fault_handler(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    let kernel_region = MemoryRegion::kernel();",
+          "body": "This variable is only used for a debug assertion. So put it in the place that is obviously conditionally compiled. Here is a (maybe not working) demo.\r\n\r\n```rust\r\ndebug_assert!({\r\n        let kernel_region = MemoryRegion::kernel();\r\n        let start = kernel_region.base();\r\n        let end = start + kernel_region.end();\r\n        (start..end).contains(&page_fault_vaddr as usize)\r\n    });\r\n```\r\n\r\nAlso, `usize` is fine here."
+        },
+        {
+          "path": "framework/aster-frame/src/arch/x86/mm/mod.rs",
+          "line": 78,
+          "diff_hunk": "@@ -75,7 +75,8 @@ pub unsafe fn activate_page_table(root_paddr: Paddr, flags: x86_64::registers::c\n     );\n }\n \n-pub static ALL_MAPPED_PTE: Mutex<BTreeMap<usize, PageTableEntry>> = Mutex::new(BTreeMap::new());\n+pub static ALL_MAPPED_PTE: SpinLock<BTreeMap<usize, PageTableEntry>> =",
+          "body": "I am considering making it static const by using `Once<BTreeMap<usize, PageTableEntry>>`. See the reason in the root review comment."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-08T15:02:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 187,
+          "diff_hunk": "@@ -102,3 +125,69 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn kernel_page_fault_handler(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    let kernel_region = MemoryRegion::kernel();\n+    debug_assert!(\n+        page_fault_vaddr < kernel_region.base() as u64\n+            || page_fault_vaddr > (kernel_region.base() + kernel_region.len()) as u64\n+    );\n+\n+    // Check error code and construct flags\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {\n+        flags = flags.set_writable(true);\n+    }\n+\n+    // Handle page fault\n+    let mut kernel_page_table = KERNEL_PAGE_TABLE.get().unwrap().lock_irq_disabled();\n+    if error_code.contains(PageFaultErrorCode::PRESENT) {\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        unsafe {\n+            kernel_page_table\n+                .protect(page_fault_vaddr as usize, flags)\n+                .unwrap();\n+        }\n+    } else {\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        let paddr = page_fault_vaddr as usize - PHYS_OFFSET;\n+        unsafe {\n+            kernel_page_table\n+                .map(page_fault_vaddr as usize, paddr, flags)\n+                .unwrap();\n+        }\n+\n+        // If the new mapping add one entry to p4, then we need to add the entry to ALL_MAPPED_PTE and the new page table\n+        // will benefit from the mapping.\n+        //\n+        // Safety: page_directory_base is read from kernel page table, the address is valid.\n+        let p4 = unsafe { table_of::<PageTableEntry>(kernel_page_table.root_paddr()).unwrap() };\n+        let pte_index = PageTableEntry::page_index(page_fault_vaddr as usize, 4);\n+        let mut map_pte = ALL_MAPPED_PTE.lock();\n+        map_pte.entry(pte_index).or_insert(p4[pte_index]);\n+\n+        // Although the mapping is constructed in the kernel page table, the mapping may not added to the current page table.\n+        //\n+        // Safety: The modification will not affect kernel safety and the virtual address doesn't belong to the user virtual address.\n+        unsafe {",
+          "body": "I get it. It's because that the kernel part of the current page table (i.e. the page table that the current process is using) is initialized from the initial kernel page table when the process is created.\r\n\r\nWhen the kernel page fault takes place, it could either be missing mappings in the initial kernel page table, or the kernel part of the current page table.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-09T08:07:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 218,
+          "diff_hunk": "@@ -102,3 +125,69 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn kernel_page_fault_handler(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    let kernel_region = MemoryRegion::kernel();\n+    debug_assert!(\n+        page_fault_vaddr < kernel_region.base() as u64\n+            || page_fault_vaddr > (kernel_region.base() + kernel_region.len()) as u64\n+    );\n+\n+    // Check error code and construct flags\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {",
+          "body": "Functions are used here to facilitate the multiple platforms support. When `PageTableFlags` in other platforms are different, using `PageTableFlags` directly will cause compilation errors. \r\n\r\nBesides, I think `PageFaultErrorCode` should be different on other platforms and should also follow the design of 'PageTableFlags'"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-09T08:15:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 225,
+          "diff_hunk": "@@ -102,3 +125,69 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn kernel_page_fault_handler(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    let kernel_region = MemoryRegion::kernel();\n+    debug_assert!(\n+        page_fault_vaddr < kernel_region.base() as u64\n+            || page_fault_vaddr > (kernel_region.base() + kernel_region.len()) as u64\n+    );\n+\n+    // Check error code and construct flags\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {\n+        flags = flags.set_writable(true);\n+    }\n+\n+    // Handle page fault\n+    let mut kernel_page_table = KERNEL_PAGE_TABLE.get().unwrap().lock_irq_disabled();\n+    if error_code.contains(PageFaultErrorCode::PRESENT) {",
+          "body": "Currently, there isn't a design or documentation for what's available for the initial page table mapping. I think we should start an issue about this."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2024-03-10T14:30:38Z",
+      "body": "Looks good to me now!",
+      "comments": []
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2024-03-11T02:33:14Z",
+      "body": "",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "CHANGES_REQUESTED",
+      "submitted_at": "2024-03-18T02:05:55Z",
+      "body": "Hold on. I realized a problem when refactoring the page table, see the new comment below.",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-18T02:08:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 232,
+          "diff_hunk": "@@ -102,3 +122,57 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn handle_kernel_page_fault(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    debug_assert!({\n+        let kernel_region = MemoryRegion::kernel();\n+        let start = kernel_region.base();\n+        let end = start + kernel_region.base() + kernel_region.len();\n+        (start..end).contains(&(page_fault_vaddr as usize))\n+    });\n+\n+    // Check error code and construct flags\n+    // FIXME: The `PageFaultErrorCode` may not be the same on other platforms such as RISC-V.\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {\n+        flags = flags.set_writable(true);\n+    }\n+\n+    // Handle page fault\n+    let mut page_table: PageTable<PageTableEntry, crate::vm::page_table::KernelMode> =\n+        unsafe { PageTable::from_root_register() };\n+    if error_code.contains(PageFaultErrorCode::PRESENT) {\n+        // FIXME: We should define the initialize mapping and the protect method here should not change the\n+        // permission of the initialize mapping.\n+        //\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        unsafe {\n+            page_table\n+                .protect(page_fault_vaddr as usize, flags)",
+          "body": "We do protect pages for the kernel page table because we want a guard page (currently we use a guard page for the kernel stack). In the case of kernel stack overflow, the protection will be just canceled here in this implementation, which is not good. I suggest just to build mappings for the addresses that are not present; leave along those protected page faults (just panic)."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-22T03:57:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 232,
+          "diff_hunk": "@@ -102,3 +122,57 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn handle_kernel_page_fault(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    debug_assert!({\n+        let kernel_region = MemoryRegion::kernel();\n+        let start = kernel_region.base();\n+        let end = start + kernel_region.base() + kernel_region.len();\n+        (start..end).contains(&(page_fault_vaddr as usize))\n+    });\n+\n+    // Check error code and construct flags\n+    // FIXME: The `PageFaultErrorCode` may not be the same on other platforms such as RISC-V.\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    if error_code.contains(PageFaultErrorCode::WRITE) {\n+        flags = flags.set_writable(true);\n+    }\n+\n+    // Handle page fault\n+    let mut page_table: PageTable<PageTableEntry, crate::vm::page_table::KernelMode> =\n+        unsafe { PageTable::from_root_register() };\n+    if error_code.contains(PageFaultErrorCode::PRESENT) {\n+        // FIXME: We should define the initialize mapping and the protect method here should not change the\n+        // permission of the initialize mapping.\n+        //\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        unsafe {\n+            page_table\n+                .protect(page_fault_vaddr as usize, flags)",
+          "body": "The guard page implementation seems to cancel the mapping directly, and the handler will rebuild the mapping. In that case, we cannot tell whether it should be rebuilt.\r\n\r\nI think this should be documented, declaring memory regions to guide development. The current PR implementation of the page fault handler is a simple fix for the lack of a handler. It raises the issue of missing memory region specifications"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-23T08:30:36Z",
+      "body": "I am OK with the change now since it's currently the easiest way for us to quickly adapt for TDX support. The problems once raised in this PR should be fixed by future efforts and we shouldn't block this PR for such problems. We need to fix the kernel page handler when handling the following issues:\r\n\r\n - https://github.com/asterinas/asterinas/issues/712;\r\n - https://github.com/asterinas/asterinas/issues/688;",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-24T15:59:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 236,
+          "diff_hunk": "@@ -182,3 +183,62 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn handle_kernel_page_fault(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    debug_assert!({\n+        let kernel_region = MemoryRegion::kernel();\n+        let start = kernel_region.base();\n+        let end = start + kernel_region.base() + kernel_region.len();\n+        !((start..end).contains(&(page_fault_vaddr as usize)))\n+    });\n+\n+    // Check error code and construct flags\n+    // FIXME: The `PageFaultErrorCode` may not be the same on other platforms such as RISC-V.\n+    let error_code = PageFaultErrorCode::from_bits_truncate(f.error_code);\n+    debug!(\n+        \"Handling kernel page fault. Page fault address:{:x?}; Error code:{:?}\",\n+        page_fault_vaddr, error_code\n+    );\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::USER));\n+    debug_assert!(!error_code.contains(PageFaultErrorCode::INSTRUCTION));\n+    let mut flags = PageTableFlags::empty()\n+        .set_present(true)\n+        .set_executable(false);\n+    #[cfg(feature = \"intel_tdx\")]\n+    {\n+        // FIXME: Adding shared bit directly will have security issues.\n+        flags = flags | PageTableFlags::SHARED;\n+    }\n+    if error_code.contains(PageFaultErrorCode::WRITE) {\n+        flags = flags.set_writable(true);\n+    }\n+\n+    // Handle page fault\n+    let mut page_table: PageTable<PageTableEntry, crate::vm::page_table::KernelMode> =\n+        unsafe { PageTable::from_root_register() };\n+    if error_code.contains(PageFaultErrorCode::PRESENT) {\n+        // FIXME: We should define the initialize mapping and the protect method here should not change the\n+        // permission of the initialize mapping.\n+        //\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.\n+        unsafe {\n+            page_table\n+                .protect(page_fault_vaddr as usize, flags)\n+                .unwrap();\n+        }\n+    } else {\n+        // Safety: The page fault address has been checked and the flags is constructed based on error code.",
+          "body": "Not sure why we construct the flags from the error code. But doing so does _not_ provide any safety. For safety, we should really construct correct flags, not use flags derived from the error code."
+        },
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 198,
+          "diff_hunk": "@@ -182,3 +183,62 @@ cpu_local! {\n pub fn in_interrupt_context() -> bool {\n     IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n }\n+\n+fn handle_kernel_page_fault(f: &TrapFrame) {\n+    // We only create mapping: `vaddr = paddr + PHYS_OFFSET` in kernel page fault handler.\n+    let page_fault_vaddr = x86_64::registers::control::Cr2::read().as_u64();\n+    debug_assert!(is_kernel_vaddr(page_fault_vaddr as usize));\n+\n+    // Check kernel region\n+    // FIXME: The modification to the offset mapping of the kernel code and data should not permitted.\n+    debug_assert!({\n+        let kernel_region = MemoryRegion::kernel();\n+        let start = kernel_region.base();\n+        let end = start + kernel_region.base() + kernel_region.len();\n+        !((start..end).contains(&(page_fault_vaddr as usize)))",
+          "body": "I think that the page fault should _not_ be handled unless we have _verified_ that handling it is correct. So we should never use `debug_assert` here. At least we should use `assert`, and even explicitly using `panic` might be worthwhile.\r\n\r\nThis also means that, we should check the conditions under which handling page fault _is_ correct (e.g., the page fault address falls in some range), not exclude the situations where handling page faults is _not_ correct (e.g., the page fault address falls out of some range).\r\n\r\nIn the following code, this argument actually appears in the comments: `Safety: The page fault address has been checked`. However, the statement is simply not true since `debug_assert` is used here.\r\n\r\nI would suggest adding a constant `PHYS_MEM_CAP_VADDR`, which is `PHYS_MEM_BASE_VADDR + N TiB`, and checking that the page fault address actually falls within this range.\r\n\r\n(Note that in the Linux kernel, the kernel text/data mapping is isolated from the direct mapping of all physical memory, but I have not checked whether Asterinas has followed this design.)"
+        },
+        {
+          "path": "framework/aster-frame/src/arch/x86/mm/mod.rs",
+          "line": 80,
+          "diff_hunk": "@@ -79,22 +77,25 @@ pub unsafe fn activate_page_table(root_paddr: Paddr, flags: x86_64::registers::c\n     );\n }\n \n-pub static ALL_MAPPED_PTE: Mutex<BTreeMap<usize, PageTableEntry>> = Mutex::new(BTreeMap::new());\n+pub(crate) static INIT_MAPPED_PTE: Once<BTreeMap<usize, PageTableEntry>> = Once::new();",
+          "body": "To be honest, this variable name confuses me a bit, because in the Linux kernel the word \"PTE\" is specific to the entries of the lowest level of the page table, and other words like `PMD`, `PUD`, `P4D`, and `PGD` are used for the upper levels of the page table, see the definitions [here](https://elixir.bootlin.com/linux/v6.8.1/source/arch/x86/include/asm/pgtable_64_types.h#L14).\r\n\r\nPerhaps Asterinas follows a different convention? That's fine, but just mention that it would be better if the variable name could somehow emphasize that this `BTreeMap<usize, PageTableEntry>` stores entries of the _highest_ level of the page table."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-03T05:33:36Z",
+      "body": "I am going to accept this change as a temporary solution so that TDX can work properly. I expect a rewrite of page table management in the near future.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-04-03T05:34:12Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

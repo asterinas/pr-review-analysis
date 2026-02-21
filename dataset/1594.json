@@ -1,0 +1,74 @@
+{
+  "number": 1594,
+  "title": "Add virtio legacy interface",
+  "url": "https://github.com/asterinas/asterinas/pull/1594",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2024-11-12T08:24:04Z",
+  "merged_at": "2024-11-21T11:10:06Z",
+  "reviews": [
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-15T01:55:03Z",
+      "body": "Thanks for implementing the VirtIO legacy interface! I only have some minor issues.",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/console/config.rs",
+          "line": 55,
+          "diff_hunk": "@@ -22,14 +24,38 @@ bitflags::bitflags! {\n #[repr(C)]\n pub struct VirtioConsoleConfig {\n     pub cols: u16,\n-    pub row: u16,\n+    pub rows: u16,\n     pub max_nr_ports: u32,\n     pub emerg_wr: u32,\n }\n \n impl VirtioConsoleConfig {\n-    pub(super) fn new(transport: &dyn VirtioTransport) -> SafePtr<Self, IoMem> {\n-        let memory = transport.device_config_memory();\n-        SafePtr::new(memory, 0)\n+    pub(super) fn new(transport: &dyn VirtioTransport) -> Self {\n+        let safe_ptr = transport\n+            .device_config_mem()\n+            .map(|mem| SafePtr::new(mem, 0));\n+        let bar_space = transport.device_config_bar();\n+\n+        let config_manager = ConfigManager::<VirtioConsoleConfig>::new(safe_ptr, bar_space);\n+\n+        let mut console_config = VirtioConsoleConfig::new_uninit();\n+        // Only following fields are defined in legacy interface.\n+        console_config.cols = config_manager\n+            .read_once::<u16>(offset_of!(Self, cols))\n+            .unwrap();\n+        console_config.rows = config_manager\n+            .read_once::<u16>(offset_of!(Self, rows))\n+            .unwrap();\n+        console_config.max_nr_ports = config_manager\n+            .read_once::<u32>(offset_of!(Self, max_nr_ports))\n+            .unwrap();\n+\n+        if config_manager.is_modern() {\n+            console_config.emerg_wr = config_manager\n+                .read_once::<u32>(offset_of!(Self, emerg_wr))",
+          "body": "According to the VirtIO spec 5.3.4: \r\n\r\nIf `VIRTIO_CONSOLE_F_EMERG_WRITE` is set then the driver can use emergency write to output a single character without initializing virtio queues, or even acknowledging the feature.\r\n\r\nI think this behaves like the serial and should not be considered a readable field. We should use `SafePtr` to write to this field.\r\n\r\n"
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 67,
+          "diff_hunk": "@@ -49,16 +49,14 @@ impl NetworkDevice {\n     }\n \n     pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<(), VirtioDeviceError> {\n-        let virtio_net_config = VirtioNetConfig::new(transport.as_mut());\n+        let config = VirtioNetConfig::new(transport.as_ref());\n+        debug!(\"virtio_net_config = {:?}\", config);\n+        let mac_addr = config.mac;\n         let features = NetworkFeatures::from_bits_truncate(Self::negotiate_features(\n             transport.device_features(),\n         ));\n-        debug!(\"virtio_net_config = {:?}\", virtio_net_config);\n         debug!(\"features = {:?}\", features);\n \n-        let config = VirtioNetConfig::read(&virtio_net_config).unwrap();",
+          "body": "I have checked the references of the `VirtioNetConfig::read` and found that, with this line removed, it seems to have no references.\r\n\r\nSince the check has passed, I'm unsure if other locations use this function. Could you please verify if `VirtioNetConfig::read` can be removed?\r\n"
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/config.rs",
+          "line": 96,
+          "diff_hunk": "@@ -72,9 +74,29 @@ pub struct VirtioNetConfig {\n }\n \n impl VirtioNetConfig {\n-    pub(super) fn new(transport: &dyn VirtioTransport) -> SafePtr<Self, IoMem> {\n-        let memory = transport.device_config_memory();\n-        SafePtr::new(memory, 0)\n+    pub(super) fn new(transport: &dyn VirtioTransport) -> Self {\n+        let safe_ptr = transport\n+            .device_config_mem()\n+            .map(|mem| SafePtr::new(mem, 0));\n+        let bar_space = transport.device_config_bar();\n+        let config_manager = ConfigManager::<VirtioNetConfig>::new(safe_ptr, bar_space);\n+\n+        let mut net_config = VirtioNetConfig::new_uninit();\n+        // Only following fields are defined in legacy interface.\n+        for i in 0..6 {\n+            net_config.mac.0[i] = config_manager\n+                .read_once::<u8>(offset_of!(Self, mac) + i)\n+                .unwrap();\n+        }\n+        net_config.status.bits = config_manager\n+            .read_once::<u16>(offset_of!(Self, status))\n+            .unwrap();\n+\n+        if config_manager.is_modern() {\n+            // TODO: read more field if modern interface exists.",
+          "body": "Since the `mtu` field is being used in `init_caps`, we should add the reading of the `mtu` field in this PR."
+        },
+        {
+          "path": "kernel/comps/virtio/src/queue.rs",
+          "line": 81,
+          "diff_hunk": "@@ -78,11 +80,22 @@ impl VirtQueue {\n             if size > 128 {",
+          "body": "Remove the above `FIXME`."
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/pci/legacy.rs",
+          "line": 149,
+          "diff_hunk": "@@ -0,0 +1,318 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::boxed::Box;\n+use core::fmt::Debug;\n+\n+use aster_util::safe_ptr::SafePtr;\n+use log::{info, warn};\n+use ostd::{\n+    bus::{\n+        pci::{capability::CapabilityData, cfg_space::Bar, common_device::PciCommonDevice},\n+        BusProbeError,\n+    },\n+    io_mem::IoMem,\n+    mm::{DmaCoherent, HasDaddr, PAGE_SIZE},\n+    trap::IrqCallbackFunction,\n+};\n+\n+use crate::{\n+    queue::UsedElem,\n+    transport::{\n+        pci::msix::VirtioMsixManager, AvailRing, ConfigManager, Descriptor, UsedRing,\n+        VirtioTransport, VirtioTransportError,\n+    },\n+    DeviceStatus, VirtioDeviceType,\n+};\n+\n+// When used through the legacy interface, the virtio common configuration structure looks as follows:\n+//\n+//                          virtio legacy ==> Mapped into PCI BAR0\n+//  +---------------------------------------------------------------------------------------+\n+//  |                       Device Features Bits[0:31] (Read-only)                          |\n+//  +---------------------------------------------------------------------------------------+\n+//  |                       Driver Features Bits[0:31] (Read & Write)                       |\n+//  +---------------------------------------------------------------------------------------+\n+//  |                              Virtqueue Address PFN (R/W)                              |\n+//  +-------------------------------------------+-------------------------------------------+\n+//  |             Queue Select (R/W)            |               Queue Size (R)              |\n+//  +---------------------+---------------------+-------------------------------------------+\n+//  |    ISR Status (R)   | Device Status (R/W) |             Queue Notify (R/W)            |\n+//  +---------------------+---------------------+-------------------------------------------+\n+//  |          MSIX Queue Vector (R/W)          |          MSIX Config Vector (R/W)         |\n+//  +-------------------------------------------+-------------------------------------------+\n+//  |                          Device Specific Configurations (R/W)                         |\n+//  +---------------------------------------------------------------------------------------+\n+//\n+// When MSI-X capability is enabled, device-specific configuration starts at byte offset 24 in\n+// virtio common configuration structure. When MSI-X capability is not enabled, device-specific\n+// configuration starts at byte offset 20 in virtio header.\n+const DEVICE_FEATURES_OFFSET: usize = 0x00;\n+const DRIVER_FEATURES_OFFSET: usize = 0x04;\n+const QUEUE_ADDR_PFN_OFFSET: usize = 0x08;\n+const QUEUE_SIZE_OFFSET: usize = 0x0c;\n+const QUEUE_SELECT_OFFSET: usize = 0x0e;\n+const QUEUE_NOTIFY_OFFSET: usize = 0x10;\n+const DEVICE_STATUS_OFFSET: usize = 0x12;\n+const ISR_STATUS_OFFSET: usize = 0x13;\n+// If MSI-X is enabled for the device, there are two additional fields.\n+const CONFIG_MSIX_VECTOR_OFFSET: usize = 0x14;\n+const QUEUE_MSIX_VECTOR_OFFSET: usize = 0x16;\n+\n+const DEVICE_CONFIG_OFFSET: usize = 0x14;\n+const DEVICE_CONFIG_OFFSET_WITH_MSIX: usize = 0x18;\n+\n+pub struct VirtioPciLegacyTransport {\n+    device_type: VirtioDeviceType,\n+    common_device: PciCommonDevice,\n+    config_bar: Bar,\n+    num_queues: u16,\n+    msix_manager: VirtioMsixManager,\n+}\n+\n+impl VirtioPciLegacyTransport {\n+    pub const QUEUE_ALIGN_SIZE: usize = 4096;\n+\n+    #[allow(clippy::result_large_err)]\n+    pub(super) fn new(\n+        common_device: PciCommonDevice,\n+    ) -> Result<Self, (BusProbeError, PciCommonDevice)> {\n+        let device_type = match common_device.device_id().device_id {\n+            0x1000 => VirtioDeviceType::Network,\n+            0x1001 => VirtioDeviceType::Block,\n+            0x1002 => VirtioDeviceType::TraditionalMemoryBalloon,\n+            0x1003 => VirtioDeviceType::Console,\n+            0x1004 => VirtioDeviceType::ScsiHost,\n+            0x1005 => VirtioDeviceType::Entropy,\n+            0x1009 => VirtioDeviceType::Transport9P,\n+            _ => {\n+                warn!(\n+                    \"Unrecognized virtio-pci device id:{:x?}\",\n+                    common_device.device_id().device_id\n+                );\n+                return Err((BusProbeError::ConfigurationSpaceError, common_device));\n+            }\n+        };\n+        info!(\"[Virtio]: Found device:{:?}\", device_type);\n+\n+        let config_bar = common_device.bar_manager().bar(0).unwrap();\n+\n+        let mut num_queues = 0u16;\n+        while num_queues < u16::MAX {\n+            config_bar\n+                .write_once(QUEUE_SELECT_OFFSET, num_queues)\n+                .unwrap();\n+            let queue_size = config_bar.read_once::<u16>(QUEUE_SIZE_OFFSET).unwrap();\n+            if queue_size == 0 {\n+                break;\n+            }\n+            num_queues += 1;\n+        }\n+\n+        // TODO: Support interrupt without MSI-X\n+        let mut msix = None;\n+        for cap in common_device.capabilities().iter() {\n+            match cap.capability_data() {\n+                CapabilityData::Msix(data) => {\n+                    msix = Some(data.clone());\n+                }\n+                _ => continue,\n+            }\n+        }\n+        let Some(msix) = msix else {\n+            return Err((BusProbeError::ConfigurationSpaceError, common_device));\n+        };\n+        let msix_manager = VirtioMsixManager::new(msix);\n+\n+        Ok(Self {\n+            device_type,\n+            common_device,\n+            config_bar,\n+            num_queues,\n+            msix_manager,\n+        })\n+    }\n+\n+    pub(crate) fn calc_virtqueue_size_aligned(queue_size: usize) -> usize {\n+        let align_mask = Self::QUEUE_ALIGN_SIZE - 1;\n+\n+        ((size_of::<Descriptor>() * queue_size + size_of::<u16>() * (3 + queue_size) + align_mask)",
+          "body": "Could you add some comments about the calculation? That will be helpful for future maintenance, thanks! "
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/mod.rs",
+          "line": 110,
+          "diff_hunk": "@@ -94,6 +104,115 @@ pub trait VirtioTransport: Sync + Send + Debug {\n     ) -> Result<(), VirtioTransportError>;\n }\n \n+/// Manage PCI device/notify configuration space (legacy/modern).\n+#[derive(Debug)]\n+pub struct ConfigManager<T: Pod> {\n+    safe_ptr: Option<SafePtr<T, IoMem>>,",
+          "body": "The `safe_ptr` may not be a good choice. Since we use this field to determine if the device is modern, I suggest renaming it to `modern_config_ptr` or another name that includes `modern`."
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/mod.rs",
+          "line": 111,
+          "diff_hunk": "@@ -94,6 +104,115 @@ pub trait VirtioTransport: Sync + Send + Debug {\n     ) -> Result<(), VirtioTransportError>;\n }\n \n+/// Manage PCI device/notify configuration space (legacy/modern).\n+#[derive(Debug)]\n+pub struct ConfigManager<T: Pod> {\n+    safe_ptr: Option<SafePtr<T, IoMem>>,\n+    bar_space: Option<(Bar, usize)>,",
+          "body": "A similar concern with `safe_ptr`. Lacking the `legacy`."
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/pci/driver.rs",
+          "line": 61,
+          "diff_hunk": "@@ -45,9 +49,22 @@ impl PciDriver for VirtioPciDriver {\n         if device.device_id().vendor_id != VIRTIO_DEVICE_VENDOR_ID {\n             return Err((BusProbeError::DeviceNotMatch, device));\n         }\n-        let transport = VirtioPciTransport::new(device)?;\n-        let device = transport.pci_device().clone();\n+\n+        let device_id = *device.device_id();\n+        let transport: Box<dyn VirtioTransport> = match device_id.device_id {\n+            0x1000..0x1040 if (device.device_id().revision_id == 0) => {\n+                // Transitional PCI Device ID in the range 0x1000 to 0x103f.\n+                let legacy = VirtioPciLegacyTransport::new(device)?;\n+                Box::new(legacy)\n+            }\n+            0x1040..0x107f => {\n+                let modern = VirtioPciModernTransport::new(device)?;",
+          "body": "Since we only supply 0x1040 to 0x107f to the `VirtioPciModernTransport::new()`, I think we can refactor the device matching procedure in `VirtioPciModernTransport::new()`, considering the address range 0x1000 to 0x1040 as illegal input."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-21T11:09:59Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

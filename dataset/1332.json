@@ -1,0 +1,58 @@
+{
+  "number": 1332,
+  "title": "Optimize the `RamInode`: `DirEntry` mainly and page cache",
+  "url": "https://github.com/asterinas/asterinas/pull/1332",
+  "author": "lucassong-mh",
+  "state": "MERGED",
+  "created_at": "2024-09-12T09:32:37Z",
+  "merged_at": "2024-09-16T07:59:59Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T14:24:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 363,
+          "diff_hunk": "@@ -351,29 +356,46 @@ impl DirEntry {\n         } else if name == \"..\" {\n             Some((1, self.parent.upgrade().unwrap()))\n         } else {\n-            self.children\n-                .idxes_and_items()\n-                .find(|(_, (child, _))| child.as_str().unwrap() == name)\n-                .map(|(idx, (_, inode))| (idx + 2, inode.clone()))\n+            let idx = *self.idx_map.get(name.as_bytes())?;\n+            let target_inode = self\n+                .children\n+                .get(idx)\n+                .map(|(n, inode)| {",
+          "body": "`n` appears to be a number, but it is not. How about `name_cstr256`?"
+        },
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 397,
+          "diff_hunk": "@@ -351,29 +356,46 @@ impl DirEntry {\n         } else if name == \"..\" {\n             Some((1, self.parent.upgrade().unwrap()))\n         } else {\n-            self.children\n-                .idxes_and_items()\n-                .find(|(_, (child, _))| child.as_str().unwrap() == name)\n-                .map(|(idx, (_, inode))| (idx + 2, inode.clone()))\n+            let idx = *self.idx_map.get(name.as_bytes())?;\n+            let target_inode = self\n+                .children\n+                .get(idx)\n+                .map(|(n, inode)| {\n+                    debug_assert_eq!(name, n.as_str().unwrap());\n+                    inode.clone()\n+                })\n+                .unwrap();\n+            Some((idx + NUM_SPECIAL_ENTRIES, target_inode))\n         }\n     }\n \n     fn append_entry(&mut self, name: &str, inode: Arc<RamInode>) -> usize {\n-        self.children.put((CStr256::from(name), inode))\n+        let name = CStr256::from(name);\n+        let idx = self.children.put((name, inode));\n+        self.idx_map.insert(name, idx);\n+        idx\n     }\n \n     fn remove_entry(&mut self, idx: usize) -> Option<(CStr256, Arc<RamInode>)> {\n-        assert!(idx >= 2);\n-        self.children.remove(idx - 2)\n+        assert!(idx >= NUM_SPECIAL_ENTRIES);\n+        let removed = self.children.remove(idx - NUM_SPECIAL_ENTRIES)?;\n+        self.idx_map.remove(&removed.0);\n+        Some(removed)\n     }\n \n     fn substitute_entry(\n         &mut self,\n         idx: usize,\n         new_entry: (CStr256, Arc<RamInode>),\n     ) -> Option<(CStr256, Arc<RamInode>)> {\n-        assert!(idx >= 2);\n-        self.children.put_at(idx - 2, new_entry)\n+        assert!(idx >= NUM_SPECIAL_ENTRIES);\n+        let name = new_entry.0;\n+        let idx_children = idx - NUM_SPECIAL_ENTRIES;\n+\n+        let substitute = self.children.put_at(idx_children, new_entry)?;\n+        self.idx_map.remove(&substitute.0);\n+        self.idx_map.insert(name, idx_children);",
+          "body": "The call to `remove` is unnecessary.  The subsequent call to `insert` will replace and return any old entry if it exists."
+        },
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 548,
+          "diff_hunk": "@@ -519,7 +541,11 @@ impl RamInode {\n impl PageCacheBackend for RamInode {\n     fn read_page_async(&self, _idx: usize, frame: &Frame) -> Result<BioWaiter> {\n         // Initially, any block/page in a RamFs inode contains all zeros\n-        frame.writer().fill(0);\n+        frame\n+            .writer()\n+            .to_fallible()\n+            .fill_zeros(frame.size())",
+          "body": "This change has nothing to do with optimizing dir entries, so it should be done in a separate commit."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T07:21:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 397,
+          "diff_hunk": "@@ -351,29 +356,46 @@ impl DirEntry {\n         } else if name == \"..\" {\n             Some((1, self.parent.upgrade().unwrap()))\n         } else {\n-            self.children\n-                .idxes_and_items()\n-                .find(|(_, (child, _))| child.as_str().unwrap() == name)\n-                .map(|(idx, (_, inode))| (idx + 2, inode.clone()))\n+            let idx = *self.idx_map.get(name.as_bytes())?;\n+            let target_inode = self\n+                .children\n+                .get(idx)\n+                .map(|(n, inode)| {\n+                    debug_assert_eq!(name, n.as_str().unwrap());\n+                    inode.clone()\n+                })\n+                .unwrap();\n+            Some((idx + NUM_SPECIAL_ENTRIES, target_inode))\n         }\n     }\n \n     fn append_entry(&mut self, name: &str, inode: Arc<RamInode>) -> usize {\n-        self.children.put((CStr256::from(name), inode))\n+        let name = CStr256::from(name);\n+        let idx = self.children.put((name, inode));\n+        self.idx_map.insert(name, idx);\n+        idx\n     }\n \n     fn remove_entry(&mut self, idx: usize) -> Option<(CStr256, Arc<RamInode>)> {\n-        assert!(idx >= 2);\n-        self.children.remove(idx - 2)\n+        assert!(idx >= NUM_SPECIAL_ENTRIES);\n+        let removed = self.children.remove(idx - NUM_SPECIAL_ENTRIES)?;\n+        self.idx_map.remove(&removed.0);\n+        Some(removed)\n     }\n \n     fn substitute_entry(\n         &mut self,\n         idx: usize,\n         new_entry: (CStr256, Arc<RamInode>),\n     ) -> Option<(CStr256, Arc<RamInode>)> {\n-        assert!(idx >= 2);\n-        self.children.put_at(idx - 2, new_entry)\n+        assert!(idx >= NUM_SPECIAL_ENTRIES);\n+        let name = new_entry.0;\n+        let idx_children = idx - NUM_SPECIAL_ENTRIES;\n+\n+        let substitute = self.children.put_at(idx_children, new_entry)?;\n+        self.idx_map.remove(&substitute.0);\n+        self.idx_map.insert(name, idx_children);",
+          "body": "I'm afraid not, the `idx_map` now caches mapping \"name -> idx\", the `substitute_entry()` is used in `rename()`. In this case the `idx` is the same but the name is not, the old name and the new name appear in different KVs in `idx_map`, so we need to remove the old one then insert the new one."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-16T07:59:54Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

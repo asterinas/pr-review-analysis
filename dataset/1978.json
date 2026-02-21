@@ -1,0 +1,295 @@
+{
+  "number": 1978,
+  "title": "Fix the RISC-V build",
+  "url": "https://github.com/asterinas/asterinas/pull/1978",
+  "author": "jellllly420",
+  "state": "MERGED",
+  "created_at": "2025-04-01T08:49:48Z",
+  "merged_at": "2025-04-18T05:26:16Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T14:36:33Z",
+      "body": "Good job! This PR is quite a timely improvement for Asterinas RISC-V support.\r\n\r\nI didn't review the last commit. It is too big to be included in this PR. I would recommend remove it from this PR. My understanding is that this PR can fix the RISC-V support with the remaining commits. At least, all compilation problems should be fixed, right?\r\n\r\nIn addition, I would really love to see this PR include a basic CI test that ensures the compilation for RISC-V. Otherwise, we cannot prevent future changes from breaking the RISC-C again.",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 15,
+          "diff_hunk": "@@ -5,17 +5,13 @@\n pub mod local;\n pub mod set;\n \n-cfg_if::cfg_if! {\n-    if #[cfg(target_arch = \"x86_64\")] {\n-        pub use crate::arch::x86::cpu::*;\n-    } else if #[cfg(target_arch = \"riscv64\")] {\n-        pub use crate::arch::riscv::cpu::*;\n-    }\n-}\n-\n pub use set::{AtomicCpuSet, CpuSet};\n use spin::Once;\n \n+#[cfg(target_arch = \"riscv64\")]\n+pub use crate::arch::riscv::cpu::*;\n+#[cfg(target_arch = \"x86_64\")]\n+pub use crate::arch::x86::cpu::*;\n use crate::{arch::boot::smp::get_num_processors, cpu_local_cell, task::atomic_mode::InAtomicMode};",
+          "body": "Do not mix private imports (`use`) and public exports (`pub use`) in a single code block. \r\n\r\nThe following revised form looks better.\r\n\r\n```rust\r\n\r\npub use set::{AtomicCpuSet, CpuSet};\r\n\r\n#[cfg(target_arch = \"riscv64\")]\r\npub use crate::arch::riscv::cpu::*;\r\n#[cfg(target_arch = \"x86_64\")]\r\npub use crate::arch::x86::cpu::*;\r\n\r\nuse spin::Once;\r\nuse crate::{arch::boot::smp::get_num_processors, cpu_local_cell, task::atomic_mode::InAtomicMode};\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/riscv/boot/mod.rs",
+          "line": 59,
+          "diff_hunk": "@@ -54,7 +56,7 @@ fn parse_memory_regions() -> MemoryRegionArray {\n \n     for region in DEVICE_TREE.get().unwrap().memory().regions() {\n         if region.size.unwrap_or(0) > 0 {\n-            regions.push(MemoryRegion::new(\n+            let _ = regions.push(MemoryRegion::new(",
+          "body": "It seems that you are trying to make the lint tool happy. To further improve it, I think the code should `unwrap` the result."
+        },
+        {
+          "path": "ostd/src/arch/riscv/trap/mod.rs",
+          "line": 8,
+          "diff_hunk": "@@ -4,8 +4,10 @@\n \n mod trap;\n \n+use spin::Once;\n pub use trap::{GeneralRegs, TrapFrame, UserContext};",
+          "body": "Again, do not mix private imports and public imports in a single code block."
+        },
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 139,
+          "diff_hunk": "@@ -129,7 +129,7 @@ impl Task {\n         let Some(user_ctx) = self.user_ctx.as_ref() else {\n             return;\n         };\n-\n+        #[cfg(target_arch = \"x86_64\")]\n         user_ctx.fpu_state().save();",
+          "body": "Try not to introduce _CPU arch-specific_ conditional compilation in _CPU arch-neutral_ code such as `ostd/src/task` . When someone improves the RISC-V support in the future, it would be hard for her to realize that there is a TODO in `task/mod.rs`. Instead, implement the `save` and `restore` methods as a no-op (instead of panicking)."
+        },
+        {
+          "path": "kernel/src/device/mod.rs",
+          "line": 37,
+          "diff_hunk": "@@ -40,10 +32,10 @@ pub fn init() -> Result<()> {\n     add_node(console, \"console\")?;\n     let tty = Arc::new(tty::TtyDevice);\n     add_node(tty, \"tty\")?;\n-    if_tdx_enabled!({\n-        #[cfg(target_arch = \"x86_64\")]\n+    #[cfg(all(target_arch = \"x86_64\", feature = \"cvm_guest\"))]\n+    if ::tdx_guest::tdx_is_enabled() {\n         add_node(Arc::new(tdxguest::TdxGuest), \"tdx_guest\")?;",
+          "body": "Do not replace `if_tdx_enabled!` with `tdx_is_enabled`. They are not equivalent. The former  is preferable. Rewrite the code this way.\r\n\r\n```rust\r\n#[cfg(all(target_arch = \"x86_64\", feature = \"cvm_guest\"))]\r\nmod tdxguest;\r\n\r\n#[cfg(target_arch = \"x86_64\")]\r\nuse ostd::if_tdx_enabled;\r\n\r\npub fn init() -> Result<()> {\r\n    ...\r\n\r\n    #[cfg(target_arch = \"x86_64\")]\r\n    if_tdx_enabled!({\r\n        use tdxguest::TdxGuest;\r\n\r\n        add_node(Arc::new(tdxguest::TdxGuest), \"tdx_guest\")?;\r\n    )}\r\n}\r\n```\r\n\r\nBy the way, it seems that you are not a big fan of `cfg_if`. Do you know that a variant of `cfg_if` called [`cfg_match`](https://doc.rust-lang.org/std/macro.cfg_match.html) is already a part of nightly Rust std? The Rust community (including me) has acknowledged the value of `cfg_if` and `cfg_match`, which are more preferable than the built-in `#[cfg]` attribute in general. Initially, you find yourself in the need of writing a single line of conditionally-compiled code, but more often than not, this single line will expand into multiple ones as the code evolves. So you are most likely to end up using `cfg_if` or `cfg_match` anyway. As such, trying to replace `cfg_if` with `#[cfg]` as much as possible won't be a particularly productive effort."
+        },
+        {
+          "path": "ostd/Cargo.toml",
+          "line": 60,
+          "diff_hunk": "@@ -57,7 +57,7 @@ sbi-rt = \"0.0.3\"\n fdt = { version = \"0.1.5\", features = [\"pretty-printing\"] }\n \n [features]\n-default = [\"cvm_guest\"]\n+default = []",
+          "body": "We would like to keep the `cvm_guest` feature, which is applicable to all CPU archs, including RISC-V. I don't see why you want to or have to remove the `cvm_guest` feature. The feature's dependencies (`dep:tdx-guest` and `dep:iced-x86`) are specified as optional and only required for x86-64. I don't think that they pose any problem for RISC-V builds. If we enable the CVM guest support for RISC-V, we can add RISC-V specific dependency crates in the `cvm_guest` feature.\r\n\r\n```toml\r\n# Assuming keystone is a crate that we need for using Asterinas as a CVM guest OS on RISC-V\r\ncvm_guest = [\"dep:tdx-guest\", \"dep:iced-x86\", \"dep:keystone\"]\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/boot/linux_boot/mod.rs",
+          "line": 11,
+          "diff_hunk": "@@ -5,13 +5,14 @@\n \n use linux_boot_params::{BootParams, E820Type, LINUX_BOOT_HEADER_MAGIC};\n \n+#[cfg(feature = \"cvm_guest\")]\n+use crate::arch::x86::init_cvm_guest;\n use crate::{\n-    arch::init_cvm_guest,\n+    arch::x86::if_tdx_enabled,",
+          "body": "We should be consistent regarding which to use: `crate::arch` or `crate::arch::x86`. They are essentially the same. \r\n\r\nOne approach is to set up an unwritten rule that says always using `crate::arch` and corrects all violations to the rule in this PR. But we cannot prevent future violations. So this approach would be too fragile.\r\n\r\nInstead, we should let the compiler to do the job by eliminating the `x86` and `riscv` module and only keeping the `arch` module. Depending on the target arch, the `arch` module either refers to the original `x86` or `riscv` module. This can be achieved by using the `#[path = xxx]` attribute.\r\n\r\n```rust\r\n// file: ostd/src/lib.rs\r\n\r\n// Remove the following line\r\n// pub mod arch;\r\n\r\n// Add the following lines\r\n#[cfg(target_arch = \"x86_64\")]\r\n#[path = \"arch/x86/mod.rs\"]\r\npub mod arch;\r\n#[cfg(target_arch = \"riscv64\")]\r\n#[path = \"arch/riscv/mod.rs\"]\r\npub mod arch;\r\n```\r\n\r\nThe original `arch/mod.rs` can be removed. And all import statements should use `crate::arch` rather than `crate::x86` or `crate::riscv`."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-06T10:24:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 15,
+          "diff_hunk": "@@ -5,17 +5,13 @@\n pub mod local;\n pub mod set;\n \n-cfg_if::cfg_if! {\n-    if #[cfg(target_arch = \"x86_64\")] {\n-        pub use crate::arch::x86::cpu::*;\n-    } else if #[cfg(target_arch = \"riscv64\")] {\n-        pub use crate::arch::riscv::cpu::*;\n-    }\n-}\n-\n pub use set::{AtomicCpuSet, CpuSet};\n use spin::Once;\n \n+#[cfg(target_arch = \"riscv64\")]\n+pub use crate::arch::riscv::cpu::*;\n+#[cfg(target_arch = \"x86_64\")]\n+pub use crate::arch::x86::cpu::*;\n use crate::{arch::boot::smp::get_num_processors, cpu_local_cell, task::atomic_mode::InAtomicMode};",
+          "body": "Thanks for the advice. But it seems that the lint tool would suggest otherwise and I didn't find out how to fix it. `rustfmt` does have a [`group_imports`](https://rust-lang.github.io/rustfmt/?version=v1.8.0&search=#group_imports) option but none of the possible values can work as we want.\r\n```shell\r\n# make check\r\n...\r\nDiff in /root/asterinas/ostd/src/cpu/mod.rs:11:\r\n pub use crate::arch::riscv::cpu::*;\r\n #[cfg(target_arch = \"x86_64\")]\r\n pub use crate::arch::x86::cpu::*;\r\n-\r\n use crate::{cpu_local_cell, task::atomic_mode::InAtomicMode};\r\n \r\n /// The ID of a CPU in the system.\r\nmake: *** [Makefile:285: check] Error 1\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-06T12:03:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/mod.rs",
+          "line": 37,
+          "diff_hunk": "@@ -40,10 +32,10 @@ pub fn init() -> Result<()> {\n     add_node(console, \"console\")?;\n     let tty = Arc::new(tty::TtyDevice);\n     add_node(tty, \"tty\")?;\n-    if_tdx_enabled!({\n-        #[cfg(target_arch = \"x86_64\")]\n+    #[cfg(all(target_arch = \"x86_64\", feature = \"cvm_guest\"))]\n+    if ::tdx_guest::tdx_is_enabled() {\n         add_node(Arc::new(tdxguest::TdxGuest), \"tdx_guest\")?;",
+          "body": "This commit is about making `if_tdx_enabled` x86_specific. I'd like to force its users to write `crate::arch::(x86::)if_tdx_enabled` instead of `crate::if_tdx_enabled` since TDX is x86-only and Intel-only (AFAIK).\r\n\r\n> Do not replace if_tdx_enabled! with tdx_is_enabled. They are not equivalent. The former is preferable. \r\n\r\nRust enforces that macros must be exported from the crate root. So I chose to mark `if_tdx_enabled` as `pub(crate)` and not to export it from OSTD. Therefore it's impossible to use `if_tdx_enabled` in `aster-nix`. I'm aware of the difference here and I've tried to make the modified code behaves the same as before.\r\n\r\nAs to the `cfg_if` thing, I like its flexibility and extensibility. I avoid using and even remove some usage of it in this PR just because simple `cfg` attribute is enough. But if it is, as you stated, a widely-accepted alternative to `cfg` attribute, I'm OK with using it in this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-06T13:30:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/trap/mod.rs",
+          "line": 8,
+          "diff_hunk": "@@ -4,8 +4,10 @@\n \n mod trap;\n \n+use spin::Once;\n pub use trap::{GeneralRegs, TrapFrame, UserContext};",
+          "body": "Still the linter complains."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-07T06:32:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/boot/mod.rs",
+          "line": 45,
+          "diff_hunk": "@@ -42,10 +42,12 @@ fn parse_initramfs() -> Option<&'static [u8]> {\n }\n \n fn parse_acpi_arg() -> BootloaderAcpiArg {\n+    // TDDO: add ACPI support for RISC-V, maybe.",
+          "body": "Change 'add' to 'Add.' The first word following TODO or FIXME should be capitalized."
+        },
+        {
+          "path": "kernel/src/arch/riscv/cpu.rs",
+          "line": 158,
+          "diff_hunk": "@@ -146,3 +152,18 @@ impl TryFrom<&CpuExceptionInfo> for PageFaultInfo {\n         })\n     }\n }\n+\n+/// CPU Information structure.\n+// TODO: Implement CPU information retrieval on RISC-V platforms.\n+pub struct CpuInfo;",
+          "body": "Although obtaining detailed CPU information can be deferred to future work, this struct should at least store `processor_id`. Furthermore, `collect_cpu_info` should at least format the `processor_id` field."
+        },
+        {
+          "path": "ostd/src/arch/riscv/cpu/context.rs",
+          "line": 236,
+          "diff_hunk": "@@ -228,3 +228,28 @@ cpu_context_impl_getter_setter!(\n \n /// CPU exception.\n pub type CpuException = Exception;\n+\n+/// The FPU state of user task.\n+///\n+/// This could be used for saving both legacy and modern state format.\n+// FIXME: Implement FPU state on RISC-V platforms.\n+#[derive(Clone, Copy, Debug)]",
+          "body": "Deriving `Clone` and `Copy` for `FpuState` is currently unnecessary. For consistency, as seen in the x86 code, simply deriving `Debug` should be sufficient."
+        },
+        {
+          "path": "ostd/src/arch/riscv/cpu/context.rs",
+          "line": 240,
+          "diff_hunk": "@@ -228,3 +228,28 @@ cpu_context_impl_getter_setter!(\n \n /// CPU exception.\n pub type CpuException = Exception;\n+\n+/// The FPU state of user task.\n+///\n+/// This could be used for saving both legacy and modern state format.\n+// FIXME: Implement FPU state on RISC-V platforms.\n+#[derive(Clone, Copy, Debug)]\n+pub struct FpuState;\n+\n+impl FpuState {\n+    /// Save CPU's current FPU state into this instance.",
+          "body": "Save -> Saves"
+        },
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 8,
+          "diff_hunk": "@@ -2,66 +2,26 @@\n \n //! PCI bus access\n \n-use spin::Once;\n-\n use super::boot::DEVICE_TREE;\n-use crate::{bus::pci::PciDeviceLocation, io::IoMem, mm::VmIoOnce, prelude::*, Error};\n-\n-static PCI_BASE_ADDR: Once<IoMem> = Once::new();\n-\n-pub(crate) fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n-    PCI_BASE_ADDR.get().ok_or(Error::IoError)?.write_once(\n-        (encode_as_address_offset(location) | (offset & 0xfc)) as usize,\n-        &value,\n-    )\n-}\n-\n-pub(crate) fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n-    PCI_BASE_ADDR\n-        .get()\n-        .ok_or(Error::IoError)?\n-        .read_once((encode_as_address_offset(location) | (offset & 0xfc)) as usize)\n+use crate::prelude::*;\n+\n+pub(crate) fn segment_group_base_addr_vec() -> Option<Vec<usize>> {",
+          "body": "There’s no need to return `Option<Vec<usize>>`; you can directly return `Vec<usize>`. If the device tree is empty, simply return an empty vector.\r\n\r\nAdditionally, consider renaming this function to `collect_segment_group_base_addr` for clarity. Functions and methods should start with a verb, except for some simple getter methods. It would be beneficial to provide a reference to what is segment group (in a comment), as this term is introduced for the first time in this PR."
+        },
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 15,
+          "diff_hunk": "@@ -2,66 +2,26 @@\n \n //! PCI bus access\n \n-use spin::Once;\n-\n use super::boot::DEVICE_TREE;\n-use crate::{bus::pci::PciDeviceLocation, io::IoMem, mm::VmIoOnce, prelude::*, Error};\n-\n-static PCI_BASE_ADDR: Once<IoMem> = Once::new();\n-\n-pub(crate) fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n-    PCI_BASE_ADDR.get().ok_or(Error::IoError)?.write_once(\n-        (encode_as_address_offset(location) | (offset & 0xfc)) as usize,\n-        &value,\n-    )\n-}\n-\n-pub(crate) fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n-    PCI_BASE_ADDR\n-        .get()\n-        .ok_or(Error::IoError)?\n-        .read_once((encode_as_address_offset(location) | (offset & 0xfc)) as usize)\n+use crate::prelude::*;\n+\n+pub(crate) fn segment_group_base_addr_vec() -> Option<Vec<usize>> {\n+    let mut addr_vec = Vec::new();\n+    let device_tree = DEVICE_TREE.get()?;\n+    for node in device_tree.all_nodes().filter(|node| {\n+        node.compatible()\n+            .is_some_and(|c| c.all().any(|s| s == \"pci-host-ecam-generic\"))\n+    }) {\n+        let addr = node.reg().unwrap().next().unwrap().starting_address as usize;",
+          "body": "Are you certain that these two `unwrap` calls will never fail? If not, you might want to filter out those nodes instead."
+        },
+        {
+          "path": "ostd/src/bus/pci/capability/vendor.rs",
+          "line": 47,
+          "diff_hunk": "@@ -3,75 +3,75 @@\n //! Vendor-specific capability support.\n \n use crate::{\n-    bus::pci::{common_device::PciCommonDevice, device_info::PciDeviceLocation},\n+    bus::pci::{common_device::PciCommonDevice, PciDeviceLocation},\n     Error, Result,\n };\n \n /// Vendor specific capability. Users can access this capability area at will,\n /// except for the PCI configuration space which cannot be accessed at will through this structure.\n-#[derive(Debug, Copy, Clone, PartialEq, Eq)]\n+#[derive(Debug, Clone)]\n pub struct CapabilityVndrData {\n     location: PciDeviceLocation,\n-    cap_ptr: u16,\n-    length: u16,\n+    cap_ptr: usize,\n+    length: usize,\n }\n \n impl CapabilityVndrData {\n-    pub(super) fn new(dev: &PciCommonDevice, cap_ptr: u16, length: u16) -> Self {\n+    pub(super) fn new(dev: &PciCommonDevice, cap_ptr: usize, length: usize) -> Self {\n         Self {\n-            location: *dev.location(),\n+            location: dev.location().clone(),\n             cap_ptr,\n             length,\n         }\n     }\n \n     /// The length of this capability\n     #[expect(clippy::len_without_is_empty)]\n-    pub fn len(&self) -> u16 {\n+    pub fn len(&self) -> usize {\n         self.length\n     }\n \n     /// Reads u8 from the capability.\n-    pub fn read8(&self, offset: u16) -> Result<u8> {\n+    pub fn read8(&self, offset: usize) -> Result<u8> {\n         self.check_range(offset)?;\n-        Ok(self.location.read8(self.cap_ptr + offset))\n+        self.location.read8(self.cap_ptr + offset)\n     }\n \n     /// Writes u8 to the capability.\n-    pub fn write8(&self, offset: u16, value: u8) -> Result<()> {\n+    pub fn write8(&self, offset: usize, value: u8) -> Result<()> {\n         self.check_range(offset)?;\n-        self.location.write8(self.cap_ptr + offset, value);\n+        self.location.write8(self.cap_ptr + offset, value)?;\n         Ok(())\n     }\n \n-    /// Reads u16 from the capability.\n-    pub fn read16(&self, offset: u16) -> Result<u16> {\n+    /// Reads usize from the capability.",
+          "body": "This method is still return `Result<u16>`, so the comment should not be changed."
+        },
+        {
+          "path": "ostd/src/bus/pci/capability/vendor.rs",
+          "line": 53,
+          "diff_hunk": "@@ -3,75 +3,75 @@\n //! Vendor-specific capability support.\n \n use crate::{\n-    bus::pci::{common_device::PciCommonDevice, device_info::PciDeviceLocation},\n+    bus::pci::{common_device::PciCommonDevice, PciDeviceLocation},\n     Error, Result,\n };\n \n /// Vendor specific capability. Users can access this capability area at will,\n /// except for the PCI configuration space which cannot be accessed at will through this structure.\n-#[derive(Debug, Copy, Clone, PartialEq, Eq)]\n+#[derive(Debug, Clone)]\n pub struct CapabilityVndrData {\n     location: PciDeviceLocation,\n-    cap_ptr: u16,\n-    length: u16,\n+    cap_ptr: usize,\n+    length: usize,\n }\n \n impl CapabilityVndrData {\n-    pub(super) fn new(dev: &PciCommonDevice, cap_ptr: u16, length: u16) -> Self {\n+    pub(super) fn new(dev: &PciCommonDevice, cap_ptr: usize, length: usize) -> Self {\n         Self {\n-            location: *dev.location(),\n+            location: dev.location().clone(),\n             cap_ptr,\n             length,\n         }\n     }\n \n     /// The length of this capability\n     #[expect(clippy::len_without_is_empty)]\n-    pub fn len(&self) -> u16 {\n+    pub fn len(&self) -> usize {\n         self.length\n     }\n \n     /// Reads u8 from the capability.\n-    pub fn read8(&self, offset: u16) -> Result<u8> {\n+    pub fn read8(&self, offset: usize) -> Result<u8> {\n         self.check_range(offset)?;\n-        Ok(self.location.read8(self.cap_ptr + offset))\n+        self.location.read8(self.cap_ptr + offset)\n     }\n \n     /// Writes u8 to the capability.\n-    pub fn write8(&self, offset: u16, value: u8) -> Result<()> {\n+    pub fn write8(&self, offset: usize, value: u8) -> Result<()> {\n         self.check_range(offset)?;\n-        self.location.write8(self.cap_ptr + offset, value);\n+        self.location.write8(self.cap_ptr + offset, value)?;\n         Ok(())\n     }\n \n-    /// Reads u16 from the capability.\n-    pub fn read16(&self, offset: u16) -> Result<u16> {\n+    /// Reads usize from the capability.\n+    pub fn read16(&self, offset: usize) -> Result<u16> {\n         self.check_range(offset)?;\n-        Ok(self.location.read16(self.cap_ptr + offset))\n+        self.location.read16(self.cap_ptr + offset)\n     }\n \n-    /// Writes u16 to the capability.\n-    pub fn write16(&self, offset: u16, value: u16) -> Result<()> {\n+    /// Writes usize to the capability.",
+          "body": "Similarly, this method writes a `u16` value instead of a `usize` value."
+        },
+        {
+          "path": "ostd/src/bus/pci/cfg_space/access.rs",
+          "line": 57,
+          "diff_hunk": "@@ -0,0 +1,188 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::PciDeviceCfgSpace;\n+use crate::{io::IoMem, mm::VmIoOnce, Result};\n+\n+/// PCI device Location\n+#[derive(Debug, Clone)]\n+pub(crate) struct PciDeviceLocation {\n+    /// Segment group base address\n+    pub segment_group_base_addr: usize,\n+    /// Bus number\n+    pub bus: u8,\n+    /// Device number\n+    pub device: u8,\n+    /// Device number\n+    pub function: u8,\n+    /// Configuration space\n+    pub cfg_space: Option<IoMem>,\n+}\n+\n+impl PciDeviceLocation {\n+    const MIN_BUS: u8 = 0;\n+    const MAX_BUS: u8 = 255;\n+    const MIN_DEVICE: u8 = 0;\n+    const MAX_DEVICE: u8 = 31;\n+    const MIN_FUNCTION: u8 = 0;\n+    const MAX_FUNCTION: u8 = 7;\n+\n+    /// Returns an iterator that enumerates all possible PCI device locations.\n+    pub fn all() -> impl Iterator<Item = PciDeviceLocation> {\n+        let segment_group_base_addr_vec =\n+            crate::arch::pci::segment_group_base_addr_vec().unwrap_or_default();\n+        core::iter::from_coroutine(\n+            #[coroutine]\n+            || {\n+                for segment_group_base_addr in segment_group_base_addr_vec {\n+                    for bus in Self::MIN_BUS..=Self::MAX_BUS {\n+                        for device in Self::MIN_DEVICE..=Self::MAX_DEVICE {\n+                            for function in Self::MIN_FUNCTION..=Self::MAX_FUNCTION {\n+                                let loc = PciDeviceLocation {\n+                                    segment_group_base_addr,\n+                                    bus,\n+                                    device,\n+                                    function,\n+                                    cfg_space: None,\n+                                };\n+                                yield loc;\n+                            }\n+                        }\n+                    }\n+                }\n+            },\n+        )\n+    }\n+\n+    /// The page table of all devices is the same. So we can use any device ID.\n+    /// FIXME: distinguish different device id.",
+          "body": "device id -> device ID"
+        },
+        {
+          "path": "ostd/src/bus/pci/cfg_space/access.rs",
+          "line": 93,
+          "diff_hunk": "@@ -0,0 +1,188 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::PciDeviceCfgSpace;\n+use crate::{io::IoMem, mm::VmIoOnce, Result};\n+\n+/// PCI device Location\n+#[derive(Debug, Clone)]\n+pub(crate) struct PciDeviceLocation {\n+    /// Segment group base address\n+    pub segment_group_base_addr: usize,\n+    /// Bus number\n+    pub bus: u8,\n+    /// Device number\n+    pub device: u8,\n+    /// Device number\n+    pub function: u8,\n+    /// Configuration space\n+    pub cfg_space: Option<IoMem>,\n+}\n+\n+impl PciDeviceLocation {\n+    const MIN_BUS: u8 = 0;\n+    const MAX_BUS: u8 = 255;\n+    const MIN_DEVICE: u8 = 0;\n+    const MAX_DEVICE: u8 = 31;\n+    const MIN_FUNCTION: u8 = 0;\n+    const MAX_FUNCTION: u8 = 7;\n+\n+    /// Returns an iterator that enumerates all possible PCI device locations.\n+    pub fn all() -> impl Iterator<Item = PciDeviceLocation> {\n+        let segment_group_base_addr_vec =\n+            crate::arch::pci::segment_group_base_addr_vec().unwrap_or_default();\n+        core::iter::from_coroutine(\n+            #[coroutine]\n+            || {\n+                for segment_group_base_addr in segment_group_base_addr_vec {\n+                    for bus in Self::MIN_BUS..=Self::MAX_BUS {\n+                        for device in Self::MIN_DEVICE..=Self::MAX_DEVICE {\n+                            for function in Self::MIN_FUNCTION..=Self::MAX_FUNCTION {\n+                                let loc = PciDeviceLocation {\n+                                    segment_group_base_addr,\n+                                    bus,\n+                                    device,\n+                                    function,\n+                                    cfg_space: None,\n+                                };\n+                                yield loc;\n+                            }\n+                        }\n+                    }\n+                }\n+            },\n+        )\n+    }\n+\n+    /// The page table of all devices is the same. So we can use any device ID.\n+    /// FIXME: distinguish different device id.\n+    pub fn zero() -> Self {\n+        Self {\n+            segment_group_base_addr: 0,\n+            bus: 0,\n+            device: 0,\n+            function: 0,\n+            cfg_space: None,\n+        }\n+    }\n+}\n+\n+impl PciDeviceLocation {\n+    pub fn acquire_io_mem(&mut self) -> Result<()> {\n+        let start_paddr = self.segment_group_base_addr\n+            + ((self.bus as usize) << 20)\n+            + ((self.device as usize) << 15)\n+            + ((self.function as usize) << 12);\n+        let io_mem = IoMem::acquire(start_paddr..start_paddr + PciDeviceCfgSpace::SIZE)?;\n+        self.cfg_space = Some(io_mem);\n+        Ok(())\n+    }\n+\n+    pub const BIT32_ALIGN_MASK: usize = 0xFFFC;\n+\n+    pub fn read8(&self, offset: usize) -> Result<u8> {\n+        let val = self.read32(offset & Self::BIT32_ALIGN_MASK)?;\n+        Ok(((val >> ((offset & 0b11) << 3)) & 0xFF) as u8)\n+    }\n+\n+    pub fn read16(&self, offset: usize) -> Result<u16> {\n+        let val = self.read32(offset & Self::BIT32_ALIGN_MASK)?;\n+        Ok(((val >> ((offset & 0b10) << 3)) & 0xFFFF) as u16)\n+    }\n+\n+    pub fn read32(&self, offset: usize) -> Result<u32> {\n+        debug_assert!(",
+          "body": "Use debug_assert_eq instead\r\n\r\n```rust\r\ndebug_assert_eq!(offset & 0b11, 0, \"misaligned PCI configuration dword u32 read\");\r\n```"
+        },
+        {
+          "path": "Makefile",
+          "line": 94,
+          "diff_hunk": "@@ -85,6 +85,14 @@ BOOT_PROTOCOL = linux-efi-handover64\n CARGO_OSDK_ARGS += --scheme tdx\n endif\n \n+ifeq ($(BOOT_PROTOCOL), linux-legacy32)\n+BOOT_METHOD = qemu-direct\n+OVMF = off\n+else ifeq ($(BOOT_PROTOCOL), multiboot)\n+BOOT_METHOD = qemu-direct\n+OVMF = off\n+endif",
+          "body": "This change seems like a workaround, correct? If boot methods other that `qemu-direct` are not compatible with the `linux-legacy32` and `multiboot` protocols, OSDK should detect this behavior instead of us hardcoding it in the Makefile. You can add a FIXME or TODO note here."
+        },
+        {
+          "path": "ostd/src/arch/x86/boot/smp.rs",
+          "line": 217,
+          "diff_hunk": "@@ -214,7 +214,7 @@ extern \"C\" {\n unsafe fn wake_up_aps_via_mailbox(num_cpus: u32) {\n     use acpi::platform::wakeup_aps;\n \n-    use crate::arch::x86::kernel::acpi::AcpiMemoryHandler;\n+    use crate::arch::kernel::acpi::AcpiMemoryHandler;",
+          "body": "I believe that code outside the `crate::arch` directory should use `crate::arch` without specifying `crate::arch::x86` or `crate::arch::riscv`.\r\n\r\nHowever, within `crate::arch::x86`, it is acceptable to import other structs using `crate::arch::x86`. For example, in the [standard library](https://github.com/rust-lang/rust/blob/master/library/std/src/os/windows/io/raw.rs#L6), code in `os/windows` will import Windows-specific structs using `crate::os::windows::*`.\r\n\r\nWhy did you introduce these changes?\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-07T06:45:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "Makefile",
+          "line": 94,
+          "diff_hunk": "@@ -85,6 +85,14 @@ BOOT_PROTOCOL = linux-efi-handover64\n CARGO_OSDK_ARGS += --scheme tdx\n endif\n \n+ifeq ($(BOOT_PROTOCOL), linux-legacy32)\n+BOOT_METHOD = qemu-direct\n+OVMF = off\n+else ifeq ($(BOOT_PROTOCOL), multiboot)\n+BOOT_METHOD = qemu-direct\n+OVMF = off\n+endif",
+          "body": "It's related to OSDK designs about supported firmwares. I'm not sure which is the right way to resolve this. I've opened a related issue [#1995](https://github.com/asterinas/asterinas/issues/1995)."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-07T07:01:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/cpu/context.rs",
+          "line": 236,
+          "diff_hunk": "@@ -228,3 +228,28 @@ cpu_context_impl_getter_setter!(\n \n /// CPU exception.\n pub type CpuException = Exception;\n+\n+/// The FPU state of user task.\n+///\n+/// This could be used for saving both legacy and modern state format.\n+// FIXME: Implement FPU state on RISC-V platforms.\n+#[derive(Clone, Copy, Debug)]",
+          "body": "`UserContext` (who derives `Clone` and `Copy`) contains a `FpuState` field, requiring `FpuState` to implement these two traits. The x86 equivalent also manually implement `Clone` trait."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-07T07:33:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 15,
+          "diff_hunk": "@@ -2,66 +2,26 @@\n \n //! PCI bus access\n \n-use spin::Once;\n-\n use super::boot::DEVICE_TREE;\n-use crate::{bus::pci::PciDeviceLocation, io::IoMem, mm::VmIoOnce, prelude::*, Error};\n-\n-static PCI_BASE_ADDR: Once<IoMem> = Once::new();\n-\n-pub(crate) fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n-    PCI_BASE_ADDR.get().ok_or(Error::IoError)?.write_once(\n-        (encode_as_address_offset(location) | (offset & 0xfc)) as usize,\n-        &value,\n-    )\n-}\n-\n-pub(crate) fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n-    PCI_BASE_ADDR\n-        .get()\n-        .ok_or(Error::IoError)?\n-        .read_once((encode_as_address_offset(location) | (offset & 0xfc)) as usize)\n+use crate::prelude::*;\n+\n+pub(crate) fn segment_group_base_addr_vec() -> Option<Vec<usize>> {\n+    let mut addr_vec = Vec::new();\n+    let device_tree = DEVICE_TREE.get()?;\n+    for node in device_tree.all_nodes().filter(|node| {\n+        node.compatible()\n+            .is_some_and(|c| c.all().any(|s| s == \"pci-host-ecam-generic\"))\n+    }) {\n+        let addr = node.reg().unwrap().next().unwrap().starting_address as usize;",
+          "body": "It's a PCI-specific DT binding defined by Linux [here](https://www.kernel.org/doc/Documentation/devicetree/bindings/pci/host-generic-pci.txt) and most vendors/firmwares follow this to get recognized by Linux. So I guess we can safely assume that vendors/firmwares always implement it right if they already decide to add a \"pci-host-ecam-generic\" node.\n\nUpdate: I've added filters anyway."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-07T09:06:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/boot/smp.rs",
+          "line": 217,
+          "diff_hunk": "@@ -214,7 +214,7 @@ extern \"C\" {\n unsafe fn wake_up_aps_via_mailbox(num_cpus: u32) {\n     use acpi::platform::wakeup_aps;\n \n-    use crate::arch::x86::kernel::acpi::AcpiMemoryHandler;\n+    use crate::arch::kernel::acpi::AcpiMemoryHandler;",
+          "body": "> I believe that code outside the crate::arch directory should use crate::arch without specifying crate::arch::x86 or crate::arch::riscv. However, within crate::arch::x86, it is acceptable to import other structs using crate::arch::x86.\r\n\r\nActually I've tried to use it just as you suggested in this PR. But @tatetian suggests [here](https://github.com/asterinas/asterinas/pull/1978#discussion_r2024952773) that we should let compiler help us enforce consistency when importing this module. I thought it would be beneficial so I added this commit as suggested."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-15T02:31:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 15,
+          "diff_hunk": "@@ -5,17 +5,13 @@\n pub mod local;\n pub mod set;\n \n-cfg_if::cfg_if! {\n-    if #[cfg(target_arch = \"x86_64\")] {\n-        pub use crate::arch::x86::cpu::*;\n-    } else if #[cfg(target_arch = \"riscv64\")] {\n-        pub use crate::arch::riscv::cpu::*;\n-    }\n-}\n-\n pub use set::{AtomicCpuSet, CpuSet};\n use spin::Once;\n \n+#[cfg(target_arch = \"riscv64\")]\n+pub use crate::arch::riscv::cpu::*;\n+#[cfg(target_arch = \"x86_64\")]\n+pub use crate::arch::x86::cpu::*;\n use crate::{arch::boot::smp::get_num_processors, cpu_local_cell, task::atomic_mode::InAtomicMode};",
+          "body": "Then, let's listen to `rustfmt`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-15T02:52:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/mod.rs",
+          "line": 37,
+          "diff_hunk": "@@ -40,10 +32,10 @@ pub fn init() -> Result<()> {\n     add_node(console, \"console\")?;\n     let tty = Arc::new(tty::TtyDevice);\n     add_node(tty, \"tty\")?;\n-    if_tdx_enabled!({\n-        #[cfg(target_arch = \"x86_64\")]\n+    #[cfg(all(target_arch = \"x86_64\", feature = \"cvm_guest\"))]\n+    if ::tdx_guest::tdx_is_enabled() {\n         add_node(Arc::new(tdxguest::TdxGuest), \"tdx_guest\")?;",
+          "body": "> This commit is about making if_tdx_enabled x86_specific.\r\n\r\nI agree with this motivation.\r\n\r\n> Rust enforces that macros must be exported from the crate root.\r\n\r\nThis claim is not true. I think you have found it out yourself 😄 \r\n\r\n> So I chose to ... not to export it from OSTD.\r\n\r\nFirst of all, it is safe for OSTD to expose `if_tdx_enabled`.\r\n\r\nSecond, it is more preferable for an OSTD user to use `ostd::if_tdx_enabled` rather than the underlying `::tdx_guest::tdx_is_enabled()` directly. Currently, the `if_tdx_enabled` macro is mostly equivalent to `::tdx_guest::tdx_is_enabled()`. But this may not be true in the future. For example, the OSTD may add extra checks for TDX enabling. It is OSTD that should have the authority whether the TDX guest support is enabled or not, not the `tdx_guest` crate.\r\n\r\nIn short, the `kernel` crate should use `if_tdx_enabled!`.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-15T02:57:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/boot/smp.rs",
+          "line": 217,
+          "diff_hunk": "@@ -214,7 +214,7 @@ extern \"C\" {\n unsafe fn wake_up_aps_via_mailbox(num_cpus: u32) {\n     use acpi::platform::wakeup_aps;\n \n-    use crate::arch::x86::kernel::acpi::AcpiMemoryHandler;\n+    use crate::arch::kernel::acpi::AcpiMemoryHandler;",
+          "body": "@StevenJiang1110 `crate::arch::x86` is no longer a valid module or path; there is only `crate::arch`. So even under `arch/x86`, one must use `crate::arch`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-15T03:02:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": ".github/workflows/test_riscv.yml",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,27 @@\n+name: \"Test riscv64  \"",
+          "body": "Also, add a badge to the READM.md (all three versions)."
+        }
+      ]
+    }
+  ]
+}

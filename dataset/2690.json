@@ -1,0 +1,52 @@
+{
+  "number": 2690,
+  "title": "Add `timer_slack` field in `PosixThread` and implement related methods.",
+  "url": "https://github.com/asterinas/asterinas/pull/2690",
+  "author": "LordaeronESZ",
+  "state": "MERGED",
+  "created_at": "2025-12-07T14:28:30Z",
+  "merged_at": "2025-12-09T01:33:52Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-08T05:46:15Z",
+      "body": "Thanks for adding the support for getting/setting timerslack.",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 338,
+          "diff_hunk": "@@ -312,6 +317,32 @@ impl PosixThread {\n     pub fn ns_proxy(&self) -> &Mutex<Option<Arc<NsProxy>>> {\n         &self.ns_proxy\n     }\n+\n+    /// Returns the current timer slack value in nanoseconds.\n+    pub fn timer_slack_ns(&self) -> u64 {\n+        self.timer_slack_ns.load(Ordering::Relaxed)\n+    }\n+\n+    /// Sets the current timer slack value in nanoseconds.\n+    pub fn set_timer_slack_ns(&self, slack_ns: u64) {\n+        self.timer_slack_ns.store(slack_ns, Ordering::Relaxed);\n+    }\n+\n+    /// Returns the default timer slack value in nanoseconds.\n+    pub fn default_timer_slack_ns(&self) -> u64 {\n+        self.default_timer_slack_ns.load(Ordering::Relaxed)\n+    }\n+\n+    /// Sets the default timer slack value in nanoseconds.\n+    pub fn set_default_timer_slack_ns(&self, slack_ns: u64) {\n+        self.default_timer_slack_ns.store(slack_ns, Ordering::Relaxed);",
+          "body": "Need to implement the correct behavior on how the default timer slack is determined. The man page of fork says:\r\n\r\n> The default timer slack value is set to the parent's current timer slack value.\r\n\r\nSo when a child process / thread is forked or cloned, its current and default timer slack value are set to the value of its parent's current timer slack. After the child is up and running, its default timer slack cannot be changed. This means that `PosixThread` should not have a `set_default_timer_slack_ns` method.\r\n\r\nTo do so, you need to add a new method, `default_timer_slack`, to `PosixThreadBuilder` (no need for a `timer_slack` method) and call this new method [when `clone`ing a thread](https://github.com/asterinas/asterinas/blob/85ca6b8934417635ea6ec3cd1b6150b02c329cf7/kernel/src/process/clone.rs#L325)."
+        },
+        {
+          "path": "kernel/src/syscall/prctl.rs",
+          "line": 177,
+          "diff_hunk": "@@ -159,8 +175,8 @@ impl PrctlCmd {\n             PR_SET_DUMPABLE => Ok(PrctlCmd::PR_SET_DUMPABLE(Dumpable::try_from(arg2)?)),\n             PR_SET_NAME => Ok(PrctlCmd::PR_SET_NAME(arg2 as _)),\n             PR_GET_NAME => Ok(PrctlCmd::PR_GET_NAME(arg2 as _)),\n-            PR_GET_TIMERSLACK => todo!(),\n-            PR_SET_TIMERSLACK => todo!(),\n+            PR_GET_TIMERSLACK => Ok(PrctlCmd::PR_GET_TIMERSLACK),\n+            PR_SET_TIMERSLACK => Ok(PrctlCmd::PR_SET_TIMERSLACK(arg2)),",
+          "body": "Update [the `prctl` section](https://github.com/asterinas/asterinas/tree/85ca6b8934417635ea6ec3cd1b6150b02c329cf7/book/src/kernel/linux-compatibility/syscall-flag-coverage/namespaces-cgroups-and-security#prctl) of the Book and its SCML file."
+        }
+      ]
+    },
+    {
+      "reviewer": "LordaeronESZ",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-08T14:45:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 338,
+          "diff_hunk": "@@ -312,6 +317,32 @@ impl PosixThread {\n     pub fn ns_proxy(&self) -> &Mutex<Option<Arc<NsProxy>>> {\n         &self.ns_proxy\n     }\n+\n+    /// Returns the current timer slack value in nanoseconds.\n+    pub fn timer_slack_ns(&self) -> u64 {\n+        self.timer_slack_ns.load(Ordering::Relaxed)\n+    }\n+\n+    /// Sets the current timer slack value in nanoseconds.\n+    pub fn set_timer_slack_ns(&self, slack_ns: u64) {\n+        self.timer_slack_ns.store(slack_ns, Ordering::Relaxed);\n+    }\n+\n+    /// Returns the default timer slack value in nanoseconds.\n+    pub fn default_timer_slack_ns(&self) -> u64 {\n+        self.default_timer_slack_ns.load(Ordering::Relaxed)\n+    }\n+\n+    /// Sets the default timer slack value in nanoseconds.\n+    pub fn set_default_timer_slack_ns(&self, slack_ns: u64) {\n+        self.default_timer_slack_ns.store(slack_ns, Ordering::Relaxed);",
+          "body": "Based on your suggestions, I have modified my code.\r\n\r\nIn addition, I used LLM to write a simple test program for me:\r\n\r\n``` c\r\n#include <stdio.h>\r\n#include <sys/prctl.h>\r\n#include <unistd.h>\r\n#include <sys/types.h>\r\n#include <sys/wait.h>\r\n\r\nint main() {\r\n    // 测试1：获取当前 timer slack\r\n    long current_slack = prctl(PR_GET_TIMERSLACK);\r\n    printf(\"Current timer slack: %ld ns\\n\", current_slack);\r\n    \r\n    // 测试2：设置新的 timer slack\r\n    long new_slack = 100000; // 100 us\r\n    if (prctl(PR_SET_TIMERSLACK, new_slack) == 0) {\r\n        printf(\"Set timer slack to %ld ns\\n\", new_slack);\r\n        \r\n        // 验证设置是否成功\r\n        long verify_slack = prctl(PR_GET_TIMERSLACK);\r\n        printf(\"Verified timer slack: %ld ns\\n\", verify_slack);\r\n    } else {\r\n        perror(\"PR_SET_TIMERSLACK failed\");\r\n    }\r\n    \r\n    // 测试3：测试继承（fork）\r\n    pid_t pid = fork();\r\n    if (pid == 0) {\r\n        // 子进程\r\n        long child_slack = prctl(PR_GET_TIMERSLACK);\r\n        printf(\"Child timer slack (inherited): %ld ns\\n\", child_slack);\r\n        \r\n        // 修改子进程的 slack\r\n        prctl(PR_SET_TIMERSLACK, 200000);\r\n        printf(\"Child set timer slack to 200000 ns\\n\");\r\n    } else if (pid > 0) {\r\n        // 父进程\r\n        wait(NULL);\r\n        long parent_slack = prctl(PR_GET_TIMERSLACK);\r\n        printf(\"Parent timer slack (should still be %ld): %ld ns\\n\", new_slack, parent_slack);\r\n    }\r\n    \r\n    // 测试4：重置为默认值\r\n    if (prctl(PR_SET_TIMERSLACK, 0) == 0) {\r\n        long default_slack = prctl(PR_GET_TIMERSLACK);\r\n        printf(\"Reset to default slack: %ld ns\\n\", default_slack);\r\n    }\r\n    \r\n    return 0;\r\n}\r\n```\r\n\r\nAnd it has been verified that the program behaves in a consistent manner with my local Linux environment.\r\n\r\n<img width=\"1190\" height=\"538\" alt=\"slack\" src=\"https://github.com/user-attachments/assets/0e9f68e8-f753-46e6-80f3-3835068304c8\" />\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-12-09T01:33:43Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

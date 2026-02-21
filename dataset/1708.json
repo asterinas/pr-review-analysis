@@ -1,0 +1,174 @@
+{
+  "number": 1708,
+  "title": "Use pointer metadata for page metadata",
+  "url": "https://github.com/asterinas/asterinas/pull/1708",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-12-13T12:10:41Z",
+  "merged_at": "2024-12-16T05:22:05Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-14T01:33:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -52,24 +53,36 @@ impl<M: PageMeta> Page<M> {\n     ///\n     /// The function panics if:\n     ///  - the physical address is out of bound or not aligned;\n-    ///  - the page is already in use.\n+    ///  - the page is already in use;\n+    ///  - the metadata's size exceeds [`PAGE_METADATA_MAX_SIZE`];\n+    ///  - the alignment of the metadata is more than 8 bytes.\n     pub fn from_unused(paddr: Paddr, metadata: M) -> Self {\n         assert!(paddr % PAGE_SIZE == 0);\n         assert!(paddr < MAX_PADDR.load(Ordering::Relaxed) as Paddr);\n+\n+        // Checking unsafe preconditions of the `PageMeta` trait.\n+        debug_assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\n+        debug_assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);",
+          "body": "Is it wrong/unsound to do this as `assert!` (in `const`) and make the `PageMeta` trait safe?\r\n\r\n```rust\r\nlet _ = const {\r\n    assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\r\n    assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);\r\n};\r\n```\r\n(I'm not sure if `const_assert!` can be used here, but I'm sure `assert!` in the `const` block will compile)."
+        },
+        {
+          "path": "ostd/src/mm/page/mod.rs",
+          "line": 58,
+          "diff_hunk": "@@ -52,24 +53,36 @@ impl<M: PageMeta> Page<M> {\n     ///\n     /// The function panics if:\n     ///  - the physical address is out of bound or not aligned;\n-    ///  - the page is already in use.\n+    ///  - the page is already in use;\n+    ///  - the metadata's size exceeds [`PAGE_METADATA_MAX_SIZE`];\n+    ///  - the alignment of the metadata is more than 8 bytes.",
+          "body": "Perhaps this wants to mean `PAGE_METADATA_MAX_ALIGN`?"
+        },
+        {
+          "path": "ostd/src/mm/page/meta.rs",
+          "line": 87,
+          "diff_hunk": "@@ -92,196 +70,96 @@ pub(in crate::mm) struct MetaSlot {\n     /// It is placed at the beginning of a slot because:\n     ///  - the implementation can simply cast a `*const MetaSlot`\n     ///    to a `*const PageMeta` for manipulation;\n-    ///  - the subsequent fields can utilize the end padding of the\n-    ///    the inner union to save space.\n-    _inner: MetaSlotInner,\n-    /// To store [`PageUsage`].\n-    pub(super) usage: AtomicU8,\n+    ///  - if the metadata need special alignment, we can provide\n+    ///    at most `PAGE_METADATA_ALIGN` bytes of alignment;\n+    ///  - the subsequent fields can utilize the padding of the\n+    ///    reference count to save space.\n+    storage: UnsafeCell<[u8; PAGE_METADATA_MAX_SIZE]>,\n+    /// The reference count of the page.\n     pub(super) ref_count: AtomicU32,\n+    /// The virtual table that indicates the type of the metadata.\n+    pub(super) vtable_ptr: UnsafeCell<PageMetaVtablePtr>,\n }\n \n-pub(super) union MetaSlotInner {\n-    _frame: ManuallyDrop<FrameMeta>,\n-    _pt: ManuallyDrop<PageTablePageMeta>,\n-}\n+type PageMetaVtablePtr = core::ptr::DynMetadata<dyn PageMeta>;\n \n-// Currently the sizes of the `MetaSlotInner` union variants are no larger\n-// than 8 bytes and aligned to 8 bytes. So the size of `MetaSlot` is 16 bytes.\n-//\n // Note that the size of `MetaSlot` should be a multiple of 8 bytes to prevent\n // cross-page accesses.",
+          "body": "Not sure why it prevents cross-page accesses? Perhaps you mean `PAGE_SIZE % META_SLOT_SIZE == 0`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-14T04:49:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -52,24 +53,36 @@ impl<M: PageMeta> Page<M> {\n     ///\n     /// The function panics if:\n     ///  - the physical address is out of bound or not aligned;\n-    ///  - the page is already in use.\n+    ///  - the page is already in use;\n+    ///  - the metadata's size exceeds [`PAGE_METADATA_MAX_SIZE`];\n+    ///  - the alignment of the metadata is more than 8 bytes.\n     pub fn from_unused(paddr: Paddr, metadata: M) -> Self {\n         assert!(paddr % PAGE_SIZE == 0);\n         assert!(paddr < MAX_PADDR.load(Ordering::Relaxed) as Paddr);\n+\n+        // Checking unsafe preconditions of the `PageMeta` trait.\n+        debug_assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\n+        debug_assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);",
+          "body": "The proposed way won't compile:\r\n\r\n```\r\nerror: overly complex generic constant\r\n  --> /root/asterinas/ostd/src/mm/page/mod.rs:64:15\r\n   |\r\n64 |         const { assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE )};\r\n   |               ^^--------------------------------------------------^\r\n   |                 |\r\n   |                 control flow is not supported in generic constants\r\n   |\r\n   = help: consider moving this anonymous constant into a `const` function\r\n\r\nerror: overly complex generic constant\r\n  --> /root/asterinas/ostd/src/mm/page/mod.rs:64:23\r\n   |\r\n64 |           let _ = const {\r\n   |  _______________________^\r\n65 | |     assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\r\n66 | |     assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);\r\n67 | | };\r\n   | |_^ blocks are not supported in generic constants\r\n   |\r\n   = help: consider moving this anonymous constant into a `const` function\r\n   = note: this operation may be supported in the future\r\n```\r\n\r\nThere exist a version that compiles:\r\n\r\n```rust\r\nassert!(const { size_of::<M>() <= PAGE_METADATA_MAX_SIZE });\r\n```\r\n\r\nIt is neither wrong nor unsound to make const assertions in the latter way. However, if we just rely on the assertion here, incompatible `PageMeta` implementations will trigger only runtime errors rather than compile errors. I believe that since the layout of the structs can be statically decided, the error should be compile errors."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-14T13:40:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -52,24 +53,36 @@ impl<M: PageMeta> Page<M> {\n     ///\n     /// The function panics if:\n     ///  - the physical address is out of bound or not aligned;\n-    ///  - the page is already in use.\n+    ///  - the page is already in use;\n+    ///  - the metadata's size exceeds [`PAGE_METADATA_MAX_SIZE`];\n+    ///  - the alignment of the metadata is more than 8 bytes.\n     pub fn from_unused(paddr: Paddr, metadata: M) -> Self {\n         assert!(paddr % PAGE_SIZE == 0);\n         assert!(paddr < MAX_PADDR.load(Ordering::Relaxed) as Paddr);\n+\n+        // Checking unsafe preconditions of the `PageMeta` trait.\n+        debug_assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\n+        debug_assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);",
+          "body": "OK, I see. Thanks for the explanation. \"overly complex generic constant\" is an annoying error.\r\n\r\n> I believe that since the layout of the structs can be statically decided, the error should be compile errors.\r\n\r\nYes, I agree. Then the current implementation is reasonable to me."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-14T14:10:54Z",
+      "body": "Thanks, LGTM. A few nits you can address if you feel they're appropriate.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/mod.rs",
+          "line": 416,
+          "diff_hunk": "@@ -352,23 +353,74 @@ where\n     }\n }\n \n-impl<E: PageTableEntryTrait, C: PagingConstsTrait> PageMeta for PageTablePageMeta<E, C>\n+/// The metadata of any kinds of page table pages.\n+/// Make sure the the generic parameters don't effect the memory layout.\n+#[derive(Debug)]\n+pub(in crate::mm) struct PageTablePageMeta<\n+    E: PageTableEntryTrait = PageTableEntry,\n+    C: PagingConstsTrait = PagingConsts,\n+> where\n+    [(); C::NR_LEVELS as usize]:,\n+{\n+    /// The number of valid PTEs. It is mutable if the lock is held.\n+    pub nr_children: SyncUnsafeCell<u16>,\n+    /// The level of the page table page. A page table page cannot be\n+    /// referenced by page tables of different levels.\n+    pub level: PagingLevel,\n+    /// The lock for the page table page.\n+    pub lock: AtomicU8,\n+    /// Whether the pages mapped by the node is tracked.\n+    pub is_tracked: MapTrackingStatus,\n+    _phantom: core::marker::PhantomData<(E, C)>,\n+}\n+\n+/// Describe if the physical address recorded in this page table refers to a\n+/// page tracked by metadata.\n+#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n+#[repr(u8)]\n+pub(in crate::mm) enum MapTrackingStatus {\n+    /// The page table node cannot contain references to any pages. It can only\n+    /// contain references to child page table nodes.\n+    NotApplicable,\n+    /// The mapped pages are not tracked by metadata. If any child page table\n+    /// nodes exist, they should also be tracked.\n+    Untracked,\n+    /// The mapped pages are tracked by metadata. If any child page table nodes\n+    /// exist, they should also be tracked.\n+    Tracked,\n+}\n+\n+impl<E: PageTableEntryTrait, C: PagingConstsTrait> PageTablePageMeta<E, C>\n where\n     [(); C::NR_LEVELS as usize]:,\n {\n-    const USAGE: PageUsage = PageUsage::PageTable;\n+    pub fn new_locked(level: PagingLevel, is_tracked: MapTrackingStatus) -> Self {\n+        Self {\n+            nr_children: SyncUnsafeCell::new(0),\n+            level,\n+            lock: AtomicU8::new(1),\n+            is_tracked,\n+            _phantom: PhantomData,\n+        }\n+    }\n+}\n \n-    fn on_drop(page: &mut Page<Self>) {\n-        // SAFETY: This is the last reference so we have an exclusive access.\n-        let nr_children = unsafe { *page.meta().nr_children.get() };\n+// SAFETY: The layout of the `PageTablePageMeta` is ensured to be the same for\n+// all possible generic parameters. And the layout fits the requirements.\n+unsafe impl<E: PageTableEntryTrait, C: PagingConstsTrait> PageMeta for PageTablePageMeta<E, C>\n+where\n+    [(); C::NR_LEVELS as usize]:,\n+{\n+    fn on_drop(&mut self, paddr: Paddr) {\n+        // SAFETY: The lock is held so we have an exclusive access.\n+        let nr_children = unsafe { *self.nr_children.get() };",
+          "body": "We can use [`SyncUnsafeCell::get_mut`](https://doc.rust-lang.org/std/cell/struct.SyncUnsafeCell.html#method.get_mut) to avoid this `unsafe` block."
+        },
+        {
+          "path": "ostd/src/mm/page/mod.rs",
+          "line": 83,
+          "diff_hunk": "@@ -52,24 +53,36 @@ impl<M: PageMeta> Page<M> {\n     ///\n     /// The function panics if:\n     ///  - the physical address is out of bound or not aligned;\n-    ///  - the page is already in use.\n+    ///  - the page is already in use;\n+    ///  - the metadata's size exceeds [`PAGE_METADATA_MAX_SIZE`];\n+    ///  - the alignment of the metadata exceeds [`PAGE_METADATA_MAX_ALIGN`].\n     pub fn from_unused(paddr: Paddr, metadata: M) -> Self {\n         assert!(paddr % PAGE_SIZE == 0);\n         assert!(paddr < MAX_PADDR.load(Ordering::Relaxed) as Paddr);\n+\n+        // Checking unsafe preconditions of the `PageMeta` trait.\n+        assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\n+        assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);\n+\n         let vaddr = mapping::page_to_meta::<PagingConsts>(paddr);\n         let ptr = vaddr as *const MetaSlot;\n \n-        // SAFETY: The aligned pointer points to an initialized `MetaSlot`.\n-        let usage = unsafe { &(*ptr).usage };\n-        // SAFETY: The aligned pointer points to an initialized `MetaSlot`.\n+        // SAFETY: The aligned pointer points to a initialized `MetaSlot`.\n         let ref_count = unsafe { &(*ptr).ref_count };\n \n-        usage\n-            .compare_exchange(0, M::USAGE as u8, Ordering::SeqCst, Ordering::Relaxed)\n-            .expect(\"page already in use when trying to get a new handle\");\n+        ref_count\n+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)\n+            .expect(\"Page already in use when trying to get a new handle\");\n+\n+        // SAFETY: The aligned pointer points to a initialized `MetaSlot`.\n+        let vtable_ptr = unsafe { (*ptr).vtable_ptr.get() };\n \n-        let old_ref_count = ref_count.fetch_add(1, Ordering::Relaxed);\n-        debug_assert_eq!(old_ref_count, 0);\n+        // SAFETY: The pointer is valid and we have the exclusive access.\n+        unsafe {\n+            vtable_ptr.write(core::ptr::metadata(\n+                &metadata as &dyn PageMeta as *const dyn PageMeta,",
+          "body": "`as *const dyn PageMeta` can be removed because it's an implicit conversion and won't harm the code readability. "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-15T08:19:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page/meta.rs",
+          "line": 89,
+          "diff_hunk": "@@ -92,196 +70,94 @@ pub(in crate::mm) struct MetaSlot {\n     /// It is placed at the beginning of a slot because:\n     ///  - the implementation can simply cast a `*const MetaSlot`\n     ///    to a `*const PageMeta` for manipulation;\n-    ///  - the subsequent fields can utilize the end padding of the\n-    ///    the inner union to save space.\n-    _inner: MetaSlotInner,\n-    /// To store [`PageUsage`].\n-    pub(super) usage: AtomicU8,\n+    ///  - if the metadata need special alignment, we can provide\n+    ///    at most `PAGE_METADATA_ALIGN` bytes of alignment;\n+    ///  - the subsequent fields can utilize the padding of the\n+    ///    reference count to save space.\n+    storage: UnsafeCell<[u8; PAGE_METADATA_MAX_SIZE]>,\n+    /// The reference count of the page.\n     pub(super) ref_count: AtomicU32,\n+    /// The virtual table that indicates the type of the metadata.\n+    pub(super) vtable_ptr: UnsafeCell<PageMetaVtablePtr>,\n }\n \n-pub(super) union MetaSlotInner {\n-    _frame: ManuallyDrop<FrameMeta>,\n-    _pt: ManuallyDrop<PageTablePageMeta>,\n-}\n+type PageMetaVtablePtr = core::ptr::DynMetadata<dyn PageMeta>;\n \n-// Currently the sizes of the `MetaSlotInner` union variants are no larger\n-// than 8 bytes and aligned to 8 bytes. So the size of `MetaSlot` is 16 bytes.\n-//\n-// Note that the size of `MetaSlot` should be a multiple of 8 bytes to prevent\n-// cross-page accesses.\n-const_assert_eq!(size_of::<MetaSlot>(), 16);\n+const_assert_eq!(PAGE_SIZE % META_SLOT_SIZE, 0);\n+const_assert_eq!(size_of::<MetaSlot>(), META_SLOT_SIZE);\n \n-/// All page metadata types must implemented this sealed trait,\n-/// which ensures that each fields of `PageUsage` has one and only\n-/// one metadata type corresponding to the usage purpose. Any user\n-/// outside this module won't be able to add more metadata types\n-/// and break assumptions made by this module.\n+/// All page metadata types must implemented this trait.",
+          "body": "implemented --> implement"
+        },
+        {
+          "path": "ostd/src/mm/page/meta.rs",
+          "line": 118,
+          "diff_hunk": "@@ -92,196 +70,94 @@ pub(in crate::mm) struct MetaSlot {\n     /// It is placed at the beginning of a slot because:\n     ///  - the implementation can simply cast a `*const MetaSlot`\n     ///    to a `*const PageMeta` for manipulation;\n-    ///  - the subsequent fields can utilize the end padding of the\n-    ///    the inner union to save space.\n-    _inner: MetaSlotInner,\n-    /// To store [`PageUsage`].\n-    pub(super) usage: AtomicU8,\n+    ///  - if the metadata need special alignment, we can provide\n+    ///    at most `PAGE_METADATA_ALIGN` bytes of alignment;\n+    ///  - the subsequent fields can utilize the padding of the\n+    ///    reference count to save space.\n+    storage: UnsafeCell<[u8; PAGE_METADATA_MAX_SIZE]>,\n+    /// The reference count of the page.\n     pub(super) ref_count: AtomicU32,\n+    /// The virtual table that indicates the type of the metadata.\n+    pub(super) vtable_ptr: UnsafeCell<PageMetaVtablePtr>,\n }\n \n-pub(super) union MetaSlotInner {\n-    _frame: ManuallyDrop<FrameMeta>,\n-    _pt: ManuallyDrop<PageTablePageMeta>,\n-}\n+type PageMetaVtablePtr = core::ptr::DynMetadata<dyn PageMeta>;\n \n-// Currently the sizes of the `MetaSlotInner` union variants are no larger\n-// than 8 bytes and aligned to 8 bytes. So the size of `MetaSlot` is 16 bytes.\n-//\n-// Note that the size of `MetaSlot` should be a multiple of 8 bytes to prevent\n-// cross-page accesses.\n-const_assert_eq!(size_of::<MetaSlot>(), 16);\n+const_assert_eq!(PAGE_SIZE % META_SLOT_SIZE, 0);\n+const_assert_eq!(size_of::<MetaSlot>(), META_SLOT_SIZE);\n \n-/// All page metadata types must implemented this sealed trait,\n-/// which ensures that each fields of `PageUsage` has one and only\n-/// one metadata type corresponding to the usage purpose. Any user\n-/// outside this module won't be able to add more metadata types\n-/// and break assumptions made by this module.\n+/// All page metadata types must implemented this trait.\n ///\n /// If a page type needs specific drop behavior, it should specify\n /// when implementing this trait. When we drop the last handle to\n-/// this page, the `on_drop` method will be called.\n-pub trait PageMeta: Sync + private::Sealed + Sized {\n-    const USAGE: PageUsage;\n+/// this page, the `on_drop` method will be called. The `on_drop`\n+/// method is called with the physical address of the page.\n+///\n+/// # Safety\n+///\n+/// The implemented structure must have a size less than or equal to\n+/// [`PAGE_METADATA_MAX_SIZE`] and an alignment less than or equal to\n+/// [`PAGE_METADATA_MAX_ALIGN`].\n+pub unsafe trait PageMeta: Any + Send + Sync + 'static {\n+    fn on_drop(&mut self, _paddr: Paddr) {}\n+}\n \n-    fn on_drop(page: &mut Page<Self>);\n+/// Makes a structure usable as a page metadata.\n+///\n+/// Directly implementing [`PageMeta`] is not safe since the size and alignment\n+/// must be checked. This macro provides a safe way to implement the trait with\n+/// compile-time checks.\n+#[macro_export]\n+macro_rules! impl_page_meta {\n+    ($($t:ty),*) => {\n+        $(\n+            use static_assertions::const_assert;\n+            const_assert!(size_of::<$t>() <= $crate::mm::page::meta::PAGE_METADATA_MAX_SIZE);\n+            const_assert!(align_of::<$t>() <= $crate::mm::page::meta::PAGE_METADATA_MAX_ALIGN);\n+            // SAFETY: The size and alignment of the structure are checked.\n+            unsafe impl $crate::mm::page::meta::PageMeta for $t {}",
+          "body": "I think that we should allow the caller of this macro to provide an (optional) implementation of the `on_drop` method. Do you have in mind the first use case where an non-trivial `on_drop` method is implemented?"
+        },
+        {
+          "path": "ostd/src/mm/page/mod.rs",
+          "line": 65,
+          "diff_hunk": "@@ -52,24 +53,32 @@ impl<M: PageMeta> Page<M> {\n     ///\n     /// The function panics if:\n     ///  - the physical address is out of bound or not aligned;\n-    ///  - the page is already in use.\n+    ///  - the page is already in use;\n+    ///  - the metadata's size exceeds [`PAGE_METADATA_MAX_SIZE`];\n+    ///  - the alignment of the metadata exceeds [`PAGE_METADATA_MAX_ALIGN`].\n     pub fn from_unused(paddr: Paddr, metadata: M) -> Self {\n         assert!(paddr % PAGE_SIZE == 0);\n         assert!(paddr < MAX_PADDR.load(Ordering::Relaxed) as Paddr);\n+\n+        // Checking unsafe preconditions of the `PageMeta` trait.\n+        assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\n+        assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);",
+          "body": "I think these conditions have already been guaranteed by the `PageMeta` trait."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-15T08:25:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page/mod.rs",
+          "line": 65,
+          "diff_hunk": "@@ -52,24 +53,32 @@ impl<M: PageMeta> Page<M> {\n     ///\n     /// The function panics if:\n     ///  - the physical address is out of bound or not aligned;\n-    ///  - the page is already in use.\n+    ///  - the page is already in use;\n+    ///  - the metadata's size exceeds [`PAGE_METADATA_MAX_SIZE`];\n+    ///  - the alignment of the metadata exceeds [`PAGE_METADATA_MAX_ALIGN`].\n     pub fn from_unused(paddr: Paddr, metadata: M) -> Self {\n         assert!(paddr % PAGE_SIZE == 0);\n         assert!(paddr < MAX_PADDR.load(Ordering::Relaxed) as Paddr);\n+\n+        // Checking unsafe preconditions of the `PageMeta` trait.\n+        assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\n+        assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);",
+          "body": "Since the unsafe trait `PageMeta` still can be implemented unsafely without checking. Some sanity check here is still necessary. I've turned them into debug assertions."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-15T08:28:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page/meta.rs",
+          "line": 118,
+          "diff_hunk": "@@ -92,196 +70,94 @@ pub(in crate::mm) struct MetaSlot {\n     /// It is placed at the beginning of a slot because:\n     ///  - the implementation can simply cast a `*const MetaSlot`\n     ///    to a `*const PageMeta` for manipulation;\n-    ///  - the subsequent fields can utilize the end padding of the\n-    ///    the inner union to save space.\n-    _inner: MetaSlotInner,\n-    /// To store [`PageUsage`].\n-    pub(super) usage: AtomicU8,\n+    ///  - if the metadata need special alignment, we can provide\n+    ///    at most `PAGE_METADATA_ALIGN` bytes of alignment;\n+    ///  - the subsequent fields can utilize the padding of the\n+    ///    reference count to save space.\n+    storage: UnsafeCell<[u8; PAGE_METADATA_MAX_SIZE]>,\n+    /// The reference count of the page.\n     pub(super) ref_count: AtomicU32,\n+    /// The virtual table that indicates the type of the metadata.\n+    pub(super) vtable_ptr: UnsafeCell<PageMetaVtablePtr>,\n }\n \n-pub(super) union MetaSlotInner {\n-    _frame: ManuallyDrop<FrameMeta>,\n-    _pt: ManuallyDrop<PageTablePageMeta>,\n-}\n+type PageMetaVtablePtr = core::ptr::DynMetadata<dyn PageMeta>;\n \n-// Currently the sizes of the `MetaSlotInner` union variants are no larger\n-// than 8 bytes and aligned to 8 bytes. So the size of `MetaSlot` is 16 bytes.\n-//\n-// Note that the size of `MetaSlot` should be a multiple of 8 bytes to prevent\n-// cross-page accesses.\n-const_assert_eq!(size_of::<MetaSlot>(), 16);\n+const_assert_eq!(PAGE_SIZE % META_SLOT_SIZE, 0);\n+const_assert_eq!(size_of::<MetaSlot>(), META_SLOT_SIZE);\n \n-/// All page metadata types must implemented this sealed trait,\n-/// which ensures that each fields of `PageUsage` has one and only\n-/// one metadata type corresponding to the usage purpose. Any user\n-/// outside this module won't be able to add more metadata types\n-/// and break assumptions made by this module.\n+/// All page metadata types must implemented this trait.\n ///\n /// If a page type needs specific drop behavior, it should specify\n /// when implementing this trait. When we drop the last handle to\n-/// this page, the `on_drop` method will be called.\n-pub trait PageMeta: Sync + private::Sealed + Sized {\n-    const USAGE: PageUsage;\n+/// this page, the `on_drop` method will be called. The `on_drop`\n+/// method is called with the physical address of the page.\n+///\n+/// # Safety\n+///\n+/// The implemented structure must have a size less than or equal to\n+/// [`PAGE_METADATA_MAX_SIZE`] and an alignment less than or equal to\n+/// [`PAGE_METADATA_MAX_ALIGN`].\n+pub unsafe trait PageMeta: Any + Send + Sync + 'static {\n+    fn on_drop(&mut self, _paddr: Paddr) {}\n+}\n \n-    fn on_drop(page: &mut Page<Self>);\n+/// Makes a structure usable as a page metadata.\n+///\n+/// Directly implementing [`PageMeta`] is not safe since the size and alignment\n+/// must be checked. This macro provides a safe way to implement the trait with\n+/// compile-time checks.\n+#[macro_export]\n+macro_rules! impl_page_meta {\n+    ($($t:ty),*) => {\n+        $(\n+            use static_assertions::const_assert;\n+            const_assert!(size_of::<$t>() <= $crate::mm::page::meta::PAGE_METADATA_MAX_SIZE);\n+            const_assert!(align_of::<$t>() <= $crate::mm::page::meta::PAGE_METADATA_MAX_ALIGN);\n+            // SAFETY: The size and alignment of the structure are checked.\n+            unsafe impl $crate::mm::page::meta::PageMeta for $t {}",
+          "body": "The page table metadata need it and it uses unsafe implementation.\r\n\r\nOutside OSTD there will be usages, on dropping page cache pages the content should be written back to the disk. We could put it off for future works."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-15T08:31:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page/meta.rs",
+          "line": 118,
+          "diff_hunk": "@@ -92,196 +70,94 @@ pub(in crate::mm) struct MetaSlot {\n     /// It is placed at the beginning of a slot because:\n     ///  - the implementation can simply cast a `*const MetaSlot`\n     ///    to a `*const PageMeta` for manipulation;\n-    ///  - the subsequent fields can utilize the end padding of the\n-    ///    the inner union to save space.\n-    _inner: MetaSlotInner,\n-    /// To store [`PageUsage`].\n-    pub(super) usage: AtomicU8,\n+    ///  - if the metadata need special alignment, we can provide\n+    ///    at most `PAGE_METADATA_ALIGN` bytes of alignment;\n+    ///  - the subsequent fields can utilize the padding of the\n+    ///    reference count to save space.\n+    storage: UnsafeCell<[u8; PAGE_METADATA_MAX_SIZE]>,\n+    /// The reference count of the page.\n     pub(super) ref_count: AtomicU32,\n+    /// The virtual table that indicates the type of the metadata.\n+    pub(super) vtable_ptr: UnsafeCell<PageMetaVtablePtr>,\n }\n \n-pub(super) union MetaSlotInner {\n-    _frame: ManuallyDrop<FrameMeta>,\n-    _pt: ManuallyDrop<PageTablePageMeta>,\n-}\n+type PageMetaVtablePtr = core::ptr::DynMetadata<dyn PageMeta>;\n \n-// Currently the sizes of the `MetaSlotInner` union variants are no larger\n-// than 8 bytes and aligned to 8 bytes. So the size of `MetaSlot` is 16 bytes.\n-//\n-// Note that the size of `MetaSlot` should be a multiple of 8 bytes to prevent\n-// cross-page accesses.\n-const_assert_eq!(size_of::<MetaSlot>(), 16);\n+const_assert_eq!(PAGE_SIZE % META_SLOT_SIZE, 0);\n+const_assert_eq!(size_of::<MetaSlot>(), META_SLOT_SIZE);\n \n-/// All page metadata types must implemented this sealed trait,\n-/// which ensures that each fields of `PageUsage` has one and only\n-/// one metadata type corresponding to the usage purpose. Any user\n-/// outside this module won't be able to add more metadata types\n-/// and break assumptions made by this module.\n+/// All page metadata types must implemented this trait.\n ///\n /// If a page type needs specific drop behavior, it should specify\n /// when implementing this trait. When we drop the last handle to\n-/// this page, the `on_drop` method will be called.\n-pub trait PageMeta: Sync + private::Sealed + Sized {\n-    const USAGE: PageUsage;\n+/// this page, the `on_drop` method will be called. The `on_drop`\n+/// method is called with the physical address of the page.\n+///\n+/// # Safety\n+///\n+/// The implemented structure must have a size less than or equal to\n+/// [`PAGE_METADATA_MAX_SIZE`] and an alignment less than or equal to\n+/// [`PAGE_METADATA_MAX_ALIGN`].\n+pub unsafe trait PageMeta: Any + Send + Sync + 'static {\n+    fn on_drop(&mut self, _paddr: Paddr) {}\n+}\n \n-    fn on_drop(page: &mut Page<Self>);\n+/// Makes a structure usable as a page metadata.\n+///\n+/// Directly implementing [`PageMeta`] is not safe since the size and alignment\n+/// must be checked. This macro provides a safe way to implement the trait with\n+/// compile-time checks.\n+#[macro_export]\n+macro_rules! impl_page_meta {\n+    ($($t:ty),*) => {\n+        $(\n+            use static_assertions::const_assert;\n+            const_assert!(size_of::<$t>() <= $crate::mm::page::meta::PAGE_METADATA_MAX_SIZE);\n+            const_assert!(align_of::<$t>() <= $crate::mm::page::meta::PAGE_METADATA_MAX_ALIGN);\n+            // SAFETY: The size and alignment of the structure are checked.\n+            unsafe impl $crate::mm::page::meta::PageMeta for $t {}",
+          "body": "Ok"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-15T08:31:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page/mod.rs",
+          "line": 65,
+          "diff_hunk": "@@ -52,24 +53,32 @@ impl<M: PageMeta> Page<M> {\n     ///\n     /// The function panics if:\n     ///  - the physical address is out of bound or not aligned;\n-    ///  - the page is already in use.\n+    ///  - the page is already in use;\n+    ///  - the metadata's size exceeds [`PAGE_METADATA_MAX_SIZE`];\n+    ///  - the alignment of the metadata exceeds [`PAGE_METADATA_MAX_ALIGN`].\n     pub fn from_unused(paddr: Paddr, metadata: M) -> Self {\n         assert!(paddr % PAGE_SIZE == 0);\n         assert!(paddr < MAX_PADDR.load(Ordering::Relaxed) as Paddr);\n+\n+        // Checking unsafe preconditions of the `PageMeta` trait.\n+        assert!(size_of::<M>() <= PAGE_METADATA_MAX_SIZE);\n+        assert!(align_of::<M>() <= PAGE_METADATA_MAX_ALIGN);",
+          "body": "Ok"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-16T05:22:00Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,115 @@
+{
+  "number": 1493,
+  "title": "Support TCP events HUP and RDHUP",
+  "url": "https://github.com/asterinas/asterinas/pull/1493",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-10-24T09:18:19Z",
+  "merged_at": "2024-10-28T14:47:50Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-25T09:32:29Z",
+      "body": "Thanks! Great work and extensive regression tests! Just a few minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connected.rs",
+          "line": 65,
+          "diff_hunk": "@@ -45,12 +55,23 @@ impl ConnectedStream {\n             bound_socket,\n             remote_endpoint,\n             is_new_connection,\n+            is_receiving_closed: AtomicBool::new(false),\n+            is_sending_closed: AtomicBool::new(false),\n         }\n     }\n \n-    pub fn shutdown(&self, _cmd: SockShutdownCmd) -> Result<()> {\n-        // TODO: deal with cmd\n-        self.bound_socket.close();\n+    pub fn shutdown(&self, cmd: SockShutdownCmd, pollee: &Pollee) -> Result<()> {\n+        if cmd.shut_read() {\n+            self.is_receiving_closed.store(true, Ordering::Release);",
+          "body": "Are we _synchronizing_ anything with these two atomic booleans? If not, I think `Ordering::Relaxed` is fine, although there are no differences in x86 since the TSO memory model is strong enough."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 521,
+          "diff_hunk": "@@ -511,11 +511,14 @@ impl Socket for StreamSocket {\n \n     fn shutdown(&self, cmd: SockShutdownCmd) -> Result<()> {\n         let state = self.read_updated_state();\n-        match state.as_ref() {\n-            State::Connected(connected_stream) => connected_stream.shutdown(cmd),\n+        let res = match state.as_ref() {\n+            State::Connected(connected_stream) => connected_stream.shutdown(cmd, &self.pollee),\n             // TODO: shutdown listening stream\n             _ => return_errno_with_message!(Errno::EINVAL, \"cannot shutdown\"),\n-        }\n+        };\n+        drop(state);\n+        poll_ifaces();",
+          "body": "`poll_ifaces` should be in a standalone code block, something like:\r\nhttps://github.com/asterinas/asterinas/blob/43893af043f5c8274c8df4eecf79b6602001f130/kernel/src/net/socket/ip/stream/mod.rs#L238-L242"
+        },
+        {
+          "path": "test/apps/network/tcp_poll_err.c",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,263 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <unistd.h>\n+#include <sys/signal.h>\n+#include <sys/socket.h>\n+#include <sys/poll.h>\n+#include <netinet/in.h>\n+#include <arpa/inet.h>\n+#include <fcntl.h>\n+#include <stddef.h>\n+\n+#include \"test.h\"\n+\n+#define S_PORT htons(0x1238)\n+\n+static struct sockaddr_in sk_addr;\n+int sk_listen;\n+int sk_connect;\n+int sk_accept;\n+struct pollfd pfd = { .events = POLLIN | POLLOUT | POLLRDHUP };\n+char buf[4096] = { 'a' };",
+          "body": "Well, even though they are just tests. But they seem a bit too noisy to me. Some suggestions:\r\n - Why is only `sk_addr` static? We should either mark all variables as `static` or remove the `static` keyword from `sk_addr`.\r\n - `sk_listen`/`sk_connect`/`sk_accept` are obviously similar things. They should have empty lines to isolate them from other unrelated things."
+        },
+        {
+          "path": "test/apps/network/tcp_poll_err.c",
+          "line": 51,
+          "diff_hunk": "@@ -0,0 +1,263 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <unistd.h>\n+#include <sys/signal.h>\n+#include <sys/socket.h>\n+#include <sys/poll.h>\n+#include <netinet/in.h>\n+#include <arpa/inet.h>\n+#include <fcntl.h>\n+#include <stddef.h>\n+\n+#include \"test.h\"\n+\n+#define S_PORT htons(0x1238)\n+\n+static struct sockaddr_in sk_addr;\n+int sk_listen;\n+int sk_connect;\n+int sk_accept;\n+struct pollfd pfd = { .events = POLLIN | POLLOUT | POLLRDHUP };\n+char buf[4096] = { 'a' };\n+\n+FN_TEST(poll_unconnected)\n+{\n+\tsk_listen = CHECK(socket(PF_INET, SOCK_STREAM, 0));\n+\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT | POLLHUP));\n+\n+\tsk_addr.sin_family = AF_INET;\n+\tsk_addr.sin_port = S_PORT;\n+\tCHECK(inet_aton(\"127.0.0.1\", &sk_addr.sin_addr));\n+\tCHECK(bind(sk_listen, (struct sockaddr *)&sk_addr, sizeof(sk_addr)));\n+\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT | POLLHUP));\n+}\n+END_TEST()\n+\n+FN_TEST(poll_listen)\n+{\n+\tCHECK(listen(sk_listen, 3));\n+\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == 0);\n+}\n+END_TEST()\n+\n+FN_TEST(poll_connect_close)\n+{\n+\t// connect -> close sk_connect -> accept sk_listen",
+          "body": "What does this comment mean? I don't understand how to interrupt the content, as it seems to be randomly mixed with system call names, variable names, and arrows."
+        },
+        {
+          "path": "test/apps/network/tcp_poll_err.c",
+          "line": 240,
+          "diff_hunk": "@@ -0,0 +1,263 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <unistd.h>\n+#include <sys/signal.h>\n+#include <sys/socket.h>\n+#include <sys/poll.h>\n+#include <netinet/in.h>\n+#include <arpa/inet.h>\n+#include <fcntl.h>\n+#include <stddef.h>\n+\n+#include \"test.h\"\n+\n+#define S_PORT htons(0x1238)\n+\n+static struct sockaddr_in sk_addr;\n+int sk_listen;\n+int sk_connect;\n+int sk_accept;\n+struct pollfd pfd = { .events = POLLIN | POLLOUT | POLLRDHUP };\n+char buf[4096] = { 'a' };\n+\n+FN_TEST(poll_unconnected)\n+{\n+\tsk_listen = CHECK(socket(PF_INET, SOCK_STREAM, 0));\n+\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT | POLLHUP));\n+\n+\tsk_addr.sin_family = AF_INET;\n+\tsk_addr.sin_port = S_PORT;\n+\tCHECK(inet_aton(\"127.0.0.1\", &sk_addr.sin_addr));\n+\tCHECK(bind(sk_listen, (struct sockaddr *)&sk_addr, sizeof(sk_addr)));\n+\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT | POLLHUP));\n+}\n+END_TEST()\n+\n+FN_TEST(poll_listen)\n+{\n+\tCHECK(listen(sk_listen, 3));\n+\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == 0);\n+}\n+END_TEST()\n+\n+FN_TEST(poll_connect_close)\n+{\n+\t// connect -> close sk_connect -> accept sk_listen\n+\tsk_connect = CHECK(socket(PF_INET, SOCK_STREAM, 0));\n+\tCHECK(connect(sk_connect, (struct sockaddr *)&sk_addr,\n+\t\t      sizeof(sk_addr)));\n+\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN));\n+\n+\tclose(sk_connect);\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN));\n+\n+\tstruct sockaddr addr;\n+\tsocklen_t addrlen = sizeof(addr);\n+\tint sk = CHECK(accept(sk_listen, &addr, &addrlen));\n+\tpfd.fd = sk;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+}\n+END_TEST()\n+\n+FN_TEST(poll_connect_accept)\n+{\n+\tsk_connect = CHECK(socket(PF_INET, SOCK_STREAM, 0));\n+\tCHECK(connect(sk_connect, (struct sockaddr *)&sk_addr,\n+\t\t      sizeof(sk_addr)));\n+\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN));\n+\n+\tstruct sockaddr addr;\n+\tsocklen_t addrlen = sizeof(addr);\n+\tsk_accept = CHECK(accept(sk_listen, &addr, &addrlen));\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == 0);\n+}\n+END_TEST()\n+\n+FN_TEST(poll_read_write)\n+{\n+\tCHECK(write(sk_accept, buf, 1));\n+\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\n+\tTEST_RES(read(sk_connect, buf, 4096), _ret == 1);\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\n+\tCHECK(write(sk_connect, buf, 4096));\n+\tCHECK(write(sk_connect, buf, 4096));\n+\n+\t// Ensure all data is transmitted.\n+\tsleep(1);\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tCHECK(read(sk_accept, buf, 4096));\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tCHECK(read(sk_accept, buf, 4096));\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+}\n+END_TEST()\n+\n+FN_TEST(poll_shutdown_read)\n+{\n+\tCHECK(write(sk_connect, buf, 1));\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\n+\tCHECK(shutdown(sk_accept, SHUT_RD));\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\n+\tCHECK(write(sk_connect, buf, 1));\n+\tCHECK(read(sk_accept, buf, 4096));\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\n+\tCHECK(shutdown(sk_connect, SHUT_RD));\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+}\n+END_TEST()\n+\n+void renew_connect_and_accept()\n+{\n+\tclose(sk_connect);\n+\tclose(sk_accept);\n+\n+\tsk_connect = CHECK(socket(PF_INET, SOCK_STREAM, 0));\n+\tCHECK(connect(sk_connect, (struct sockaddr *)&sk_addr,\n+\t\t      sizeof(sk_addr)));\n+\n+\tstruct sockaddr addr;\n+\tsocklen_t addrlen = sizeof(addr);\n+\tsk_accept = CHECK(accept(sk_listen, &addr, &addrlen));\n+}\n+\n+FN_TEST(poll_shutdown_write)\n+{\n+\trenew_connect_and_accept();\n+\n+\tCHECK(write(sk_connect, buf, 1));\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\n+\tCHECK(shutdown(sk_accept, SHUT_WR));\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\n+\tCHECK(write(sk_connect, buf, 1));\n+\tCHECK(read(sk_accept, buf, 4096));\n+\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\n+\tCHECK(write(sk_connect, buf, 1));\n+\tCHECK(read(sk_accept, buf, 4096));\n+\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\n+\tCHECK(shutdown(sk_connect, SHUT_WR));\n+\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP | POLLHUP));\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP | POLLHUP));\n+}\n+END_TEST()\n+\n+FN_TEST(poll_shutdown_readwrite)\n+{\n+\trenew_connect_and_accept();\n+\n+\tCHECK(write(sk_connect, buf, 1));\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\n+\tCHECK(shutdown(sk_accept, SHUT_RDWR));\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP | POLLHUP));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\n+\tCHECK(read(sk_connect, buf, 4096));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\n+\tCHECK(write(sk_connect, buf, 4096));\n+\n+\t// TODO: The following test cannot be passed on Asterinas.\n+\t// Asterinas does not account for the HUP and ERR results.\n+\t// It cannot detect when a peer socket is fully closed.\n+\t// The TCP state machine does not indicate when the peer socket closes its read end.\n+\t// How does Linux detect this and close the socket after a write syscall?\n+\t// I've also tested with virtio-net, and its behavior differs from localhost.\n+\t// The HUP and ERR events are triggered by an RST packet from the peer socket,\n+\t// but the localhost test does not encounter such an RST packet.",
+          "body": "Could you try to revise the comments to make the following facts clearer?\r\n 1. Linux generates an RST packet in this case, but we currently don't.\r\n 2. RST packets cause `POLERR` in Linux, but we currently have no support for this.\r\n\r\n> I've also tested with virtio-net, and its behavior differs from localhost.\r\n\r\nNot sure what this sentence whats to mean, but it seems that the comments describe your experiment, which leads the user to reason about what happened in the experiment, and I think that may be unhelpful. We should describe the conclusion directly if we can."
+        },
+        {
+          "path": "test/apps/scripts/network.sh",
+          "line": 25,
+          "diff_hunk": "@@ -22,6 +22,7 @@ echo \"Start network test......\"\n ./http_server &\n ./http_client\n ./tcp_err\n+./tcp_poll_err",
+          "body": "I think we can call this file `tcp_poll` now, since it is not really related to the error codes. Right?"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 106,
+          "diff_hunk": "@@ -103,6 +103,7 @@ impl InitStream {\n \n     pub(super) fn init_pollee(&self, pollee: &Pollee) {\n         pollee.reset_events();\n-        pollee.add_events(IoEvents::OUT);\n+        // Linux adds IoEvents::OUT and IoEvents::HUP for a newly created socket",
+          "body": "Perhaps it's slightly better to say `OUT and HUP events` or `` `IoEvents::OUT` and `IoEvents::HUP` ``."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-28T09:05:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connected.rs",
+          "line": 73,
+          "diff_hunk": "@@ -45,12 +55,23 @@ impl ConnectedStream {\n             bound_socket,\n             remote_endpoint,\n             is_new_connection,\n+            is_receiving_closed: AtomicBool::new(false),\n+            is_sending_closed: AtomicBool::new(false),\n         }\n     }\n \n-    pub fn shutdown(&self, _cmd: SockShutdownCmd) -> Result<()> {\n-        // TODO: deal with cmd\n-        self.bound_socket.close();\n+    pub fn shutdown(&self, cmd: SockShutdownCmd, pollee: &Pollee) -> Result<()> {\n+        if cmd.shut_read() {\n+            self.is_receiving_closed.store(true, Ordering::Relaxed);\n+        }\n+\n+        if cmd.shut_write() {\n+            self.is_sending_closed.store(true, Ordering::Relaxed);\n+            self.bound_socket.close();\n+        }\n+\n+        self.update_io_events(pollee);",
+          "body": "This can be moved under `if cmd.shut_read()`. For `cmd.shut_write()`, the I/O events will be updated in `poll_ifaces()`."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/connected.rs",
+          "line": 65,
+          "diff_hunk": "@@ -45,12 +55,23 @@ impl ConnectedStream {\n             bound_socket,\n             remote_endpoint,\n             is_new_connection,\n+            is_receiving_closed: AtomicBool::new(false),\n+            is_sending_closed: AtomicBool::new(false),\n         }\n     }\n \n-    pub fn shutdown(&self, _cmd: SockShutdownCmd) -> Result<()> {\n-        // TODO: deal with cmd\n-        self.bound_socket.close();\n+    pub fn shutdown(&self, cmd: SockShutdownCmd, pollee: &Pollee) -> Result<()> {\n+        if cmd.shut_read() {\n+            self.is_receiving_closed.store(true, Ordering::Relaxed);",
+          "body": "I think we need to make some adjustments to `try_read`. If `is_receiving_closed` is true, we can't return `Errno::EAGAIN` in `try_read`, otherwise we will do an infinite loop if the socket is in blocking mode.\r\n\r\nHowever, no changes are needed for `try_write`. This is because we call `bound_socket.close()` after setting `is_sending_closed`."
+        },
+        {
+          "path": "test/apps/network/tcp_poll.c",
+          "line": 137,
+          "diff_hunk": "@@ -0,0 +1,259 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <unistd.h>\n+#include <sys/signal.h>\n+#include <sys/socket.h>\n+#include <sys/poll.h>\n+#include <netinet/in.h>\n+#include <arpa/inet.h>\n+#include <fcntl.h>\n+#include <stddef.h>\n+\n+#include \"test.h\"\n+\n+#define S_PORT htons(0x1238)\n+\n+struct sockaddr_in sk_addr;\n+struct pollfd pfd = { .events = POLLIN | POLLOUT | POLLRDHUP };\n+char buf[4096] = { 'a' };\n+\n+int sk_listen;\n+int sk_connect;\n+int sk_accept;\n+\n+FN_TEST(poll_unconnected)\n+{\n+\tsk_listen = CHECK(socket(PF_INET, SOCK_STREAM, 0));\n+\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT | POLLHUP));\n+\n+\tsk_addr.sin_family = AF_INET;\n+\tsk_addr.sin_port = S_PORT;\n+\tCHECK(inet_aton(\"127.0.0.1\", &sk_addr.sin_addr));\n+\tCHECK(bind(sk_listen, (struct sockaddr *)&sk_addr, sizeof(sk_addr)));\n+\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT | POLLHUP));\n+}\n+END_TEST()\n+\n+FN_TEST(poll_listen)\n+{\n+\tCHECK(listen(sk_listen, 3));\n+\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == 0);\n+}\n+END_TEST()\n+\n+FN_TEST(poll_connect_close)\n+{\n+\tsk_connect = CHECK(socket(PF_INET, SOCK_STREAM, 0));\n+\tCHECK(connect(sk_connect, (struct sockaddr *)&sk_addr,\n+\t\t      sizeof(sk_addr)));\n+\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN));\n+\n+\tclose(sk_connect);\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN));\n+\n+\tstruct sockaddr addr;\n+\tsocklen_t addrlen = sizeof(addr);\n+\tint sk = CHECK(accept(sk_listen, &addr, &addrlen));\n+\tpfd.fd = sk;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+}\n+END_TEST()\n+\n+FN_TEST(poll_connect_accept)\n+{\n+\tsk_connect = CHECK(socket(PF_INET, SOCK_STREAM, 0));\n+\tCHECK(connect(sk_connect, (struct sockaddr *)&sk_addr,\n+\t\t      sizeof(sk_addr)));\n+\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN));\n+\n+\tstruct sockaddr addr;\n+\tsocklen_t addrlen = sizeof(addr);\n+\tsk_accept = CHECK(accept(sk_listen, &addr, &addrlen));\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\tpfd.fd = sk_listen;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == 0);\n+}\n+END_TEST()\n+\n+FN_TEST(poll_read_write)\n+{\n+\tCHECK(write(sk_accept, buf, 1));\n+\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\n+\tTEST_RES(read(sk_connect, buf, 4096), _ret == 1);\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\n+\tCHECK(write(sk_connect, buf, 4096));\n+\tCHECK(write(sk_connect, buf, 4096));\n+\n+\t// Ensure all data is transmitted.\n+\tsleep(1);\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tCHECK(read(sk_accept, buf, 4096));\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tCHECK(read(sk_accept, buf, 4096));\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+}\n+END_TEST()\n+\n+FN_TEST(poll_shutdown_read)\n+{\n+\tCHECK(write(sk_connect, buf, 1));\n+\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLIN | POLLOUT));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\n+\tCHECK(shutdown(sk_accept, SHUT_RD));\n+\tpfd.fd = sk_accept;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t pfd.revents == (POLLIN | POLLOUT | POLLRDHUP));\n+\tpfd.fd = sk_connect;\n+\tTEST_RES(poll(&pfd, 1, 0), pfd.revents == (POLLOUT));\n+\n+\tCHECK(write(sk_connect, buf, 1));\n+\tCHECK(read(sk_accept, buf, 4096));",
+          "body": "I guess if you remove the `write`, the `read` will cause the aforementioned inifinte loop. So, another test case is needed."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-28T11:06:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connected.rs",
+          "line": 65,
+          "diff_hunk": "@@ -45,12 +55,23 @@ impl ConnectedStream {\n             bound_socket,\n             remote_endpoint,\n             is_new_connection,\n+            is_receiving_closed: AtomicBool::new(false),\n+            is_sending_closed: AtomicBool::new(false),\n         }\n     }\n \n-    pub fn shutdown(&self, _cmd: SockShutdownCmd) -> Result<()> {\n-        // TODO: deal with cmd\n-        self.bound_socket.close();\n+    pub fn shutdown(&self, cmd: SockShutdownCmd, pollee: &Pollee) -> Result<()> {\n+        if cmd.shut_read() {\n+            self.is_receiving_closed.store(true, Ordering::Relaxed);",
+          "body": "Yes, if `is_receiving_closed` is true, the socket should return `Ok(0)` instead of `Err(EAGAIN)`. The code has been refactored and the test case has been added."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-28T11:16:26Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-28T14:47:41Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

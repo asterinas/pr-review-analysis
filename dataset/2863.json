@@ -1,0 +1,102 @@
+{
+  "number": 2863,
+  "title": "Refactor apps test to support fine-grained build",
+  "url": "https://github.com/asterinas/asterinas/pull/2863",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2026-01-09T06:56:44Z",
+  "merged_at": "2026-02-13T00:13:33Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-10T03:58:25Z",
+      "body": "Thanks for making this long-awaited refactoring a reality.\r\n\r\nThe PR description says that the PR has three main changes:\r\n\r\n> * Rename apps to custom: The `apps` directory has been renamed to `custom` for better semantic clarity.\r\n> * Fine-grained test compilation: Previously, all tests under `apps` were compiled into a single Nix package. This has been restructured so that test cases are categorized and each category is compiled into separate Nix packages.\r\n> * Architecture-specific filtering: Added filter mechanisms in the common Makefile to exclude certain test cases based on target architecture. For example, x86_64-specific tests are now filtered out when building for other architectures\r\n\r\nBut these changes are squeezed into a single commit. This is unfortunate, making it hard to do code review. They should have been split into three commits.\r\n\r\nIn my last review comment, I suggested a new structure for the `test/initramfs/src/` directory. If you agree with it, do it in a separate PR so that this PR is less likely to conflict with #2945.",
+      "comments": [
+        {
+          "path": "test/initramfs/nix/custom/mongoose.nix",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+{ fetchurl, stdenv }:\n+let\n+  prefix = \"https://raw.githubusercontent.com/cesanta/mongoose/refs/tags/7.13\";\n+  files = {\n+    mongoose_c = fetchurl {\n+      url = \"${prefix}/mongoose.c\";\n+      sha256 = \"sha256-HEIVSh09Ia2UEuNg59CJxH5vBerlmDeUyYHqXgWVapA\";\n+    };\n+    mongoose_h = fetchurl {\n+      url = \"${prefix}/mongoose.h\";\n+      sha256 = \"sha256-JMqSTzO5c9qlptzN8mE84eB9DWiq6Fb3DlLVyPcQ498\";\n+    };\n+  };\n+in stdenv.mkDerivation {\n+  pname = \"mongoose\";\n+  version = \"0.1.0\";\n+  buildCommand = ''\n+    mkdir -p $out\n+    cp ${files.mongoose_c} $out/mongoose.c",
+          "body": "I suggest removing Mongoose. The motivation of including this program in the \"custom\" test suite was to demonstrate that Asterinas could support running a Web framework in its early days. But given the maturity of Asterinas now, we don't need to show this point with this _out-liner_ test program: all other test programs are written to test one specific aspect of the kernel, but the Mongoose test involves a group of network-related system calls. It is more akin to those under our current NixOS-based test suites."
+        },
+        {
+          "path": "test/initramfs/nix/default.nix",
+          "line": 4,
+          "diff_hunk": "@@ -1,7 +1,7 @@\n-{ target ? \"x86_64\", enableBasicTest ? false, basicTestPlatform ? \"asterinas\"\n+{ target ? \"x86_64\", testPlatform ? \"asterinas\", enableCustomTest ? false\n , enableBenchmark ? false, enableSyscallTest ? false, syscallTestSuite ? \"ltp\"\n , syscallTestWorkDir ? \"/tmp\", dnsServer ? \"none\", smp ? 1\n-, initramfsCompressed ? true, }:\n+, initramfsCompressed ? true, intelTdx ? 0, }:",
+          "body": "This is Nix code, not Makefile or Bash scripts. Use a boolean type to express a true or false value."
+        },
+        {
+          "path": "test/initramfs/nix/custom/default.nix",
+          "line": 12,
+          "diff_hunk": "@@ -0,0 +1,37 @@\n+{ lib, stdenv, callPackage, testPlatform ? \"asterinas\", intelTdx ? 0, }: rec {\n+  scripts = lib.fileset.toSource {\n+    root = ./../../src/custom/scripts;\n+    fileset = lib.fileset.fileFilter (file: file.hasExt \"sh\")\n+      ./../../src/custom/scripts;\n+  };\n+\n+  buildDir = dir:\n+    callPackage ./common.nix { inherit dir testPlatform intelTdx; };\n+  subDirs = [\n+    \"device\"\n+    \"examples\"",
+          "body": "The `examples` directory is NOT in the same league as other directories in `custom`. Every thing under the `custom` directory should be tests, not examples. So let's abandon this `examples` directory and move every thing beneath it to a proper location.\n\nFirst, we can add a `hello_world` directory (not `hello`) under the `custom` directory, which includes all versions of Hello World.\n\n```\ncustom/\n    hello_world/\n        in_c/\n        in_c_pie/\n        in_assembly/\n```\n\nWhy keep `hello_world` as a test? Why not just remove it since the maturity of Asterinas has passed the stage of testing Hello World programs?\n\nThe rationale is that we will port Asterinas to new CPU architectures or platforms. And when doing so, the developer can target the Hello World tests as the first step.\n\nThe `generate_tdx_quote` program can be seen as a test case for the TDX subsystem. So we can add a TDX directory and move the program into this new directory.\n\n```rust\ncustom/\n    intel_tdx/\n        gen_quote/\n```\n\nThe Mongoose-based Web server can be removed all together. The server is added in a very early stage of Asterinas, when running a Web server is still something to show off. But now running a full program should be demonstrated as a NixOS test. All tests under `custom` should aim at testing a specific aspect of the kernel."
+        },
+        {
+          "path": "test/initramfs/nix/custom/common.nix",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,37 @@\n+{ lib, pkgs, stdenv, dir, testPlatform ? \"asterinas\", intelTdx ? 0, }:",
+          "body": "This file needs an overhaul.\r\n\r\nIt is named `common`; so it should contain the \"common\" part. But it actually contains a lot \"differences\", i.e., the directory-specific logic:\r\n* `if dir == \"examples\" then pkgs.callPackage ./mongoose.nix `\r\n* `if intelTdx != 0 then pkgs.callPackage ./tdx-attest.nix { }`\r\n* `MONGOOSE_DIR = lib.optionalString (dir == \"examples\") \"${mongoose}\";`\r\n* `lib.optionalString (dir == \"network\") \" -I${pkgs.libnl.dev}/include/libnl3\";`\r\n* more...\r\n\r\nThis file smells \"bad\" because it is against the open–closed principle:\r\n\r\n> The open–closed principle (OCP) states \"software entities (classes, modules, functions, etc.) should be open for extension, but closed for modification\".\r\n\r\nA scalable test build system should allow for new tests to be added by _extension_ (e.g., adding new files or inserting new items to a list), not by _modification_ (e.g., to this file).\r\n\r\nA good example of a scalable build approach that satisfies the OCP principle is how the Makefile files under `apps/` (now you call it `custom/`) is organized:\r\n\r\n```rust\r\napps/\r\n    my_test/\r\n        Makefile     % Most Makefile only needs a single line:\r\n                     %    include ../test_common.mk\r\n                     % But may also optionally set more flags as it wish\r\n    test_common.mk   % A test framework shared by all test programs\r\n    Makefile         % Adding a new test only requires editing the test list\r\n```\r\n\r\nThink of a better approach to organize Nix files."
+        },
+        {
+          "path": "test/initramfs/Makefile",
+          "line": 77,
+          "diff_hunk": "@@ -65,15 +65,16 @@ $(INITRAMFS_IMAGE): $(INITRAMFS)\n \t@nix-build \\\n \t\t--tarball-ttl $(NIXPKGS_CACHE_TTL) \\\n \t\t--argstr target $(OSDK_TARGET_ARCH) \\\n-\t\t--arg enableBasicTest $(ENABLE_BASIC_TEST) \\\n-\t\t--argstr basicTestPlatform $(BASIC_TEST_PLATFORM) \\\n+\t\t--argstr testPlatform $(TEST_PLATFORM) \\\n+\t\t--arg enableCustomTest $(ENABLE_CUSTOM_TEST) \\\n \t\t--arg enableBenchmark $(ENABLE_BENCHMARK) \\\n \t\t--arg enableSyscallTest $(ENABLE_SYSCALL_TEST) \\\n \t\t--argstr syscallTestSuite $(SYSCALL_TEST_SUITE) \\\n \t\t--argstr syscallTestWorkDir $(SYSCALL_TEST_WORKDIR) \\\n \t\t--argstr dnsServer ${DNS_SERVER} \\\n \t\t--arg initramfsCompressed $(INITRAMFS_COMPRESSED) \\\n \t\t--arg smp $(SMP) \\\n+\t\t--arg intelTdx $(INTEL_TDX) \\",
+          "body": "I don't think this test should be turned on or off. There would be too many knobs if each CPU features is to be given one. Instead, the test should be refactored to test if the TDX is available on the current platform (e.g., by checking the existence of certain file or directory)."
+        },
+        {
+          "path": ".github/actions/test/action.yml",
+          "line": 9,
+          "diff_hunk": "@@ -6,7 +6,7 @@ branding:\n inputs:\n   # Test Configuration\n   auto_test:\n-    description: 'Test type (general, osdk, boot, syscall, test)'\n+    description: 'Test type (general, osdk, boot, syscall, custom)'",
+          "body": "The new name is probably better than `apps/`, but it is still unsatisfactory to me. Let me explain why. The stuff under `test/initramfs/src/` are below:\n\n```\nbenchmark/\ncustom/\netc/\nsyscall/\n```\n\n#2945 introduces the xfstest test suite. It proposes to add a `fs/xfstest` directory. As such, the combination of this PR and #2945 would lead to the following structure:\n\n```\nbenchmark/\ncustom/\netc/\nsyscall/\nfs/\n```\n\n(Ignore `etc/`; we will deal with it later)\n\nIs this structure (and the names) good or bad? What is the criterion to make such a judgement?\n\nMy criterion is that the sub-directories (and their names) should be **mutually exclusive and collectively exhaustive**. What we are really doing here is not to choose names, but to find a way to **categorize all sorts of tests that run on initramfs**. In other words, we try to figure out a set of names\n\n```\ndir1/\ndir2/\ndir3/\n..\ndirN/\n```\n\nso that the test categories represented by `dirX` do not overlap and cover all foreseeable test suites.\n\nAre the currently proposed directories (`benchmark/`, `custom/`, `syscall/`, and `fs/`) mutually exclusive and collectively exhaustive? No, they are not. The categories `custom` and `syscall` overlap: in fact, the `custom` directory contains syscall test programs, which seem to belong to `syscall/`. The categories `benchmark` and `fs` overlap. Where would a FS benchmark go: `benchmark` or `fs`?\n\nYou see. Poorly-chosen categories are confusing and unmaintainable. Our problem is not about names, but categorization.\n\nI have two proposals for good categorization.\n\nThe first one is:\n\n```\nin_house/\n    syscall/    % the old \"custom\" or \"apps\" directory\n    examples/   % If there are really \"examples\"\nthird_party/\n    gvisor/\n    ltp/\n    xfstests/\n    benchmarks/\n```\n\nIt is obvious that `in_house/` and `third_party/` are mutually exclusive and collectively exhaustive because you either write the tests yourself or borrow existing ones from somewhere else.\n\nThe second proposal is shown below:\n\n```\nregression/   % In-house syscall tests to catch regressions\nconformance/  % Third-party test suites to verify Linux compatibility\n    gvisor/\n    ltp/\n    xfstests/\nbenchmark/    % Third-party benchmark suites to compare Asterinas against Linux\n```\n\nThe second option also satisfies our criterion because it categorizes test programs according to its purposes (catch regressions, verify conformance, or evaluate performance), which are mutually exclusive and collectively exhaustive.\n\nI am inclined to the second option because it keeps the `benchmark` directory at the first level.\n\nWhat about `etc/`? My answer is that it should never have appeared in `src/` at all. It should be moved to the upper directory:\n\n```rust\ninitramfs/\n    src/\n    nix/\n    etc/\n```\n\nDon't you think? This looks much better."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-12T08:40:30Z",
+      "body": "Thanks for the revision. This PR looks mostly good.\n\nThe `regression/default.nix` file has some \"code smell\", although I can't say much as I am not fluent in writing Nix. So I will request Copilot to review this PR.",
+      "comments": [
+        {
+          "path": "tools/docker/nix/Dockerfile",
+          "line": 41,
+          "diff_hunk": "@@ -36,9 +36,8 @@ RUN make riscv64_pkgs VERBOSE=0 \\\n RUN make x86_64_pkgs VERBOSE=0 \\\n     && make nix_gc\n \n-# Build general packages and install host required packages\n-RUN make general_pkgs VERBOSE=0 \\\n-    && make install_host_pkgs \\\n+# Install host required packages\n+RUN make install_host_pkgs \\\n     && make nix_gc",
+          "body": "The Docker image is affected by this PR. Did you test the changes by creating a new Docker image and running tests on it? If you didn't test, are you highly confident that this PR wouldn't break the Docker image?"
+        },
+        {
+          "path": "test/initramfs/src/apps/Makefile",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,50 @@\n+# SPDX-License-Identifier: MPL-2.0\n+\n+HOST_PLATFORM ?= x86_64-linux\n+\n+# Prevent the implicit rules from compiling \".c\" or \".s\" files automatically.\n+MAKEFLAGS += --no-builtin-rules\n+\n+MKFILE_PATH := $(abspath $(lastword $(MAKEFILE_LIST)))\n+CUR_DIR := $(patsubst %/,%,$(dir $(MKFILE_PATH)))\n+BUILD_DIR ?= $(CUR_DIR)/../../build\n+OUTPUT_DIR ?= $(BUILD_DIR)/initramfs/test\n+\n+SUBDIRS := \\",
+          "body": "Add a reminder:\n\n```Makefile\n# REMINDER: Whenever you change this list, update the corresponding `default.nix` file.\nSUBDIRS := \\\n```"
+        },
+        {
+          "path": "test/initramfs/nix/regression/default.nix",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,42 @@\n+{ lib, pkgs, stdenv, callPackage, testPlatform ? \"asterinas\", }: rec {",
+          "body": "Using `rec` here is error-prone. A better style would be:\n\n```nix\n  { lib, pkgs, stdenv, callPackage, testPlatform ? \"asterinas\" }:\n  let\n    scripts = ...;\n    allPkgs = ...;\n  in {\n    inherit scripts allPkgs;\n    package = ...;\n  }\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-12T11:44:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "tools/docker/nix/Dockerfile",
+          "line": 41,
+          "diff_hunk": "@@ -36,9 +36,8 @@ RUN make riscv64_pkgs VERBOSE=0 \\\n RUN make x86_64_pkgs VERBOSE=0 \\\n     && make nix_gc\n \n-# Build general packages and install host required packages\n-RUN make general_pkgs VERBOSE=0 \\\n-    && make install_host_pkgs \\\n+# Install host required packages\n+RUN make install_host_pkgs \\\n     && make nix_gc",
+          "body": ">  If you didn't test, are you highly confident that this PR wouldn't break the Docker image?\r\n\r\nI don't think building one less package will damage the docker image.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-02-13T00:13:25Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

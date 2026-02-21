@@ -1,0 +1,150 @@
+{
+  "number": 1320,
+  "title": "Use `SpinLock` on `FileTable` for efficiency",
+  "url": "https://github.com/asterinas/asterinas/pull/1320",
+  "author": "lucassong-mh",
+  "state": "MERGED",
+  "created_at": "2024-09-10T09:56:48Z",
+  "merged_at": "2024-09-13T11:48:26Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-11T03:57:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/stat.rs",
+          "line": 21,
+          "diff_hunk": "@@ -15,9 +15,13 @@ use crate::{\n pub fn sys_fstat(fd: FileDesc, stat_buf_ptr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {\n     debug!(\"fd = {}, stat_buf_addr = 0x{:x}\", fd, stat_buf_ptr);\n \n-    let file_table = ctx.process.file_table().lock();\n-    let file = file_table.get_file(fd)?;\n-    let stat = Stat::from(file.metadata());\n+    let file_metadata = {\n+        let file_table = ctx.process.file_table().lock();\n+        let file = file_table.get_file(fd)?;\n+        file.metadata()",
+          "body": "Move `file.metadata()` out of this code block to further reduce the scope of holding the spinlock."
+        },
+        {
+          "path": "kernel/src/fs/file_table.rs",
+          "line": 165,
+          "diff_hunk": "@@ -162,6 +162,7 @@ impl FileTable {\n             removed_entry.notify_fd_events(&events);\n             closed_files.push(removed_entry.file.clone());\n             if let Some(inode_file) = removed_entry.file.downcast_ref::<InodeHandle>() {\n+                // FIXME: Operation below should not hold any mutex if `self` is protected by a spinlock externally",
+          "body": "So `release_range_locks` does use `Mutex` internally?\r\n\r\nI think the bigger problem is that `Subject` contains `Mutex` internally. And both `FileTable` and `FileTableEntry` contain `Subject`. Even if `Subject` does not use `Mutex`, one can call `Subject::notify_observers` to trigger registered callbacks by `Observer`, which may use `Mutex` or other sleeping logic."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-11T07:58:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/stat.rs",
+          "line": 21,
+          "diff_hunk": "@@ -15,9 +15,13 @@ use crate::{\n pub fn sys_fstat(fd: FileDesc, stat_buf_ptr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {\n     debug!(\"fd = {}, stat_buf_addr = 0x{:x}\", fd, stat_buf_ptr);\n \n-    let file_table = ctx.process.file_table().lock();\n-    let file = file_table.get_file(fd)?;\n-    let stat = Stat::from(file.metadata());\n+    let file_metadata = {\n+        let file_table = ctx.process.file_table().lock();\n+        let file = file_table.get_file(fd)?;\n+        file.metadata()",
+          "body": "It's a tradeoff here, moving `file.metadata()` out requires a clone on `file: Arc<dyn FileLike>`, which could negatively impact `lmbench-stat`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-11T07:58:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file_table.rs",
+          "line": 165,
+          "diff_hunk": "@@ -162,6 +162,7 @@ impl FileTable {\n             removed_entry.notify_fd_events(&events);\n             closed_files.push(removed_entry.file.clone());\n             if let Some(inode_file) = removed_entry.file.downcast_ref::<InodeHandle>() {\n+                // FIXME: Operation below should not hold any mutex if `self` is protected by a spinlock externally",
+          "body": "I found\r\n\r\n1. The `Subject` can be revised to fit the bill. Firstly the `observers` can be spin-locked, most operation is rather light-weight. The only concern is `notify_observers()`, and we can narrow down the lock scope, collect the active observers and do `observer.on_events(events)` after we unlock. (Done)\r\n\r\n2. The `release_range_locks()` in `FileTable::close_file()` may hold mutex only when `fcntl` is used (the inner inode contains the extension of `RangeLockList`). This case can also be refactored as moving the mutex part out of the spin-locked scope, but requies more refactoring work then `Subject`, plus the usage in `fcntl` is rare, so I leave a `FIXME` here."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-11T12:09:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/stat.rs",
+          "line": 21,
+          "diff_hunk": "@@ -15,9 +15,13 @@ use crate::{\n pub fn sys_fstat(fd: FileDesc, stat_buf_ptr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {\n     debug!(\"fd = {}, stat_buf_addr = 0x{:x}\", fd, stat_buf_ptr);\n \n-    let file_table = ctx.process.file_table().lock();\n-    let file = file_table.get_file(fd)?;\n-    let stat = Stat::from(file.metadata());\n+    let file_metadata = {\n+        let file_table = ctx.process.file_table().lock();\n+        let file = file_table.get_file(fd)?;\n+        file.metadata()",
+          "body": "In theory, getting the metadata of a file may also involve I/O or sleeping logic. So it definitely should not be done while holding a spinlock."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-12T08:09:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/subject.rs",
+          "line": 94,
+          "diff_hunk": "@@ -70,19 +70,28 @@ impl<E: Events, F: EventsFilter<E>> Subject<E, F> {\n         }\n \n         // Slow path: broadcast the new events to all observers.\n+        let mut active_observers = Vec::new();\n+        let mut num_freed = 0;\n         let mut observers = self.observers.lock();\n         observers.retain(|observer, filter| {\n             if let Some(observer) = observer.upgrade() {\n-                if !filter.filter(events) {\n-                    return true;\n+                if filter.filter(events) {\n+                    active_observers.push(observer.clone());\n                 }\n-                observer.on_events(events);\n                 true\n             } else {\n-                self.num_observers.fetch_sub(1, Ordering::Relaxed);\n+                num_freed += 1;\n                 false\n             }\n         });\n+        if num_freed > 0 {\n+            self.num_observers.fetch_sub(num_freed, Ordering::Relaxed);\n+        }\n+        drop(observers);\n+\n+        for observer in active_observers {\n+            observer.on_events(events);",
+          "body": "Yes, no spinlocks are hold while calling the callbacks. But cloning the observers into another array makes every call to `notify_observers` more expensive. This changes removes one overhead (mutex), but adds a new one. And the new one is not $O(1)$, but $O(N)$, where $N$ is the number of registered observers."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-12T09:56:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/subject.rs",
+          "line": 94,
+          "diff_hunk": "@@ -70,19 +70,28 @@ impl<E: Events, F: EventsFilter<E>> Subject<E, F> {\n         }\n \n         // Slow path: broadcast the new events to all observers.\n+        let mut active_observers = Vec::new();\n+        let mut num_freed = 0;\n         let mut observers = self.observers.lock();\n         observers.retain(|observer, filter| {\n             if let Some(observer) = observer.upgrade() {\n-                if !filter.filter(events) {\n-                    return true;\n+                if filter.filter(events) {\n+                    active_observers.push(observer.clone());\n                 }\n-                observer.on_events(events);\n                 true\n             } else {\n-                self.num_observers.fetch_sub(1, Ordering::Relaxed);\n+                num_freed += 1;\n                 false\n             }\n         });\n+        if num_freed > 0 {\n+            self.num_observers.fetch_sub(num_freed, Ordering::Relaxed);\n+        }\n+        drop(observers);\n+\n+        for observer in active_observers {\n+            observer.on_events(events);",
+          "body": "Yes, you are right, in theory this optimization is negative. I weakly argue that by some simple tests and code review, most of the time we have one or zero observer on the file, which will make this optimization benefited. More than one observers appears in a rather smaller scope: `epoll`, sockests, etc."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-12T13:15:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/subject.rs",
+          "line": 94,
+          "diff_hunk": "@@ -70,19 +70,28 @@ impl<E: Events, F: EventsFilter<E>> Subject<E, F> {\n         }\n \n         // Slow path: broadcast the new events to all observers.\n+        let mut active_observers = Vec::new();\n+        let mut num_freed = 0;\n         let mut observers = self.observers.lock();\n         observers.retain(|observer, filter| {\n             if let Some(observer) = observer.upgrade() {\n-                if !filter.filter(events) {\n-                    return true;\n+                if filter.filter(events) {\n+                    active_observers.push(observer.clone());\n                 }\n-                observer.on_events(events);\n                 true\n             } else {\n-                self.num_observers.fetch_sub(1, Ordering::Relaxed);\n+                num_freed += 1;\n                 false\n             }\n         });\n+        if num_freed > 0 {\n+            self.num_observers.fetch_sub(num_freed, Ordering::Relaxed);\n+        }\n+        drop(observers);\n+\n+        for observer in active_observers {\n+            observer.on_events(events);",
+          "body": "Could you analyze the number of observers in case of epoll or sockets? If all use cases in practice have a few observers, then this approach is acceptable, at least for now. If not, we might have to think of an alternative approach."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T03:16:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/subject.rs",
+          "line": 94,
+          "diff_hunk": "@@ -70,19 +70,28 @@ impl<E: Events, F: EventsFilter<E>> Subject<E, F> {\n         }\n \n         // Slow path: broadcast the new events to all observers.\n+        let mut active_observers = Vec::new();\n+        let mut num_freed = 0;\n         let mut observers = self.observers.lock();\n         observers.retain(|observer, filter| {\n             if let Some(observer) = observer.upgrade() {\n-                if !filter.filter(events) {\n-                    return true;\n+                if filter.filter(events) {\n+                    active_observers.push(observer.clone());\n                 }\n-                observer.on_events(events);\n                 true\n             } else {\n-                self.num_observers.fetch_sub(1, Ordering::Relaxed);\n+                num_freed += 1;\n                 false\n             }\n         });\n+        if num_freed > 0 {\n+            self.num_observers.fetch_sub(num_freed, Ordering::Relaxed);\n+        }\n+        drop(observers);\n+\n+        for observer in active_observers {\n+            observer.on_events(events);",
+          "body": "I look through the code that it seems only `epoll_ctl` would add multiple observers on a same `FileTableEntry`, most of the time there is only one or none.\r\n\r\nAnd I did a small test to count and evaluate the impact of this PR for some suspicious cases, showed as below:\r\n\r\n| micro benchmark               | max number of triggered observers | without this PR (micros) | have this PR (micros) |\r\n| ----------------------------- | --------------------------------- | ------------------------ | --------------------- |\r\n| lmbench-open                  | 1                                 | 1.1874                   | 1.1408                |\r\n| lmbench-write                 | 1                                 | 0.2046                   | 0.1757                |\r\n| lmbench-select-file           | 1                                 | 2.0160                   | 2.0011                |\r\n| lmbench-pipe-latency          | 1                                 | 3.1888                   | 3.0501                |\r\n| lmbench-select-tcp            | 1                                 | 1.7950                   | 1.7410                |\r\n| lmbench-unix-latency          | 1                                 | 3.8558                   | 3.7089                |\r\n| lmbench-tcp-latency-localhost | 1                                 | 20.0865                  | 19.1732               |\r\n|                               |                                   |                          |                       |\r\n| gvisor_syscall_test           | 2                                 |                          |                       |\r\n\r\nIt seems this PR brought benefits most of the time for now.\r\n\r\n\r\n\r\nAnd I also think of an alternative approach which needs more refactoring work. Currently we add a `SpinLock` to the whole `FileTable`, which contains a `table: SlotVec<FileTableEntry>` and a `subject: Subject<FdEvents>`, actually we can make the locking granularity finer, that decouples the `table` and the `subject`, and the `Subject` within `FileTableEntry` can also be operated while we donot hold spin-locks, since the `FdEvents` only cares when we remove some entries, this way we can make the operation on `table` and `subject` independently. And this will require modifying every usage locations of using the `FileTable` now. \r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T11:47:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/subject.rs",
+          "line": 94,
+          "diff_hunk": "@@ -70,19 +70,28 @@ impl<E: Events, F: EventsFilter<E>> Subject<E, F> {\n         }\n \n         // Slow path: broadcast the new events to all observers.\n+        let mut active_observers = Vec::new();\n+        let mut num_freed = 0;\n         let mut observers = self.observers.lock();\n         observers.retain(|observer, filter| {\n             if let Some(observer) = observer.upgrade() {\n-                if !filter.filter(events) {\n-                    return true;\n+                if filter.filter(events) {\n+                    active_observers.push(observer.clone());\n                 }\n-                observer.on_events(events);\n                 true\n             } else {\n-                self.num_observers.fetch_sub(1, Ordering::Relaxed);\n+                num_freed += 1;\n                 false\n             }\n         });\n+        if num_freed > 0 {\n+            self.num_observers.fetch_sub(num_freed, Ordering::Relaxed);\n+        }\n+        drop(observers);\n+\n+        for observer in active_observers {\n+            observer.on_events(events);",
+          "body": "Good. Then I think the current approach is acceptable, at least for now."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-13T11:48:21Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

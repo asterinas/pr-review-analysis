@@ -1,0 +1,162 @@
+{
+  "number": 426,
+  "title": "Remove vnode to let the fs use pagecache for itself",
+  "url": "https://github.com/asterinas/asterinas/pull/426",
+  "author": "liqinggd",
+  "state": "MERGED",
+  "created_at": "2023-09-22T02:08:42Z",
+  "merged_at": "2023-10-16T23:12:49Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-12T00:12:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/page_cache.rs",
+          "line": 16,
+          "diff_hunk": "@@ -13,9 +13,9 @@ pub struct PageCache {\n }\n \n impl PageCache {\n-    pub fn new(inode: &Arc<dyn Inode>) -> Result<Self> {\n-        let manager = Arc::new(PageCacheManager::new(Arc::downgrade(inode)));\n-        let pages = VmoOptions::<Full>::new(inode.len())\n+    pub fn new(len: usize, backed_inode: Weak<dyn Inode>) -> Result<Self> {",
+          "body": "I am wondering if a `len` argument is really useful. In this PR, there is no user of `PageCache` who gives a non-zero value. Could you give typical use cases where non-zero values are given?\r\n\r\nLet's say that a capacity argument (yes, I think `capacity` is a better name than `len`) is needed in some cases. I think we should follow `Vec` with API by providing two constructors---one is `PageCache::new`, and the other is `PageCache::with_capacity`---so that the easy case is easy, and the complex case is possible."
+        },
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/vnode.rs",
+          "line": 15,
+          "diff_hunk": "@@ -9,254 +8,198 @@ use crate::vm::vmo::Vmo;\n use alloc::string::String;\n use core::time::Duration;\n use core2::io::{Error as IoError, ErrorKind as IoErrorKind, Result as IoResult, Write};\n-use jinux_frame::vm::VmIo;\n use jinux_rights::Full;\n \n /// VFS-level representation of an inode\n-#[derive(Clone)]\n+#[derive(Clone, Debug)]\n pub struct Vnode {",
+          "body": "Do you think that `Vnode` should be eventually removed? Now that the page cache is removed from `Vnode`, this wrapper around `Inode` looks so thin that it looks almost useless."
+        },
+        {
+          "path": "services/libs/jinux-std/src/fs/ramfs/fs.rs",
+          "line": 460,
+          "diff_hunk": "@@ -430,18 +407,66 @@ impl Inode for RamInode {\n         Ok(())\n     }\n \n-    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> Result<usize> {\n+    fn page_cache(&self) -> Option<Vmo<Full>> {\n+        self.0\n+            .read()\n+            .inner\n+            .as_file()\n+            .map(|page_cache| page_cache.pages().dup().unwrap())\n+    }\n+\n+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\n         if let Some(device) = self.0.read().inner.as_device() {\n             return device.read(buf);\n         }\n-        return_errno_with_message!(Errno::EOPNOTSUPP, \"direct read is not supported\");\n+\n+        let self_inode = self.0.read();\n+        if let Some(page_cache) = self_inode.inner.as_file() {\n+            let (offset, read_len) = {\n+                let file_len = self_inode.metadata.size;\n+                let start = file_len.min(offset);\n+                let end = file_len.min(offset + buf.len());\n+                (start, end - start)\n+            };\n+            page_cache\n+                .pages()\n+                .read_bytes(offset, &mut buf[..read_len])?;\n+            return Ok(read_len);\n+        }\n+\n+        return_errno_with_message!(Errno::EINVAL, \"direct read is not supported\");\n+    }\n+\n+    fn read_direct_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\n+        self.read_at(offset, buf)\n     }\n \n-    fn write_at(&self, _offset: usize, buf: &[u8]) -> Result<usize> {\n+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {\n         if let Some(device) = self.0.read().inner.as_device() {\n             return device.write(buf);\n         }\n-        return_errno_with_message!(Errno::EOPNOTSUPP, \"direct write is not supported\");\n+\n+        let self_inode = self.0.read();\n+        if let Some(page_cache) = self_inode.inner.as_file() {\n+            let file_len = self_inode.metadata.size;\n+            let new_len = offset + buf.len();\n+            let should_expand_len = new_len > file_len;\n+            if should_expand_len {\n+                page_cache.pages().resize(new_len)?;\n+            }\n+            page_cache.pages().write_bytes(offset, buf)?;\n+            if should_expand_len {\n+                drop(self_inode);\n+                self.resize(new_len);",
+          "body": "The resizing logic is not concurrency safe. After dropping the lock guard, there is a tiny window that a concurrent user also changed the length of the file, rendering the `new_len` here invalid.\r\n\r\n```rust\r\n            if should_expand_len {\r\n                // Our RwMutex supports an upgrade method to turn a read guard into a write guard\r\n                // without releasing the lock.\r\n                let mut self_inode = self_inode.upgrade();\r\n                self_inode.resize(new_len);\r\n            }\r\n```\r\n\r\nOther methods should also be examined for concurrency. I believe that we have discussed the importance of writing FS logic with concurrency in mind before. So I hoping that you would give more thoughts about concurrent programming in future PRs."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-12T00:28:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/ramfs/fs.rs",
+          "line": 437,
+          "diff_hunk": "@@ -430,18 +407,66 @@ impl Inode for RamInode {\n         Ok(())\n     }\n \n-    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> Result<usize> {\n+    fn page_cache(&self) -> Option<Vmo<Full>> {\n+        self.0\n+            .read()\n+            .inner\n+            .as_file()\n+            .map(|page_cache| page_cache.pages().dup().unwrap())\n+    }\n+\n+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\n         if let Some(device) = self.0.read().inner.as_device() {\n             return device.read(buf);\n         }\n-        return_errno_with_message!(Errno::EOPNOTSUPP, \"direct read is not supported\");\n+\n+        let self_inode = self.0.read();\n+        if let Some(page_cache) = self_inode.inner.as_file() {\n+            let (offset, read_len) = {\n+                let file_len = self_inode.metadata.size;\n+                let start = file_len.min(offset);\n+                let end = file_len.min(offset + buf.len());\n+                (start, end - start)\n+            };\n+            page_cache\n+                .pages()\n+                .read_bytes(offset, &mut buf[..read_len])?;\n+            return Ok(read_len);\n+        }\n+\n+        return_errno_with_message!(Errno::EINVAL, \"direct read is not supported\");",
+          "body": "It is almost always a good idea to **return early on error**. See the refactored version.\r\n\r\n```rust\r\nif let Some(device) = self.0.read().inner.as_device() {\r\n    return device.read(buf);\r\n}\r\n\r\nlet Some(page_cache) = self_inode.inner.as_file() else {\r\n    return_errno_with_message!(Errno::EINVAL, \"direct read is not supported\");\r\n};\r\n\r\nlet (offset, read_len) = {\r\n    let file_len = self_inode.metadata.size;\r\n    let start = file_len.min(offset);\r\n    let end = file_len.min(offset + buf.len());\r\n    (start, end - start)\r\n};\r\npage_cache\r\n    .pages()\r\n    .read_bytes(offset, &mut buf[..read_len])?;\r\nOk(read_len)\r\n```\r\n\r\nThe refactored version is better because it puts the main logic, which is to handle regular files, in the most prominent position---not in a branch, not indented. The reader would instantly get the idea of which is the main logic and which are corner cases.\r\n\r\nThis is not my first time making a case for return-early-on-error with you, right? I am hoping this is the last time. I take no fun in repeating this point 😂\r\n "
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-13T02:31:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/page_cache.rs",
+          "line": 16,
+          "diff_hunk": "@@ -13,9 +13,9 @@ pub struct PageCache {\n }\n \n impl PageCache {\n-    pub fn new(inode: &Arc<dyn Inode>) -> Result<Self> {\n-        let manager = Arc::new(PageCacheManager::new(Arc::downgrade(inode)));\n-        let pages = VmoOptions::<Full>::new(inode.len())\n+    pub fn new(len: usize, backed_inode: Weak<dyn Inode>) -> Result<Self> {",
+          "body": "> Could you give typical use cases where non-zero values are given\r\n\r\nIn RamFS, the inode is always newly created, this is because the inode is resident in memory, so the `len` is zero. For other non-ram FS(i.e., Ext2), the inode may load from the disk, so the `len` can be non-zero for the inode."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-13T02:41:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/vnode.rs",
+          "line": 15,
+          "diff_hunk": "@@ -9,254 +8,198 @@ use crate::vm::vmo::Vmo;\n use alloc::string::String;\n use core::time::Duration;\n use core2::io::{Error as IoError, ErrorKind as IoErrorKind, Result as IoResult, Write};\n-use jinux_frame::vm::VmIo;\n use jinux_rights::Full;\n \n /// VFS-level representation of an inode\n-#[derive(Clone)]\n+#[derive(Clone, Debug)]\n pub struct Vnode {",
+          "body": "I think the `Vnode` here can provide some common checks before using the methods of the underlying inode. \r\n```rust\r\n    pub fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\r\n        let type_ = self.inode_type();\r\n        if !type_.support_read() {\r\n            return_errno!(Errno::EISDIR);\r\n        }\r\n\r\n        self.inode.read_at(offset, buf)\r\n    }\r\n\r\n    pub fn rename(&self, old_name: &str, target: &Vnode, new_name: &str) -> Result<()> {\r\n        if !Arc::ptr_eq(&self.fs(), &target.fs()) {\r\n            return_errno_with_message!(Errno::EXDEV, \"not same fs\");\r\n        }\r\n\r\n        self.inode.rename(old_name, &target.inode, new_name)\r\n    }\r\n```\r\n\r\nThere is a big reason for keeping it is the `Drop` drait here:\r\n\r\nSince the inode may hold a page cache, when the inode is being dropped, it should call the page cache to flush the data. The page cache must use the inode to write the dirty page since the inode is being dropped, and the weak pointer of the inode stored in the page cache can not be upgraded to a strong pointer. So the Vnode here can do the flush work before dropping the inner inode.\r\n```rust \r\nimpl Drop for Vnode {\r\n    fn drop(&mut self) {\r\n        if Arc::strong_count(&self.inode) == 1 {\r\n            self.inode.sync().unwrap();\r\n        }\r\n    }\r\n}\r\n``` "
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-13T02:44:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/ramfs/fs.rs",
+          "line": 460,
+          "diff_hunk": "@@ -430,18 +407,66 @@ impl Inode for RamInode {\n         Ok(())\n     }\n \n-    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> Result<usize> {\n+    fn page_cache(&self) -> Option<Vmo<Full>> {\n+        self.0\n+            .read()\n+            .inner\n+            .as_file()\n+            .map(|page_cache| page_cache.pages().dup().unwrap())\n+    }\n+\n+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\n         if let Some(device) = self.0.read().inner.as_device() {\n             return device.read(buf);\n         }\n-        return_errno_with_message!(Errno::EOPNOTSUPP, \"direct read is not supported\");\n+\n+        let self_inode = self.0.read();\n+        if let Some(page_cache) = self_inode.inner.as_file() {\n+            let (offset, read_len) = {\n+                let file_len = self_inode.metadata.size;\n+                let start = file_len.min(offset);\n+                let end = file_len.min(offset + buf.len());\n+                (start, end - start)\n+            };\n+            page_cache\n+                .pages()\n+                .read_bytes(offset, &mut buf[..read_len])?;\n+            return Ok(read_len);\n+        }\n+\n+        return_errno_with_message!(Errno::EINVAL, \"direct read is not supported\");\n+    }\n+\n+    fn read_direct_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\n+        self.read_at(offset, buf)\n     }\n \n-    fn write_at(&self, _offset: usize, buf: &[u8]) -> Result<usize> {\n+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {\n         if let Some(device) = self.0.read().inner.as_device() {\n             return device.write(buf);\n         }\n-        return_errno_with_message!(Errno::EOPNOTSUPP, \"direct write is not supported\");\n+\n+        let self_inode = self.0.read();\n+        if let Some(page_cache) = self_inode.inner.as_file() {\n+            let file_len = self_inode.metadata.size;\n+            let new_len = offset + buf.len();\n+            let should_expand_len = new_len > file_len;\n+            if should_expand_len {\n+                page_cache.pages().resize(new_len)?;\n+            }\n+            page_cache.pages().write_bytes(offset, buf)?;\n+            if should_expand_len {\n+                drop(self_inode);\n+                self.resize(new_len);",
+          "body": "I have read the code of `upgrade()` for RwLock, it first releases the read lock, then acquires the write lock, so there is still a concurrent issue here. Maybe changing the guard to a WriteLockGuard can fix it."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-13T02:46:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/ramfs/fs.rs",
+          "line": 437,
+          "diff_hunk": "@@ -430,18 +407,66 @@ impl Inode for RamInode {\n         Ok(())\n     }\n \n-    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> Result<usize> {\n+    fn page_cache(&self) -> Option<Vmo<Full>> {\n+        self.0\n+            .read()\n+            .inner\n+            .as_file()\n+            .map(|page_cache| page_cache.pages().dup().unwrap())\n+    }\n+\n+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\n         if let Some(device) = self.0.read().inner.as_device() {\n             return device.read(buf);\n         }\n-        return_errno_with_message!(Errno::EOPNOTSUPP, \"direct read is not supported\");\n+\n+        let self_inode = self.0.read();\n+        if let Some(page_cache) = self_inode.inner.as_file() {\n+            let (offset, read_len) = {\n+                let file_len = self_inode.metadata.size;\n+                let start = file_len.min(offset);\n+                let end = file_len.min(offset + buf.len());\n+                (start, end - start)\n+            };\n+            page_cache\n+                .pages()\n+                .read_bytes(offset, &mut buf[..read_len])?;\n+            return Ok(read_len);\n+        }\n+\n+        return_errno_with_message!(Errno::EINVAL, \"direct read is not supported\");",
+          "body": "This is a mistake, I just copied some code from Vnode to Ramfs without careful checking."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-13T09:51:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/vnode.rs",
+          "line": 15,
+          "diff_hunk": "@@ -9,254 +8,198 @@ use crate::vm::vmo::Vmo;\n use alloc::string::String;\n use core::time::Duration;\n use core2::io::{Error as IoError, ErrorKind as IoErrorKind, Result as IoResult, Write};\n-use jinux_frame::vm::VmIo;\n use jinux_rights::Full;\n \n /// VFS-level representation of an inode\n-#[derive(Clone)]\n+#[derive(Clone, Debug)]\n pub struct Vnode {",
+          "body": "As we talked, the Vnode is useless now."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-16T22:35:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/dentry.rs",
+          "line": 392,
+          "diff_hunk": "@@ -401,52 +380,52 @@ impl Dentry {\n \n     /// Get the filesystem the inode belongs to\n     pub fn fs(&self) -> Arc<dyn FileSystem> {\n-        self.vnode.fs()\n+        self.inode.fs()\n     }\n \n     /// Get the inode metadata\n     pub fn inode_metadata(&self) -> Metadata {\n-        self.vnode.metadata()\n+        self.inode.metadata()\n     }\n \n     /// Get the inode type\n     pub fn inode_type(&self) -> InodeType {",
+          "body": "I suggest removing the `inode_` prefix from all methods if there won't be any ambiguity. I suppose this should be ok for most, if not all, methods."
+        },
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/dentry.rs",
+          "line": 133,
+          "diff_hunk": "@@ -129,9 +129,9 @@ impl Dentry {\n         DentryKey::new(self)\n     }\n \n-    /// Get the vnode.\n-    pub fn vnode(&self) -> &Vnode {\n-        &self.vnode\n+    /// Get the inode.\n+    pub fn inode(&self) -> &Arc<dyn Inode> {",
+          "body": "We aim for an interface to be easy-to-use and hard-to-use. However, I have reservations about whether the `Dentry` interface meets these criteria.\r\n\r\nI've observed that while some inode methods have corresponding counterparts at the dentry level, others do not. These counterparts serve different purposes, with some designed for convenience (e.g., `inode_type`, `inode_len`) and others for correctness (e.g., `create`, `mknod`). Interestingly, the convenience-driven counterparts do not offer a significant advantage since `dentry.inode_xxx()` is not notably shorter than `dentry.inode.xxx()`. In my review of the usage of `.inode()` methods in this PR, I've noticed that many users prefer `dentry.inode().xxx()` over `dentry.inode_xxx()`.\r\n\r\nConversely, the correctness-driven counterparts present a challenge in the form of a leaky abstraction problem: users can directly access the underlying inode through this `inode` method. In such cases, they bypass the dentry layer, potentially leading to unexpected behaviors within the dentry layer.\r\n\r\nAny ideas on how to make the interface both more user-friendly and robust?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-16T22:36:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/page_cache.rs",
+          "line": 16,
+          "diff_hunk": "@@ -13,9 +13,9 @@ pub struct PageCache {\n }\n \n impl PageCache {\n-    pub fn new(inode: &Arc<dyn Inode>) -> Result<Self> {\n-        let manager = Arc::new(PageCacheManager::new(Arc::downgrade(inode)));\n-        let pages = VmoOptions::<Full>::new(inode.len())\n+    pub fn new(len: usize, backed_inode: Weak<dyn Inode>) -> Result<Self> {",
+          "body": "Got it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-10-16T23:12:44Z",
+      "body": "Let's deal with the interface problem as a separate issue.",
+      "comments": []
+    }
+  ]
+}

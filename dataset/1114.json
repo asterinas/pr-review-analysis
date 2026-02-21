@@ -1,0 +1,111 @@
+{
+  "number": 1114,
+  "title": "Optimize sysbench thread",
+  "url": "https://github.com/asterinas/asterinas/pull/1114",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2024-07-30T11:44:06Z",
+  "merged_at": "2024-08-08T15:11:58Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-01T01:39:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node.rs",
+          "line": 135,
+          "diff_hunk": "@@ -128,12 +128,12 @@ where\n \n         let last_activated_paddr = current_page_table_paddr();\n \n-        activate_page_table(self.raw, CachePolicy::Writeback);\n-\n         if last_activated_paddr == self.raw {\n             return;\n         }\n \n+        activate_page_table(self.raw, CachePolicy::Writeback);",
+          "body": "@junyang-zh Is there any potential problem with this reordering to optimize the performance?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-01T12:23:36Z",
+      "body": "Good job! I only have a few issues. Additionally, although it's beyond the scope of this optimize PR, it would be helpful if you could improve the comments since they are currently very incomplete.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 192,
+          "diff_hunk": "@@ -189,13 +189,13 @@ impl FutexBucketVec {\n }\n \n struct FutexBucket {\n-    queue: VecDeque<FutexItem>,\n+    queue: LinkedList<FutexItem>,",
+          "body": "The field name should be also changed. In addtion, have you considered using the `LinkedList` in `intrusive_collections`, which can avoid additional heap allocations."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 226,
+          "diff_hunk": "@@ -209,30 +209,39 @@ impl FutexBucket {\n             .iter()\n             .position(|futex_item| *futex_item == *item);\n         if let Some(item_i) = item_i {\n-            self.queue.remove(item_i).unwrap();\n+            self.queue.remove(item_i);\n         }\n     }\n \n-    pub fn dequeue_and_wake_items(\n-        &mut self,\n-        key: FutexKey,\n-        max_count: usize,\n-        bitset: FutexBitSet,\n-    ) -> usize {\n+    pub fn dequeue_and_wake_items(&mut self, key: FutexKey, max_count: usize) -> usize {\n+        if max_count == 0 {\n+            return 0;\n+        } else if max_count == 1 {\n+            let count = self\n+                .queue\n+                .iter()\n+                .position(|item| item.key == key)\n+                .map(|idx| {\n+                    let item = self.queue.remove(idx);\n+                    item.wake();",
+          "body": "So here is a fast path, right? However, I feel that using such APIs is not very efficient. It firstly traverse the linked list to find the index, and then traverse from the beginning to the target position to delete it. I think it's possible to use a `Cursor` for more fine-grained operations. Also, I don't quite understand why this is separately used as the fast path. It seems feasible to directly use a cursor to traverse the linked list, perform the wake operation, and then break once the count reaches `max_count`."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-05T05:00:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node.rs",
+          "line": 135,
+          "diff_hunk": "@@ -128,12 +128,12 @@ where\n \n         let last_activated_paddr = current_page_table_paddr();\n \n-        activate_page_table(self.raw, CachePolicy::Writeback);\n-\n         if last_activated_paddr == self.raw {\n             return;\n         }\n \n+        activate_page_table(self.raw, CachePolicy::Writeback);",
+          "body": "Oh. I get it. Before #862 and #983 we do reload CR3 to make it correct when doing re-entering the same user space. Now it is indeed useless to do so. This optimization do not have problems."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-08T08:19:51Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-08T12:50:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 283,
+          "diff_hunk": "@@ -257,72 +268,83 @@ impl FutexBucket {\n         max_nrequeues: usize,\n     ) {\n         let mut count = 0;\n+        let mut item_cursor = self.items.front_mut();\n+        while !item_cursor.is_null() {\n+            if count >= max_nrequeues {\n+                break;\n+            }\n \n-        self.queue.retain(|item| {\n-            if count >= max_nrequeues || key != item.key {\n-                true\n-            } else {\n-                let mut new_item = item.clone();\n-                new_item.key = new_key;\n-                another.enqueue_item(new_item);\n+            if item_cursor.get().is_some_and(|item| item.key == key) {\n+                let mut item = item_cursor.remove().unwrap();\n+                item.key = new_key;\n+                another.add_item(item);\n                 count += 1;\n-                false\n+            } else {\n+                item_cursor.move_next()",
+          "body": "Refactor the loop expression to make its structure more apparent.\r\n\r\n```rust\r\nwhile termination_conditions {\r\n    if filter_condition1 { continue; }\r\n    //..\r\n    if filter_conditionN { continue; }\r\n\r\n    // The main logic for process items\r\n}\r\n```\r\n\r\nWith this structure, the loop would now look like as follows.\r\n\r\n```rust\r\nwhile !item_cursor.is_null() && count < max_nrequeues {\r\n    if let Some(item) = item_cursor.get() else {\r\n        item_cursor.move_next();\r\n        continue;\r\n    }\r\n    if item.key != key {\r\n        continue;\r\n    }\r\n\r\n    let mut item = item_cursor.remove().unwrap();\r\n    item.key = new_key;\r\n    another.add_item(item);\r\n\r\n    count += 1; \r\n}\r\n```\r\n\r\nThis new structure is more clean because (1) all termination points are centralized; (2) all filter conditions are written in a similar pattern; (3) the main logic is put in a more prominent place, without any indentation. Use this pattern to rewrite all loops in this file."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 5,
+          "diff_hunk": "@@ -2,12 +2,14 @@\n \n #![allow(dead_code)]\n \n-use core::sync::atomic::{AtomicBool, Ordering};\n-\n-use ostd::{cpu::num_cpus, sync::WaitQueue};\n+use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListAtomicLink};",
+          "body": "Using `intrusive_collection` is an excellent choice 👍 "
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 327,
+          "diff_hunk": "@@ -257,72 +268,83 @@ impl FutexBucket {\n         max_nrequeues: usize,\n     ) {\n         let mut count = 0;\n+        let mut item_cursor = self.items.front_mut();\n+        while !item_cursor.is_null() {\n+            if count >= max_nrequeues {\n+                break;\n+            }\n \n-        self.queue.retain(|item| {\n-            if count >= max_nrequeues || key != item.key {\n-                true\n-            } else {\n-                let mut new_item = item.clone();\n-                new_item.key = new_key;\n-                another.enqueue_item(new_item);\n+            if item_cursor.get().is_some_and(|item| item.key == key) {\n+                let mut item = item_cursor.remove().unwrap();\n+                item.key = new_key;\n+                another.add_item(item);\n                 count += 1;\n-                false\n+            } else {\n+                item_cursor.move_next()\n             }\n-        });\n+        }\n     }\n }\n \n-#[derive(Debug, PartialEq, Clone)]\n struct FutexItem {\n     key: FutexKey,\n-    bitset: FutexBitSet,\n-    waiter: FutexWaiterRef,\n+    waker: Arc<Waker>,\n+    link: LinkedListAtomicLink,\n+}\n+\n+impl PartialEq for FutexItem {\n+    fn eq(&self, other: &Self) -> bool {\n+        self.key == other.key\n+    }\n }\n \n impl FutexItem {\n-    pub fn new(key: FutexKey, bitset: FutexBitSet) -> Self {\n-        FutexItem {\n+    pub fn build(key: FutexKey) -> (Waiter, Box<Self>) {\n+        let (waiter, waker) = Waiter::new_pair();\n+        let futex_item = Box::new(FutexItem {\n             key,\n-            bitset,\n-            waiter: Arc::new(FutexWaiter::new()),\n-        }\n-    }\n+            waker,\n+            link: LinkedListAtomicLink::new(),\n+        });\n \n-    pub fn wake(&self) {\n-        self.waiter.wake();\n+        (waiter, futex_item)\n     }\n \n-    pub fn wait(&self, timeout: Option<FutexTimeout>) {\n-        self.waiter.wait(timeout);\n+    pub fn wake(&self) {\n+        self.waker.wake_up();\n     }\n+}\n \n-    pub fn waiter(&self) -> &FutexWaiterRef {\n-        &self.waiter\n-    }\n+// The addr of a futex, it should be used to mark different futex word\n+#[derive(Debug, Clone, Copy)]\n+struct FutexKey {\n+    addr: Vaddr,\n+    bitset: FutexBitSet,\n+}\n \n-    pub fn batch_wake(items: &[FutexItem]) {\n-        let waiters = items.iter().map(|item| item.waiter()).collect::<Vec<_>>();\n-        FutexWaiter::batch_wake(&waiters);\n+impl PartialEq for FutexKey {\n+    fn eq(&self, other: &Self) -> bool {\n+        self.addr == other.addr && (self.bitset & other.bitset) != 0",
+          "body": "Do not implement `PartialEq` this way. Add a separate `match` method instead.\r\n\r\n```rust\r\nimpl FutexKey {\r\n    fn match(&self, another: &Self) -> bool {\r\n        self.addr == other.addr && (self.bitset & other.bitset) != 0\r\n    }\r\n}\r\n```\r\n\r\nHere is the reason against the idea of implementing `PartialEq` this way. Semantically, two sets having an non-empty intersection is not what we call equality. Two sets having exactly the same elements are know as equality. So it is quite surprising to see such an implementation.\r\n\r\nMore importantly, this implementation is logically flawed. Consider the following three `FutexKey`.\r\n\r\n```rust\r\nlet addr = 0xdeadbeaf;\r\nlet key0 = FutexKey {\r\n    addr,\r\n    bitset: 0b01,\r\n};\r\nlet key1 = FutexKey {\r\n    addr,\r\n    bitset: 0b11,\r\n};\r\nlet key2 = FutexKey {\r\n    addr,\r\n    bitset: 0b10,\r\n};\r\n```\r\n\r\nNow we have the following surprising results when testing equallity.\r\n\r\n```rust\r\nassert!(key0 == key1); // Good\r\nassert!(key1 == key2); // No problem\r\nassert!(key2 == key0); // PANIC!\r\n```\r\n\r\nBut `PartialEq` should ensure _transitivity_, that is if `a == b` and `b == c`, then `a == c`.\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 41,
+          "diff_hunk": "@@ -32,22 +34,23 @@ pub fn futex_wait_bitset(\n         \"futex_wait_bitset addr: {:#x}, val: {}, timeout: {:?}, bitset: {:#x}\",\n         futex_addr, futex_val, timeout, bitset\n     );\n-    let futex_key = FutexKey::new(futex_addr);\n-    let (_, futex_bucket_ref) = get_futex_bucket(futex_key);\n+    let futex_key = FutexKey::new(futex_addr, bitset);\n+    if futex_key.load_val() != futex_val {\n+        return_errno_with_message!(Errno::EAGAIN, \"futex value does not match\");\n+    }\n+    let (waiter, futex_item) = FutexItem::build(futex_key);\n \n     // lock futex bucket ref here to avoid data race\n+    let (_, futex_bucket_ref) = get_futex_bucket(futex_key);\n     let mut futex_bucket = futex_bucket_ref.lock();\n \n-    if futex_key.load_val() != futex_val {",
+          "body": "Notice that in the original implementation, this comparison is within the critical region protected by the lock on the futex bucket. But in the new implementation, the comparison is moved out of the critical region, which is wrong. I don't have the time to show you an execution sequence that triggers such a race condition. I think you can figure it out yourself.\r\n\r\nHint: consider the following futex-based mutex.\r\n\r\n```\r\nmutex_init:\r\n    is_locked = 0\r\n\r\nmutex_lock:\r\n    while is_locked.swap(1) {\r\n        futex_wait(&is_locked, 1)\r\n    }\r\n\r\nmutex_unlock:\r\n    is_locked.set(0)\r\n    futex_wake(&is_locked)\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 41,
+          "diff_hunk": "@@ -32,22 +34,23 @@ pub fn futex_wait_bitset(\n         \"futex_wait_bitset addr: {:#x}, val: {}, timeout: {:?}, bitset: {:#x}\",\n         futex_addr, futex_val, timeout, bitset\n     );\n-    let futex_key = FutexKey::new(futex_addr);\n-    let (_, futex_bucket_ref) = get_futex_bucket(futex_key);\n+    let futex_key = FutexKey::new(futex_addr, bitset);\n+    if futex_key.load_val() != futex_val {\n+        return_errno_with_message!(Errno::EAGAIN, \"futex value does not match\");\n+    }\n+    let (waiter, futex_item) = FutexItem::build(futex_key);",
+          "body": "I agree that the verb `new` would sound too light-weight, but the verb `build` sounds too heavy-weight. I suggest choosing the verb `create` or `alloc`. And since this is the constructor of `FutexItem`, I suppose that returning `FutexItem` at the first field of the result tuple is better.\r\n\r\n```rust\r\n    let (futex_item, waiter) = FutexItem::create(futex_key);\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-08T15:11:52Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

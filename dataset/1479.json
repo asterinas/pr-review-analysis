@@ -1,0 +1,699 @@
+{
+  "number": 1479,
+  "title": "Implement IoMemDispatcher",
+  "url": "https://github.com/asterinas/asterinas/pull/1479",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2024-10-21T10:57:54Z",
+  "merged_at": "2025-03-22T09:38:30Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-29T03:58:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.\n+pub struct IoMemDispatcher {\n+    allocators: Once<Vec<VirtAddrAllocator>>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Get the IO memory access with `range`. If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        let mut result = None;\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Allocating MMIO range:{:x?}..{:x?}\", start_addr, end_addr);\n+            if allocator.alloc_specific(range).is_err() {\n+                return None;\n+            }\n+\n+            // SAFETY: The created IoMem is guaranteed not to access physical memory or system device I/O\n+            unsafe {\n+                result = Some(IoMem::new(\n+                    start_addr..end_addr,\n+                    PageFlags::RW,\n+                    CachePolicy::Uncacheable,\n+                ))\n+            }\n+            break;\n+        }\n+        result\n+    }\n+\n+    /// Remove access to a specific memory IO range.  \n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory IO range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {",
+          "body": "For system devices, are we allowed to use `IoMem` to access their I/O memory?\r\n\r\nI guess the answer is no, which seems reasonable since `IoMem` exposes safe APIs for writing I/O memory, but accessing I/O memory for system devices may have \"unsafe\" side effects, so it cannot be made into a safe API.\r\n\r\nThe current implementation prevents `IoMem` from building from system devices by:\r\n```\r\nunsafe init\r\n safe  remove\r\n safe  remove\r\n safe  get\r\n```\r\n\r\nI think these APIs are not good because:\r\n - If someone calls `get` before all the MMIO regions for system devices have been removed, there will be soundness problems. For example, if we allow code to be injected into the bootstrap process for some reason (e.g. logging, https://github.com/asterinas/asterinas/pull/1502#pullrequestreview-2397257150), we need to make sure it doesn't break soundness as long as it only calls safe APIs.\r\n - It would be hard to reason about how the unsafe block in `get` is satisfied. Typically, the safety conditions of an unsafe block must be proved from the checked (for a safe method) or upheld (for an unsafe method) validity of the input arguments along with the type invariant (of `self`).\r\n   - So, have a look at the following code, why does the created `IoMem` not belong to any system device? It is _not_ guaranteed by the type invariant in the current implementation.\r\n```rust\r\n            // SAFETY: The created IoMem is guaranteed not to access physical memory or system device I/O\r\n            unsafe {\r\n                result = Some(IoMem::new(\r\n                    start_addr..end_addr,\r\n                    PageFlags::RW,\r\n                    CachePolicy::Uncacheable,\r\n                ))\r\n            }\r\n```\r\n```rust\r\n    /// # Safety\r\n    ///\r\n    /// User must ensure the range doesn't belong to physical memory.\r\n    unsafe fn init(&self, ranges: Vec<Range<usize>>) { /* .. */ }\r\n```\r\n\r\nWe can consider something like the following to migrate this problem:\r\n```\r\n safe  build(fullrange) -> Builder\r\n safe  remove(&mut Builder, range)\r\n safe  remove(&mut Builder, range)\r\nunsafe build(Builder) -> IoMemDispatcher\r\n```\r\n\r\nThis way,\r\n - The soundness issue goes away, as calling `build` requires unsafe code.\r\n - The type invariant now guarantees that the memory does not represent the MMIO region of the system device."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-29T04:13:50Z",
+      "body": "Some nits:",
+      "comments": [
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.",
+          "body": "```suggestion\r\n//! I/O memory access dispatcher.\r\n```"
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.",
+          "body": "```suggestion\r\n/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\r\n```"
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.\n+pub struct IoMemDispatcher {\n+    allocators: Once<Vec<VirtAddrAllocator>>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Get the IO memory access with `range`. If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        let mut result = None;\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Allocating MMIO range:{:x?}..{:x?}\", start_addr, end_addr);\n+            if allocator.alloc_specific(range).is_err() {\n+                return None;\n+            }\n+\n+            // SAFETY: The created IoMem is guaranteed not to access physical memory or system device I/O",
+          "body": "```suggestion\r\n            // SAFETY: The created `IoMem` is guaranteed not to access physical memory or system device I/O.\r\n```"
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.\n+pub struct IoMemDispatcher {\n+    allocators: Once<Vec<VirtAddrAllocator>>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Get the IO memory access with `range`. If the range is not available, then the return value will be None.",
+          "body": "```suggestion\r\n    /// Gets the I/O memory access for `range`.\r\n    /// \r\n    /// If the range is not available, then the return value will be `None`.\r\n```\r\nAs similar problems occur multiple times, please read [this](https://rust-lang.github.io/rfcs/1574-more-api-documentation-conventions.html#summary-sentence):\r\n> In API documentation, the first line should be a single-line short sentence providing a summary of the code. This line is used as a summary description throughout Rustdoc’s output, so it’s a good idea to keep it short.\r\n>\r\n> The summary line should be written in third person singular present indicative form. Basically, this means write ‘Returns’ instead of ‘Return’."
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 77,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.\n+pub struct IoMemDispatcher {\n+    allocators: Once<Vec<VirtAddrAllocator>>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Get the IO memory access with `range`. If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        let mut result = None;\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Allocating MMIO range:{:x?}..{:x?}\", start_addr, end_addr);\n+            if allocator.alloc_specific(range).is_err() {\n+                return None;\n+            }\n+\n+            // SAFETY: The created IoMem is guaranteed not to access physical memory or system device I/O\n+            unsafe {\n+                result = Some(IoMem::new(\n+                    start_addr..end_addr,\n+                    PageFlags::RW,\n+                    CachePolicy::Uncacheable,\n+                ))\n+            }\n+            break;\n+        }\n+        result\n+    }\n+\n+    /// Remove access to a specific memory IO range.  \n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory IO range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Removing MMIO range:{:x}..{:x}\", start_addr, end_addr);\n+\n+            // Remove I/O memory.\n+            let _ = allocator.alloc_specific(range);\n+            return;\n+        }\n+    }\n+\n+    /// Recycle an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {",
+          "body": "The process of finding the allocator can be refactored to avoid duplication of code in `get`/`remove`/`recycle`."
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 123,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.\n+pub struct IoMemDispatcher {\n+    allocators: Once<Vec<VirtAddrAllocator>>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Get the IO memory access with `range`. If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        let mut result = None;\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Allocating MMIO range:{:x?}..{:x?}\", start_addr, end_addr);\n+            if allocator.alloc_specific(range).is_err() {\n+                return None;\n+            }\n+\n+            // SAFETY: The created IoMem is guaranteed not to access physical memory or system device I/O\n+            unsafe {\n+                result = Some(IoMem::new(\n+                    start_addr..end_addr,\n+                    PageFlags::RW,\n+                    CachePolicy::Uncacheable,\n+                ))\n+            }\n+            break;\n+        }\n+        result\n+    }\n+\n+    /// Remove access to a specific memory IO range.  \n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory IO range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Removing MMIO range:{:x}..{:x}\", start_addr, end_addr);\n+\n+            // Remove I/O memory.\n+            let _ = allocator.alloc_specific(range);\n+            return;\n+        }\n+    }\n+\n+    /// Recycle an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Recycling MMIO range:{:x}..{:x}\", start_addr, end_addr);\n+\n+            // Recycle I/O memory.\n+            allocator.free(range);\n+            return;\n+        }\n+    }\n+\n+    /// Initialize usable memory I/O region.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory.\n+    unsafe fn init(&self, ranges: Vec<Range<usize>>) {\n+        self.allocators.call_once(|| {\n+            info!(\n+                \"Initialize the IO memory dispatcher with range:{:x?}\",\n+                ranges\n+            );\n+            let mut allocators = Vec::with_capacity(ranges.len());\n+            for range in ranges {\n+                allocators.push(VirtAddrAllocator::new(range));\n+            }\n+            allocators\n+        });\n+    }\n+\n+    const fn new() -> Self {\n+        Self {\n+            allocators: Once::new(),\n+        }\n+    }\n+}\n+\n+/// The I/O Memory dispatcher of the system.\n+pub static IO_MEM_DISPATCHER: IoMemDispatcher = IoMemDispatcher::new();\n+\n+pub(crate) fn init() {\n+    // Initialize the allocator of the IoMemDispatcher based on the system memory info.\n+    #[cfg(target_arch = \"x86_64\")]\n+    init_dispatcher(crate::boot::memory_regions().to_owned());",
+          "body": "It makes no sense to query the memory regions here. Why not query them in `init_dispatcher`?"
+        },
+        {
+          "path": "ostd/src/device/dispatcher/mod.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,12 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The Device IO Distributor module allows users to access the required device IO.\n+//! OSTD categorizes device IO into 'IoMem' and 'IoPort', representing MMIO\n+//! and PIO access, respectively.\n+//!",
+          "body": "What is a \"Distributor\"? This name has never been mentioned anywhere.\r\n\r\nThere are several other problems:\r\n - A summary line is missing, as mentioned above.\r\n - `IoMem` and `IoPort` should be quoted in backticks instead of single quotes.\r\n\r\nI just rewrote this paragraph. I hope it is at least better than the original.\r\n```suggestion\r\n//! Dispatchers that dispatch device I/O to device drivers.\r\n//!\r\n//! This module allows device drivers to access the device I/O they need\r\n//! through _dispatchers_. Depending on the type of device I/O, there are two\r\n//! types of dispatchers:\r\n//!  - [`IoMemDispatcher`] for memory I/O (MMIO).\r\n//!  - [`IoPortDispatcher`] for port I/O (PIO).\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-29T04:15:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/io_mem.rs",
+          "line": 203,
+          "diff_hunk": "@@ -196,3 +196,10 @@ impl VmIoOnce for IoMem {\n         self.writer().skip(offset + self.offset).write_once(new_val)\n     }\n }\n+\n+impl Drop for IoMem {\n+    fn drop(&mut self) {\n+        // FIXME: After the PCI bus is removed from OSTD, we should uncomment the following code.\n+        // super::dispatcher::io_mem::IO_MEM_DISPATCHER.recycle(self.pa..(self.pa + self.limit));",
+          "body": "Oh, I forgot to mention that this is actually not possible. \r\n\r\nTake a look at the `IoMem::slice` method. We need to remove this method before adding the `Drop` implementation for `IoMem`."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-29T13:48:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/io_mem.rs",
+          "line": 203,
+          "diff_hunk": "@@ -196,3 +196,10 @@ impl VmIoOnce for IoMem {\n         self.writer().skip(offset + self.offset).write_once(new_val)\n     }\n }\n+\n+impl Drop for IoMem {\n+    fn drop(&mut self) {\n+        // FIXME: After the PCI bus is removed from OSTD, we should uncomment the following code.\n+        // super::dispatcher::io_mem::IO_MEM_DISPATCHER.recycle(self.pa..(self.pa + self.limit));",
+          "body": "I add the implementation directly without noticing the `IoMem::slice` method. With this method, I think the `Drop` implementation should be removed in this PR, as we don't have the necessary to recycle the `IoMem` for now. \r\n\r\nAdditionally, deleting `IoMem::slice` may require more effort than we are willing to."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-29T14:19:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/io_mem.rs",
+          "line": 203,
+          "diff_hunk": "@@ -196,3 +196,10 @@ impl VmIoOnce for IoMem {\n         self.writer().skip(offset + self.offset).write_once(new_val)\n     }\n }\n+\n+impl Drop for IoMem {\n+    fn drop(&mut self) {\n+        // FIXME: After the PCI bus is removed from OSTD, we should uncomment the following code.\n+        // super::dispatcher::io_mem::IO_MEM_DISPATCHER.recycle(self.pa..(self.pa + self.limit));",
+          "body": "Besides, `#[derive(Clone)]` should also be removed if the `Drop` implementation is present.\r\n\r\n> Additionally, deleting `IoMem::slice` may require more effort than we are willing to.\r\n\r\nI think we need to clarify a design question: Do multiple `IoMem`s guarantee that they will not intersect?\r\n - If the answer is yes, then `#[dervie(Clone)]` and `IoMem::slice` clearly violate the guarantee.\r\n - If the answer is no, then the backend of the `IoMemDispatcher` does not need to be an _allocator_. It can be as simple as checking if the area is valid and then creating the `IoMem`.\r\n - Otherwise, do you mean the answer should be yes, but you want to defer the work as future work?"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T00:22:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/io_mem.rs",
+          "line": 203,
+          "diff_hunk": "@@ -196,3 +196,10 @@ impl VmIoOnce for IoMem {\n         self.writer().skip(offset + self.offset).write_once(new_val)\n     }\n }\n+\n+impl Drop for IoMem {\n+    fn drop(&mut self) {\n+        // FIXME: After the PCI bus is removed from OSTD, we should uncomment the following code.\n+        // super::dispatcher::io_mem::IO_MEM_DISPATCHER.recycle(self.pa..(self.pa + self.limit));",
+          "body": "Yes, I think that the multiple `IoMem` instances should not overlap, but I would like to categorize this as future work.\r\n\r\nDevice drivers use the `Clone` and `IoMem::slice` methods to develop quickly, but this results in technical debt. Refactoring these codes deserves a separate PR.\r\n\r\nUpdate: I think refactoring these codes should go after the PCI is removed from OSTD.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T02:56:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/io_mem.rs",
+          "line": 203,
+          "diff_hunk": "@@ -196,3 +196,10 @@ impl VmIoOnce for IoMem {\n         self.writer().skip(offset + self.offset).write_once(new_val)\n     }\n }\n+\n+impl Drop for IoMem {\n+    fn drop(&mut self) {\n+        // FIXME: After the PCI bus is removed from OSTD, we should uncomment the following code.\n+        // super::dispatcher::io_mem::IO_MEM_DISPATCHER.recycle(self.pa..(self.pa + self.limit));",
+          "body": "Yes, of course we can leave that for future work.\r\n\r\nThen I suggest we can add a FIXME/TODO somewhere to note the fact, as the current implementation actually does something undesirable and inconsistent (from the `IoMem` perspective and from the `IoMemDispatcher` perspective)."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T05:12:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.\n+pub struct IoMemDispatcher {\n+    allocators: Once<Vec<VirtAddrAllocator>>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Get the IO memory access with `range`. If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        let mut result = None;\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Allocating MMIO range:{:x?}..{:x?}\", start_addr, end_addr);\n+            if allocator.alloc_specific(range).is_err() {\n+                return None;\n+            }\n+\n+            // SAFETY: The created IoMem is guaranteed not to access physical memory or system device I/O\n+            unsafe {\n+                result = Some(IoMem::new(\n+                    start_addr..end_addr,\n+                    PageFlags::RW,\n+                    CachePolicy::Uncacheable,\n+                ))\n+            }\n+            break;\n+        }\n+        result\n+    }\n+\n+    /// Remove access to a specific memory IO range.  \n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory IO range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {",
+          "body": "I refactored the build process for the `IoMemDispatcher`. The system now first constructs the `IoMemDispatcherBuilder` during the `init_on_bsp` phase according to the memory distribution. At this point, the static `IoMemDispatcher` is not yet initialized, so the injected code cannot allocate any `IoMem`. \r\n\r\nWhen the memory I/O of system devices is removed by the drivers, the `IoMemDispatcher` is then constructed and registered in the static variable.\r\n\r\nThe guarantees are as follows:\r\n\r\n1. The allocators within the `IoMemDispatcherBuilder` are guaranteed not to allocate physical memory access.\r\n2. Users must ensure that all system device drivers have removed their memory I/O access before registering the static `IoMemDispatcher`.\r\n\r\nI think these guarantees are soundness based on the system devices are not hotplugging devices (IOMMU, APIC...).\r\n\r\nAlso, I think `IoMemDispatcherBuilder` is too long and a bit weird to call this name since I don't provide the `build` function.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T14:25:51Z",
+      "body": "Thanks for addressing the comments above!\r\n\r\nJust a few more nits. The revised APIs seem good and I have no other significant comments on this PR.",
+      "comments": [
+        {
+          "path": "ostd/src/device/io_mem.rs",
+          "line": 200,
+          "diff_hunk": "@@ -196,3 +196,11 @@ impl VmIoOnce for IoMem {\n         self.writer().skip(offset + self.offset).write_once(new_val)\n     }\n }\n+\n+impl Drop for IoMem {\n+    fn drop(&mut self) {\n+        // TODO: The multiple `IoMem` instances should not overlap, we should refactor the driver code and\n+        // remove the `Clone` and `IoMem::slice`. After refactoring, the `Drop` can be implemented, and recycle\n+        // the `IoMem`.",
+          "body": "Grammar issues:\r\n - `` The multiple `IoMem` instances `` -> `` Multiple `IoMem` instances ``\r\n - `can be implemented, and recycle` -> `can be implemented to recycle`"
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 53,
+          "diff_hunk": "@@ -0,0 +1,171 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory access dispatcher.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::debug;\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\n+pub struct IoMemDispatcher {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        find_allocator(&self.allocators, &range)?\n+            .alloc_specific(range.clone())\n+            .ok()?;\n+\n+        debug!(\"Getting MMIO range:{:x?}..{:x?}\", range.start, range.end);\n+\n+        // SAFETY: The created `IoMem` is guaranteed not to access physical memory or system device I/O.\n+        unsafe { Some(IoMem::new(range, PageFlags::RW, CachePolicy::Uncacheable)) }\n+    }\n+\n+    /// Recycles an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+        debug!(\"Recycling MMIO range:{:x}..{:x}\", range.start, range.end);\n+\n+        allocator.free(range);\n+    }\n+\n+    /// Initializes usable memory I/O region.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory or system device I/O.\n+    pub unsafe fn new(allocators: Vec<VirtAddrAllocator>) -> Self {",
+          "body": "No need to mark this method as `pub`?"
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 62,
+          "diff_hunk": "@@ -0,0 +1,171 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory access dispatcher.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::debug;\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\n+pub struct IoMemDispatcher {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        find_allocator(&self.allocators, &range)?\n+            .alloc_specific(range.clone())\n+            .ok()?;\n+\n+        debug!(\"Getting MMIO range:{:x?}..{:x?}\", range.start, range.end);\n+\n+        // SAFETY: The created `IoMem` is guaranteed not to access physical memory or system device I/O.\n+        unsafe { Some(IoMem::new(range, PageFlags::RW, CachePolicy::Uncacheable)) }\n+    }\n+\n+    /// Recycles an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+        debug!(\"Recycling MMIO range:{:x}..{:x}\", range.start, range.end);\n+\n+        allocator.free(range);\n+    }\n+\n+    /// Initializes usable memory I/O region.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory or system device I/O.\n+    pub unsafe fn new(allocators: Vec<VirtAddrAllocator>) -> Self {\n+        Self { allocators }\n+    }\n+}\n+\n+/// Builder for `IoMemDispatcher`.\n+///\n+/// The builder must contains the memory I/O regions that don't belong to the physical memory. Also, OSTD\n+/// must exclude the memory I/O regions of the system device before building the `IoMemDispatcher`.\n+pub struct IoMemDispatcherBuilder {",
+          "body": "This type and all its methods should just be `pub(crate)`?"
+        },
+        {
+          "path": "ostd/src/arch/x86/mod.rs",
+          "line": 84,
+          "diff_hunk": "@@ -73,7 +75,9 @@ pub(crate) fn init_on_bsp() {\n         crate::cpu::set_this_cpu_id(0);\n     }\n \n-    match kernel::apic::init() {\n+    let builder = construct_io_mem_dispatcher_builder();\n+\n+    match kernel::apic::init(&builder) {",
+          "body": "The commit `Implement IoMemDispatcher` changes this line, but does not change the signature of `apic::init`, so I assume the separate commit will cause compilation errors."
+        },
+        {
+          "path": "ostd/src/device/dispatcher/mod.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,12 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Dispatchers that dispatch device I/O to device drivers.\n+//!\n+//! This module allows device drivers to access the device I/O they need\n+//! through _dispatchers_. Depending on the type of device I/O, there are two\n+//! types of dispatchers:\n+//!  - [`IoMemDispatcher`] for memory I/O (MMIO).\n+//!  - [`IoPortDispatcher`] for port I/O (PIO).\n+//!",
+          "body": "Needs two more lines to make hyperlinks work in the documentation (since `IoMemDispatcher` cannot be found in the current scope):\r\n```rust\r\n//! [`IoMemDispatcher`]: io_mem::IoMemDispatcher\r\n//! [`IoPortDispatcher`]: io_port::IoPortDispatcher\r\n```\r\n(Assuming we have an `IoPortDispatcher` on this path, which we currently do not)."
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 25,
+          "diff_hunk": "@@ -0,0 +1,171 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory access dispatcher.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::debug;\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\n+pub struct IoMemDispatcher {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be None.",
+          "body": "`be None` -> `` be `None` ``"
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.\n+pub struct IoMemDispatcher {\n+    allocators: Once<Vec<VirtAddrAllocator>>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Get the IO memory access with `range`. If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        let mut result = None;\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Allocating MMIO range:{:x?}..{:x?}\", start_addr, end_addr);\n+            if allocator.alloc_specific(range).is_err() {\n+                return None;\n+            }\n+\n+            // SAFETY: The created IoMem is guaranteed not to access physical memory or system device I/O\n+            unsafe {\n+                result = Some(IoMem::new(\n+                    start_addr..end_addr,\n+                    PageFlags::RW,\n+                    CachePolicy::Uncacheable,\n+                ))\n+            }\n+            break;\n+        }\n+        result\n+    }\n+\n+    /// Remove access to a specific memory IO range.  \n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory IO range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {",
+          "body": "> I think these guarantees are soundness based on the system devices are not hotplugging devices (IOMMU, APIC...).\r\n\r\nIt will be sound if we can assume that all MMIO regions for hot-pluggable system devices can be reserved in advance.\r\n\r\n> Also, I think `IoMemDispatcherBuilder` is too long and a bit weird to call this name since I don't provide the `build` function.\r\n\r\nAgree. Unfortunately, I don't have better ideas.\r\n\r\nActually, one could try to use `io_mem::Dispatcher`/`io_mem::DispatcherBuilder`/`io_mem::DISPATCHER` to make the \"type name\" (without the mod name) shorter, but if we need to emphasize the `io_mem`, the whole name gets even longer. "
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-31T01:34:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,234 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Io Memory access dispatcher.\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that allocates I/O access to devices via MMIO.\n+pub struct IoMemDispatcher {\n+    allocators: Once<Vec<VirtAddrAllocator>>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Get the IO memory access with `range`. If the range is not available, then the return value will be None.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        let mut result = None;\n+        for allocator in self.allocators.get().unwrap().iter() {\n+            let allocator_range = allocator.fullrange();\n+            if allocator_range.start >= range.end || allocator_range.end <= range.start {\n+                continue;\n+            }\n+\n+            let start_addr = range.start;\n+            let end_addr = range.end;\n+            debug!(\"Allocating MMIO range:{:x?}..{:x?}\", start_addr, end_addr);\n+            if allocator.alloc_specific(range).is_err() {\n+                return None;\n+            }\n+\n+            // SAFETY: The created IoMem is guaranteed not to access physical memory or system device I/O\n+            unsafe {\n+                result = Some(IoMem::new(\n+                    start_addr..end_addr,\n+                    PageFlags::RW,\n+                    CachePolicy::Uncacheable,\n+                ))\n+            }\n+            break;\n+        }\n+        result\n+    }\n+\n+    /// Remove access to a specific memory IO range.  \n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory IO range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {",
+          "body": "I suggest we can categorize or abstract the `IoMemDispatcherBuilder` and rename it `DispatcherBuilder` or another name when implementing the `IoPortDispatcher`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-04T14:08:20Z",
+      "body": "Oh, sorry for the delay.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/kspace/kvirt_area.rs",
+          "line": 23,
+          "diff_hunk": "@@ -17,9 +16,8 @@ use crate::{\n         tlb::{TlbFlushOp, TlbFlusher, FLUSH_ALL_RANGE_THRESHOLD},\n         Paddr, Vaddr, PAGE_SIZE,\n     },\n-    sync::SpinLock,\n     task::disable_preempt,\n-    Error, Result,\n+    util::vaddr_alloc::VirtAddrAllocator,\n };\n \n pub struct KVirtAreaFreeNode {",
+          "body": "```rust\r\n> find . -name \"*.rs\" | xargs grep 'KVirtAreaFreeNode'\r\n./ostd/src/mm/kspace/kvirt_area.rs:pub struct KVirtAreaFreeNode {\r\n./ostd/src/mm/kspace/kvirt_area.rs:impl KVirtAreaFreeNode {\r\n./ostd/src/mm/kspace/kvirt_area.rs:    freelist: SpinLock<Option<BTreeMap<Vaddr, KVirtAreaFreeNode>>>,\r\n./ostd/src/mm/kspace/kvirt_area.rs:            let mut freelist: BTreeMap<Vaddr, KVirtAreaFreeNode> = BTreeMap::new();\r\n./ostd/src/mm/kspace/kvirt_area.rs:                KVirtAreaFreeNode::new(self.fullrange.clone()),\r\n./ostd/src/mm/kspace/kvirt_area.rs:        freelist.insert(free_range.start, KVirtAreaFreeNode::new(free_range.clone()));\r\n```\r\n\r\nAFAICK, this type is not used outside of the `kvirt_area.rs` file. I assume the only purpose of this type is to be used by `VirtAddrAllocator`. So it will be wired to move `VirtAddrAllocator` to `util` but keep this type in `kvirt_area`."
+        },
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "Any sources for all the alignment/sizes used here? Seems like just magic numbers.."
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 88,
+          "diff_hunk": "@@ -0,0 +1,171 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory access dispatcher.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::debug;\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\n+pub struct IoMemDispatcher {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be `None`.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        find_allocator(&self.allocators, &range)?\n+            .alloc_specific(range.clone())\n+            .ok()?;\n+\n+        debug!(\"Getting MMIO range:{:x?}..{:x?}\", range.start, range.end);\n+\n+        // SAFETY: The created `IoMem` is guaranteed not to access physical memory or system device I/O.\n+        unsafe { Some(IoMem::new(range, PageFlags::RW, CachePolicy::Uncacheable)) }\n+    }\n+\n+    /// Recycles an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+        debug!(\"Recycling MMIO range:{:x}..{:x}\", range.start, range.end);\n+\n+        allocator.free(range);\n+    }\n+\n+    /// Initializes usable memory I/O region.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory or system device I/O.\n+    unsafe fn new(allocators: Vec<VirtAddrAllocator>) -> Self {\n+        Self { allocators }\n+    }\n+}\n+\n+/// Builder for `IoMemDispatcher`.\n+///\n+/// The builder must contains the memory I/O regions that don't belong to the physical memory. Also, OSTD\n+/// must exclude the memory I/O regions of the system device before building the `IoMemDispatcher`.\n+pub(crate) struct IoMemDispatcherBuilder {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcherBuilder {\n+    /// Initializes memory I/O region for devices.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory.\n+    pub(crate) unsafe fn new(ranges: Vec<Range<usize>>) -> Self {\n+        let mut allocators = Vec::with_capacity(ranges.len());\n+        for range in ranges {\n+            allocators.push(VirtAddrAllocator::new(range));\n+        }\n+        Self { allocators }\n+    }\n+\n+    /// Removes access to a specific memory I/O range.\n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory I/O range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+\n+        let _ = allocator.alloc_specific(range);",
+          "body": "Could this method return `Err` if the allocator cannot be found or the `alloc_specific` method failed?\r\n\r\nI think we need some form of kernel panic to know whether `construct_io_mem_dispatcher_builder` goes wrong."
+        },
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,171 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory access dispatcher.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::debug;\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\n+pub struct IoMemDispatcher {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be `None`.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        find_allocator(&self.allocators, &range)?\n+            .alloc_specific(range.clone())\n+            .ok()?;\n+\n+        debug!(\"Getting MMIO range:{:x?}..{:x?}\", range.start, range.end);\n+\n+        // SAFETY: The created `IoMem` is guaranteed not to access physical memory or system device I/O.\n+        unsafe { Some(IoMem::new(range, PageFlags::RW, CachePolicy::Uncacheable)) }\n+    }\n+\n+    /// Recycles an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+        debug!(\"Recycling MMIO range:{:x}..{:x}\", range.start, range.end);",
+          "body": "There may be a blank line before this `debug!` line.\r\n\r\nJust a little more consistent with `IoMemDispatcher::get` since you've added a blank line before the `debug!` in `IoMemDispatcher::get`."
+        },
+        {
+          "path": "ostd/src/arch/x86/kernel/apic/xapic.rs",
+          "line": 123,
+          "diff_hunk": "@@ -119,8 +119,8 @@ fn set_apic_base_address(address: usize) {\n     }\n }\n \n-/// Gets APIC base address\n-fn get_apic_base_address() -> usize {\n+/// Gets xAPIC base address\n+pub fn get_xapic_base_address() -> usize {",
+          "body": "`pub(super)` should be enough?"
+        },
+        {
+          "path": "ostd/src/arch/x86/iommu/registers/mod.rs",
+          "line": 169,
+          "diff_hunk": "@@ -165,15 +166,16 @@ impl IommuRegisters {\n             \"IOMMU extend capability:{:#x?}\",\n             iommu_regs.extended_capability()\n         );\n+        builder.remove(base_address as usize..(base_address as usize + PAGE_SIZE));",
+          "body": "This does not seem to be related to the three `debug!` lines, perhaps it is better to move it up (e.g. just after computing `base_address`)."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-04T14:28:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.",
+          "body": "> Where the area from the top of low memory to 0xffff_ffff, after the top of high memory, is the available MMIO area.\r\n\r\nI'm not sure if this is a legal English sentence, though. Please correct me if you think it is.\r\n\r\nOtherwise, I guess we can just write:\r\n>> The area from the top of low memory to 0xffff_ffff and the area after the top of high memory are available MMIO areas.\r\n\r\n"
+        },
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();",
+          "body": "```suggestion\r\n    let reversed_regions = {\r\n        let mut regions = crate::boot::memory_regions().to_owned();\r\n        assert!(!regions.is_empty());\r\n        regions.sort_by_key(|a| a.base());\r\n        regions.reverse();\r\n        regions\r\n   };\r\n```\r\n\r\nThis version also seems to be a bit better. I think `reversed` is important information that we want to emphasize a bit in the variable name to make the following logic easier to understand."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-06T02:32:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 88,
+          "diff_hunk": "@@ -0,0 +1,171 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory access dispatcher.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::debug;\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\n+pub struct IoMemDispatcher {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be `None`.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        find_allocator(&self.allocators, &range)?\n+            .alloc_specific(range.clone())\n+            .ok()?;\n+\n+        debug!(\"Getting MMIO range:{:x?}..{:x?}\", range.start, range.end);\n+\n+        // SAFETY: The created `IoMem` is guaranteed not to access physical memory or system device I/O.\n+        unsafe { Some(IoMem::new(range, PageFlags::RW, CachePolicy::Uncacheable)) }\n+    }\n+\n+    /// Recycles an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+        debug!(\"Recycling MMIO range:{:x}..{:x}\", range.start, range.end);\n+\n+        allocator.free(range);\n+    }\n+\n+    /// Initializes usable memory I/O region.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory or system device I/O.\n+    unsafe fn new(allocators: Vec<VirtAddrAllocator>) -> Self {\n+        Self { allocators }\n+    }\n+}\n+\n+/// Builder for `IoMemDispatcher`.\n+///\n+/// The builder must contains the memory I/O regions that don't belong to the physical memory. Also, OSTD\n+/// must exclude the memory I/O regions of the system device before building the `IoMemDispatcher`.\n+pub(crate) struct IoMemDispatcherBuilder {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcherBuilder {\n+    /// Initializes memory I/O region for devices.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory.\n+    pub(crate) unsafe fn new(ranges: Vec<Range<usize>>) -> Self {\n+        let mut allocators = Vec::with_capacity(ranges.len());\n+        for range in ranges {\n+            allocators.push(VirtAddrAllocator::new(range));\n+        }\n+        Self { allocators }\n+    }\n+\n+    /// Removes access to a specific memory I/O range.\n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory I/O range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+\n+        let _ = allocator.alloc_specific(range);",
+          "body": "I think it should panic directly since the system devices are critical for kernel safety."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-06T03:01:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "The `HIGH_MMIO_ALIGN` comes from the MMIO high address assigned to the VirtIO device, while the `HIGH_MMIO_SIZE` is a configurable magic number.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-06T03:13:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "> The `HIGH_MMIO_ALIGN` comes from the MMIO high address assigned to the VirtIO device\r\n\r\nBut there may be devices other than VirtIO. They may not work?\r\n\r\n> while the `HIGH_MMIO_SIZE` is a configurable magic number.\r\n\r\nI guess this means that the value is chosen randomly and it \"just works\", but there are no sources?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-06T03:14:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 88,
+          "diff_hunk": "@@ -0,0 +1,171 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory access dispatcher.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::debug;\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\n+pub struct IoMemDispatcher {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be `None`.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        find_allocator(&self.allocators, &range)?\n+            .alloc_specific(range.clone())\n+            .ok()?;\n+\n+        debug!(\"Getting MMIO range:{:x?}..{:x?}\", range.start, range.end);\n+\n+        // SAFETY: The created `IoMem` is guaranteed not to access physical memory or system device I/O.\n+        unsafe { Some(IoMem::new(range, PageFlags::RW, CachePolicy::Uncacheable)) }\n+    }\n+\n+    /// Recycles an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+        debug!(\"Recycling MMIO range:{:x}..{:x}\", range.start, range.end);\n+\n+        allocator.free(range);\n+    }\n+\n+    /// Initializes usable memory I/O region.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory or system device I/O.\n+    unsafe fn new(allocators: Vec<VirtAddrAllocator>) -> Self {\n+        Self { allocators }\n+    }\n+}\n+\n+/// Builder for `IoMemDispatcher`.\n+///\n+/// The builder must contains the memory I/O regions that don't belong to the physical memory. Also, OSTD\n+/// must exclude the memory I/O regions of the system device before building the `IoMemDispatcher`.\n+pub(crate) struct IoMemDispatcherBuilder {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcherBuilder {\n+    /// Initializes memory I/O region for devices.\n+    ///\n+    /// # Safety\n+    ///\n+    /// User must ensure the range doesn't belong to physical memory.\n+    pub(crate) unsafe fn new(ranges: Vec<Range<usize>>) -> Self {\n+        let mut allocators = Vec::with_capacity(ranges.len());\n+        for range in ranges {\n+            allocators.push(VirtAddrAllocator::new(range));\n+        }\n+        Self { allocators }\n+    }\n+\n+    /// Removes access to a specific memory I/O range.\n+    ///\n+    /// All drivers in OSTD must use this method to prevent peripheral drivers from accessing illegal memory I/O range.\n+    pub(crate) fn remove(&self, range: Range<usize>) {\n+        let Some(allocator) = find_allocator(&self.allocators, &range) else {\n+            return;\n+        };\n+\n+        let _ = allocator.alloc_specific(range);",
+          "body": "Yes, `panic` is fine.\r\n\r\nUsually using `expect` can make the code a bit cleaner, but the current form prints more information than `expect`, so it should still be acceptable."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-06T08:00:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "> But there may be devices other than VirtIO. They may not work?\r\n\r\nI think the upper MMIO region is referred to as the \"free\" MMIO region, in contrast to the fixed MMIO region of the `APIC`. Devices that connect via PCIe can reset the Base Address Register (BAR) to point to this upper MMIO region. \r\n\r\nThe VirtIO that I mentioned earlier is used to determine the starting address of the \"free\" MMIO region.\r\n\r\n> I guess this means that the value is chosen randomly and it \"just works\", but there are no sources?\r\n\r\nUnfortunately, I couldn't find sources to support the `HIGH_MMIO_SIZE`. I considered the upper MMIO region as the extendable region and left it as a TODO.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-06T08:19:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "Well, the problem is, I don't think that's universally true.\r\n\r\nFor example, I show the memory map on my laptop below, do you think the algorithm works here?\r\n\r\n```\r\n[    0.000000] BIOS-provided physical RAM map:\r\n[    0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000009efff] usable\r\n[    0.000000] BIOS-e820: [mem 0x000000000009f000-0x00000000000fffff] reserved\r\n[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x000000003d328fff] usable\r\n[    0.000000] BIOS-e820: [mem 0x000000003d329000-0x000000003dc28fff] reserved\r\n[    0.000000] BIOS-e820: [mem 0x000000003dc29000-0x000000003fa3efff] usable\r\n[    0.000000] BIOS-e820: [mem 0x000000003fa3f000-0x0000000041adefff] reserved\r\n[    0.000000] BIOS-e820: [mem 0x0000000041adf000-0x0000000044a8efff] ACPI NVS\r\n[    0.000000] BIOS-e820: [mem 0x0000000044a8f000-0x0000000044bfefff] ACPI data\r\n[    0.000000] BIOS-e820: [mem 0x0000000044bff000-0x0000000044bfffff] usable\r\n[    0.000000] BIOS-e820: [mem 0x0000000044c00000-0x00000000493fffff] reserved\r\n[    0.000000] BIOS-e820: [mem 0x000000004a000000-0x00000000503fffff] reserved\r\n[    0.000000] BIOS-e820: [mem 0x00000000c0000000-0x00000000cfffffff] reserved\r\n[    0.000000] BIOS-e820: [mem 0x00000000fed20000-0x00000000fed7ffff] reserved\r\n[    0.000000] BIOS-e820: [mem 0x00000000ff000000-0x00000000ffffffff] reserved\r\n[    0.000000] BIOS-e820: [mem 0x0000000100000000-0x00000008afbfffff] usable\r\n```\r\n\r\n```\r\n[    0.374022] pci_bus 0000:00: root bus resource [io  0x0000-0x0cf7 window]\r\n[    0.374023] pci_bus 0000:00: root bus resource [io  0x0d00-0xffff window]\r\n[    0.374024] pci_bus 0000:00: root bus resource [mem 0x000a0000-0x000bffff window]\r\n[    0.374025] pci_bus 0000:00: root bus resource [mem 0x50400000-0xbfffffff window]\r\n[    0.374025] pci_bus 0000:00: root bus resource [mem 0x4000000000-0x7fffffffff window]\r\n[    0.374026] pci_bus 0000:00: root bus resource [bus 00-fe]\r\n```\r\n\r\nI think there are at least two problems:\r\n - The algorithm here cannot capture the MMIO region below 1MB, i.e. `0x000a0000-0x000bffff`. This contains the location of the VGA ascii-mode framebuffer. So if you want to display something on the screen, you might want to write something here.\r\n - I don't think the algorithm here can correctly capture the MMIO region above 4GB, i.e. `0x4000000000-0x7fffffff`, either. It seems that the start address is incorrectly assumed to be `0x10_0000_0000` instead. The size is also wrong."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-06T08:25:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "Will there be problems if we just treat all holes in the physical memory map as MMIO regions, regardless of where those holes are located? Yes, it will certainly cause some false positives, but:\r\n - The existing algorithm cannot prevent false positives.\r\n - I assume doing so won't cause any soundness problems?"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T05:23:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "Thanks for the input! I admit that the current partitioning of IoMem regions is somewhat simplistic, and these regions only support a working version.\r\n\r\nThe problem appears to be that the peripheral driver cannot access the MMIO regions of the peripheral. We can continuously optimize the range under the security invariant (The peripheral driver cannot access the system device's MMIO) to ensure that all peripheral MMIO areas can be covered.\r\n\r\nWith the information above, I think a FIXME is deserved in the `construct_io_mem_dispatcher_builder` function to indicate that it may not address all peripheral MMIOs. We should continuously fix (or refine) it in the future."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T05:39:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "Leaving a FIXME here will quickly break something if you really try to move the PCI bus outside of OSTD. For example, maybe the TDX environment or our Aliyun cloud machine? When's the right time to fix it?\r\n\r\nDo you have a response to this question mentioned above?\r\n> Will there be problems if we just treat all holes in the physical memory map as MMIO regions, regardless of where those holes are located?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T05:46:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/device/dispatcher/io_mem.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,179 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory access dispatcher.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::debug;\n+use spin::Once;\n+\n+use crate::{\n+    device::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::vaddr_alloc::VirtAddrAllocator,\n+};\n+\n+/// I/O memory dispatcher that dispatches memory I/O access to device drivers.\n+pub struct IoMemDispatcher {\n+    allocators: Vec<VirtAddrAllocator>,\n+}\n+\n+impl IoMemDispatcher {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be `None`.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {\n+        find_allocator(&self.allocators, &range)?\n+            .alloc_specific(&range)\n+            .ok()?;\n+\n+        debug!(\"Getting MMIO range:{:x?}..{:x?}\", range.start, range.end);\n+\n+        // SAFETY: The created `IoMem` is guaranteed not to access physical memory or system device I/O.\n+        unsafe { Some(IoMem::new(range, PageFlags::RW, CachePolicy::Uncacheable)) }\n+    }\n+\n+    /// Recycles an MMIO range.\n+    #[allow(dead_code)]\n+    pub(crate) fn recycle(&self, range: Range<usize>) {",
+          "body": " 1. The `recycle` has to be `unsafe` because it requires the caller to have ownership of the MMIO region. (Otherwise it will break the type invariant, i.e. the MMIO region of the system device cannot be put into the dispatcher).\r\n 2. Given the above, we should just unwrap/panic if the `find_allocator` fails during `recycle()` (if the caller respects the safety requirements, it should _never_ fail).\r\n 3. https://github.com/asterinas/asterinas/pull/1479#discussion_r1827779785 isn't really addressed, I think. (Although it's just a minor style comment, and it's fine to ignore it if you don't think it makes the code better)."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-08T02:03:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "> Leaving a FIXME here will quickly break something if you really try to move the PCI bus outside of OSTD. For example, maybe the TDX environment or our Aliyun cloud machine? When's the right time to fix it?\r\n\r\nLooking at the implementation of `VirtAddrAllocator`, I think there are two possible solutions:\r\n1. We can specify a region large enough to cover all upper MMIOs.\r\n2. We can introduce a field within each `allocator` that specifies whether it is extendable. If peripheral drivers request an MMIO region, such as `0x4_0000_0000` to `0x4_1000_0000`, which exceeds the allocatable area, the dispatcher can identify this situation and dynamically adjust the allocator during runtime.\r\n\r\n> Do you have a response to this question mentioned above?\r\n> \r\n> > Will there be problems if we just treat all holes in the physical memory map as MMIO regions, regardless of where those holes are located?\r\n\r\nI looked up memory distribution resources for x86. What I find credible is the information provided by [OSDev](https://wiki.osdev.org/Memory_Map_(x86)). According to the OSDev, the holes we used are \"typically\" or \"possible\" used for MMIO.\r\n\r\nIf we trust the OSDev, then I think there should be no problems if we treat the holes as MMIO regions.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-08T02:06:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "As for the VGA framebuffer (`0xA0000` ~ `0xBFFFF`), this place is fixed and can be added to the MMIO dispatcher."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-08T02:49:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "It seems that the simplest way is to treat all holes (including a large \"hole\" at the top) as MMIO regions.\r\n\r\n> As for the VGA framebuffer (`0xA0000` ~ `0xBFFFF`), this place is fixed and can be added to the MMIO dispatcher.\r\n\r\nYes, we can do this manually, but using holes in the physical map seems more straightforward, IMO.\r\n\r\nI think we can make some immediate fixes in this PR rather than leaving it for future work. Otherwise, it's too wired for me to introduce some known buggy code. However, if you still want to leave it for future PRs, that's less ideal for me, but I can live with it."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T07:41:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "I adjusted the alignment and the top of the High MMIO region, which now have more reasonable values of `0x1_0000_0000` and `0x8000_0000_0000`, respectively. I think these changes address most cases.\r\n\r\nIf there are ranges beyond `0x8000_0000_0000`, we should consider dynamically updating the High MMIO region."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T08:27:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 16,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). The area from the top of low memory to 0xffff_ffff and the area after the\n+/// top of high memory are available MMIO areas.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {",
+          "body": "A TODO/FIXME needed?\r\n\r\n`TODO: Add MMIO regions below 1MB (e.g., VGA framebuffer).`"
+        },
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). The area from the top of low memory to 0xffff_ffff and the area after the\n+/// top of high memory are available MMIO areas.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let reversed_regions = {\n+        let mut regions = crate::boot::memory_regions().to_owned();\n+        assert!(!regions.is_empty());\n+        regions.sort_by_key(|a| a.base());\n+        regions.reverse();\n+        regions\n+    };\n+\n+    let mut ranges = Vec::with_capacity(2);\n+    let mut is_tohm_found = false;\n+\n+    const LOW_MMIO_TOP: usize = 0x1_0000_0000;\n+    const LOW_MMIO_ALIGN: usize = 0x1000_0000;\n+    const HIGH_MMIO_TOP: usize = 0x8000_0000_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x1_0000_0000;\n+\n+    for region in reversed_regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using HIGH_MMIO_TOP as the top of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            assert!(mmio_start_addr < HIGH_MMIO_TOP);\n+            ranges.push(mmio_start_addr..HIGH_MMIO_TOP);\n+        } else if (region.base() + region.len()) < u32::MAX as usize {",
+          "body": "This needs to be changed to `region.base() < u32::MAX`, in case there is a usable memory region that crosses the 4GB limit (e.g. from 3GB to 5GB).\r\n\r\nI don't think this scenario will happen in practice. But let's make sure we panic later with `assert!(mmio_start_addr < LOW_MMIO_TOP);`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T08:29:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/dispatcher.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,56 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{\n+    boot::memory_region::MemoryRegionType, device::dispatcher::io_mem::IoMemDispatcherBuilder,\n+};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). Where the area from the top of low memory to 0xffff_ffff, after the top of\n+/// high memory, is the available MMIO area.\n+pub(super) fn construct_io_mem_dispatcher_builder() -> IoMemDispatcherBuilder {\n+    let mut regions = crate::boot::memory_regions().to_owned();\n+    assert!(!regions.is_empty());\n+    regions.sort_by_key(|a| a.base());\n+    regions.reverse();\n+\n+    let mut ranges = Vec::new();\n+    let mut is_tohm_found = false;\n+    const HIGH_MMIO_SIZE: usize = 0x100_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x8_0000_0000;\n+\n+    for region in regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;\n+        }\n+\n+        if !is_tohm_found && (region.base() + region.len()) > u32::MAX as usize {\n+            // Find the TOHM (Top of High Memory) and initialize High MMIO region.\n+            // Here, using 16MB (0x100_0000) as the size of High MMIO region.\n+            //\n+            // TODO: Update the High MMIO region in runtime.\n+            is_tohm_found = true;\n+            // Align start address to HIGH_MMIO_ALIGN\n+            let mmio_start_addr = (region.base() + region.len()).align_up(HIGH_MMIO_ALIGN);\n+            ranges.push(mmio_start_addr..(mmio_start_addr + HIGH_MMIO_SIZE));\n+        } else if (region.base() + region.len()) < u32::MAX as usize {\n+            // Find the TOLM (Top of Low Memory) and initialize Low MMIO region (TOLM ~ 0xffff_ffff).\n+            // Align start address to 0x1000_0000\n+            let mmio_start_addr = (region.base() + region.len()).align_up(0x1000_0000);\n+            ranges.push(mmio_start_addr..0x1_0000_0000);\n+            break;\n+        }\n+    }\n+\n+    if !is_tohm_found {\n+        ranges.push(HIGH_MMIO_ALIGN..(HIGH_MMIO_ALIGN + HIGH_MMIO_SIZE));",
+          "body": "> I think these changes address most cases.\r\n\r\nYes, these limits seem much more reasonable to me."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-11T08:47:15Z",
+      "body": "Thank you for your efforts to address all the above comments!\r\n\r\nAlso, one nit that is not even introduced by this PR, so feel free to address it or ignore it.",
+      "comments": [
+        {
+          "path": "ostd/src/util/vaddr_alloc.rs",
+          "line": 12,
+          "diff_hunk": "@@ -0,0 +1,165 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::collections::btree_map::BTreeMap;\n+use core::ops::Range;\n+\n+use crate::{\n+    prelude::*,\n+    sync::{PreemptDisabled, SpinLock, SpinLockGuard},\n+    Error,\n+};\n+\n+pub struct KVirtAreaFreeNode {",
+          "body": "This is mostly an internal type that is not used anywhere else than this file. So the `pub` should be removed."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-23T07:00:39Z",
+      "body": "Great work! This is an important step towards removing the PCI bus module from the TCB. And thanks for making the commits atomic. This is really helpful to code review.",
+      "comments": [
+        {
+          "path": "ostd/src/device/mod.rs",
+          "line": 6,
+          "diff_hunk": "@@ -0,0 +1,5 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Device I/O access.\n+\n+pub mod io_mem;",
+          "body": "I suggest renaming this module to `io`. Seeing the module name `device`, people may get the wrong first impression that the module contains devices or device drivers. But this is not the case. I think it is quite reasonable for an `io` module to provide `IoMem` and `IoPort`."
+        },
+        {
+          "path": "ostd/src/util/vaddr_alloc.rs",
+          "line": 22,
+          "diff_hunk": "@@ -0,0 +1,165 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::collections::btree_map::BTreeMap;\n+use core::ops::Range;\n+\n+use crate::{\n+    prelude::*,\n+    sync::{PreemptDisabled, SpinLock, SpinLockGuard},\n+    Error,\n+};\n+\n+pub struct KVirtAreaFreeNode {\n+    block: Range<Vaddr>,\n+}\n+\n+impl KVirtAreaFreeNode {\n+    const fn new(range: Range<Vaddr>) -> Self {\n+        Self { block: range }\n+    }\n+}\n+\n+pub struct VirtAddrAllocator {",
+          "body": "I suggest naming this struct `RangeAllocator`, whose function is to allocate and deallocate free ranges, which may or may not be virtual address ranges. The new name does a better job on characterizing the function of this struct. Accordingly, you will need to replace all occurrences of `Vaddr` with `usize."
+        },
+        {
+          "path": "ostd/src/util/vaddr_alloc.rs",
+          "line": 12,
+          "diff_hunk": "@@ -0,0 +1,165 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::collections::btree_map::BTreeMap;\n+use core::ops::Range;\n+\n+use crate::{\n+    prelude::*,\n+    sync::{PreemptDisabled, SpinLock, SpinLockGuard},\n+    Error,\n+};\n+\n+pub struct KVirtAreaFreeNode {",
+          "body": "The struct still has public visibility. And since it is an implementation detail, it should be put _after_ the public type `VirtAddrAllocator`."
+        },
+        {
+          "path": "ostd/src/device/dispatcher/mod.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,14 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Dispatchers that dispatch device I/O to device drivers.",
+          "body": "\"Dispatch\" is not the word you want. Let me to quote my favorite English dictionary that does a great job on explaining the meaning of words in a way that English-Chinese dictionary cannot. \r\n\r\n> Anything that needs to be mailed, sent off, or quickly shipped needs to be dispatched. Letters, official reports, teams of police — if it has somewhere to be, you can dispatch it to get there.\r\n\r\nIn Asterinas, the `aster-bigtcp` crate can _dispatch_ UDP or TCP packages to the corresponding sockets or interfaces. The `syscall` module can _dispatch_ system calls  to the appropriate system can handlers. But we cannot say _dispatch_ I/O memory for the same reason that we do not say _dispatch_ heap memory.\r\n\r\nThe appropriate verb is _manage_ or _allocate_. And thus, `IoMemDispatcher` should be named `IoMemManager` or `IoMemAlloc` or `IoMemAllocator`.\r\n\r\n"
+        },
+        {
+          "path": "ostd/src/arch/x86/iommu/registers/mod.rs",
+          "line": 240,
+          "diff_hunk": "@@ -236,7 +237,7 @@ impl IommuRegisters {\n     }\n \n     /// Creates an instance from base address\n-    fn new() -> Option<Self> {\n+    fn new(builder: &IoMemDispatcherBuilder) -> Option<Self> {",
+          "body": "To be precise, rename all `builder` variables to `io_mem_builder` unless the variable is under the `io_mem` module."
+        },
+        {
+          "path": "ostd/src/device/dispatcher/mod.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,14 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Dispatchers that dispatch device I/O to device drivers.\n+//!\n+//! This module allows device drivers to access the device I/O they need\n+//! through _dispatchers_. Depending on the type of device I/O, there are two\n+//! types of dispatchers:\n+//!  - [`IoMemDispatcher`] for memory I/O (MMIO).\n+//!  - [`IoPortDispatcher`] for port I/O (PIO).\n+//!\n+//! [`IoMemDispatcher`]: io_mem::IoMemDispatcher\n+//! [`IoPortDispatcher`]: io_port::IoPortDispatcher\n+\n+pub mod io_mem;",
+          "body": "I think a more reasonable code structure would be as follows.\r\n\r\n```\r\ndevice/\r\n    mod.rs\r\n    io_mem/\r\n        mod.rs\r\n        dispatcher.rs\r\n    io_port/\r\n         mod.rs\r\n         dispatcher.rs\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-26T11:18:40Z",
+      "body": "Thanks for the new revision. I still have two issues that I hope you can address.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/allocator.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{boot::memory_region::MemoryRegionType, io::io_mem::allocator::IoMemAllocatorBuilder};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). The area from the top of low memory to 0xffff_ffff and the area after the\n+/// top of high memory are available MMIO areas.\n+pub(super) fn construct_io_mem_allocator_builder() -> IoMemAllocatorBuilder {\n+    // TODO: Add MMIO regions below 1MB (e.g., VGA framebuffer).\n+    let reversed_regions = {\n+        let mut regions = crate::boot::memory_regions().to_owned();\n+        assert!(!regions.is_empty());\n+        regions.sort_by_key(|a| a.base());\n+        regions.reverse();\n+        regions\n+    };\n+\n+    let mut ranges = Vec::with_capacity(2);\n+    let mut is_tohm_found = false;\n+\n+    const LOW_MMIO_TOP: usize = 0x1_0000_0000;\n+    const LOW_MMIO_ALIGN: usize = 0x1000_0000;\n+    const HIGH_MMIO_TOP: usize = 0x8000_0000_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x1_0000_0000;\n+\n+    for region in reversed_regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;",
+          "body": "I don't think we can or should ignore non-usable memory regions. Apparently, MMIO regions should not collapse with non-usable memory regions."
+        },
+        {
+          "path": "ostd/src/arch/x86/allocator.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{boot::memory_region::MemoryRegionType, io::io_mem::allocator::IoMemAllocatorBuilder};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). The area from the top of low memory to 0xffff_ffff and the area after the\n+/// top of high memory are available MMIO areas.\n+pub(super) fn construct_io_mem_allocator_builder() -> IoMemAllocatorBuilder {\n+    // TODO: Add MMIO regions below 1MB (e.g., VGA framebuffer).\n+    let reversed_regions = {\n+        let mut regions = crate::boot::memory_regions().to_owned();\n+        assert!(!regions.is_empty());\n+        regions.sort_by_key(|a| a.base());",
+          "body": "This `construct_io_mem_allocator_builder` function should be refactored for a simpler and more elegant implementation. Sorting all the regions has a complexity of $O(N\\log{N})$, but finding the highest regions under 32-bit and 64-bit address spaces only need two scans of $O(N)$ complexity. So I expect an iterator-based, concise implementation.\r\n\r\n```rust\r\nlet all_regions = crate::boot::memory_regions();\r\n\r\nlet highest_region_in_lower_half = all_regions\r\n    .iter()\r\n    .filter(|r| r.base() < u32::MAX as usize)\r\n    .max_by(|a, b| a.base().cmp(b.base()));\r\n// ...\r\n\r\nlet highest_region_in_upper_half = all_regions\r\n    .iter()\r\n    .filter(|r| r.base() >= u32::MAX as usize)\r\n    .max_by(|a, b| a.base().cmp(b.base()));\r\n// ...\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-26T13:10:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/allocator.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{boot::memory_region::MemoryRegionType, io::io_mem::allocator::IoMemAllocatorBuilder};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). The area from the top of low memory to 0xffff_ffff and the area after the\n+/// top of high memory are available MMIO areas.\n+pub(super) fn construct_io_mem_allocator_builder() -> IoMemAllocatorBuilder {\n+    // TODO: Add MMIO regions below 1MB (e.g., VGA framebuffer).\n+    let reversed_regions = {\n+        let mut regions = crate::boot::memory_regions().to_owned();\n+        assert!(!regions.is_empty());\n+        regions.sort_by_key(|a| a.base());\n+        regions.reverse();\n+        regions\n+    };\n+\n+    let mut ranges = Vec::with_capacity(2);\n+    let mut is_tohm_found = false;\n+\n+    const LOW_MMIO_TOP: usize = 0x1_0000_0000;\n+    const LOW_MMIO_ALIGN: usize = 0x1000_0000;\n+    const HIGH_MMIO_TOP: usize = 0x8000_0000_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x1_0000_0000;\n+\n+    for region in reversed_regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;",
+          "body": "Yes, we shouldn't ignore the other regions like `BadMemory` and `NonVolatileSleep`. However, I think we should ignore the `Reserved` region since the MMIO regions for PCIe and APIC devices (VirtIO's BARs may also included) are marked as `Reserved`.\r\n\r\nThe `Reserved` region contains different types of areas. But I think the current implementation can only reach the MMIO region in `Reserved` since it searches only two \"holes\": below 32 bits (Low memory) and above (High memory). Also, the alignment (0x1000_0000 and 0x1_0000_0000) will \"ignore\" the `Reserved` regions that access physical memory.\r\n\r\nFor example, this region will only include the PCIe MMIO region (base: 0xb0000000 and length: 0x10000000), disregarding the `Reserved` section between `NonVolatileSleep` and `Usable` (This is an example from an instance, and I have checked the supported protocols in Asterinas-x86_64, which also discard the non-MMIO `Reserved` field.) :\r\n\r\n```text\r\n    MemoryRegion {\r\n        base: 0xb0000000,\r\n        len: 0x10000000,\r\n        typ: Reserved,\r\n    },\r\n    MemoryRegion {\r\n        base: 0x7ff78000,\r\n        len: 0x88000,\r\n        typ: NonVolatileSleep,\r\n    },\r\n    MemoryRegion {\r\n        base: 0x7ff58000,\r\n        len: 0x20000,\r\n        typ: Reserved,\r\n    },\r\n    MemoryRegion {\r\n        base: 0x7fbff000,\r\n        len: 0x359000,\r\n        typ: Usable,\r\n    },\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-26T14:24:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/allocator.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{boot::memory_region::MemoryRegionType, io::io_mem::allocator::IoMemAllocatorBuilder};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). The area from the top of low memory to 0xffff_ffff and the area after the\n+/// top of high memory are available MMIO areas.\n+pub(super) fn construct_io_mem_allocator_builder() -> IoMemAllocatorBuilder {\n+    // TODO: Add MMIO regions below 1MB (e.g., VGA framebuffer).\n+    let reversed_regions = {\n+        let mut regions = crate::boot::memory_regions().to_owned();\n+        assert!(!regions.is_empty());\n+        regions.sort_by_key(|a| a.base());\n+        regions.reverse();\n+        regions\n+    };\n+\n+    let mut ranges = Vec::with_capacity(2);\n+    let mut is_tohm_found = false;\n+\n+    const LOW_MMIO_TOP: usize = 0x1_0000_0000;\n+    const LOW_MMIO_ALIGN: usize = 0x1000_0000;\n+    const HIGH_MMIO_TOP: usize = 0x8000_0000_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x1_0000_0000;\n+\n+    for region in reversed_regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;",
+          "body": "What about the 3.5G to 4GB memory region?\r\n\r\nOn many 32-bit systems (and even on some 64-bit boards for compatibility), the top portion of the 4 GB address space—often somewhere in the [3 GB..4 GB) range—gets reserved for PCI/PCIe MMIO and chipset registers. A typical layout might look like:\r\n\r\n* 0xFEC0_0000 – 0xFECF_FFFF: I/O APIC area (exact size can vary, but 1 MB is common).\r\n* 0xFEE0_0000 – 0xFEEF_FFFF: Local APIC area.\r\n* 0xFED0_0000 – 0xFEDx_xxxx: HPET or other chipset registers (addresses vary depending on chipset).\r\n* 0xFEEx_xxxx – 0xFFFF_FFFF: Additional chipset or BIOS areas. On some systems, the top of physical memory (0xFFF0_0000 – 0xFFFF_FFFF) may be reserved for a BIOS flash chip or System Management Mode (SMM) firmware."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-18T06:44:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/allocator.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{borrow::ToOwned, vec::Vec};\n+\n+use align_ext::AlignExt;\n+\n+use crate::{boot::memory_region::MemoryRegionType, io::io_mem::allocator::IoMemAllocatorBuilder};\n+\n+/// Initializes the allocatable MMIO area based on the x86-64 memory distribution map.\n+///\n+/// In x86-64, the available physical memory area is divided into two regions below 32 bits (Low memory)\n+/// and above (High memory). The area from the top of low memory to 0xffff_ffff and the area after the\n+/// top of high memory are available MMIO areas.\n+pub(super) fn construct_io_mem_allocator_builder() -> IoMemAllocatorBuilder {\n+    // TODO: Add MMIO regions below 1MB (e.g., VGA framebuffer).\n+    let reversed_regions = {\n+        let mut regions = crate::boot::memory_regions().to_owned();\n+        assert!(!regions.is_empty());\n+        regions.sort_by_key(|a| a.base());\n+        regions.reverse();\n+        regions\n+    };\n+\n+    let mut ranges = Vec::with_capacity(2);\n+    let mut is_tohm_found = false;\n+\n+    const LOW_MMIO_TOP: usize = 0x1_0000_0000;\n+    const LOW_MMIO_ALIGN: usize = 0x1000_0000;\n+    const HIGH_MMIO_TOP: usize = 0x8000_0000_0000;\n+    const HIGH_MMIO_ALIGN: usize = 0x1_0000_0000;\n+\n+    for region in reversed_regions {\n+        if region.typ() != MemoryRegionType::Usable {\n+            continue;",
+          "body": "These regions will be removed during OSTD's initialization. If a region is considered `unsafe` in these regions, we must write a driver or something inside OSTD.\r\n\r\nFor example, if the chipset or BIOS areas are considered as `unsafe`. Then, we should write a module (maybe `bios.rs`) inside OSTD to tell the developer (and Iomem allocator) that it should be inside OSTD for some safety concerns."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-22T06:15:25Z",
+      "body": "I am almost satisfied with this PR. Thank you for the effort!",
+      "comments": [
+        {
+          "path": "ostd/src/io/io_mem/allocator.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,186 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! I/O Memory allocator.\n+\n+use alloc::vec::Vec;\n+use core::ops::Range;\n+\n+use log::{debug, info};\n+use spin::Once;\n+\n+use crate::{\n+    io::io_mem::IoMem,\n+    mm::{CachePolicy, PageFlags},\n+    util::range_alloc::RangeAllocator,\n+};\n+\n+/// I/O memory allocator that allocates memory I/O access to device drivers.\n+pub struct IoMemAllocator {\n+    allocators: Vec<RangeAllocator>,\n+}\n+\n+impl IoMemAllocator {\n+    /// Gets the I/O memory access for `range`.\n+    ///\n+    /// If the range is not available, then the return value will be `None`.\n+    pub fn get(&self, range: Range<usize>) -> Option<IoMem> {",
+          "body": "Rename this method to `acquire` to convey the meaning that this method is more heavy-weight that one normally expects for a `get` method."
+        },
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -1,6 +1,8 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! I/O memory.\n+//! I/O memory and its allocator that allocates memory I/O (MMIO) to device drivers.\n+\n+pub mod allocator;",
+          "body": "Reduce the visibility of this module to `pub(crate)`. This is kind of an implementation detail that the OSTD users should not care about. Add an `acquire` method to `IoMem` that uses the `allocator` module.\r\n\r\n```rust\r\nimpl IoMem {\r\n    /// Acquires an `IoMem` instance for the given range.\r\n    ///\r\n    /// As of now, this method allows acquiring the same range multiple times.\r\n    /// We will probably forbid this behavior in the future.\r\n    pub fn acquire(range: Range<Paddr>) -> Result<IoMem> {\r\n         todo!()\r\n    }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-22T06:49:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -1,6 +1,8 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! I/O memory.\n+//! I/O memory and its allocator that allocates memory I/O (MMIO) to device drivers.\n+\n+pub mod allocator;",
+          "body": ">     /// As of now, this method allows acquiring the same range multiple times.\r\n>     /// We will probably forbid this behavior in the future.\r\n\r\nI think `acquiring the same range multiple times` is already forbidden. The reason why we don't implement the `Drop` method is because of `IoMem::slice` and `Clone`.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-22T08:53:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io/mod.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,14 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Device I/O access and corresponding allocator.\n+//!\n+//! This module allows device drivers to access the device I/O they need\n+//! through _allocators_. Depending on the type of device I/O, there are two\n+//! types of allocators:\n+//!  - [`IoMemAllocator`] for memory I/O (MMIO).\n+//!  - [`IoPortAllocator`] for port I/O (PIO).\n+//!\n+//! [`IoMemAllocator`]: io_mem::allocator::IoMemAllocator\n+//! [`IoPortAllocator`]: io_port::allocator::IoPortAllocator\n+\n+pub mod io_mem;",
+          "body": "One last minute improvement suggestion.\r\n\r\nSince `IoMemAllocator` is hidden from OSTD users, the module-level Rust doc should NOT mention it. And you can also remove any mention to `IoPortAllocator`.\r\n\r\nIn addition, similar to the reason as to why `io_mem::allocator` should be hidden, this `io_mem` module should also be hidden from OSTD users. In fact, I think even the rest of the OSTD crate does not need to know the existence of `io_mem::allocator`.\r\n\r\n```rust\r\n// ostd/src/io/mod.rs\r\n\r\nmod io_mem;\r\n\r\npub use self::io_mem::IoMem;\r\n\r\npub(crate) use self::io_mem::IO_MEM_ALLOCATOR;\r\n\r\n// ostd/src/io/io_mem/mod.rs\r\n\r\nmod allocator;\r\n\r\npub(crate) use self::allocator::IO_MEM_ALLOCATOR;\r\n```\r\n\r\nThis way, the kernel crate can simply use `io::IoMem` instead of `io::io_mem::IoMem`. The latter one looks overly verbose."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-22T09:17:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io/mod.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,14 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Device I/O access and corresponding allocator.\n+//!\n+//! This module allows device drivers to access the device I/O they need\n+//! through _allocators_. Depending on the type of device I/O, there are two\n+//! types of allocators:\n+//!  - [`IoMemAllocator`] for memory I/O (MMIO).\n+//!  - [`IoPortAllocator`] for port I/O (PIO).\n+//!\n+//! [`IoMemAllocator`]: io_mem::allocator::IoMemAllocator\n+//! [`IoPortAllocator`]: io_port::allocator::IoPortAllocator\n+\n+pub mod io_mem;",
+          "body": "Actually, only the `IoMemAllocatorBuilder` should be exposed to the crate since all the device drivers inside OSTD will remove the device I/O access inside the Builder."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "number": 2712,
+  "title": "Add a fast path for `Vmar::remap`",
+  "url": "https://github.com/asterinas/asterinas/pull/2712",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-12-09T11:55:43Z",
+  "merged_at": "2025-12-10T14:13:17Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-09T12:00:13Z",
+      "body": "## Pull request overview\n\nThis PR adds a fast path optimization for the `Vmar::remap` method that avoids unnecessary page table operations when expanding a mapping in place. When `new_addr` is `None` (auto-allocate) and the region immediately after the old mapping is free, the implementation now enlarges the existing mapping metadata rather than allocating a new region and moving page tables.\n\nKey changes:\n- Added documentation clarifying when `remap` panics vs when to use `resize_mapping`\n- Implemented fast path that checks if space after old mapping is free and enlarges in place if possible\n- Falls back to existing slow path (allocate new region + move pages) when fast path cannot be taken\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 413,
+          "diff_hunk": "@@ -393,6 +398,20 @@ impl Vmar {\n                 &mut rss_delta,\n             )?\n         } else {\n+            debug_assert!(new_size > old_size);\n+\n+            // Fast path if we can allocate a free region right after the old range.\n+            if inner\n+                .alloc_free_region_exact(old_range.end, new_size - old_size)\n+                .is_ok()\n+            {\n+                let old_mapping_addr = inner.check_lies_in_single_mapping(old_addr, old_size)?;\n+                let old_mapping = inner.remove(&old_mapping_addr).unwrap();\n+                let new_mapping = old_mapping.enlarge(new_size - old_size);\n+                inner.insert_try_merge(new_mapping);\n+                return Ok(old_range.start);\n+            }",
+          "body": "The fast path is missing a resource limit check. Before inserting the enlarged mapping, there should be a call to `check_extra_size_fits_rlimit(new_size - old_size)` to ensure the expansion doesn't violate RLIMIT_AS. This check is present in the similar `resize_mapping` method (line 913) but is missing here, which could allow bypassing address space limits.\n\nAdd the check after line 407:\n```rust\ninner.check_extra_size_fits_rlimit(new_size - old_size)?;\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 413,
+          "diff_hunk": "@@ -393,6 +398,20 @@ impl Vmar {\n                 &mut rss_delta,\n             )?\n         } else {\n+            debug_assert!(new_size > old_size);\n+\n+            // Fast path if we can allocate a free region right after the old range.\n+            if inner\n+                .alloc_free_region_exact(old_range.end, new_size - old_size)\n+                .is_ok()\n+            {\n+                let old_mapping_addr = inner.check_lies_in_single_mapping(old_addr, old_size)?;\n+                let old_mapping = inner.remove(&old_mapping_addr).unwrap();\n+                let new_mapping = old_mapping.enlarge(new_size - old_size);\n+                inner.insert_try_merge(new_mapping);\n+                return Ok(old_range.start);\n+            }",
+          "body": "The new fast path optimization lacks test coverage. Consider adding a test case that:\n1. Creates a mapping at a specific address\n2. Ensures the region immediately after is free\n3. Calls `remap` with `new_addr = None` and `new_size > old_size`\n4. Verifies the fast path is taken and the mapping is correctly enlarged in place\n5. Tests edge cases like resource limit enforcement"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 340,
+          "diff_hunk": "@@ -333,6 +333,11 @@ impl Vmar {\n     ///   they will be unmapped before the move.\n     /// - If `new_addr` is `None`, a new range of size `new_size` will be\n     ///   allocated, and the original mapping will be moved there.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method panics if `new_addr` is `None` and `new_size <= old_size`.\n+    /// Use `resize_mapping` instead in this case.",
+          "body": "The documentation states \"This method panics if `new_addr` is `None` and `new_size <= old_size`\", but the implementation only uses `debug_assert!` (line 401), which is compiled out in release builds. This means in release builds, calling `remap` with `new_addr = None` and `new_size == old_size` would proceed with unnecessary work instead of panicking.\n\nConsider either:\n1. Changing to a guaranteed panic with `assert!` instead of `debug_assert!`, or\n2. Adding proper validation that returns an error for this case, or\n3. Updating the documentation to clarify this is only enforced in debug builds (e.g., \"In debug builds, this method panics...\")"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-10T07:09:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 411,
+          "diff_hunk": "@@ -393,6 +404,20 @@ impl Vmar {\n                 &mut rss_delta,\n             )?\n         } else {\n+            debug_assert!(new_size > old_size);\n+\n+            // Fast path if we can allocate a free region right after the old range.\n+            if inner\n+                .alloc_free_region_exact(old_range.end, new_size - old_size)",
+          "body": "Can we rename this method to `can_alloc_free_region_exact`? The method name is really confusing. I thought its return already means memory allocation."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 409,
+          "diff_hunk": "@@ -393,6 +404,20 @@ impl Vmar {\n                 &mut rss_delta,\n             )?\n         } else {\n+            debug_assert!(new_size > old_size);\n+\n+            // Fast path if we can allocate a free region right after the old range.",
+          "body": "```rust\r\n// Fast path: expand the old mapping in place to the new size\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-10T09:47:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 411,
+          "diff_hunk": "@@ -393,6 +404,20 @@ impl Vmar {\n                 &mut rss_delta,\n             )?\n         } else {\n+            debug_assert!(new_size > old_size);\n+\n+            // Fast path if we can allocate a free region right after the old range.\n+            if inner\n+                .alloc_free_region_exact(old_range.end, new_size - old_size)",
+          "body": "The advantage of `fn alloc_free_region_exact(...) -> Result<Range<Vaddr>>` is that we don't have to repeatedly write `return_errno_with_message!(Errno::EACCES, ...)`, and that the functions `alloc_free_region_exact`, `alloc_free_region_exact_truncate` and `alloc_free_region` have the same return value type. I think it's better to keep this function, at least keep `fn can_alloc_free_region_exact(...) -> Result<()>`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-12-10T09:57:05Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 411,
+          "diff_hunk": "@@ -393,6 +404,20 @@ impl Vmar {\n                 &mut rss_delta,\n             )?\n         } else {\n+            debug_assert!(new_size > old_size);\n+\n+            // Fast path if we can allocate a free region right after the old range.\n+            if inner\n+                .alloc_free_region_exact(old_range.end, new_size - old_size)",
+          "body": "Fair enough. Let's keep it that way--for now."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "number": 612,
+  "title": "Add syscall eventfd and eventfd2",
+  "url": "https://github.com/asterinas/asterinas/pull/612",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-01-26T08:06:08Z",
+  "merged_at": "2024-05-15T13:52:17Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-09T10:11:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/vm/vmo/options.rs",
+          "line": 617,
+          "diff_hunk": "@@ -610,4 +610,19 @@ mod test {\n         vmo.resize(PAGE_SIZE).unwrap();\n         assert!(vmo.read_val::<u8>(10).unwrap() == 42);\n     }\n+\n+    #[ktest]\n+    fn resize_cow() {\n+        let vmo = VmoOptions::<Full>::new(10 * PAGE_SIZE)\n+            .flags(VmoFlags::RESIZABLE)",
+          "body": "Does the first commit has anything to do with eventfd?"
+        },
+        {
+          "path": "services/libs/aster-std/src/syscall/eventfd.rs",
+          "line": 102,
+          "diff_hunk": "@@ -0,0 +1,239 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! `eventfd()` creates an \"eventfd object\" (we name it as `EventFile`) which serves as a\n+//! mechanism for event wait/notify.\n+//!\n+//! `EventFile` holds a u64 integer counter. Writing to `EventFile` increments the counter\n+//! by the written value. Reading from EventFile returns the current counter value and\n+//! resets it (It is also possible to only read 1, depending on whether the `EFD_SEMAPHORE`\n+//! flag is set.). The read/write operations may be blocked based on certain requirements.\n+//!\n+//! For more detailed information about this syscall, refer to the man 2 eventfd documentation.\n+\n+use super::{SyscallReturn, SYS_EVENTFD, SYS_EVENTFD2};\n+use crate::events::{IoEvents, Observer};\n+use crate::fs::file_handle::FileLike;\n+use crate::fs::utils::{CreationFlags, StatusFlags};\n+use crate::log_syscall_entry;\n+use crate::prelude::*;\n+use crate::process::signal::{Pauser, Pollee, Poller};\n+\n+pub fn sys_eventfd(init_val: u64) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_EVENTFD);\n+    debug!(\"init_val = 0x{:x}\", init_val);\n+\n+    let event_file = {\n+        let flags = Flags::empty();\n+        EventFile::new(init_val, flags)\n+    };\n+\n+    let fd = {\n+        let current = current!();\n+        let mut file_table = current.file_table().lock();\n+        // TODO: deal with close_on_exec\n+        file_table.insert(Arc::new(event_file))\n+    };\n+\n+    Ok(SyscallReturn::Return(fd as _))\n+}\n+\n+pub fn sys_eventfd2(init_val: u64, flags: u32) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_EVENTFD2);\n+    trace!(\"raw flags = {}\", flags);\n+    let flags = Flags::from_bits(flags)\n+        .ok_or_else(|| Error::with_message(Errno::EINVAL, \"unknown flags\"))?;\n+    debug!(\"init_val = 0x{:x}, flags = {:?}\", init_val, flags);\n+\n+    let event_file = EventFile::new(init_val, flags);\n+    let fd = {\n+        let current = current!();\n+        let mut file_table = current.file_table().lock();\n+        // TODO: deal with close_on_exec\n+        file_table.insert(Arc::new(event_file))\n+    };\n+\n+    Ok(SyscallReturn::Return(fd as _))\n+}\n+\n+bitflags! {\n+    struct Flags: u32 {\n+        const EFD_SEMAPHORE = 1;\n+        const EFD_CLOEXEC = CreationFlags::O_CLOEXEC.bits();\n+        const EFD_NONBLOCK = StatusFlags::O_NONBLOCK.bits();\n+    }\n+}\n+\n+struct EventFile {\n+    counter: Mutex<u64>,\n+    pollee: Pollee,\n+    flags: Mutex<Flags>,\n+    writing_pauser: Arc<Pauser>,\n+}\n+\n+impl EventFile {\n+    const MAX_COUNTER_VALUE: u64 = u64::MAX - 1;\n+\n+    fn new(init_val: u64, flags: Flags) -> Self {\n+        let counter = Mutex::new(init_val);\n+        let pollee = Pollee::new(IoEvents::OUT);\n+        let writing_pauser = Pauser::new();\n+        Self {\n+            counter,\n+            pollee,\n+            flags: Mutex::new(flags),\n+            writing_pauser,\n+        }\n+    }\n+\n+    fn is_nonblocking(&self) -> bool {\n+        self.flags.lock().contains(Flags::EFD_NONBLOCK)\n+    }\n+\n+    fn update_io_state(&self, counter: &MutexGuard<u64>) {\n+        if **counter == 0 {\n+            self.pollee.del_events(IoEvents::IN);\n+        } else {\n+            self.pollee.add_events(IoEvents::IN);\n+        }\n+\n+        // if it is possible to write a value of at least \"1\" without\n+        // blocking, the file is writable\n+        if **counter < Self::MAX_COUNTER_VALUE {\n+            self.pollee.add_events(IoEvents::OUT);",
+          "body": "For efficiency, combine the two calls to `add_events` into one. The same argument applies to `del_events`."
+        },
+        {
+          "path": "services/libs/aster-std/src/syscall/eventfd.rs",
+          "line": 70,
+          "diff_hunk": "@@ -0,0 +1,239 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! `eventfd()` creates an \"eventfd object\" (we name it as `EventFile`) which serves as a\n+//! mechanism for event wait/notify.\n+//!\n+//! `EventFile` holds a u64 integer counter. Writing to `EventFile` increments the counter\n+//! by the written value. Reading from EventFile returns the current counter value and\n+//! resets it (It is also possible to only read 1, depending on whether the `EFD_SEMAPHORE`\n+//! flag is set.). The read/write operations may be blocked based on certain requirements.\n+//!\n+//! For more detailed information about this syscall, refer to the man 2 eventfd documentation.\n+\n+use super::{SyscallReturn, SYS_EVENTFD, SYS_EVENTFD2};\n+use crate::events::{IoEvents, Observer};\n+use crate::fs::file_handle::FileLike;\n+use crate::fs::utils::{CreationFlags, StatusFlags};\n+use crate::log_syscall_entry;\n+use crate::prelude::*;\n+use crate::process::signal::{Pauser, Pollee, Poller};\n+\n+pub fn sys_eventfd(init_val: u64) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_EVENTFD);\n+    debug!(\"init_val = 0x{:x}\", init_val);\n+\n+    let event_file = {\n+        let flags = Flags::empty();\n+        EventFile::new(init_val, flags)\n+    };\n+\n+    let fd = {\n+        let current = current!();\n+        let mut file_table = current.file_table().lock();\n+        // TODO: deal with close_on_exec\n+        file_table.insert(Arc::new(event_file))\n+    };\n+\n+    Ok(SyscallReturn::Return(fd as _))\n+}\n+\n+pub fn sys_eventfd2(init_val: u64, flags: u32) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_EVENTFD2);\n+    trace!(\"raw flags = {}\", flags);\n+    let flags = Flags::from_bits(flags)\n+        .ok_or_else(|| Error::with_message(Errno::EINVAL, \"unknown flags\"))?;\n+    debug!(\"init_val = 0x{:x}, flags = {:?}\", init_val, flags);\n+\n+    let event_file = EventFile::new(init_val, flags);\n+    let fd = {\n+        let current = current!();\n+        let mut file_table = current.file_table().lock();\n+        // TODO: deal with close_on_exec\n+        file_table.insert(Arc::new(event_file))\n+    };\n+\n+    Ok(SyscallReturn::Return(fd as _))\n+}\n+\n+bitflags! {\n+    struct Flags: u32 {\n+        const EFD_SEMAPHORE = 1;\n+        const EFD_CLOEXEC = CreationFlags::O_CLOEXEC.bits();\n+        const EFD_NONBLOCK = StatusFlags::O_NONBLOCK.bits();\n+    }\n+}\n+\n+struct EventFile {\n+    counter: Mutex<u64>,\n+    pollee: Pollee,\n+    flags: Mutex<Flags>,\n+    writing_pauser: Arc<Pauser>,",
+          "body": "`write_pauser` sounds better"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-05-15T13:52:11Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

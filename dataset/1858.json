@@ -1,0 +1,289 @@
+{
+  "number": 1858,
+  "title": "Refactor resource limit to atomic and add memory limit mechanism",
+  "url": "https://github.com/asterinas/asterinas/pull/1858",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-02-25T06:14:00Z",
+  "merged_at": "2025-03-06T03:22:05Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-26T03:05:40Z",
+      "body": "Good job! I have some comments as follows:",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 138,
+          "diff_hunk": "@@ -120,12 +121,48 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n+        }\n+    }\n+\n+    /// Returns true if the calling process may expand its mapped\n+    /// memory by the passed size\n+    fn may_expand_vm(&mut self, expand_size: usize) -> bool {",
+          "body": "I think the name `may_expand_vm` will cause ambiguity. `check_expand_size` may be better?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 152,
+          "diff_hunk": "@@ -120,12 +121,48 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n+        }\n+    }\n+\n+    /// Returns true if the calling process may expand its mapped\n+    /// memory by the passed size\n+    fn may_expand_vm(&mut self, expand_size: usize) -> bool {\n+        if let Some(process) = Process::current() {\n+            u64::try_from(self.total_vm + expand_size).unwrap()\n+                <= process\n+                    .resource_limits()\n+                    .get_rlimit(ResourceType::RLIMIT_AS)\n+                    .get_cur()\n+        } else {\n+            true\n+        }\n+    }\n+\n+    fn insert(&mut self, vm_mapping: VmMapping) -> Result<()> {\n+        let map_size = vm_mapping.map_size();\n+        if !self.may_expand_vm(map_size) {",
+          "body": "Doing this checking in each `insert` operation can prevent users from omitting checks, but I am concerned that it may introduce efficiency issues since each check calls `Process::current()` and performs some atomic operations. In addition, in the method like `resize_mapping`, it may happen that after deleting the `vm_mapping`, the insert operation fails and returns, causing the `resize_mapping` operation to actually become a deletion operation, with no good way to roll back.\r\n\r\nI think it is acceptable to let users to decide where and how to check the rlimit. In this way users can avoid doing checkings in `remove` operations, `protect` operations, and do only once checking at the beginning of the `resize` operations. What do you think? "
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 137,
+          "diff_hunk": "@@ -120,12 +121,48 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n+        }\n+    }\n+\n+    /// Returns true if the calling process may expand its mapped\n+    /// memory by the passed size",
+          "body": "Add a period."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-26T05:00:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/rlimit.rs",
+          "line": 127,
+          "diff_hunk": "@@ -95,36 +95,52 @@ pub enum ResourceType {\n \n pub const RLIMIT_COUNT: usize = 16;\n \n-#[derive(Debug, Clone, Copy, Pod)]\n+#[derive(Debug)]\n #[repr(C)]\n pub struct RLimit64 {\n-    cur: u64,\n-    max: u64,\n+    cur: AtomicU64,\n+    max: AtomicU64,\n }\n \n impl RLimit64 {\n-    pub fn new(cur: u64, max: u64) -> Self {\n-        Self { cur, max }\n+    pub fn new(cur_: u64, max_: u64) -> Self {\n+        Self {\n+            cur: AtomicU64::new(cur_),\n+            max: AtomicU64::new(max_),\n+        }\n     }\n \n     pub fn get_cur(&self) -> u64 {\n-        self.cur\n+        self.cur.load(Ordering::Relaxed)\n     }\n \n     pub fn get_max(&self) -> u64 {\n-        self.max\n+        self.max.load(Ordering::Relaxed)\n+    }\n+\n+    pub fn get_pod(&self) -> [u64; 2] {\n+        [self.get_cur(), self.get_max()]\n+    }\n+\n+    pub fn set_from_pod(&self, rlim_pod: [u64; 2]) {\n+        self.cur.store(rlim_pod[0], Ordering::Relaxed);\n+        self.max.store(rlim_pod[1], Ordering::Relaxed);",
+          "body": "First of all, I suggest refactoring this method to `set_cur_and_max(&self, new_cur: u64, new_max: u64)`. This semantic of this interface is more clear and decoupled from the system call layer.\r\n\r\nSecond, in Rust, we really like to keep invariants of structs with proper encapsulation and careful interface design. For `RLimit64`, it would be great if we can maintain the invariant that `self.cur <= self.max`. So instead of having two separate `set_from_pod` and `is_valid_pod` methods, we suggest combing them into one.\r\n\r\n```rust\r\nimpl RLimit64 {\r\n    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\r\n        todo!()\r\n    }\r\n\r\n    pub fn set_cur_and_max(&self, new_cur: u64, new_max: u64) -> Result<()> {\r\n        todo!()\r\n    }\r\n\r\n    // Deprecated this method:\r\n    // pub fn is_valid(&self) -> bool { ... }\r\n}\r\n```\r\n\r\nThis way, it will be impossible for the client of `RLimit64` to mess up.\r\n\r\nIf you think it is necessary to have a C equivalent to `RLimit64` that does not enforce this invariant, then define another version.\r\n\r\n```rust\r\npub struct RawRLimit64 {\r\n    pub max: u64,\r\n    pub cur: u64,\r\n}\r\n\r\nimpl TryFrom<RawRLimit64> for RLimit64 {\r\n    type Error = Error;\r\n\r\n    fn try_from(raw_value: RawRLimit64) -> Result<Self, Self::Error> { todo!() }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-27T02:31:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 409,
+          "diff_hunk": "@@ -358,12 +404,16 @@ impl Vmar_ {\n         let mut inner = self.inner.write();\n         let last_mapping = inner.vm_mappings.find_one(&(old_map_end - 1)).unwrap();\n         let last_mapping_addr = last_mapping.map_to_addr();\n-        let last_mapping = inner.vm_mappings.remove(&last_mapping_addr).unwrap();\n-\n         let extra_mapping_start = last_mapping.map_end();\n+\n+        if !inner.check_expand_size(new_map_end - extra_mapping_start) {",
+          "body": "You can change the return value of `check_expand_size` to `Result<()>`, and move the  `return_errno_with_message` statement into the check function, then you can invoke `inner.check_expand_size(..)?` directly when you do checking."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 654,
+          "diff_hunk": "@@ -587,9 +637,25 @@ impl<R1, R2> VmarMapOptions<R1, R2> {\n             handle_page_faults_around,\n         } = self;\n \n+        let mut inner = parent.0.inner.write();\n+\n+        if !inner.check_expand_size(map_size) {\n+            if can_overwrite {\n+                let offset = offset.ok_or(Error::with_message(\n+                    Errno::EINVAL,\n+                    \"offset cannot be None since can overwrite is set\",\n+                ))?;\n+                // MAP_FIXED may remove pages overlapped with requested mapping.\n+                let expand_size = map_size - inner.count_overlap_size(offset..offset + map_size);\n+                if !inner.check_expand_size(expand_size) {\n+                    return_errno_with_message!(Errno::ENOMEM, \"address space limit overflow\");\n+                }\n+            }\n+            return_errno_with_message!(Errno::ENOMEM, \"address space limit overflow\");",
+          "body": "The code style can be improved with the new `check_expand_size` that returns `Result`:\r\n\r\n```rust\r\n        let expand_size = if can_overwrite {\r\n            let offset = offset.ok_or(Error::with_message(\r\n                Errno::EINVAL,\r\n                \"offset cannot be None since can overwrite is set\",\r\n            ))?;\r\n            // MAP_FIXED may remove pages overlapped with requested mapping.\r\n            map_size - inner.count_overlap_size(offset..offset + map_size)\r\n        } else {\r\n            map_size\r\n        };\r\n        inner.check_expand_size(expand_size)?;\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 124,
+          "diff_hunk": "@@ -120,15 +121,62 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes",
+          "body": "Add `.`."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 150,
+          "diff_hunk": "@@ -120,15 +121,62 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n         }\n     }\n \n+    /// Returns true if the calling process may expand its mapped\n+    /// memory by the passed size.\n+    fn check_expand_size(&mut self, expand_size: usize) -> bool {\n+        if let Some(process) = Process::current() {\n+            u64::try_from(self.total_vm + expand_size).unwrap()\n+                <= process\n+                    .resource_limits()\n+                    .get_rlimit(ResourceType::RLIMIT_AS)\n+                    .get_cur()\n+        } else {\n+            true\n+        }\n+    }\n+\n+    /// Insert a `VmMapping` into the `Vmar`.",
+          "body": "`Insert` -> `Inserts`, and check the others."
+        },
+        {
+          "path": "kernel/src/process/rlimit.rs",
+          "line": 157,
+          "diff_hunk": "@@ -95,36 +101,47 @@ pub enum ResourceType {\n \n pub const RLIMIT_COUNT: usize = 16;\n \n-#[derive(Debug, Clone, Copy, Pod)]\n+#[derive(Debug)]\n #[repr(C)]\n pub struct RLimit64 {\n-    cur: u64,\n-    max: u64,\n+    cur: AtomicU64,\n+    max: AtomicU64,\n }\n \n impl RLimit64 {\n-    pub fn new(cur: u64, max: u64) -> Self {\n-        Self { cur, max }\n+    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\n+        if cur_ > max_ {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        Ok(Self {\n+            cur: AtomicU64::new(cur_),\n+            max: AtomicU64::new(max_),\n+        })\n     }\n \n     pub fn get_cur(&self) -> u64 {\n-        self.cur\n+        self.cur.load(Ordering::Relaxed)\n     }\n \n     pub fn get_max(&self) -> u64 {\n-        self.max\n+        self.max.load(Ordering::Relaxed)\n     }\n \n-    pub fn is_valid(&self) -> bool {\n-        self.cur <= self.max\n+    pub fn set_cur_and_max(&self, new_cur: u64, new_max: u64) -> Result<()> {\n+        if new_cur > new_max {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        self.cur.store(new_cur, Ordering::Relaxed);",
+          "body": "I'm not sure whether `Relaxed` is enough here. Couldn't there be a scenario where a process's `rlimit` is simultaneously being stored and loaded? Or is the order of operations irrelevant in such cases?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-27T03:20:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 654,
+          "diff_hunk": "@@ -587,9 +637,25 @@ impl<R1, R2> VmarMapOptions<R1, R2> {\n             handle_page_faults_around,\n         } = self;\n \n+        let mut inner = parent.0.inner.write();\n+\n+        if !inner.check_expand_size(map_size) {\n+            if can_overwrite {\n+                let offset = offset.ok_or(Error::with_message(\n+                    Errno::EINVAL,\n+                    \"offset cannot be None since can overwrite is set\",\n+                ))?;\n+                // MAP_FIXED may remove pages overlapped with requested mapping.\n+                let expand_size = map_size - inner.count_overlap_size(offset..offset + map_size);\n+                if !inner.check_expand_size(expand_size) {\n+                    return_errno_with_message!(Errno::ENOMEM, \"address space limit overflow\");\n+                }\n+            }\n+            return_errno_with_message!(Errno::ENOMEM, \"address space limit overflow\");",
+          "body": "When doing `mmap`, Linux checks address space resource limits in this way: First, check once according to `expand_size == map_size`. If the previous check fails, and `MAP_FIXED` is set, Linux will calculate the number of pages that will be unmapped because of this `mmap`, and then check according to `expand_size == map_size - unmap_size`. This can avoid traversing the corresponding `VmMapping`s in the checks before every `mmap(MAP_FIXED)`s.\r\n\r\n Linux's approach:\r\n\r\n```c\r\n\t/* Check against address space limit. */\r\n\tif (!may_expand_vm(mm, vm_flags, len >> PAGE_SHIFT)) {\r\n\t\tunsigned long nr_pages;\r\n\r\n\t\t/*\r\n\t\t * MAP_FIXED may remove pages of mappings that intersects with\r\n\t\t * requested mapping. Account for the pages it would unmap.\r\n\t\t */\r\n\t\tnr_pages = count_vma_pages_range(mm, addr, end);\r\n\r\n\t\tif (!may_expand_vm(mm, vm_flags,\r\n\t\t\t\t\t(len >> PAGE_SHIFT) - nr_pages))\r\n\t\t\treturn -ENOMEM;\r\n\t}\r\n```\r\n\r\nTherefore, maybe the code below is better?\r\n\r\n```rust\r\n        inner.check_expand_size(map_size).or_else(|e| {\r\n            if can_overwrite {\r\n                let offset = offset.ok_or(Error::with_message(\r\n                    Errno::EINVAL,\r\n                    \"offset cannot be None since can overwrite is set\",\r\n                ))?;\r\n                // MAP_FIXED may remove pages overlapped with requested mapping.\r\n                let expand_size = map_size - inner.count_overlap_size(offset..offset + map_size);\r\n                inner.check_expand_size(expand_size)\r\n            } else {\r\n                Err(e)\r\n            }\r\n        })?;\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-27T03:28:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 654,
+          "diff_hunk": "@@ -587,9 +637,25 @@ impl<R1, R2> VmarMapOptions<R1, R2> {\n             handle_page_faults_around,\n         } = self;\n \n+        let mut inner = parent.0.inner.write();\n+\n+        if !inner.check_expand_size(map_size) {\n+            if can_overwrite {\n+                let offset = offset.ok_or(Error::with_message(\n+                    Errno::EINVAL,\n+                    \"offset cannot be None since can overwrite is set\",\n+                ))?;\n+                // MAP_FIXED may remove pages overlapped with requested mapping.\n+                let expand_size = map_size - inner.count_overlap_size(offset..offset + map_size);\n+                if !inner.check_expand_size(expand_size) {\n+                    return_errno_with_message!(Errno::ENOMEM, \"address space limit overflow\");\n+                }\n+            }\n+            return_errno_with_message!(Errno::ENOMEM, \"address space limit overflow\");",
+          "body": "I agree, this is a more suitable approach."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-27T04:21:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/rlimit.rs",
+          "line": 157,
+          "diff_hunk": "@@ -95,36 +101,47 @@ pub enum ResourceType {\n \n pub const RLIMIT_COUNT: usize = 16;\n \n-#[derive(Debug, Clone, Copy, Pod)]\n+#[derive(Debug)]\n #[repr(C)]\n pub struct RLimit64 {\n-    cur: u64,\n-    max: u64,\n+    cur: AtomicU64,\n+    max: AtomicU64,\n }\n \n impl RLimit64 {\n-    pub fn new(cur: u64, max: u64) -> Self {\n-        Self { cur, max }\n+    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\n+        if cur_ > max_ {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        Ok(Self {\n+            cur: AtomicU64::new(cur_),\n+            max: AtomicU64::new(max_),\n+        })\n     }\n \n     pub fn get_cur(&self) -> u64 {\n-        self.cur\n+        self.cur.load(Ordering::Relaxed)\n     }\n \n     pub fn get_max(&self) -> u64 {\n-        self.max\n+        self.max.load(Ordering::Relaxed)\n     }\n \n-    pub fn is_valid(&self) -> bool {\n-        self.cur <= self.max\n+    pub fn set_cur_and_max(&self, new_cur: u64, new_max: u64) -> Result<()> {\n+        if new_cur > new_max {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        self.cur.store(new_cur, Ordering::Relaxed);",
+          "body": "Linux synchronizes `rlim` in this way: \r\n\r\nSynchronize `getrlimit` and `setrlimit` with a lock. Read only `rlim_cur` or `rlim_max` without synchronization.\r\n\r\n```c\r\nstruct signal_struct {\r\n\t// ...\r\n\t/*\r\n\t * We don't bother to synchronize most readers of this at all,\r\n\t * because there is no reader checking a limit that actually needs\r\n\t * to get both rlim_cur and rlim_max atomically, and either one\r\n\t * alone is a single word that can safely be read normally.\r\n\t * getrlimit/setrlimit use task_lock(current->group_leader) to\r\n\t * protect this instead of the siglock, because they really\r\n\t * have no need to disable irqs.\r\n\t */\r\n\tstruct rlimit rlim[RLIM_NLIMITS];\r\n\t// ...\r\n}\r\n\r\nstatic inline unsigned long task_rlimit(const struct task_struct *task,\r\n\t\tunsigned int limit)\r\n{\r\n\treturn READ_ONCE(task->signal->rlim[limit].rlim_cur);\r\n}\r\n\r\nstatic inline unsigned long task_rlimit_max(const struct task_struct *task,\r\n\t\tunsigned int limit)\r\n{\r\n\treturn READ_ONCE(task->signal->rlim[limit].rlim_max);\r\n}\r\n```\r\n\r\nThe `READ_ONCE` and `WRITE_ONCE` uses `volatile` read and write, which is similar with `std::atomic(std::memory_order_relaxed)`.\r\n\r\nSo maybe we can reorganize `RLimit64` into:\r\n\r\n```rust\r\npub struct RLimit64 {\r\n    cur: AtomicU64,\r\n    max: AtomicU64,\r\n    cur_and_max: AtomicU128,\r\n}\r\n\r\nimpl RLimit64 {\r\n    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\r\n        if cur_ > max_ {\r\n            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\r\n        }\r\n        let combined = ((cur_ as u128) << 64) | (max_ as u128);\r\n        Ok(Self {\r\n            cur: AtomicU64::new(cur_),\r\n            max: AtomicU64::new(max_),\r\n            cur_and_max: AtomicU128::new(combined),\r\n        })\r\n    }\r\n\r\n    /// Gets the current rlimit without synchronization.\r\n    pub fn get_cur(&self) -> u64 {\r\n        self.cur.load(Ordering::Relaxed)\r\n    }\r\n\r\n    /// Gets the max rlimit without synchronization.\r\n    pub fn get_max(&self) -> u64 {\r\n        self.max.load(Ordering::Relaxed)\r\n    }\r\n\r\n    /// Gets the rlimit with synchronization.\r\n    ///\r\n    /// Only called when handling the `getrlimit` or `prlimit` syscall.\r\n    pub fn get_cur_and_max(&self) -> [u64; 2] {\r\n        let combined = self.cur_and_max.load(Ordering::Acquire);\r\n        let cur = (combined >> 64) as u64;\r\n        let max = combined as u64;\r\n        [cur, max]\r\n    }\r\n\r\n    /// Sets the rlimit with synchronization.\r\n    ///\r\n    /// Only called when handling the `setrlimit` or `prlimit` syscall.\r\n    pub fn set_cur_and_max(&self, new_cur: u64, new_max: u64) -> Result<()> {\r\n        if new_cur > new_max {\r\n            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\r\n        }\r\n        let combined = ((new_cur as u128) << 64) | (new_max as u128);\r\n        self.cur_and_max.store(combined, Ordering::Release);\r\n        self.cur.store(new_cur, Ordering::Relaxed);\r\n        self.max.store(new_max, Ordering::Relaxed);\r\n        Ok(())\r\n    }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-27T07:02:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/rlimit.rs",
+          "line": 157,
+          "diff_hunk": "@@ -95,36 +101,47 @@ pub enum ResourceType {\n \n pub const RLIMIT_COUNT: usize = 16;\n \n-#[derive(Debug, Clone, Copy, Pod)]\n+#[derive(Debug)]\n #[repr(C)]\n pub struct RLimit64 {\n-    cur: u64,\n-    max: u64,\n+    cur: AtomicU64,\n+    max: AtomicU64,\n }\n \n impl RLimit64 {\n-    pub fn new(cur: u64, max: u64) -> Self {\n-        Self { cur, max }\n+    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\n+        if cur_ > max_ {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        Ok(Self {\n+            cur: AtomicU64::new(cur_),\n+            max: AtomicU64::new(max_),\n+        })\n     }\n \n     pub fn get_cur(&self) -> u64 {\n-        self.cur\n+        self.cur.load(Ordering::Relaxed)\n     }\n \n     pub fn get_max(&self) -> u64 {\n-        self.max\n+        self.max.load(Ordering::Relaxed)\n     }\n \n-    pub fn is_valid(&self) -> bool {\n-        self.cur <= self.max\n+    pub fn set_cur_and_max(&self, new_cur: u64, new_max: u64) -> Result<()> {\n+        if new_cur > new_max {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        self.cur.store(new_cur, Ordering::Relaxed);",
+          "body": "> Synchronize getrlimit and setrlimit with a lock. Read only rlim_cur or rlim_max without synchronization.\r\n\r\nTo be honest, I am still a little bit confused. \r\n\r\n> * because there is no reader checking a limit that actually needs\r\n\t * to get both rlim_cur and rlim_max atomically, and either one\r\n\t * alone is a single word that can safely be read normally.\r\n\r\nAccording to these comments, it seems that we only need to ensures the `set_cur_and_max` to be an atomic instruction. So we may have something like this:\r\n\r\n```rust\r\npub struct RLimit64 {\r\n    cur: AtomicU64,\r\n    max: AtomicU64,\r\n    lock: SpinLock<()>,\r\n}\r\n\r\npub fn set_cur_and_max(&self, new_cur: u64, new_max: u64) -> Result<()> {\r\n    ....\r\n    let guard = self.lock.lock();\r\n    ...// set rlimit\r\n}\r\n``` \r\n\r\n```rust\r\n   pub fn set_cur_and_max(&self, new_cur: u64, new_max: u64) -> Result<()> {\r\n        if new_cur > new_max {\r\n            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\r\n        }\r\n        let combined = ((new_cur as u128) << 64) | (new_max as u128);\r\n        self.cur_and_max.store(combined, Ordering::Release);\r\n        self.cur.store(new_cur, Ordering::Relaxed);\r\n        self.max.store(new_max, Ordering::Relaxed);\r\n        Ok(())\r\n    }\r\n```\r\n\r\nI think this approach might not work. When there are two set operations happening simultaneously, even if `cur_and_max` is atomic, the storage of `cur` and `max` could be unordered. This might result in storing the `cur` from the first operation and the `max` from the second operation.\r\n\r\nNote that I feel that our locking mechanisms related to processes seem to differ significantly from Linux's. Currently, some operations are indeed quite awkward, and it might be necessary to make relatively substantial modifications in a follow-up PR.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-27T08:36:38Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T07:42:19Z",
+      "body": "A general advice is to return early on error to avoid the nested code blocks.\r\n\r\nFor example, this function \r\n\r\n```rust\r\n    /// Removes a `VmMapping` based on the provided key from the `Vmar`.\r\n    fn remove(&mut self, key: &Vaddr) -> Option<VmMapping> {\r\n        if let Some(vm_mapping) = self.vm_mappings.remove(key) {\r\n            self.total_vm -= vm_mapping.map_size();\r\n            Some(vm_mapping)\r\n        } else {\r\n            None\r\n        }\r\n    }\r\n```\r\n\r\ncan be simplified to the following form.\r\n\r\n```rust\r\n    /// Removes a `VmMapping` based on the provided key from the `Vmar`.\r\n    fn remove(&mut self, key: &Vaddr) -> Option<VmMapping> {\r\n        let vm_mapping = self.vm_mappings.remove(key)?\r\n        self.total_vm -= vm_mapping.map_size();\r\n        Some(vm_mapping)\r\n    }\r\n```\r\n\r\nAnd this function\r\n\r\n```rust\r\n    fn check_expand_size(&mut self, expand_size: usize) -> Result<()> {\r\n        if let Some(process) = Process::current() {\r\n            let rlimt_as = process\r\n                .resource_limits()\r\n                .get_rlimit(ResourceType::RLIMIT_AS)\r\n                .get_cur();\r\n            if u64::try_from(self.total_vm + expand_size).unwrap() > rlimt_as {\r\n                return_errno_with_message!(Errno::ENOMEM, \"address space limit overflow\");\r\n            }\r\n        }\r\n        Ok(())\r\n    }\r\n```\r\n\r\ncan be rewritten to have ZERO nested code blocks.\r\n\r\n```rust\r\n    fn check_expand_size(&mut self, expand_size: usize) -> Result<()> {\r\n        let Some(process) = Process::current() else {\r\n        \t// Actually, I am wondering if this branch is even reachable.\r\n        \t// Does it?\r\n        \treturn None;\r\n        }\r\n\r\n        let rlimt_as = process\r\n            .resource_limits()\r\n            .get_rlimit(ResourceType::RLIMIT_AS)\r\n            .get_cur();\r\n        let new_total_vm = self.total_vm.checked_add(expand_size)?;\r\n        if new_total_vm > rlimt_as {\r\n            return_errno_with_message!(Errno::ENOMEM, \"address space limit overflow\");\r\n        }\r\n        Ok(())\r\n    }\r\n```",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 144,
+          "diff_hunk": "@@ -120,15 +121,63 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes.\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n         }\n     }\n \n+    /// Returns true if the calling process may expand its mapped\n+    /// memory by the passed size.\n+    fn check_expand_size(&mut self, expand_size: usize) -> Result<()> {\n+        if let Some(process) = Process::current() {\n+            let rlimt_as = process\n+                .resource_limits()\n+                .get_rlimit(ResourceType::RLIMIT_AS)\n+                .get_cur();\n+            if u64::try_from(self.total_vm + expand_size).unwrap() > rlimt_as {",
+          "body": "Potential integer overflow in `self.total_vm + expand_size`.\r\n\r\nIn the foreseeable future, Asterinas will only support 32-bit CPU. So `u64` is same as `usize` and you can use `_ as usize` instead."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 136,
+          "diff_hunk": "@@ -120,15 +121,63 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes.\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n         }\n     }\n \n+    /// Returns true if the calling process may expand its mapped",
+          "body": "```rust\r\n/// Returns `Ok` if ...\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T11:59:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 144,
+          "diff_hunk": "@@ -120,15 +121,63 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes.\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n         }\n     }\n \n+    /// Returns true if the calling process may expand its mapped\n+    /// memory by the passed size.\n+    fn check_expand_size(&mut self, expand_size: usize) -> Result<()> {\n+        if let Some(process) = Process::current() {\n+            let rlimt_as = process\n+                .resource_limits()\n+                .get_rlimit(ResourceType::RLIMIT_AS)\n+                .get_cur();\n+            if u64::try_from(self.total_vm + expand_size).unwrap() > rlimt_as {",
+          "body": "I got it. The branch below is reachable when some tasks unassociated with a process calls `mmap`.\r\n\r\n```rust\r\n    fn check_expand_size(&mut self, expand_size: usize) -> Result<()> {\r\n        let Some(process) = Process::current() else {\r\n        \t// Actually, I am wondering if this branch is even reachable.\r\n        \t// Does it?\r\n        \treturn None;\r\n        }\r\n```\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T12:11:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 144,
+          "diff_hunk": "@@ -120,15 +121,63 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes.\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n         }\n     }\n \n+    /// Returns true if the calling process may expand its mapped\n+    /// memory by the passed size.\n+    fn check_expand_size(&mut self, expand_size: usize) -> Result<()> {\n+        if let Some(process) = Process::current() {\n+            let rlimt_as = process\n+                .resource_limits()\n+                .get_rlimit(ResourceType::RLIMIT_AS)\n+                .get_cur();\n+            if u64::try_from(self.total_vm + expand_size).unwrap() > rlimt_as {",
+          "body": "But how is that possible? I mean that you have to be a process to do system calls"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T12:14:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 144,
+          "diff_hunk": "@@ -120,15 +121,63 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes.\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n         }\n     }\n \n+    /// Returns true if the calling process may expand its mapped\n+    /// memory by the passed size.\n+    fn check_expand_size(&mut self, expand_size: usize) -> Result<()> {\n+        if let Some(process) = Process::current() {\n+            let rlimt_as = process\n+                .resource_limits()\n+                .get_rlimit(ResourceType::RLIMIT_AS)\n+                .get_cur();\n+            if u64::try_from(self.total_vm + expand_size).unwrap() > rlimt_as {",
+          "body": "Sorry, I made a mistake. Some tasks unassociated with a process can call `VmarMapOptions::build`.\r\n\r\n```rust\r\n    /// Creates the mapping and adds it to the parent VMAR.\r\n    ///\r\n    /// All options will be checked at this point.\r\n    ///\r\n    /// On success, the virtual address of the new mapping is returned.\r\n    pub fn build(self) -> Result<Vaddr> {\r\n        ...\r\n        let process = Process::current().unwrap();\r\n        ...\r\n    }\r\n```\r\n\r\nAfter bootstrap, it panics at the `unwrap`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T01:45:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/prlimit64.rs",
+          "line": 56,
+          "diff_hunk": "@@ -42,18 +42,18 @@ pub fn sys_prlimit64(\n         \"pid = {}, resource = {:?}, new_rlim_addr = 0x{:x}, old_rlim_addr = 0x{:x}\",\n         pid, resource, new_rlim_addr, old_rlim_addr\n     );\n-    let mut resource_limits = ctx.process.resource_limits().lock();\n+    let resource_limits = ctx.process.resource_limits();\n     if old_rlim_addr != 0 {\n         let rlimit = resource_limits.get_rlimit(resource);\n-        ctx.user_space().write_val(old_rlim_addr, rlimit)?;\n+        let rlimit_raw = rlimit.get_cur_and_max();\n+        ctx.user_space().write_val(old_rlim_addr, &rlimit_raw)?;\n     }\n     if new_rlim_addr != 0 {\n-        let new_rlimit: RLimit64 = ctx.user_space().read_val(new_rlim_addr)?;\n-        debug!(\"new_rlimit = {:?}\", new_rlimit);\n-        if !new_rlimit.is_valid() {\n-            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n-        }\n-        *resource_limits.get_rlimit_mut(resource) = new_rlimit;\n+        let new_rlimit_raw: [u64; 2] = ctx.user_space().read_val(new_rlim_addr)?;\n+        debug!(\"new_rlimit = {:?}\", new_rlimit_raw);\n+        resource_limits\n+            .get_rlimit(resource)\n+            .set_cur_and_max(new_rlimit_raw[0], new_rlimit_raw[1])?;",
+          "body": "Define a `RawRlimit64` type explicitly.\r\n\r\n```rust\r\n#[repr(C)]\r\npub struct RawRlimit64 {\r\n    pub current: u64,\r\n    pub max: u64\r\n}\r\n```\r\n\r\nWhile `RawRlimit64` has the same memory layout as `[u64; 2]`, it is more readable and less error-prone to use `RawRlimit64`. With `RawRlimit64`, we embed the knowledge of the first number being the current value and the second one being the maximum value into the type, rather than spreading this knowledge all over the codebase. And the resulting user code is more readable.\r\n\r\n```rust\r\n        resource_limits\r\n            .get_rlimit(resource)\r\n            .set_cur_and_max(new_raw.current, new_raw.max)?;\r\n```"
+        },
+        {
+          "path": "kernel/src/process/rlimit.rs",
+          "line": 137,
+          "diff_hunk": "@@ -95,36 +101,64 @@ pub enum ResourceType {\n \n pub const RLIMIT_COUNT: usize = 16;\n \n-#[derive(Debug, Clone, Copy, Pod)]\n+#[derive(Debug)]\n #[repr(C)]\n pub struct RLimit64 {\n-    cur: u64,\n-    max: u64,\n+    cur: AtomicU64,\n+    max: AtomicU64,\n+    lock: SpinLock<()>,\n }\n \n impl RLimit64 {\n-    pub fn new(cur: u64, max: u64) -> Self {\n-        Self { cur, max }\n+    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\n+        if cur_ > max_ {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        Ok(Self {\n+            cur: AtomicU64::new(cur_),\n+            max: AtomicU64::new(max_),\n+            lock: SpinLock::new(()),\n+        })\n     }\n \n+    /// Gets the current rlimit without synchronization.\n     pub fn get_cur(&self) -> u64 {\n-        self.cur\n+        self.cur.load(Ordering::Relaxed)\n     }\n \n+    /// Gets the max rlimit without synchronization.\n     pub fn get_max(&self) -> u64 {\n-        self.max\n+        self.max.load(Ordering::Relaxed)\n     }\n \n-    pub fn is_valid(&self) -> bool {\n-        self.cur <= self.max\n+    /// Gets the rlimit with synchronization.\n+    ///\n+    /// Only called when handling the `getrlimit` or `prlimit` syscall.\n+    pub fn get_cur_and_max(&self) -> [u64; 2] {",
+          "body": "Returning `(u64, u64)` is better to convey the indention of this interface because they are two values of different roles, not two values of the same nature."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 142,
+          "diff_hunk": "@@ -120,15 +121,67 @@ pub(super) struct Vmar_ {\n struct VmarInner {\n     /// The mapped pages and associated metadata.\n     vm_mappings: IntervalSet<Vaddr, VmMapping>,\n+    /// The total mapped memory in bytes.\n+    total_vm: usize,\n }\n \n impl VmarInner {\n     const fn new() -> Self {\n         Self {\n             vm_mappings: IntervalSet::new(),\n+            total_vm: 0,\n         }\n     }\n \n+    /// Returns `Ok` if the calling process may expand its mapped\n+    /// memory by the passed size.\n+    fn check_expand_size(&mut self, expand_size: usize) -> Result<()> {\n+        let Some(process) = Process::current() else {\n+            return Ok(());",
+          "body": "Add a comment to explain why this branch is possible, although rare."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T05:55:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/rlimit.rs",
+          "line": 137,
+          "diff_hunk": "@@ -95,36 +101,64 @@ pub enum ResourceType {\n \n pub const RLIMIT_COUNT: usize = 16;\n \n-#[derive(Debug, Clone, Copy, Pod)]\n+#[derive(Debug)]\n #[repr(C)]\n pub struct RLimit64 {\n-    cur: u64,\n-    max: u64,\n+    cur: AtomicU64,\n+    max: AtomicU64,\n+    lock: SpinLock<()>,\n }\n \n impl RLimit64 {\n-    pub fn new(cur: u64, max: u64) -> Self {\n-        Self { cur, max }\n+    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\n+        if cur_ > max_ {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        Ok(Self {\n+            cur: AtomicU64::new(cur_),\n+            max: AtomicU64::new(max_),\n+            lock: SpinLock::new(()),\n+        })\n     }\n \n+    /// Gets the current rlimit without synchronization.\n     pub fn get_cur(&self) -> u64 {\n-        self.cur\n+        self.cur.load(Ordering::Relaxed)\n     }\n \n+    /// Gets the max rlimit without synchronization.\n     pub fn get_max(&self) -> u64 {\n-        self.max\n+        self.max.load(Ordering::Relaxed)\n     }\n \n-    pub fn is_valid(&self) -> bool {\n-        self.cur <= self.max\n+    /// Gets the rlimit with synchronization.\n+    ///\n+    /// Only called when handling the `getrlimit` or `prlimit` syscall.\n+    pub fn get_cur_and_max(&self) -> [u64; 2] {",
+          "body": "Maybe using `RawRLimit64` with `Pod` implemented in both `getrlimit` and `setrlimit` is a better approach? In this way, we don't need to consider the types and order of `cur` and `max` outside of `rlimit.rs`.\r\n\r\n```rust\r\nimpl RLimit64 {\r\n    /// Gets the raw rlimit with synchronization.\r\n    ///\r\n    /// Only called when handling the `getrlimit` or `prlimit` syscall.\r\n    pub fn get_raw_rlimit(&self) -> RawRLimit64 {\r\n        let _guard = self.lock.lock();\r\n        RawRLimit64 {\r\n            cur: self.get_cur(),\r\n            max: self.get_max(),\r\n        }\r\n    }\r\n\r\n    /// Sets the rlimit with synchronization.\r\n    ///\r\n    /// Only called when handling the `setrlimit` or `prlimit` syscall.\r\n    pub fn set_from_raw_rlimit(&self, raw_rlimit: &RawRLimit64) -> Result<()> {\r\n        if raw_rlimit.cur > raw_rlimit.max {\r\n            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\r\n        }\r\n        let _guard = self.lock.lock();\r\n        self.cur.store(raw_rlimit.cur, Ordering::Relaxed);\r\n        self.max.store(raw_rlimit.max, Ordering::Relaxed);\r\n        Ok(())\r\n    }\r\n}\r\n\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T10:59:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/rlimit.rs",
+          "line": 137,
+          "diff_hunk": "@@ -95,36 +101,64 @@ pub enum ResourceType {\n \n pub const RLIMIT_COUNT: usize = 16;\n \n-#[derive(Debug, Clone, Copy, Pod)]\n+#[derive(Debug)]\n #[repr(C)]\n pub struct RLimit64 {\n-    cur: u64,\n-    max: u64,\n+    cur: AtomicU64,\n+    max: AtomicU64,\n+    lock: SpinLock<()>,\n }\n \n impl RLimit64 {\n-    pub fn new(cur: u64, max: u64) -> Self {\n-        Self { cur, max }\n+    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\n+        if cur_ > max_ {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        Ok(Self {\n+            cur: AtomicU64::new(cur_),\n+            max: AtomicU64::new(max_),\n+            lock: SpinLock::new(()),\n+        })\n     }\n \n+    /// Gets the current rlimit without synchronization.\n     pub fn get_cur(&self) -> u64 {\n-        self.cur\n+        self.cur.load(Ordering::Relaxed)\n     }\n \n+    /// Gets the max rlimit without synchronization.\n     pub fn get_max(&self) -> u64 {\n-        self.max\n+        self.max.load(Ordering::Relaxed)\n     }\n \n-    pub fn is_valid(&self) -> bool {\n-        self.cur <= self.max\n+    /// Gets the rlimit with synchronization.\n+    ///\n+    /// Only called when handling the `getrlimit` or `prlimit` syscall.\n+    pub fn get_cur_and_max(&self) -> [u64; 2] {",
+          "body": "> Maybe using `RawRLimit64` with `Pod` implemented in both `getrlimit` and `setrlimit` is a better approach?\r\n\r\nI also thought of this solution, but this is no good. The thing is that `RawRLimit64` is introduced to interact with the C code (i.e., the Linux ABI). But `Process` is our Rust-native kernel objects, which should not be burdened with the C compatibility concerns. \r\n\r\nI think the interface `pub fn get_cur_and_max(&self) -> (u64, u64)` is clear enough as the function name has specified the meaning of the two returned values. The same is true for `pub fn set_cur_and_max(&self, new_cur: u64, new_max: u64) -> Result<()>`.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T11:36:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/rlimit.rs",
+          "line": 137,
+          "diff_hunk": "@@ -95,36 +101,64 @@ pub enum ResourceType {\n \n pub const RLIMIT_COUNT: usize = 16;\n \n-#[derive(Debug, Clone, Copy, Pod)]\n+#[derive(Debug)]\n #[repr(C)]\n pub struct RLimit64 {\n-    cur: u64,\n-    max: u64,\n+    cur: AtomicU64,\n+    max: AtomicU64,\n+    lock: SpinLock<()>,\n }\n \n impl RLimit64 {\n-    pub fn new(cur: u64, max: u64) -> Self {\n-        Self { cur, max }\n+    pub fn new(cur_: u64, max_: u64) -> Result<Self> {\n+        if cur_ > max_ {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid rlimit\");\n+        }\n+        Ok(Self {\n+            cur: AtomicU64::new(cur_),\n+            max: AtomicU64::new(max_),\n+            lock: SpinLock::new(()),\n+        })\n     }\n \n+    /// Gets the current rlimit without synchronization.\n     pub fn get_cur(&self) -> u64 {\n-        self.cur\n+        self.cur.load(Ordering::Relaxed)\n     }\n \n+    /// Gets the max rlimit without synchronization.\n     pub fn get_max(&self) -> u64 {\n-        self.max\n+        self.max.load(Ordering::Relaxed)\n     }\n \n-    pub fn is_valid(&self) -> bool {\n-        self.cur <= self.max\n+    /// Gets the rlimit with synchronization.\n+    ///\n+    /// Only called when handling the `getrlimit` or `prlimit` syscall.\n+    pub fn get_cur_and_max(&self) -> [u64; 2] {",
+          "body": "I got it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-06T03:22:00Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

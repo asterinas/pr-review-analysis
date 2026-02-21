@@ -1,0 +1,93 @@
+{
+  "number": 2154,
+  "title": "Add the `msync` system call based on an inefficient implementation",
+  "url": "https://github.com/asterinas/asterinas/pull/2154",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2025-06-10T13:45:09Z",
+  "merged_at": "2025-06-15T08:25:37Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-10T13:48:27Z",
+      "body": "Copilot encountered an error and was unable to review this pull request. You can try again by re-requesting a review.",
+      "comments": []
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-11T02:58:51Z",
+      "body": "Good job to implement `msync`! Most of the changes looks good to me. \r\n\r\n> MS_INVALIDATE is not supported yet, so msync03 and msync04 LTP are not enabled.\r\n\r\nHave you tried enabling the gVisor `msync` test?",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/msync.rs",
+          "line": 49,
+          "diff_hunk": "@@ -1,9 +1,64 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use align_ext::AlignExt;\n+\n use super::SyscallReturn;\n-use crate::prelude::*;\n+use crate::{prelude::*, thread::kernel_thread::ThreadOptions};\n+\n+bitflags! {\n+    /// Flags for `msync`.\n+    ///\n+    /// See <https://elixir.bootlin.com/linux/v6.15.1/source/include/uapi/asm-generic/mman-common.h#L42>.\n+    pub struct MsyncFlags: i32 {\n+        /// Performs `msync` asynchronously.\n+        const MS_ASYNC      = 0x01;\n+        /// Invalidate other mappings of the same file.\n+        const MS_INVALIDATE = 0x02;\n+        /// Performs `msync` synchronously.\n+        const MS_SYNC       = 0x04;\n+    }\n+}\n+\n+pub fn sys_msync(start: Vaddr, size: usize, flag: i32, ctx: &Context) -> Result<SyscallReturn> {\n+    let flags = MsyncFlags::from_bits(flag).ok_or_else(|| Error::new(Errno::EINVAL))?;\n+    if start % PAGE_SIZE != 0 || flags.contains(MsyncFlags::MS_ASYNC | MsyncFlags::MS_SYNC) {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    if flags.contains(MsyncFlags::MS_INVALIDATE) {\n+        warn!(\"`MS_INVALIDATE` not supported yet\");\n+    }\n+\n+    let range = start..start.wrapping_add(size).align_up(PAGE_SIZE);\n+\n+    let user_space = ctx.user_space();\n+    let root_vmar = user_space.root_vmar().dup()?;\n+    let guard = root_vmar.query(range.clone());\n+    let mut iter = guard.iter();\n+\n+    let Some(mapping) = iter.next() else {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on an unmapped range\");\n+    };\n+\n+    if mapping.map_to_addr() > start || mapping.map_end() < range.end {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on a partially mapped range\");\n+    }\n+\n+    let inode = mapping\n+        .inode()\n+        .ok_or_else(|| Error::new(Errno::ENOMEM))?",
+          "body": "I guess if the mapping is not file-backed, `msync` will do other operations or ignore it instead of returning an error."
+        },
+        {
+          "path": "kernel/src/syscall/msync.rs",
+          "line": 44,
+          "diff_hunk": "@@ -1,9 +1,64 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use align_ext::AlignExt;\n+\n use super::SyscallReturn;\n-use crate::prelude::*;\n+use crate::{prelude::*, thread::kernel_thread::ThreadOptions};\n+\n+bitflags! {\n+    /// Flags for `msync`.\n+    ///\n+    /// See <https://elixir.bootlin.com/linux/v6.15.1/source/include/uapi/asm-generic/mman-common.h#L42>.\n+    pub struct MsyncFlags: i32 {\n+        /// Performs `msync` asynchronously.\n+        const MS_ASYNC      = 0x01;\n+        /// Invalidate other mappings of the same file.\n+        const MS_INVALIDATE = 0x02;\n+        /// Performs `msync` synchronously.\n+        const MS_SYNC       = 0x04;\n+    }\n+}\n+\n+pub fn sys_msync(start: Vaddr, size: usize, flag: i32, ctx: &Context) -> Result<SyscallReturn> {\n+    let flags = MsyncFlags::from_bits(flag).ok_or_else(|| Error::new(Errno::EINVAL))?;\n+    if start % PAGE_SIZE != 0 || flags.contains(MsyncFlags::MS_ASYNC | MsyncFlags::MS_SYNC) {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    if flags.contains(MsyncFlags::MS_INVALIDATE) {\n+        warn!(\"`MS_INVALIDATE` not supported yet\");\n+    }\n+\n+    let range = start..start.wrapping_add(size).align_up(PAGE_SIZE);\n+\n+    let user_space = ctx.user_space();\n+    let root_vmar = user_space.root_vmar().dup()?;\n+    let guard = root_vmar.query(range.clone());\n+    let mut iter = guard.iter();\n+\n+    let Some(mapping) = iter.next() else {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on an unmapped range\");\n+    };\n+\n+    if mapping.map_to_addr() > start || mapping.map_end() < range.end {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on a partially mapped range\");",
+          "body": "Does this mean it will only process one mapping? Could there be multiple mappings within this range?"
+        },
+        {
+          "path": "kernel/src/syscall/msync.rs",
+          "line": 15,
+          "diff_hunk": "@@ -1,9 +1,64 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use align_ext::AlignExt;\n+\n use super::SyscallReturn;\n-use crate::prelude::*;\n+use crate::{prelude::*, thread::kernel_thread::ThreadOptions};\n+\n+bitflags! {\n+    /// Flags for `msync`.\n+    ///\n+    /// See <https://elixir.bootlin.com/linux/v6.15.1/source/include/uapi/asm-generic/mman-common.h#L42>.\n+    pub struct MsyncFlags: i32 {\n+        /// Performs `msync` asynchronously.\n+        const MS_ASYNC      = 0x01;\n+        /// Invalidate other mappings of the same file.",
+          "body": "Invalidate -> Invalidates"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-13T01:19:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/msync.rs",
+          "line": 49,
+          "diff_hunk": "@@ -1,9 +1,64 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use align_ext::AlignExt;\n+\n use super::SyscallReturn;\n-use crate::prelude::*;\n+use crate::{prelude::*, thread::kernel_thread::ThreadOptions};\n+\n+bitflags! {\n+    /// Flags for `msync`.\n+    ///\n+    /// See <https://elixir.bootlin.com/linux/v6.15.1/source/include/uapi/asm-generic/mman-common.h#L42>.\n+    pub struct MsyncFlags: i32 {\n+        /// Performs `msync` asynchronously.\n+        const MS_ASYNC      = 0x01;\n+        /// Invalidate other mappings of the same file.\n+        const MS_INVALIDATE = 0x02;\n+        /// Performs `msync` synchronously.\n+        const MS_SYNC       = 0x04;\n+    }\n+}\n+\n+pub fn sys_msync(start: Vaddr, size: usize, flag: i32, ctx: &Context) -> Result<SyscallReturn> {\n+    let flags = MsyncFlags::from_bits(flag).ok_or_else(|| Error::new(Errno::EINVAL))?;\n+    if start % PAGE_SIZE != 0 || flags.contains(MsyncFlags::MS_ASYNC | MsyncFlags::MS_SYNC) {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    if flags.contains(MsyncFlags::MS_INVALIDATE) {\n+        warn!(\"`MS_INVALIDATE` not supported yet\");\n+    }\n+\n+    let range = start..start.wrapping_add(size).align_up(PAGE_SIZE);\n+\n+    let user_space = ctx.user_space();\n+    let root_vmar = user_space.root_vmar().dup()?;\n+    let guard = root_vmar.query(range.clone());\n+    let mut iter = guard.iter();\n+\n+    let Some(mapping) = iter.next() else {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on an unmapped range\");\n+    };\n+\n+    if mapping.map_to_addr() > start || mapping.map_end() < range.end {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on a partially mapped range\");\n+    }\n+\n+    let inode = mapping\n+        .inode()\n+        .ok_or_else(|| Error::new(Errno::ENOMEM))?",
+          "body": "Oh yeah. The Linux manual does not mention such a case. But [the POSIX spec](https://pubs.opengroup.org/onlinepubs/9699919799/) says that it could do nothing."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-13T01:20:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/msync.rs",
+          "line": 44,
+          "diff_hunk": "@@ -1,9 +1,64 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use align_ext::AlignExt;\n+\n use super::SyscallReturn;\n-use crate::prelude::*;\n+use crate::{prelude::*, thread::kernel_thread::ThreadOptions};\n+\n+bitflags! {\n+    /// Flags for `msync`.\n+    ///\n+    /// See <https://elixir.bootlin.com/linux/v6.15.1/source/include/uapi/asm-generic/mman-common.h#L42>.\n+    pub struct MsyncFlags: i32 {\n+        /// Performs `msync` asynchronously.\n+        const MS_ASYNC      = 0x01;\n+        /// Invalidate other mappings of the same file.\n+        const MS_INVALIDATE = 0x02;\n+        /// Performs `msync` synchronously.\n+        const MS_SYNC       = 0x04;\n+    }\n+}\n+\n+pub fn sys_msync(start: Vaddr, size: usize, flag: i32, ctx: &Context) -> Result<SyscallReturn> {\n+    let flags = MsyncFlags::from_bits(flag).ok_or_else(|| Error::new(Errno::EINVAL))?;\n+    if start % PAGE_SIZE != 0 || flags.contains(MsyncFlags::MS_ASYNC | MsyncFlags::MS_SYNC) {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    if flags.contains(MsyncFlags::MS_INVALIDATE) {\n+        warn!(\"`MS_INVALIDATE` not supported yet\");\n+    }\n+\n+    let range = start..start.wrapping_add(size).align_up(PAGE_SIZE);\n+\n+    let user_space = ctx.user_space();\n+    let root_vmar = user_space.root_vmar().dup()?;\n+    let guard = root_vmar.query(range.clone());\n+    let mut iter = guard.iter();\n+\n+    let Some(mapping) = iter.next() else {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on an unmapped range\");\n+    };\n+\n+    if mapping.map_to_addr() > start || mapping.map_end() < range.end {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on a partially mapped range\");",
+          "body": "I speculate from the manual that there could be multiple mappings. But every page should be mapped. (VmMappings need to be contiguous)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-14T15:20:46Z",
+      "body": "Good job! Looks perfect except one place. See the comment below.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/msync.rs",
+          "line": 42,
+          "diff_hunk": "@@ -1,9 +1,88 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use align_ext::AlignExt;\n+\n use super::SyscallReturn;\n-use crate::prelude::*;\n+use crate::{prelude::*, thread::kernel_thread::ThreadOptions};\n+\n+bitflags! {\n+    /// Flags for `msync`.\n+    ///\n+    /// See <https://elixir.bootlin.com/linux/v6.15.1/source/include/uapi/asm-generic/mman-common.h#L42>.\n+    pub struct MsyncFlags: i32 {\n+        /// Performs `msync` asynchronously.\n+        const MS_ASYNC      = 0x01;\n+        /// Invalidates other mappings of the same file.\n+        const MS_INVALIDATE = 0x02;\n+        /// Performs `msync` synchronously.\n+        const MS_SYNC       = 0x04;\n+    }\n+}\n+\n+macro_rules! return_partially_mapped {\n+    () => {\n+        return_errno_with_message!(Errno::ENOMEM, \"`msync` called on a partially mapped range\")\n+    };\n+}\n+\n+pub fn sys_msync(start: Vaddr, size: usize, flag: i32, ctx: &Context) -> Result<SyscallReturn> {\n+    let flags = MsyncFlags::from_bits(flag).ok_or_else(|| Error::new(Errno::EINVAL))?;\n+    if start % PAGE_SIZE != 0 || flags.contains(MsyncFlags::MS_ASYNC | MsyncFlags::MS_SYNC) {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    if flags.contains(MsyncFlags::MS_INVALIDATE) {\n+        warn!(\"`MS_INVALIDATE` not supported yet\");\n+    }\n+\n+    if size == 0 {\n+        return Ok(SyscallReturn::Return(0));\n+    }\n+\n+    let range = start..start.wrapping_add(size).align_up(PAGE_SIZE);",
+          "body": "It seems that `checked_add` is more appropriate here."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-15T08:25:30Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

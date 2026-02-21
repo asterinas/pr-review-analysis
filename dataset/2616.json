@@ -1,0 +1,80 @@
+{
+  "number": 2616,
+  "title": "Fix many evdev bugs",
+  "url": "https://github.com/asterinas/asterinas/pull/2616",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-11-25T13:09:59Z",
+  "merged_at": "2025-11-26T09:35:43Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-26T03:46:12Z",
+      "body": "Great job! I really appreciate your attention to detail.",
+      "comments": [
+        {
+          "path": "kernel/src/device/evdev/mod.rs",
+          "line": 122,
+          "diff_hunk": "@@ -122,54 +122,47 @@ impl EvdevDevice {\n             for event in events {\n                 // Read the current time according to the opened evdev file's clock type.\n                 let time = file.read_clock();\n-                let timed_event = EvdevEvent::from_event_and_time(event, time);\n \n-                // Try to push event to the buffer.\n-                if let Some(()) = producer.push(timed_event) {\n-                    // Check if this is a SYN_REPORT event\n-                    if self.is_syn_report_event(event) {\n+                // When the buffer is full and a new event arrives, Linux drops all unconsumed\n+                // events and queues a `SYN_DROPPED` event with the new one [1].",
+          "body": "The new implementation is better the current one. But still, it is inferior to Linux's strategy, I suppose. Because if we have to lose some events, then losing old inputs events is more tolerable than new events.\r\n\r\n> Since we cannot remove events from the producer\r\n\r\nIn fact, we can--if we keep a reference to the consumer side of the ring buffer in `EvdevDevice`. To do this, we first wrap the consumer side of the ring buffer with an `Arc`\r\n\r\n```rust\r\npub struct EvdevFile {\r\n    consumer: Arc<Mutex<RbConsumer<EvdevEvent>>>,\r\n```\r\n\r\nThen, we change `EvdevDevice` to keep a reference to the consumer side.\r\n\r\n```rust\r\npub struct EvdevDevice {\r\n    opened_files: SpinLock<Vec<OpenFileEntry>>,\r\n    ...\r\n}\r\n\r\nstruct OpenFileEntry {\r\n    weak_file: Weak<EvdevFile>,\r\n    producer: RbProducer<EvdevEvent>,\r\n    consumer: Arc<Mutex<RbConsumer<EvdevEvent>>>\r\n}\r\n```\r\n\r\nThis way, the `pass_events` method can use `Arc<Mutex<RbConsumer<EvdevEvent>>>` to evict old events and free space for new events.\r\n\r\nOne problem with this solution is that the `pass_events` method is called in the interrupt context, so it cannot use `Mutex`--at least directly. Changing this `Mutex` to `SpinLock` looks fine with `pass_events`, but it would cause some problems with the `process_events` method:\r\n\r\n```rust\r\n    fn process_events(&self, max_events: usize, writer: &mut VmWriter) -> Result<usize> {\r\n        ...\r\n\r\n        let mut consumer = self.consumer.lock();\r\n\r\n        for _ in 0..max_events {\r\n            let Some(event) = consumer.pop() else {\r\n                break;\r\n            };\r\n\r\n            writer.write_val(&event)?;\r\n\r\n            ...\r\n        }\r\n     }\r\n```\r\n\r\nWe cannot call `Writer<'_, Fallible>::write_val` when holding a spinlock. So we have to rewrite `process_events` significantly to satisfy the constraint of no `write_val` invocation within a spinlock-protected critical section. This is doable. We can allocate a small kernel buffer so that event data are copied first to the kernel buffer while holding the spinlock. After releasing the spinlock, we then copy data from the kernel buffer to the target user buffer.\r\n\r\nAnother possible solution is to keep `Mutex` but only use `Mutex::try_lock` in the atomic-mode `pass_events` method. If the `pass_events` method successfully acquire the `Mutex` with `Mutex::try_lock`, then it can clear up the ring buffer. Failing to acquire the `Mutex` is very unlikely because this means that a concurrent consumer is executing, but haven't made the progress of evicting at least one events from the ring buffer. If this very unlike case occurs, we can fallback to your current strategy.\r\n\r\nBoth options should work. The first option is simpler.\r\n\r\n"
+        },
+        {
+          "path": "kernel/comps/input/src/lib.rs",
+          "line": 120,
+          "diff_hunk": "@@ -117,13 +117,13 @@ fn component_init() -> Result<(), ComponentInitError> {\n \n #[derive(Debug)]\n struct Component {\n-    input_core: SpinLock<InputCore>,\n+    input_core: Mutex<InputCore>,",
+          "body": "This is a good catch!\r\n\r\nNote that `input_core` will be locked when an input device registers itself.\r\n\r\n```rust\r\n/// Registers an input device.\r\npub fn register_device(device: Arc<dyn InputDevice>) -> RegisteredInputDevice {\r\n    let component = COMPONENT.get().unwrap();\r\n    component.input_core.lock().register_device(device)\r\n}\r\n```\r\n\r\nThis means that the init function of an input device should be called in a task context. \r\n\r\nSo an input component like `keyboard` (which will be renamed to `i8042_chip`) should have marked its init function as `init_component(kthread)`:\r\n\r\n```rust\r\n#[init_component(kthread)]\r\nfn init() -> Result<(), ComponentInitError> {\r\n    #[cfg(target_arch = \"x86_64\")]\r\n    i8042_chip::init();\r\n    Ok(())\r\n}\r\n```\r\n\r\nIn fact, I think the default mode for initializing a driver component should be `kthread`. Components like `virtio`, `net`, and `mlsdisk` should all have been fixed. Of course. This is out of the scope of this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-26T05:49:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/evdev/mod.rs",
+          "line": 122,
+          "diff_hunk": "@@ -122,54 +122,47 @@ impl EvdevDevice {\n             for event in events {\n                 // Read the current time according to the opened evdev file's clock type.\n                 let time = file.read_clock();\n-                let timed_event = EvdevEvent::from_event_and_time(event, time);\n \n-                // Try to push event to the buffer.\n-                if let Some(()) = producer.push(timed_event) {\n-                    // Check if this is a SYN_REPORT event\n-                    if self.is_syn_report_event(event) {\n+                // When the buffer is full and a new event arrives, Linux drops all unconsumed\n+                // events and queues a `SYN_DROPPED` event with the new one [1].",
+          "body": "> The new implementation is better the current one. But still, it is inferior to Linux's strategy, I suppose. Because if we have to lose some events, then losing old inputs events is more tolerable than new events.\r\n\r\nYes. While it is inferior to Linux's strategy, it is at least correct. In particular, its behavior matches the correct semantics of the `SYN_DROPPED` event. The previous implementation is incorrect.\r\n\r\nBut another point is that Linux can clear the ring buffer in `O(1)` time complexity but we'll have to pop the events one by one. To resolve this problem, I have added a `RbConsumer::clear` method.\r\n\r\n> Both options should work. The first option is simpler.\r\n\r\nI would prefer not to remove the mutex in case it is needed for other synchronization purposes.\r\n - Ideally, the evdev event would not be consumed if `write_val` fails. Therefore, `write_val` must be called with a mutex held. However, [even Linux does not address this issue](https://elixir.bootlin.com/linux/v6.17.9/source/drivers/input/evdev.c#L586-L587), so I'm not addressing it either.\r\n - But Linux does [hold a mutex when doing ioctl](https://elixir.bootlin.com/linux/v6.17.9/source/drivers/input/evdev.c#L1261), so there may be some other reasons to justify the mutex.\r\n\r\n---\r\n\r\nSee the diff here: https://github.com/asterinas/asterinas/compare/329a7541ef8e458d9e6a4a55fc4d078e6335d8a4..ed3416a2530ce9fc1a2bfad9f87786f644584853"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-26T05:51:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/input/src/lib.rs",
+          "line": 120,
+          "diff_hunk": "@@ -117,13 +117,13 @@ fn component_init() -> Result<(), ComponentInitError> {\n \n #[derive(Debug)]\n struct Component {\n-    input_core: SpinLock<InputCore>,\n+    input_core: Mutex<InputCore>,",
+          "body": "I agree, but it might not cause any problems since `Mutex::lock` cannot theoretically fail before the first kernel thread is spawned... (Unless we try to lock the same mutex twice and cause a deadlock?)"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-26T09:04:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/input/src/lib.rs",
+          "line": 120,
+          "diff_hunk": "@@ -117,13 +117,13 @@ fn component_init() -> Result<(), ComponentInitError> {\n \n #[derive(Debug)]\n struct Component {\n-    input_core: SpinLock<InputCore>,\n+    input_core: Mutex<InputCore>,",
+          "body": "> it might not cause any problems since `Mutex::lock` cannot theoretically fail before the first kernel thread is spawned...\r\n\r\nSure. So this is not an urgent matter.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-26T09:17:30Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

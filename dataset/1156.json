@@ -1,0 +1,80 @@
+{
+  "number": 1156,
+  "title": "Refactor all io APIs of vfs based on `VmReader`/`VmWriter`",
+  "url": "https://github.com/asterinas/asterinas/pull/1156",
+  "author": "lucassong-mh",
+  "state": "MERGED",
+  "created_at": "2024-08-13T08:06:16Z",
+  "merged_at": "2024-08-22T14:54:30Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-22T08:55:36Z",
+      "body": "The PR looks mostly good. Just one minor readability issue.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/inode.rs",
+          "line": 432,
+          "diff_hunk": "@@ -427,6 +427,22 @@ impl dyn Inode {\n             offset: from_offset,\n         }\n     }\n+\n+    pub fn read_bytes_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\n+        self.read_at(offset, &mut VmWriter::from(buf).to_fallible())",
+          "body": "Please do not perform two non-trivial operations on one line. This will add mental burden to the reader.\r\n\r\nThe following form adds one extra line, but consumes less time to comprehend.\r\n\r\n```rust\r\n        let mut writer = VmWriter::from(buf).to_fallible();\r\n        self.read_at(offset, &mut writer)\r\n```\r\n\r\nPlease modify all locations according to this pattern."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-22T09:51:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/inode.rs",
+          "line": 432,
+          "diff_hunk": "@@ -427,6 +427,22 @@ impl dyn Inode {\n             offset: from_offset,\n         }\n     }\n+\n+    pub fn read_bytes_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {\n+        self.read_at(offset, &mut VmWriter::from(buf).to_fallible())",
+          "body": "Make sense and done"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-22T12:04:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/device/zero.rs",
+          "line": 26,
+          "diff_hunk": "@@ -19,15 +19,18 @@ impl Device for Zero {\n }\n \n impl FileIo for Zero {\n-    fn read(&self, buf: &mut [u8]) -> Result<usize> {\n-        for byte in buf.iter_mut() {\n-            *byte = 0;\n+    fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n+        // TODO: Use more efficient way (such as global zero page)\n+        // when we need to read a bunch of zeros once.\n+        let read_len = writer.avail();\n+        for _ in 0..read_len {\n+            writer.write_val(&0u8)?;",
+          "body": "Any reason not to use `VmIo::write_vals`, which has been shown to perform as well as copying from a global zero page."
+        },
+        {
+          "path": "kernel/aster-nix/src/device/tty/mod.rs",
+          "line": 90,
+          "diff_hunk": "@@ -72,18 +72,28 @@ impl Tty {\n }\n \n impl FileIo for Tty {\n-    fn read(&self, buf: &mut [u8]) -> Result<usize> {\n+    fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n+        let mut buf = vec![0; writer.avail()];\n         self.job_control.wait_until_in_foreground()?;\n-        self.ldisc.read(buf)\n+        let read_len = self.ldisc.read(buf.as_mut_slice())?;\n+        writer\n+            .write_fallible(&mut buf.as_slice().into())\n+            .map_err(|(e, _)| e)?;\n+        Ok(read_len)\n     }\n \n-    fn write(&self, buf: &[u8]) -> Result<usize> {\n-        if let Ok(content) = alloc::str::from_utf8(buf) {\n+    fn write(&self, reader: &mut VmReader) -> Result<usize> {\n+        let write_len = reader.remain();\n+        let mut buf = vec![0; write_len];\n+        reader\n+            .read_fallible(&mut buf.as_mut_slice().into())\n+            .map_err(|(e, _)| e)?;",
+          "body": "My first reaction: Line 86 to 90 is too low-level. Encapsulate them into a single block to convey the intention more clearly.\r\n\r\n```rust\r\n    let buf = {\r\n        let write_len = reader.remain();\r\n        let mut buf = vec![0; write_len];\r\n        reader\r\n            .read_fallible(&mut buf.as_mut_slice().into())\r\n            .map_err(|(e, _)| e)?;\r\n        buf\r\n    };\r\n```\r\n\r\nThen, I see this code pattern is repeated again and again. So I think you need to introduce a new method `collect`, which collects all the remaining bytes of a `VmReader` into a `Vec<u8>`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-22T12:11:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/device/zero.rs",
+          "line": 26,
+          "diff_hunk": "@@ -19,15 +19,18 @@ impl Device for Zero {\n }\n \n impl FileIo for Zero {\n-    fn read(&self, buf: &mut [u8]) -> Result<usize> {\n-        for byte in buf.iter_mut() {\n-            *byte = 0;\n+    fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n+        // TODO: Use more efficient way (such as global zero page)\n+        // when we need to read a bunch of zeros once.\n+        let read_len = writer.avail();\n+        for _ in 0..read_len {\n+            writer.write_val(&0u8)?;",
+          "body": "Actually there is no `VmIo` in this context, only a `VmWriter` from the argument."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-22T14:54:23Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

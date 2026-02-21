@@ -1,0 +1,102 @@
+{
+  "number": 2603,
+  "title": "Refactor inode extensions and ensure that all inodes have extensions",
+  "url": "https://github.com/asterinas/asterinas/pull/2603",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-11-21T08:43:48Z",
+  "merged_at": "2026-01-03T00:47:03Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-01T04:23:41Z",
+      "body": "The code looks perfect. Just one point for discussion before the PR gets merged.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/inotify.rs",
+          "line": 97,
+          "diff_hunk": "@@ -98,16 +98,12 @@ impl InotifyFile {\n     /// Watch Description starts from 1.\n     /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/notify/inotify/inotify_user.c#L402>\n     pub fn new(is_nonblocking: bool) -> Result<Arc<Self>> {\n-        let event_queue = VecDeque::try_with_capacity(DEFAULT_MAX_QUEUED_EVENTS).map_err(|_| {",
+          "body": "Actually, the motivation of using `VecDeque::try_with_capacity` is to handle potential kernel out-of-memory (OOM) due to large buffer allocation. Of course. There are too many locations that may cause OOM; so fixing one place is futile. But it does removes one such location. So it should be kept. In the run long, we will need to replace almost `Box::new`, `Arc::new`, `Vec::with_capacity`, and more with their `try_` version."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-01T05:39:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/inotify.rs",
+          "line": 97,
+          "diff_hunk": "@@ -98,16 +98,12 @@ impl InotifyFile {\n     /// Watch Description starts from 1.\n     /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/notify/inotify/inotify_user.c#L402>\n     pub fn new(is_nonblocking: bool) -> Result<Arc<Self>> {\n-        let event_queue = VecDeque::try_with_capacity(DEFAULT_MAX_QUEUED_EVENTS).map_err(|_| {",
+          "body": "Yes, we need to handle OOM, but this is really too far from being the correct way, as I said in https://github.com/asterinas/asterinas/pull/2603#issuecomment-3692043830:\r\n> For large buffers, they need to be (1) allocated dynamically and (2) accounted to some limitation. Unfortunately, we currently don't have a strategy to account large kernel buffers to the user process (Linux's `__GFP_ACCOUNT` flag, please read [this documentations](docs.kernel.org/core-api/memory-allocation.html#:~:text=Untrusted,accounted) and see [the implementations](https://elixir.bootlin.com/linux/v6.18.2/source/fs/notify/fanotify/fanotify.c#L753)), but using `try_with_capacity` for this purpose does not make any sense.\r\n\r\nThere are quite some points here:\r\n - `DEFAULT_MAX_QUEUED_EVENTS` is a large value representing the upper limit. Assuming the user space functions properly, this limit won't be reached. Therefore, allocating such a large buffer in advance would waste too much memory.\r\n - To properly handle OOMs, it makes no sense to only handle them for large allocations. A program can use large allocations to _almost_ exhaust kernel memory; then, small kernel allocations can also fail. Therefore, we need to handle failures for all allocations.\r\n - For simple collections (perhaps only `Vec` at the time of writing), the standard library provides APIs (like [`Vec::push_within_capacity`](https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push_within_capacity)) to avoid unexpected allocations. However, complex collections like `VecDeque` provide no similar functions. For `VecDeque`, there are at least methods like [`VecDeque::try_with_capacity`](https://doc.rust-lang.org/std/collections/struct.VecDeque.html#method.try_with_capacity). But those methods do not exist for more complex ones like [`BTreeMap`](https://doc.rust-lang.org/std/collections/struct.BTreeMap.html).\r\n - This is not kernel memory; it should be attributed to the user-space program. Even if there is enough memory, this allocation should fail once the user space reaches certain limits (e.g., the cgroup memory controller). \r\n\r\nIt's important to investigate how to properly handle OOMs. However, due to the complexity of the task, I would like to see clear roadmaps for doing so correctly. Performing `try_with_capacity` in an ad hoc (and presumably inappropriate) way will not help at all.\r\n\r\nFor example, we can try to enable `cfg(no_global_oom_handling)`. But this means that we **cannot use**:\r\n - [`vec!`](https://github.com/rust-lang/rust/blob/4c62aa446803c8f31eafdc0c0119209ff129b3e0/library/alloc/src/macros.rs#L37), [`Vec::push`](https://github.com/rust-lang/rust/blob/4c62aa446803c8f31eafdc0c0119209ff129b3e0/library/alloc/src/vec/mod.rs#L2574), [`Vec::clone`](https://github.com/rust-lang/rust/blob/4c62aa446803c8f31eafdc0c0119209ff129b3e0/library/alloc/src/vec/mod.rs#L3656), ...\r\n - [`VecDeque`](https://github.com/rust-lang/rust/blob/4c62aa446803c8f31eafdc0c0119209ff129b3e0/library/alloc/src/collections/mod.rs#L14), [`BTreeMap`](https://github.com/rust-lang/rust/blob/4c62aa446803c8f31eafdc0c0119209ff129b3e0/library/alloc/src/collections/mod.rs#L17), [`BTreeSet`](https://github.com/rust-lang/rust/blob/4c62aa446803c8f31eafdc0c0119209ff129b3e0/library/alloc/src/collections/mod.rs#L25), ...\r\n - ...\r\n\r\nConverting our entire codebase at once isn't possible. But I think we can fix it module by module. For modules that have been fixed, we can mark them as OOM-free modules. It's important to note that it's just _too_ easy to call methods that aren't marked as `no_global_oom_handling` and trigger OOM panics. Therefore, we should develop tools that check for these calls at compile time and reject them within OOM-free modules. Once all the modules are marked as OOM-free, we can pass the `--cfg no_global_oom_handling` flag to the Rust compiler."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-01T07:06:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/inotify.rs",
+          "line": 97,
+          "diff_hunk": "@@ -98,16 +98,12 @@ impl InotifyFile {\n     /// Watch Description starts from 1.\n     /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/notify/inotify/inotify_user.c#L402>\n     pub fn new(is_nonblocking: bool) -> Result<Arc<Self>> {\n-        let event_queue = VecDeque::try_with_capacity(DEFAULT_MAX_QUEUED_EVENTS).map_err(|_| {",
+          "body": "You are asking too many questions at once. Let's re-focus on our question at hand, which is quite simple: for this specific case, is `VecDeque::try_with_capacity` an improvement over `VecDeque::with_capacity`? My answer is YES.\r\n\r\nIn any universe that we are able to solve OOM or emulate `__GFP_ACCOUNT`, we have to use a _fallible_ constructor for a target collection type. In this specific case, it is `VecDeque::try_with_capacity`. I don't think a complete roadmap is needed to justify the use of fallible constructor.\r\n\r\nEven before we find a systematic solution to handle OOM or emulate `__GFP_ACCOUNT`, it is still good to call `VecDeque::try_with_capacity` as it reduces the odds of kernel panicking due to kernel OOM.\r\n\r\nWe can't deny the merit of a small net-positive effort simply because much more efforts are needed to address the whole problem.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-01T07:27:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/inotify.rs",
+          "line": 97,
+          "diff_hunk": "@@ -98,16 +98,12 @@ impl InotifyFile {\n     /// Watch Description starts from 1.\n     /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/notify/inotify/inotify_user.c#L402>\n     pub fn new(is_nonblocking: bool) -> Result<Arc<Self>> {\n-        let event_queue = VecDeque::try_with_capacity(DEFAULT_MAX_QUEUED_EVENTS).map_err(|_| {",
+          "body": "> for this specific case, is VecDeque::try_with_capacity an improvement over VecDeque::with_capacity?\r\n\r\nBut `VecDeque::try_with_capacity` is not necessarily an improvement over `VecDeque::new`, as it wastes memory to a large extent.\r\n>> * `DEFAULT_MAX_QUEUED_EVENTS` is a large value representing the upper limit. Assuming the user space functions properly, this limit won't be reached. Therefore, allocating such a large buffer in advance would waste too much memory.\r\n\r\nSo why should we allocate so much memory here? This pre-allocation is not present in the Linux kernel implementation either. In fact, it uses a linked list, so it won't pre-allocate anything. Even for our `VecDeque` case, however, it's not well justified.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-01T13:03:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/inotify.rs",
+          "line": 97,
+          "diff_hunk": "@@ -98,16 +98,12 @@ impl InotifyFile {\n     /// Watch Description starts from 1.\n     /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/notify/inotify/inotify_user.c#L402>\n     pub fn new(is_nonblocking: bool) -> Result<Arc<Self>> {\n-        let event_queue = VecDeque::try_with_capacity(DEFAULT_MAX_QUEUED_EVENTS).map_err(|_| {",
+          "body": "> I don't think a complete roadmap is needed to justify the use of fallible constructor.\r\n\r\nWe don't need to resolve all OOM problems in a single PR, but the first step in the roadmap can be: Go through the list of our `Vec.*::with_capacity` calls and, if applicable, convert them to `try_with_capacity`.\r\n\r\nThe number of `with_capacity` calls is not significant. I think it's okay to do it manually.\r\n```\r\n> grep -R \"Vec.*::with_capacity\" kernel | wc -l\r\n52\r\n> grep -R \"Vec.*::with_capacity\" ostd | wc -l\r\n9\r\n```\r\n\r\nWhen reviewing that PR, we can establish some rules, such as whether to use `Vec::push_within_capacity` for `Vec`s created with `Vec::try_with_capacity` (there are concerns either way, but I don't think we need to continue that discussion now). The PR is part of the process of establishing new coding styles in our codebase, and we can follow it when creating or reviewing new PRs.\r\n\r\nEven better, we should be able to add `Vec::with_capacity` to the [`disallowed_methods` list](https://rust-lang.github.io/rust-clippy/master/index.html#disallowed_methods) provided by Clippy. This would allow us to write `#[expect(disallowed_methods)] Vec::with_capacity` (with a TODO or an explanation of why the infallible version should be used), which would make the code clearer and reduce the maintenance burden.\r\n\r\nWhat I don't like is that: We only have one `try_with_capacity` in our entire codebase. The rules are unclear, so it's impossible to create or review PRs."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-03T00:46:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/inotify.rs",
+          "line": 97,
+          "diff_hunk": "@@ -98,16 +98,12 @@ impl InotifyFile {\n     /// Watch Description starts from 1.\n     /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/notify/inotify/inotify_user.c#L402>\n     pub fn new(is_nonblocking: bool) -> Result<Arc<Self>> {\n-        let event_queue = VecDeque::try_with_capacity(DEFAULT_MAX_QUEUED_EVENTS).map_err(|_| {",
+          "body": "> But `VecDeque::try_with_capacity` is not necessarily an improvement over `VecDeque::new`, as it wastes memory to a large extent.\r\n\r\nThat's a good counter-argument. If we want to keep using `VecDeque` but not to preallocate a big chunk of memory, then we need to use `try_reserve` properly within the event enqueueing logic.\r\n\r\nI don't believe real workloads would create many inotify files. So preallocation is not an emergent problem.\r\n\r\nAnyway, now I see your point. I am fine with replacing `VecDeque::try_with_capacity` with `VecDeque::new`.\r\n\r\n> When reviewing that PR, we can establish some rules, such as whether to use `Vec::push_within_capacity` for `Vec`s created with `Vec::try_with_capacity` (there are concerns either way, but I don't think we need to continue that discussion now). The PR is part of the process of establishing new coding styles in our codebase, and we can follow it when creating or reviewing new PRs.\r\n\r\nIt would take a whole documentation to address the problem of OOM. So let's pause on this topic for now.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-03T00:46:53Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

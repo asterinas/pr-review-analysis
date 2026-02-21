@@ -1,0 +1,316 @@
+{
+  "number": 1616,
+  "title": "Make `Pollee` (semi-)stateless",
+  "url": "https://github.com/asterinas/asterinas/pull/1616",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-11-17T12:20:23Z",
+  "merged_at": "2024-11-20T08:39:18Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-18T08:09:14Z",
+      "body": "Good job! I only have some minor comments!",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 597,
+          "diff_hunk": "@@ -484,11 +535,21 @@ impl<E> BoundTcpSocketInner<E> {\n             return TcpProcessResult::NotProcessed;\n         }\n \n+        let old_state = socket.state();\n+        // For TCP, receiving an ACK packet can free up space in the queue, allowing more packets\n+        // to be queued.\n+        let mut events = SocketEvents::CAN_RECV | SocketEvents::CAN_SEND;",
+          "body": "Why `CAN_SEND` and `CAN_RECEIVE` is always added? If the transmit half is already closed, the `CAN_SEND` should not be added, right? And the socket may not have any message queued to receive?"
+        },
+        {
+          "path": "kernel/src/device/tty/mod.rs",
+          "line": 131,
+          "diff_hunk": "@@ -128,7 +128,7 @@ impl FileIo for Tty {\n                 self.set_foreground(&pgid)?;\n                 // Some background processes may be waiting on the wait queue,\n                 // when set_fg, the background processes may be able to read.\n-                self.ldisc.update_readable_state();\n+                // self.ldisc.update_readable_state();",
+          "body": "Myabe you should call `self.ldisc.pollee.notify(IoEvents::In)` here?"
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 87,
+          "diff_hunk": "@@ -79,6 +83,22 @@ impl DerefMut for RawTcpSocketExt {\n     }\n }\n \n+impl RawTcpSocketExt {\n+    fn on_new_state(&mut self) -> SocketEvents {",
+          "body": "This method may be better renamed as `calc_socket_events`.\r\n\r\nWhy `SocketEvents::CAN_SEND` and `SocketEvents::CAN_RECV` is not calculated here, but in a seperate place? "
+        },
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 321,
+          "diff_hunk": "@@ -318,6 +313,16 @@ impl EpollFile {\n         None\n     }\n \n+    fn calc_io_events(&self) -> IoEvents {",
+          "body": "`calc_io_events` seems to be better as a method of `Pollable` trait, right? Each struct can be _polled_ should support `calc_io_events`."
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 94,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents\n+    where",
+          "body": "If moving `calc_io_events` as a method of Pollable, this method signature can only be simplified so the `calc` does not need to be a parameter."
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 167,
+          "diff_hunk": "@@ -64,69 +148,28 @@ impl Pollee {\n         poller.pollees.push(Arc::downgrade(&self.inner));\n     }\n \n-    /// Register an IoEvents observer.\n-    ///\n-    /// A registered observer will get notified (through its `on_events` method)\n-    /// every time new events specified by the `mask` argument happen on the\n-    /// pollee (through the `add_events` method).\n+    /// Notifies pollers of some events.\n     ///\n-    /// If the given observer has already been registered, then its registered\n-    /// event mask will be updated.\n+    /// This method wakes up all registered pollers that are interested in the events.\n     ///\n-    /// Note that the observer will always get notified of the events in\n-    /// `IoEvents::ALWAYS_POLL` regardless of the value of `mask`.\n-    pub fn register_observer(&self, observer: Weak<dyn Observer<IoEvents>>, mask: IoEvents) {\n-        let mask = mask | IoEvents::ALWAYS_POLL;\n-        self.inner.subject.register_observer(observer, mask);\n-    }\n+    /// This method should be called whenever new events arrive.\n+    pub fn notify(&self, events: IoEvents) {",
+          "body": "I found this notify method is rather tricky. Users should add _all_ possible events without performing expensive calculations when calling the notify method. For instance, when shutting down a TCP connected stream, you will notify both OUT and HUP events. However, the HUP event may not actually occur if the remote end does not close the connection.\r\n\r\nI suggest adding comments to clarify that users should \"add _all_ possible events here without doing costly calculations.\" "
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 120,
+          "diff_hunk": "@@ -1,59 +1,143 @@\n // SPDX-License-Identifier: MPL-2.0\n \n use core::{\n-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},\n+    sync::atomic::{AtomicIsize, AtomicUsize, Ordering},\n     time::Duration,\n };\n \n-use ostd::sync::{Waiter, Waker};\n+use ostd::{\n+    sync::{Waiter, Waker},\n+    task::Task,\n+};\n \n use crate::{\n     events::{IoEvents, Observer, Subject},\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To use the pollee correctly, you must follow the rules below carefully:\n+///  * [`Pollee::notify`] needs to be called whenever a new event arrives.\n+///  * [`Pollee::invalidate`] needs to be called whenever an old event disappears and no new event\n+///    arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n+const INV_STATE: isize = -1;\n+\n struct PolleeInner {\n-    // A subject which is monitored with pollers.\n+    /// A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+    /// A state that describes how events are cached in the pollee.\n+    ///\n+    /// The meaning of this field depends on its value:\n+    ///\n+    /// * A non-negative value represents cached events. The events are guaranteed to be\n+    ///   up-to-date, i.e., no one has called [`Pollee::notify`] or [`Pollee::invalidate`] since we\n+    ///   started calculating the events.\n+    ///\n+    /// * A value of [`INV_STATE`] means no cached events. We may have previously cached some\n+    ///   events, but they are no longer valid due to calls of [`Pollee::notify`] or\n+    ///   [`Pollee::invalidate`].\n+    ///\n+    /// * A negative value other than [`INV_STATE`] represents a [`Task`] that is currently\n+    ///   computing events. When the task has finished computing and the state is neither\n+    ///   invalidated nor overwritten by another task computing events, the state can be used to\n+    ///   cache the computed events.\n+    state: AtomicIsize,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n+            state: AtomicIsize::new(INV_STATE),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents\n+    where\n+        F: FnOnce() -> IoEvents,\n+    {\n         let mask = mask | IoEvents::ALWAYS_POLL;\n \n         // Register the provided poller.\n         if let Some(poller) = poller {\n             self.register_poller(poller, mask);\n         }\n \n-        // Check events after the registration to prevent race conditions.\n-        self.events() & mask\n+        // Return the cached events, if any.\n+        let events = self.inner.state.load(Ordering::Acquire);\n+        if events >= 0 {\n+            return IoEvents::from_bits_truncate(events as _) & mask;\n+        }\n+\n+        // If we know some other task is computing the events, let it compute.\n+        if events != INV_STATE {\n+            return calc() & mask;\n+        }\n+\n+        // We will store `task_ptr` in `state` to indicate that we're computing the events. But we\n+        // need to make sure it's a negative value.\n+        let task_ptr = Task::current().unwrap().as_ref() as *const _ as isize;\n+        const {\n+            use ostd::mm::KERNEL_VADDR_RANGE;\n+            assert!((KERNEL_VADDR_RANGE.start as isize) < 0);\n+        }",
+          "body": "The const check may be better moved before `task_ptr` to indicate if the check fails, we should not get `task_ptr`."
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 147,
+          "diff_hunk": "@@ -1,59 +1,143 @@\n // SPDX-License-Identifier: MPL-2.0\n \n use core::{\n-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},\n+    sync::atomic::{AtomicIsize, AtomicUsize, Ordering},\n     time::Duration,\n };\n \n-use ostd::sync::{Waiter, Waker};\n+use ostd::{\n+    sync::{Waiter, Waker},\n+    task::Task,\n+};\n \n use crate::{\n     events::{IoEvents, Observer, Subject},\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To use the pollee correctly, you must follow the rules below carefully:\n+///  * [`Pollee::notify`] needs to be called whenever a new event arrives.\n+///  * [`Pollee::invalidate`] needs to be called whenever an old event disappears and no new event\n+///    arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n+const INV_STATE: isize = -1;\n+\n struct PolleeInner {\n-    // A subject which is monitored with pollers.\n+    /// A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+    /// A state that describes how events are cached in the pollee.\n+    ///\n+    /// The meaning of this field depends on its value:\n+    ///\n+    /// * A non-negative value represents cached events. The events are guaranteed to be\n+    ///   up-to-date, i.e., no one has called [`Pollee::notify`] or [`Pollee::invalidate`] since we\n+    ///   started calculating the events.\n+    ///\n+    /// * A value of [`INV_STATE`] means no cached events. We may have previously cached some\n+    ///   events, but they are no longer valid due to calls of [`Pollee::notify`] or\n+    ///   [`Pollee::invalidate`].\n+    ///\n+    /// * A negative value other than [`INV_STATE`] represents a [`Task`] that is currently\n+    ///   computing events. When the task has finished computing and the state is neither\n+    ///   invalidated nor overwritten by another task computing events, the state can be used to\n+    ///   cache the computed events.\n+    state: AtomicIsize,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n+            state: AtomicIsize::new(INV_STATE),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents\n+    where\n+        F: FnOnce() -> IoEvents,\n+    {\n         let mask = mask | IoEvents::ALWAYS_POLL;\n \n         // Register the provided poller.\n         if let Some(poller) = poller {\n             self.register_poller(poller, mask);\n         }\n \n-        // Check events after the registration to prevent race conditions.\n-        self.events() & mask\n+        // Return the cached events, if any.\n+        let events = self.inner.state.load(Ordering::Acquire);\n+        if events >= 0 {\n+            return IoEvents::from_bits_truncate(events as _) & mask;\n+        }\n+\n+        // If we know some other task is computing the events, let it compute.\n+        if events != INV_STATE {\n+            return calc() & mask;\n+        }\n+\n+        // We will store `task_ptr` in `state` to indicate that we're computing the events. But we\n+        // need to make sure it's a negative value.\n+        let task_ptr = Task::current().unwrap().as_ref() as *const _ as isize;\n+        const {\n+            use ostd::mm::KERNEL_VADDR_RANGE;\n+            assert!((KERNEL_VADDR_RANGE.start as isize) < 0);\n+        }\n+\n+        // Store `task_ptr` in `state` to indicate we're computing the events.\n+        //\n+        // Note that:\n+        // * If there are race conditions, `state` may contain something other than `INV_STATE` (as\n+        //   checked above), but that's okay.\n+        // * Given the first point, we only need to do a store here. However, we need the `Acquire`\n+        //   order, which forces us to do a `swap` operation. We ignore the returned value to allow\n+        //   the compiler to produce better assembly code.\n+        let _ = self.inner.state.swap(task_ptr, Ordering::Acquire);\n+\n+        // Compute events after the registration to prevent race conditions.\n+        let new_events = calc();\n+\n+        // If this `compare_exchange_weak` succeeds, we can guarantee that we are the only task\n+        // trying to cache the computed events, and that the events are not invalidated in the\n+        // middle, so we can cache them with confidence.\n+        //\n+        // Otherwise, we cache nothing, but returning the obsolete events is still okay.\n+        let _ = self.inner.state.compare_exchange_weak(\n+            task_ptr,\n+            new_events.bits() as _,\n+            Ordering::Release,\n+            Ordering::Relaxed,\n+        );\n+",
+          "body": "A clever sotution for cache the events without lock!"
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 27,
+          "diff_hunk": "@@ -14,17 +17,39 @@ use crate::{\n \n /// A pollee that manages a set of [`IoEvents`].\n ///\n-/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+/// To use the pollee correctly, you must follow the rules below carefully:\n+///  * [`Pollee::notify`] needs to be called whenever a new event arrives.\n+///  * [`Pollee::invalidate`] needs to be called whenever an old event disappears and no new event\n+///    arrives.",
+          "body": "The timing for calling invalidate is still unclear to me. For instance, when we read content from a socket, should we always invalidate the pollee, considering there may not be any more content available for reading?"
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/event.rs",
+          "line": 19,
+          "diff_hunk": "@@ -3,9 +3,19 @@\n /// A observer that will be invoked whenever events occur on the socket.\n pub trait SocketEventObserver: Send + Sync {\n     /// Notifies that events occurred on the socket.\n-    fn on_events(&self);\n+    fn on_events(&self, events: SocketEvents);\n }\n \n impl SocketEventObserver for () {\n-    fn on_events(&self) {}\n+    fn on_events(&self, _events: SocketEvents) {}\n+}\n+\n+bitflags::bitflags! {\n+    /// Socket events caused by the _network_.\n+    pub struct SocketEvents: u32 {\n+        const CAN_RECV = 1;\n+        const CAN_SEND = 2;\n+        const PEER_CLOSED = 4;\n+        const CLOSED = 8;",
+          "body": "Using a `u8` for SocketEvents should be enough?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-18T14:36:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 167,
+          "diff_hunk": "@@ -64,69 +148,28 @@ impl Pollee {\n         poller.pollees.push(Arc::downgrade(&self.inner));\n     }\n \n-    /// Register an IoEvents observer.\n-    ///\n-    /// A registered observer will get notified (through its `on_events` method)\n-    /// every time new events specified by the `mask` argument happen on the\n-    /// pollee (through the `add_events` method).\n+    /// Notifies pollers of some events.\n     ///\n-    /// If the given observer has already been registered, then its registered\n-    /// event mask will be updated.\n+    /// This method wakes up all registered pollers that are interested in the events.\n     ///\n-    /// Note that the observer will always get notified of the events in\n-    /// `IoEvents::ALWAYS_POLL` regardless of the value of `mask`.\n-    pub fn register_observer(&self, observer: Weak<dyn Observer<IoEvents>>, mask: IoEvents) {\n-        let mask = mask | IoEvents::ALWAYS_POLL;\n-        self.inner.subject.register_observer(observer, mask);\n-    }\n+    /// This method should be called whenever new events arrive.\n+    pub fn notify(&self, events: IoEvents) {",
+          "body": "Done:\r\n```diff\r\n@@ -152,7 +152,8 @@ impl Pollee {\r\n     ///\r\n     /// This method wakes up all registered pollers that are interested in the events.\r\n     ///\r\n-    /// This method should be called whenever new events arrive.\r\n+    /// This method should be called whenever new events arrive. The events can be spurious. This\r\n+    /// way, the caller can avoid expensive calculations and simply add all possible ones.\r\n     pub fn notify(&self, events: IoEvents) {\r\n         self.invalidate();\r\n \r\n@@ -161,7 +162,9 @@ impl Pollee {\r\n \r\n     /// Invalidates old events.\r\n     ///\r\n-    /// This method should be called whenever old events disappear but no new events arrive.\r\n+    /// This method should be called whenever old events disappear but no new events arrive. The\r\n+    /// invalidation can be spurious, so the caller can avoid complex calculations and simply\r\n+    /// invalidate even if no events disappear.\r\n     pub fn invalidate(&self) {\r\n         // The memory order must be `Release`, so that the reader is guaranteed to see the changes\r\n         // that trigger the invalidation.\r\n```"
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 94,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents\n+    where",
+          "body": "I don't think this is feasible, at least for now. Sometimes, e.g. for UNIX sockets and vsock, the pollee is behind a lock, which means we cannot expose a `calc_io_events` method at the `Pollable`/`FileLike` level that can also be used directly by the `poll` method.\r\n\r\nWe have to hold some locks first, then find the `Pollee` and call its `poll_with` method, but the `calc_io_events` method will lock the same lock again, which can cause deadlock or efficiency problems (if we're lucky enough to have them all as read locks)."
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 27,
+          "diff_hunk": "@@ -14,17 +17,39 @@ use crate::{\n \n /// A pollee that manages a set of [`IoEvents`].\n ///\n-/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+/// To use the pollee correctly, you must follow the rules below carefully:\n+///  * [`Pollee::notify`] needs to be called whenever a new event arrives.\n+///  * [`Pollee::invalidate`] needs to be called whenever an old event disappears and no new event\n+///    arrives.",
+          "body": "We can invalidate only when the buffer becomes empty, or we can invalidate every time we successfully read some data, or we can invalidate every time the user program makes a `recv` system call.\r\n\r\nAll are fine because the invalidation is allowed to be spurious.\r\n\r\nCurrently, TCP/UDP sockets and pipes will invalidate the pollee if some data are successfully read."
+        },
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 321,
+          "diff_hunk": "@@ -318,6 +313,16 @@ impl EpollFile {\n         None\n     }\n \n+    fn calc_io_events(&self) -> IoEvents {",
+          "body": "But it does not seem to be useful. See the comment below."
+        },
+        {
+          "path": "kernel/src/device/tty/mod.rs",
+          "line": 131,
+          "diff_hunk": "@@ -128,7 +128,7 @@ impl FileIo for Tty {\n                 self.set_foreground(&pgid)?;\n                 // Some background processes may be waiting on the wait queue,\n                 // when set_fg, the background processes may be able to read.\n-                self.ldisc.update_readable_state();\n+                // self.ldisc.update_readable_state();",
+          "body": "I don't think `self.set_foreground` makes any difference to the results of `calc_io_events` (or previously the results of `update_readable_state`). Is this notification really needed or is it just a TODO?"
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 597,
+          "diff_hunk": "@@ -484,11 +535,21 @@ impl<E> BoundTcpSocketInner<E> {\n             return TcpProcessResult::NotProcessed;\n         }\n \n+        let old_state = socket.state();\n+        // For TCP, receiving an ACK packet can free up space in the queue, allowing more packets\n+        // to be queued.\n+        let mut events = SocketEvents::CAN_RECV | SocketEvents::CAN_SEND;",
+          "body": "As you noted in the comment below, spurious notifications are allowed, so we can just notify a superset of all possible events that might arrive.\r\n\r\nI'm not sure that calling `can_send`/`can_recv` to get the exact state is really necessary, and just sending the notification for all possible events seems to be the simplest."
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 87,
+          "diff_hunk": "@@ -79,6 +83,22 @@ impl DerefMut for RawTcpSocketExt {\n     }\n }\n \n+impl RawTcpSocketExt {\n+    fn on_new_state(&mut self) -> SocketEvents {",
+          "body": "> This method may be better renamed as `calc_socket_events`.\r\n\r\nCalculating the events _to notify_ is NOT  calculating the events. The semantics here are different from `calc_io_events`, so we'd better not choose a similar name.\r\n\r\nAlso, this method will not be called if the TCP state is not changing (which should be the normal case when transferring a large amount of data). So this is a slow path. (Although I admit that the computation here is not very heavy.)\r\n\r\n> Why `SocketEvents::CAN_SEND` and `SocketEvents::CAN_RECV` is not calculated here, but in a seperate place?\r\n\r\nThey should be in the fast path."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T03:49:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 27,
+          "diff_hunk": "@@ -14,17 +17,39 @@ use crate::{\n \n /// A pollee that manages a set of [`IoEvents`].\n ///\n-/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+/// To use the pollee correctly, you must follow the rules below carefully:\n+///  * [`Pollee::notify`] needs to be called whenever a new event arrives.\n+///  * [`Pollee::invalidate`] needs to be called whenever an old event disappears and no new event\n+///    arrives.",
+          "body": "> We can invalidate only when the buffer becomes empty, or we can invalidate every time we successfully read some data, or we can invalidate every time the user program makes a recv system call.\r\n\r\nI think all code should follow the same pattern to make the code easy to check, alghouth they have the freedom to call this method at any time they want. \r\n\r\n> Currently, TCP/UDP sockets and pipes will invalidate the pollee if some data are successfully read.\r\n \r\nThis is reasonable. I hope all code using pollee with the same pattern, alghouth they are not to be included in this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T03:55:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 87,
+          "diff_hunk": "@@ -79,6 +83,22 @@ impl DerefMut for RawTcpSocketExt {\n     }\n }\n \n+impl RawTcpSocketExt {\n+    fn on_new_state(&mut self) -> SocketEvents {",
+          "body": "> Also, this method will not be called if the TCP state is not changing (which should be the normal case when transferring a large amount of data). So this is a slow path. (Although I admit that the computation here is not very heavy.)\r\n\r\nI agree that it deserves a different name. \r\n\r\nThe reason I felt strange at first is that checking the SEND and RECEIVE states is inexpensive, yet it needs to be done every time a packet is sent or received, not just when there's a change in state. However, having a fast path is certainly welcome. Overall, I think the current approach is acceptable."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T06:09:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/mod.rs",
+          "line": 131,
+          "diff_hunk": "@@ -128,7 +128,7 @@ impl FileIo for Tty {\n                 self.set_foreground(&pgid)?;\n                 // Some background processes may be waiting on the wait queue,\n                 // when set_fg, the background processes may be able to read.\n-                self.ldisc.update_readable_state();\n+                // self.ldisc.update_readable_state();",
+          "body": "I check the code and find the original `update_readable_state` is useless. So this line can be just removed, together with two lines of comments above."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T06:13:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 94,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents\n+    where",
+          "body": "Makes sense to me. I just noticed that in both `StreamSocket` and `DatagramSocket`, the `Pollee` is not protected by any locks, but Unix sockets and vsock is not the case. Therefore, maintaining the current design seems acceptable to me."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T08:39:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 87,
+          "diff_hunk": "@@ -79,6 +83,22 @@ impl DerefMut for RawTcpSocketExt {\n     }\n }\n \n+impl RawTcpSocketExt {\n+    fn on_new_state(&mut self) -> SocketEvents {",
+          "body": "To be honest, checking `can_send()`/`can_recv()` is also kind of wired, because:\r\n - We should only notify `CAN_SEND` when the ACK packet frees up _new_ space, and notify `CAN_RECV` when the data packet brings _new_ data.\r\n - But this is different from checking for free space and data to receive (which can come from an existing state rather than the state change caused by the _new_ packet).\r\n\r\nThe best place to know the exact set of events _to notify_ is probably inside smoltcp's TCPa socket implementation, since changing it requires much more effort, so I'll just fall back on a simplest solution that always notifies `CAN_SEND` and `CAN_RECV`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T08:39:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 27,
+          "diff_hunk": "@@ -14,17 +17,39 @@ use crate::{\n \n /// A pollee that manages a set of [`IoEvents`].\n ///\n-/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+/// To use the pollee correctly, you must follow the rules below carefully:\n+///  * [`Pollee::notify`] needs to be called whenever a new event arrives.\n+///  * [`Pollee::invalidate`] needs to be called whenever an old event disappears and no new event\n+///    arrives.",
+          "body": "Yeah, I agree with that. I was originally trying to make the usage consistent, but it's just tricky.\r\n\r\nWe should first agree on _which_ of the three mentioned in the comment is the desired pattern, and then refactor the corresponding code accordingly.\r\n\r\nGiven the facts that\r\n - before this PR, the way we update I/O events is also inconsistent (e.g. for pipes/sockets, they are updated after releasing the original locks, but for epoll file, it is updated while holding the ready list),\r\n - the new API is still compatible either way,\r\n\r\nI just transfer the old code without bothering to refactor unrelated code, and we can leave other cleanup tasks for future work."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-19T09:07:27Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T12:24:32Z",
+      "body": "Bravo! The implementation of the cached state of `Pollee` is clever and well thought.",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 15,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].",
+          "body": "Check out the revised Rust doc to see if it improves clarity.\r\n\r\n```rust\r\n/// A pollee represents any I/O object (e.g., a file or socket) that can be polled.\r\n///\r\n/// `Pollee` provides a standard mechanism to allow\r\n/// 1. An I/O object to maintain its I/O readiness; and\r\n/// 2. An interested part to poll the object's I/O readiness.\r\n```"
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 88,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents",
+          "body": "I wouldn't say the `calc` function calculates stuff. How about `probe` or `refresh`?"
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 163,
+          "diff_hunk": "@@ -82,11 +152,24 @@ impl Pollee {\n     ///\n     /// This method wakes up all registered pollers that are interested in the events.\n     ///\n-    /// The events can be spurious. This way, the caller can avoid expensive calculations and\n-    /// simply add all possible ones.\n+    /// This method should be called whenever new events arrive. The events can be spurious. This\n+    /// way, the caller can avoid expensive calculations and simply add all possible ones.\n     pub fn notify(&self, events: IoEvents) {\n+        self.invalidate();\n+\n         self.inner.subject.notify_observers(&events);\n     }\n+\n+    /// Invalidates old events.",
+          "body": "I think using the verb _invalidate_ with the word _cached_ would make the name more self-describing.\r\n\r\n```\r\n/// Invalidates the (internal) cached events.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T15:20:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 88,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents",
+          "body": "I think it just computes the I/O events. So why isn't it a calculation?\r\n\r\nFor \"probe\"/\"refresh\", I'm not sure if they are better. Typically we use `poll_with(mask, poller, || self.calc_io_events())`, do you think we should rename such methods to `calc_io_events` to `probe_io_events` or `refresh_io_events`? It seems to me that `calc` is clear enough.\r\n\r\nAnd cc @StevenJiang1110, do you have a preference for the name?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-20T00:17:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 88,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents",
+          "body": "I think using calculation here is Chinglish. \r\n\r\nLet me quote my favorite English dictionary, vocabulary.com, which is really good at explaining the nature of a word and its subtle differences with other similar words.\r\n\r\n> Calculation is the act of calculating, which is using math or logic to figure out a problem. If your calculation is correct, then you can wear you sister’s favorite dress and put it back before she gets home.\r\n\r\nWhen you speak of calculation (计算 or 算计 in Chinese), the image in people's head is like this:\r\n\r\n![image](https://github.com/user-attachments/assets/a8949119-7963-4622-a89f-714479cc7e9c)\r\n\r\nor \r\n\r\n![image](https://github.com/user-attachments/assets/c4e08f08-50ea-4a95-85d3-e42dc648649b)\r\n\r\nI looked at the many different implementations of `calc_io_events` functions throughout the codebase. Obviously, these functions do not perform more maths or logics or other forms of advanced and complex computation than the remaining of our OS. So saying they are \"calculating\" stuff is exaggerating and misleading.\r\n\r\nI am not saying that \"probe\" or \"refresh\" is the best name. But I am quite sure that we should choose a name that sounds more lightweight. How about \"check\" or \"ready\"?\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-20T02:26:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 88,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents",
+          "body": "Thanks for the explanation!\r\n\r\n`calc_io_events` does _not_ refresh anything, so I think \"refresh\" is a bad name. \"ready\" isn't even a verb, and I don't know how to use it in the method name, so I don't think it's a good idea either.\r\n\r\nSo if there are no other ideas, maybe I'll choose between \"probe\" and \"check\". Let me think about it and get some feelings first."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-20T02:27:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 88,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents",
+          "body": "> And cc @StevenJiang1110, do you have a preference for the name?\r\n\r\n`check_io_events` looks fine to me.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-20T05:45:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 88,
+          "diff_hunk": "@@ -12,39 +12,53 @@ use crate::{\n     prelude::*,\n };\n \n-/// A pollee maintains a set of active events, which can be polled with\n-/// pollers or be monitored with observers.\n+/// A pollee that manages a set of [`IoEvents`].\n+///\n+/// To correctly use the pollee, you need to call [`Pollee::notify`] whenever a new event arrives.\n+///\n+/// Then, [`Pollee::poll_with`] can allow you to register a [`Poller`] to wait for certain events,\n+/// or register a [`PollAdaptor`] to be notified when certain events occur.\n pub struct Pollee {\n     inner: Arc<PolleeInner>,\n }\n \n struct PolleeInner {\n     // A subject which is monitored with pollers.\n     subject: Subject<IoEvents, IoEvents>,\n-    // For efficient manipulation, we use AtomicU32 instead of RwLock<IoEvents>.\n-    events: AtomicU32,\n+}\n+\n+impl Default for Pollee {\n+    fn default() -> Self {\n+        Self::new()\n+    }\n }\n \n impl Pollee {\n-    /// Creates a new instance of pollee.\n-    pub fn new(init_events: IoEvents) -> Self {\n+    /// Creates a new pollee.\n+    pub fn new() -> Self {\n         let inner = PolleeInner {\n             subject: Subject::new(),\n-            events: AtomicU32::new(init_events.bits()),\n         };\n         Self {\n             inner: Arc::new(inner),\n         }\n     }\n \n-    /// Returns the current events of the pollee filtered by the given event mask.\n+    /// Returns the current events filtered by the given event mask.\n     ///\n     /// If a poller is provided, the poller will start monitoring the pollee and receive event\n     /// notification when the pollee receives interesting events.\n     ///\n     /// This operation is _atomic_ in the sense that if there are interesting events, either the\n     /// events are returned or the poller is notified.\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n+    ///\n+    /// The above statement about atomicity is true even if `calc` contains race conditions (and in\n+    /// fact it always will, because even if it holds a lock, the lock will be released when `calc`\n+    /// returns).\n+    pub fn poll_with<F>(&self, mask: IoEvents, poller: Option<&mut PollHandle>, calc: F) -> IoEvents",
+          "body": "Thanks for the input. I've renamed it to `check_io_events`."
+        }
+      ]
+    }
+  ]
+}

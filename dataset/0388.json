@@ -1,0 +1,56 @@
+{
+  "number": 388,
+  "title": "Support microvm",
+  "url": "https://github.com/asterinas/asterinas/pull/388",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2023-08-24T07:52:45Z",
+  "merged_at": "2023-10-30T01:39:24Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-26T22:57:26Z",
+      "body": "Good job. The code looks very promising. I raised some minor issues.",
+      "comments": [
+        {
+          "path": "services/comps/virtio/src/transport/mmio/int_proxy.rs",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,80 @@\n+use core::fmt::Debug;\n+\n+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};\n+use jinux_frame::{\n+    io_mem::IoMem,\n+    sync::Mutex,\n+    trap::{IrqCallbackFunction, IrqLine, TrapFrame},\n+};\n+use jinux_rights::{ReadOp, TRightSet, WriteOp};\n+use jinux_util::safe_ptr::SafePtr;\n+\n+static INTERRUPT_PROXYS: Mutex<BTreeMap<u8, Arc<Mutex<InterruptProxy>>>> =\n+    Mutex::new(BTreeMap::new());",
+          "body": "Should use `SpinLock` or `RwLock` in the interrupt context. I recommend using `RwLock` because this map is mostly read-only. For the same reason, `RwLock<InterruptProxy>` is more preferable than `SpinLock<InterruptProxy>`."
+        },
+        {
+          "path": "services/comps/virtio/src/transport/mmio/int_proxy.rs",
+          "line": 32,
+          "diff_hunk": "@@ -0,0 +1,80 @@\n+use core::fmt::Debug;\n+\n+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};\n+use jinux_frame::{\n+    io_mem::IoMem,\n+    sync::Mutex,\n+    trap::{IrqCallbackFunction, IrqLine, TrapFrame},\n+};\n+use jinux_rights::{ReadOp, TRightSet, WriteOp};\n+use jinux_util::safe_ptr::SafePtr;\n+\n+static INTERRUPT_PROXYS: Mutex<BTreeMap<u8, Arc<Mutex<InterruptProxy>>>> =\n+    Mutex::new(BTreeMap::new());\n+\n+/// Interrupt proxy for virtio-mmio devices. The two interrupt types (configuration space change and queue interrupt)\n+/// of the virtio-mmio device share the same IRQ, so interrupt proxy are used to distinguish them.\n+/// Besides, virtio-mmio requires ack_interrupt after interrupt is handled.\n+pub struct InterruptProxy {\n+    irq: IrqLine,\n+    queue_callbacks: Vec<Box<IrqCallbackFunction>>,\n+    cfg_callbacks: Vec<Box<IrqCallbackFunction>>,\n+    interrupt_ack: SafePtr<u32, IoMem, TRightSet<WriteOp>>,\n+    interrupt_status: SafePtr<u32, IoMem, TRightSet<ReadOp>>,\n+}\n+\n+impl InterruptProxy {\n+    pub fn new(\n+        mut irq: IrqLine,\n+        interrupt_ack: SafePtr<u32, IoMem, TRightSet<WriteOp>>,\n+        interrupt_status: SafePtr<u32, IoMem, TRightSet<ReadOp>>,\n+    ) -> Arc<Mutex<Self>> {\n+        irq.on_active(proxy);",
+          "body": "First of all, `on_active` should NOT be called too early. Theoretically, after the callback function  `proxy` is registered, it has a chance to be called. But `INTERRUPT_PROXYS` is not set up, yet.\r\n\r\nSecond, I don't quite understand why maintaining a global proxy table of `INTERRUPT_PROXYS` is desired. Using a centralized object like `INTERRUPT_PROXYS`  forces all MMIO devices to complete for the same lock. In addition, it requires a tree lookup operation. Why not register a dedicated closure for each MMIO device?\r\n\r\n```rust\r\n        let proxy = Arc::new(Mutex::new(Self {\r\n            irq,\r\n            queue_callbacks: Vec::new(),\r\n            cfg_callbacks: Vec::new(),\r\n            interrupt_ack,\r\n            interrupt_status,\r\n        }));\r\n        proxy.irq.on_active({\r\n            // Holding a weak reference to prevent memory leakage due to \r\n            // circular reference.\r\n            let proxy_weak = Arc::downgrade(&proxy);\r\n            // Dispatch the IRQ to the proper handler\r\n            |trapframe: &TrapFrame| move {\r\n                let proxy = proxy_weak.upgrade().unwrap();\r\n                let proxy = proxy.lock();\r\n                let interrupt_status = proxy_lock.interrupt_status.read().unwrap();\r\n                let callbacks = if interrupt_status & 0x01 == 1 {\r\n                    // Used buffer notification\r\n                    &proxy_lock.queue_callbacks\r\n                } else {\r\n                    // Configuration Change Notification\r\n                    &proxy_lock.cfg_callbacks\r\n                };\r\n                for callback in callbacks.iter() {\r\n                    callback.call((frame,));\r\n                }\r\n                proxy_lock.interrupt_ack.write(&interrupt_status).unwrap();\r\n            }\r\n        );\r\n```"
+        },
+        {
+          "path": "services/comps/virtio/src/transport/mmio/device.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,288 @@\n+use alloc::{boxed::Box, sync::Arc};\n+use core::mem::size_of;\n+use jinux_frame::{\n+    bus::mmio::{bus::MmioDevice, device::VirtioMmioVersion},\n+    config::PAGE_SIZE,\n+    io_mem::IoMem,\n+    offset_of,\n+    sync::Mutex,\n+    trap::IrqCallbackFunction,\n+    vm::VmFrame,\n+};\n+use jinux_rights::{ReadOp, WriteOp};\n+use jinux_util::{field_ptr, safe_ptr::SafePtr};\n+use log::warn;\n+\n+use crate::{\n+    queue::{AvailRing, Descriptor, UsedRing},\n+    transport::{DeviceStatus, VirtioTransport, VirtioTransportError},\n+    VirtioDeviceType,\n+};\n+\n+use super::{int_proxy::InterruptProxy, layout::VirtioMmioLayout};\n+\n+#[derive(Debug)]\n+pub struct VirtioMmioDevice {\n+    device_id: u32,\n+}\n+\n+#[derive(Debug)]\n+pub struct VirtioMmioTransport {\n+    layout: SafePtr<VirtioMmioLayout, IoMem>,\n+    device: Arc<VirtioMmioDevice>,\n+    common_device: jinux_frame::bus::mmio::device::MmioCommonDevice,\n+    irq_proxy: Arc<Mutex<InterruptProxy>>,\n+}\n+\n+impl MmioDevice for VirtioMmioDevice {\n+    fn device_id(&self) -> u32 {\n+        self.device_id\n+    }\n+}\n+\n+impl MmioDevice for VirtioMmioTransport {\n+    fn device_id(&self) -> u32 {\n+        self.common_device.device_id()\n+    }\n+}\n+\n+impl VirtioMmioTransport {\n+    pub(super) fn mmio_device(&self) -> &Arc<VirtioMmioDevice> {\n+        &self.device\n+    }\n+\n+    pub(super) fn new(device: jinux_frame::bus::mmio::device::MmioCommonDevice) -> Self {",
+          "body": "Import `jinux_frame::bus::mmio::device::MmioCommonDevice`."
+        },
+        {
+          "path": "services/comps/virtio/src/transport/mmio/int_proxy.rs",
+          "line": 18,
+          "diff_hunk": "@@ -0,0 +1,80 @@\n+use core::fmt::Debug;\n+\n+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};\n+use jinux_frame::{\n+    io_mem::IoMem,\n+    sync::Mutex,\n+    trap::{IrqCallbackFunction, IrqLine, TrapFrame},\n+};\n+use jinux_rights::{ReadOp, TRightSet, WriteOp};\n+use jinux_util::safe_ptr::SafePtr;\n+\n+static INTERRUPT_PROXYS: Mutex<BTreeMap<u8, Arc<Mutex<InterruptProxy>>>> =\n+    Mutex::new(BTreeMap::new());\n+\n+/// Interrupt proxy for virtio-mmio devices. The two interrupt types (configuration space change and queue interrupt)\n+/// of the virtio-mmio device share the same IRQ, so interrupt proxy are used to distinguish them.\n+/// Besides, virtio-mmio requires ack_interrupt after interrupt is handled.\n+pub struct InterruptProxy {",
+          "body": "Is interrupt proxy a widely-accepted term? \r\n\r\nYour description about `InterruptProxy` is very clear. But I wouldn't call it a proxy. How about `Irq2in1` (two-in-one IRQ) or `MutiplexIrq` (Multiplexing IRQ)?"
+        },
+        {
+          "path": "framework/jinux-frame/src/bus/mmio/mod.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,58 @@\n+//! Virtio over MMIO\n+\n+pub mod bus;\n+pub mod device;\n+\n+use core::ops::Range;\n+\n+use alloc::vec::Vec;\n+use log::debug;\n+\n+use crate::{\n+    arch::kernel::IO_APIC, bus::mmio::device::MmioCommonDevice, sync::SpinLock, trap::IrqLine,\n+    vm::paddr_to_vaddr,\n+};\n+\n+use self::bus::MmioBus;\n+\n+const VIRTIO_MMIO_MAGIC: u32 = 0x74726976;\n+\n+pub static MMIO_BUS: SpinLock<MmioBus> = SpinLock::new(MmioBus::new());\n+static IRQS: SpinLock<Vec<IrqLine>> = SpinLock::new(Vec::new());\n+pub fn init() {",
+          "body": "Add blanket lines."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-10-30T01:39:18Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

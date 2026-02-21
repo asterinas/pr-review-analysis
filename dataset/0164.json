@@ -1,0 +1,702 @@
+{
+  "number": 164,
+  "title": "Implement kernel spin-lock and mutex",
+  "url": "https://github.com/asterinas/asterinas/pull/164",
+  "author": "ClawSeven",
+  "state": "MERGED",
+  "created_at": "2023-03-21T09:52:02Z",
+  "merged_at": "2023-04-09T13:16:37Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-22T16:26:07Z",
+      "body": "Bravos. Great progress on implementing the infrastructure for multiprocessor support. There are some issues that need to be addressed before merging this PR.",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,19 @@\n+use core::cell::UnsafeCell;\n+\n+// FIXME: reimplement PerCpu variable with real Per-CPU macro",
+          "body": "After giving a bit of more thought, I don't think a `cpu_local` macro that is basically equivalent to `thread_local` can be made. (See my other comments about the interface of `PerCpu`.) Just let the users to use `PerCpu` type directly. It won't be used much anyway."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 16,
+          "diff_hunk": "@@ -0,0 +1,19 @@\n+use core::cell::UnsafeCell;\n+\n+// FIXME: reimplement PerCpu variable with real Per-CPU macro\n+pub struct PerCpu<T>(pub UnsafeCell<T>);\n+unsafe impl<T> Sync for PerCpu<T> {}\n+\n+impl<T> PerCpu<T> {\n+    pub const fn new(val: T) -> Self {\n+        Self(UnsafeCell::new(val))\n+    }\n+\n+    pub fn get(&self) -> &T {\n+        unsafe { &*self.0.get() }\n+    }\n+\n+    pub fn get_mut(&self) -> &mut T {",
+          "body": "This interface is impossible to be sound.\r\n\r\n```rust\r\nstatic COUNT: PerCpu<u32> = PerCpu::new(0);\r\n\r\nfn undefined_behavior() {\r\n    let first_mut_ref = COUNT.get_mut();\r\n    let second_mut_ref = COUNT.get_mut();\r\n    // Having two mutable references that point to the same memory is undefined behavior\r\n}\r\n```\r\n\r\nIt is ok to have dummy implementation before multi-processor support is added. But the interface must be well designed.\r\n\r\nConsider adopting the following interface to replace `get` and `get_mut`.\r\n\r\n```rust\r\n/// Per-CPU objects.\r\n///\r\n/// A per-CPU object only gives you immutable references to the underlying value.\r\n/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\r\n/// objects (e.g., `RefCell`).\r\npub struct PerCpu<T> {\r\n    // ...\r\n}\r\n\r\nimpl<T> PerCpu<T> {\r\n    /// Borrow an immutable reference to the underlying value and feed it to a closure.\r\n    ///\r\n    /// During the execution of the closure, local IRQs are disabled. This ensures that\r\n    /// the per-CPU object is only accessed by the current task or IRQ handler.\r\n    /// As local IRQs are disabled, one should keep the closure as short as possible.\r\n    pub fn borrow_with<U, F: FnOnce(&T) -> U>(&self, f: F) -> U {\r\n        let _ = irq::disable_local();\r\n        // Safety. Now that the local IRQs are disabled, this per-CPU object can only be\r\n        // accessed by the current task/thread. So it is safe to get its immutable reference\r\n        // regardless of whether `T` implements `Sync` or not.\r\n        let val_ref = unsafe { self.do_borrow() }\r\n        f(val_ref)\r\n    }\r\n\r\n     unsafe fn do_borrow(&self) -> &T {\r\n          todo!()\r\n     }\r\n}\r\n\r\nimpl<T: Sync> PerCpu<T> {\r\n    /// Gets an immutable reference to the value inside the per-CPU object.\r\n    pub fn borrow(&self) -> &T {\r\n        // Safety. Since the value of `T` is `Sync`, it is ok for multiple tasks or IRQ handlers \r\n        // executing on the current CPU to have immutable references.\r\n        unsafe {\r\n            self.do_borrow()\r\n        }\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+use super::percpu::PerCpu;\n+use x86_64::instructions::interrupts;\n+\n+fn enable_interrupt() {\n+    interrupts::enable();\n+}\n+fn disable_interrupt() {\n+    interrupts::disable();\n+}",
+          "body": "These private wrapper functions add no values. They are neither simpler, more readable, nor more powerful. Simply remove them."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+use super::percpu::PerCpu;\n+use x86_64::instructions::interrupts;\n+\n+fn enable_interrupt() {\n+    interrupts::enable();\n+}\n+fn disable_interrupt() {\n+    interrupts::disable();\n+}\n+\n+// check current interrupt_enabled status\n+fn is_interrupt_enabled() -> bool {\n+    interrupts::are_enabled()\n+}\n+// FIXME: implement IRQ_OFF_COUNT with real Per-CPU macro\n+static IRQ_OFF_COUNT: PerCpu<IrqInfo> = PerCpu::new(IrqInfo::new());\n+\n+#[derive(Debug, Default, Clone, Copy)]\n+pub struct IrqInfo {\n+    // number of interrupt counterpart\n+    pub irq_off_count: u32,\n+    // maintain interrupt status before calling irq_off_inc/irq_off_dec\n+    pub interrupt_enable: bool,",
+          "body": "If interrupt can only be disabled/enabled through `irq::disable_local` (see my comments above), then a single counter should do the job and this field can be removed."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 112,
+          "diff_hunk": "@@ -1,47 +1,87 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+\n+use super::{irq_dec, irq_inc};\n \n /// A spin lock.\n-pub struct SpinLock<T: ?Sized> {\n-    val: T,\n+pub struct SpinLock<T> {\n+    val: UnsafeCell<T>,\n+    lock: AtomicBool,\n }\n \n impl<T> SpinLock<T> {\n     /// Creates a new spin lock.\n     pub fn new(val: T) -> Self {\n-        todo!()\n+        Self {\n+            val: UnsafeCell::new(val),\n+            lock: AtomicBool::new(false),\n+        }\n     }\n \n     /// Acquire the spin lock.\n     ///\n     /// This method runs in a busy loop until the lock can be acquired.\n     /// After acquiring the spin lock, all interrupts are disabled.\n-    pub fn lock<'a>(&self) -> SpinLockGuard<'a, T> {\n-        todo!()\n+    pub fn lock(&self) -> SpinLockGuard<T> {\n+        self.access_lock();\n+        SpinLockGuard { lock: &self }\n+    }\n+\n+    /// Access the spin lock, otherwise busy waiting\n+    fn access_lock(&self) {\n+        // disable irq\n+        // FIXME: add disable_preemption\n+        irq_inc();\n+        while !self.try_access_lock() {\n+            core::hint::spin_loop();\n+        }\n+    }\n+\n+    fn try_access_lock(&self) -> bool {\n+        self.lock\n+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)\n+            .is_ok()\n+    }\n+\n+    fn release_lock(&self) {\n+        self.lock.store(false, Ordering::SeqCst);\n+        irq_dec();\n     }\n }\n \n-unsafe impl<T: ?Sized + Send> Send for SpinLock<T> {}\n-unsafe impl<T: ?Sized + Send> Sync for SpinLock<T> {}\n+unsafe impl<T: Send> Send for SpinLock<T> {}\n+unsafe impl<T: Send> Sync for SpinLock<T> {}\n \n /// The guard of a spin lock.\n-pub struct SpinLockGuard<'a, T: ?Sized + 'a> {\n+pub struct SpinLockGuard<'a, T: 'a> {\n     lock: &'a SpinLock<T>,\n }\n \n impl<'a, T> Deref for SpinLockGuard<'a, T> {\n     type Target = T;\n \n     fn deref(&self) -> &T {\n-        todo!()\n+        // unsafe { &*self.lock.val }\n+        unsafe { &mut *self.lock.val.get() }\n     }\n }\n \n impl<'a, T> DerefMut for SpinLockGuard<'a, T> {\n     fn deref_mut(&mut self) -> &mut Self::Target {\n-        todo!()\n+        unsafe { &mut *self.lock.val.get() }\n+    }\n+}\n+\n+impl<'a, T> Drop for SpinLockGuard<'a, T> {\n+    fn drop(&mut self) {\n+        self.lock.release_lock();\n     }\n }\n \n-impl<'a, T: ?Sized> !Send for SpinLockGuard<'a, T> {}\n+impl<'a, T> !Send for SpinLockGuard<'a, T> {}",
+          "body": "This is a good point.  It should be ok for a conventional `SpinLockGuard` (say, one from `spin` crate) to implement `Send`. But in our case, `SpinLockGuard` cannot be sent between tasks/threads because it is attached to the current CPU."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 21,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+use super::percpu::PerCpu;\n+use x86_64::instructions::interrupts;\n+\n+fn enable_interrupt() {\n+    interrupts::enable();\n+}\n+fn disable_interrupt() {\n+    interrupts::disable();\n+}\n+\n+// check current interrupt_enabled status\n+fn is_interrupt_enabled() -> bool {\n+    interrupts::are_enabled()\n+}\n+// FIXME: implement IRQ_OFF_COUNT with real Per-CPU macro\n+static IRQ_OFF_COUNT: PerCpu<IrqInfo> = PerCpu::new(IrqInfo::new());\n+\n+#[derive(Debug, Default, Clone, Copy)]\n+pub struct IrqInfo {\n+    // number of interrupt counterpart\n+    pub irq_off_count: u32,",
+          "body": "Usually, we want to keep the fields of a struct private and only allow users to manipulate the fields through public methods. This is called _encapsulation_. The principle of encapsulation should be followed in general (including `IrqInfo`) unless one has a very strong counterargument."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 58,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+use super::percpu::PerCpu;\n+use x86_64::instructions::interrupts;\n+\n+fn enable_interrupt() {\n+    interrupts::enable();\n+}\n+fn disable_interrupt() {\n+    interrupts::disable();\n+}\n+\n+// check current interrupt_enabled status\n+fn is_interrupt_enabled() -> bool {\n+    interrupts::are_enabled()\n+}\n+// FIXME: implement IRQ_OFF_COUNT with real Per-CPU macro\n+static IRQ_OFF_COUNT: PerCpu<IrqInfo> = PerCpu::new(IrqInfo::new());\n+\n+#[derive(Debug, Default, Clone, Copy)]\n+pub struct IrqInfo {\n+    // number of interrupt counterpart\n+    pub irq_off_count: u32,\n+    // maintain interrupt status before calling irq_off_inc/irq_off_dec\n+    pub interrupt_enable: bool,\n+}\n+\n+impl IrqInfo {\n+    const fn new() -> Self {\n+        Self {\n+            irq_off_count: 0,\n+            interrupt_enable: false,\n+        }\n+    }\n+\n+    fn irq_off_inc(&mut self) {\n+        let enabled = is_interrupt_enabled();\n+        if self.irq_off_count == 0 {\n+            self.interrupt_enable = enabled;\n+        }\n+        if enabled {\n+            disable_interrupt();\n+        }\n+        self.irq_off_count += 1;\n+    }\n+\n+    fn irq_off_dec(&mut self) {\n+        if self.irq_off_count < 1 {\n+            // disable_interrupt should be called before enable_interrupt\n+            panic!(\"The enable_interrupt and disable_interrupt are the counterpart\");\n+        }\n+        self.irq_off_count -= 1;\n+        let update_count = self.irq_off_count;\n+        if update_count == 0 && self.interrupt_enable {\n+            enable_interrupt();\n+        }\n+    }\n+}\n+\n+pub fn irq_inc() {",
+          "body": "How about using Rust's RAII pattern for disabling/enabling IRQs so that users can never forget enabling IRQs after disabling them?\r\n\r\n```rust\r\n/// Disable all IRQs on the current CPU (i.e., locally).\r\n///\r\n/// This function returns a guard object, which will automatically enable local IRQs again when\r\n/// it is dropped. This function works correctly even when it is called in a _nested_ way.\r\n/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\r\n///\r\n/// This function can play nicely with `SpinLock` as the type uses this function internally. \r\n/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\r\n///\r\n/// # Example\r\n///\r\n/// ``rust\r\n/// use jinux_frame::irq;\r\n///\r\n/// {\r\n///     let _ = irq::disable_local();\r\n///     todo!(\"do something when irqs are disabled\");\r\n/// }\r\n/// ```\r\n#[must_use]\r\npub fn disable_local() -> DisabledLocalIrqGuard {\r\n    DisabledLocalIrqGuard::new()\r\n}\r\n\r\n/// A guard for disabled local IRQs.\r\npub struct DisabledLocalIrqGuard {\r\n    // Having a private field prevents user from constructing values of this type directly. \r\n    private: (),\r\n}\r\n\r\nimpl !Send for DisabledLocalIrqGuard {}\r\n\r\nimpl DisabledLocalIrqGuard {\r\n    fn new() -> Self {\r\n        IRQ_OFF_COUNT.inc();\r\n        Self { private: () }\r\n    }\r\n} \r\n\r\nimpl Drop for DisabledLocalIrqGuard {\r\n    fn drop(&mut self) { \r\n        IRQ_OFF_COUNT.dec();\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/mutex.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,60 @@\n+use super::spin::{SpinLock, SpinLockGuard};\n+use core::ops::{Deref, DerefMut};\n+\n+use core::fmt;\n+\n+pub struct Mutex<T> {\n+    inner: SpinLock<T>,\n+}\n+\n+impl<T> Mutex<T> {\n+    #[inline(always)]\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            inner: SpinLock::new(val),\n+        }\n+    }\n+\n+    pub fn lock(&self) -> MutexGuard<T> {\n+        MutexGuard {\n+            lock: self.inner.lock(),\n+        }\n+    }\n+}\n+\n+impl<T: fmt::Debug> fmt::Debug for Mutex<T> {\n+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n+        fmt::Debug::fmt(&self.inner, f)\n+    }\n+}\n+\n+unsafe impl<T: Send> Send for Mutex<T> {}\n+unsafe impl<T: Send> Sync for Mutex<T> {}\n+\n+pub struct MutexGuard<'a, T: 'a> {",
+          "body": "Why does `T` has a lifetime `'a`?"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/mutex.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,60 @@\n+use super::spin::{SpinLock, SpinLockGuard};\n+use core::ops::{Deref, DerefMut};\n+\n+use core::fmt;\n+\n+pub struct Mutex<T> {\n+    inner: SpinLock<T>,\n+}\n+\n+impl<T> Mutex<T> {\n+    #[inline(always)]\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            inner: SpinLock::new(val),\n+        }\n+    }\n+\n+    pub fn lock(&self) -> MutexGuard<T> {\n+        MutexGuard {",
+          "body": "Should implement the sleep logic with `WaitQueue`. Otherwise, what's the point of having both `Mutex` and `SpinLock`?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/prelude.rs",
+          "line": 23,
+          "diff_hunk": "@@ -17,9 +17,10 @@ pub(crate) use core::ffi::CStr;\n pub(crate) use jinux_frame::config::PAGE_SIZE;\n pub(crate) use jinux_frame::vm::Vaddr;\n pub(crate) use jinux_frame::{print, println};\n+pub(crate) use jinux_frame::sync::{Mutex, MutexGuard};\n pub(crate) use log::{debug, error, info, trace, warn};\n pub(crate) use pod::Pod;\n-pub(crate) use spin::{Mutex, RwLock};\n+pub(crate) use spin::RwLock;",
+          "body": "`RwLock` is widely used in the codebase. We need to one of the two things for `RwLock`: (1) disabling IRQs while acquiring a `RwLock`; (2) make `RwLock` sleepable. Ideally, we should have two versions of `RwLock`. Consider adding an issue."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:22:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,19 @@\n+use core::cell::UnsafeCell;\n+\n+// FIXME: reimplement PerCpu variable with real Per-CPU macro",
+          "body": "I implemented the cpu_local macro, it is necessary for developing per-cpu variables."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:23:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 16,
+          "diff_hunk": "@@ -0,0 +1,19 @@\n+use core::cell::UnsafeCell;\n+\n+// FIXME: reimplement PerCpu variable with real Per-CPU macro\n+pub struct PerCpu<T>(pub UnsafeCell<T>);\n+unsafe impl<T> Sync for PerCpu<T> {}\n+\n+impl<T> PerCpu<T> {\n+    pub const fn new(val: T) -> Self {\n+        Self(UnsafeCell::new(val))\n+    }\n+\n+    pub fn get(&self) -> &T {\n+        unsafe { &*self.0.get() }\n+    }\n+\n+    pub fn get_mut(&self) -> &mut T {",
+          "body": "Nice suggestion, thanks for coaching!"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:23:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+use super::percpu::PerCpu;\n+use x86_64::instructions::interrupts;\n+\n+fn enable_interrupt() {\n+    interrupts::enable();\n+}\n+fn disable_interrupt() {\n+    interrupts::disable();\n+}",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:24:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+use super::percpu::PerCpu;\n+use x86_64::instructions::interrupts;\n+\n+fn enable_interrupt() {\n+    interrupts::enable();\n+}\n+fn disable_interrupt() {\n+    interrupts::disable();\n+}\n+\n+// check current interrupt_enabled status\n+fn is_interrupt_enabled() -> bool {\n+    interrupts::are_enabled()\n+}\n+// FIXME: implement IRQ_OFF_COUNT with real Per-CPU macro\n+static IRQ_OFF_COUNT: PerCpu<IrqInfo> = PerCpu::new(IrqInfo::new());\n+\n+#[derive(Debug, Default, Clone, Copy)]\n+pub struct IrqInfo {\n+    // number of interrupt counterpart\n+    pub irq_off_count: u32,\n+    // maintain interrupt status before calling irq_off_inc/irq_off_dec\n+    pub interrupt_enable: bool,",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:24:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 112,
+          "diff_hunk": "@@ -1,47 +1,87 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+\n+use super::{irq_dec, irq_inc};\n \n /// A spin lock.\n-pub struct SpinLock<T: ?Sized> {\n-    val: T,\n+pub struct SpinLock<T> {\n+    val: UnsafeCell<T>,\n+    lock: AtomicBool,\n }\n \n impl<T> SpinLock<T> {\n     /// Creates a new spin lock.\n     pub fn new(val: T) -> Self {\n-        todo!()\n+        Self {\n+            val: UnsafeCell::new(val),\n+            lock: AtomicBool::new(false),\n+        }\n     }\n \n     /// Acquire the spin lock.\n     ///\n     /// This method runs in a busy loop until the lock can be acquired.\n     /// After acquiring the spin lock, all interrupts are disabled.\n-    pub fn lock<'a>(&self) -> SpinLockGuard<'a, T> {\n-        todo!()\n+    pub fn lock(&self) -> SpinLockGuard<T> {\n+        self.access_lock();\n+        SpinLockGuard { lock: &self }\n+    }\n+\n+    /// Access the spin lock, otherwise busy waiting\n+    fn access_lock(&self) {\n+        // disable irq\n+        // FIXME: add disable_preemption\n+        irq_inc();\n+        while !self.try_access_lock() {\n+            core::hint::spin_loop();\n+        }\n+    }\n+\n+    fn try_access_lock(&self) -> bool {\n+        self.lock\n+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)\n+            .is_ok()\n+    }\n+\n+    fn release_lock(&self) {\n+        self.lock.store(false, Ordering::SeqCst);\n+        irq_dec();\n     }\n }\n \n-unsafe impl<T: ?Sized + Send> Send for SpinLock<T> {}\n-unsafe impl<T: ?Sized + Send> Sync for SpinLock<T> {}\n+unsafe impl<T: Send> Send for SpinLock<T> {}\n+unsafe impl<T: Send> Sync for SpinLock<T> {}\n \n /// The guard of a spin lock.\n-pub struct SpinLockGuard<'a, T: ?Sized + 'a> {\n+pub struct SpinLockGuard<'a, T: 'a> {\n     lock: &'a SpinLock<T>,\n }\n \n impl<'a, T> Deref for SpinLockGuard<'a, T> {\n     type Target = T;\n \n     fn deref(&self) -> &T {\n-        todo!()\n+        // unsafe { &*self.lock.val }\n+        unsafe { &mut *self.lock.val.get() }\n     }\n }\n \n impl<'a, T> DerefMut for SpinLockGuard<'a, T> {\n     fn deref_mut(&mut self) -> &mut Self::Target {\n-        todo!()\n+        unsafe { &mut *self.lock.val.get() }\n+    }\n+}\n+\n+impl<'a, T> Drop for SpinLockGuard<'a, T> {\n+    fn drop(&mut self) {\n+        self.lock.release_lock();\n     }\n }\n \n-impl<'a, T: ?Sized> !Send for SpinLockGuard<'a, T> {}\n+impl<'a, T> !Send for SpinLockGuard<'a, T> {}",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:24:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 21,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+use super::percpu::PerCpu;\n+use x86_64::instructions::interrupts;\n+\n+fn enable_interrupt() {\n+    interrupts::enable();\n+}\n+fn disable_interrupt() {\n+    interrupts::disable();\n+}\n+\n+// check current interrupt_enabled status\n+fn is_interrupt_enabled() -> bool {\n+    interrupts::are_enabled()\n+}\n+// FIXME: implement IRQ_OFF_COUNT with real Per-CPU macro\n+static IRQ_OFF_COUNT: PerCpu<IrqInfo> = PerCpu::new(IrqInfo::new());\n+\n+#[derive(Debug, Default, Clone, Copy)]\n+pub struct IrqInfo {\n+    // number of interrupt counterpart\n+    pub irq_off_count: u32,",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:25:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 58,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+use super::percpu::PerCpu;\n+use x86_64::instructions::interrupts;\n+\n+fn enable_interrupt() {\n+    interrupts::enable();\n+}\n+fn disable_interrupt() {\n+    interrupts::disable();\n+}\n+\n+// check current interrupt_enabled status\n+fn is_interrupt_enabled() -> bool {\n+    interrupts::are_enabled()\n+}\n+// FIXME: implement IRQ_OFF_COUNT with real Per-CPU macro\n+static IRQ_OFF_COUNT: PerCpu<IrqInfo> = PerCpu::new(IrqInfo::new());\n+\n+#[derive(Debug, Default, Clone, Copy)]\n+pub struct IrqInfo {\n+    // number of interrupt counterpart\n+    pub irq_off_count: u32,\n+    // maintain interrupt status before calling irq_off_inc/irq_off_dec\n+    pub interrupt_enable: bool,\n+}\n+\n+impl IrqInfo {\n+    const fn new() -> Self {\n+        Self {\n+            irq_off_count: 0,\n+            interrupt_enable: false,\n+        }\n+    }\n+\n+    fn irq_off_inc(&mut self) {\n+        let enabled = is_interrupt_enabled();\n+        if self.irq_off_count == 0 {\n+            self.interrupt_enable = enabled;\n+        }\n+        if enabled {\n+            disable_interrupt();\n+        }\n+        self.irq_off_count += 1;\n+    }\n+\n+    fn irq_off_dec(&mut self) {\n+        if self.irq_off_count < 1 {\n+            // disable_interrupt should be called before enable_interrupt\n+            panic!(\"The enable_interrupt and disable_interrupt are the counterpart\");\n+        }\n+        self.irq_off_count -= 1;\n+        let update_count = self.irq_off_count;\n+        if update_count == 0 && self.interrupt_enable {\n+            enable_interrupt();\n+        }\n+    }\n+}\n+\n+pub fn irq_inc() {",
+          "body": "Good suggestion, I learned a lot from this comment."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:25:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/mutex.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,60 @@\n+use super::spin::{SpinLock, SpinLockGuard};\n+use core::ops::{Deref, DerefMut};\n+\n+use core::fmt;\n+\n+pub struct Mutex<T> {\n+    inner: SpinLock<T>,\n+}\n+\n+impl<T> Mutex<T> {\n+    #[inline(always)]\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            inner: SpinLock::new(val),\n+        }\n+    }\n+\n+    pub fn lock(&self) -> MutexGuard<T> {\n+        MutexGuard {\n+            lock: self.inner.lock(),\n+        }\n+    }\n+}\n+\n+impl<T: fmt::Debug> fmt::Debug for Mutex<T> {\n+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n+        fmt::Debug::fmt(&self.inner, f)\n+    }\n+}\n+\n+unsafe impl<T: Send> Send for Mutex<T> {}\n+unsafe impl<T: Send> Sync for Mutex<T> {}\n+\n+pub struct MutexGuard<'a, T: 'a> {",
+          "body": "Done, it is a typo."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:29:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/mutex.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,60 @@\n+use super::spin::{SpinLock, SpinLockGuard};\n+use core::ops::{Deref, DerefMut};\n+\n+use core::fmt;\n+\n+pub struct Mutex<T> {\n+    inner: SpinLock<T>,\n+}\n+\n+impl<T> Mutex<T> {\n+    #[inline(always)]\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            inner: SpinLock::new(val),\n+        }\n+    }\n+\n+    pub fn lock(&self) -> MutexGuard<T> {\n+        MutexGuard {",
+          "body": "Actually, I had implemented mutex with waitQueue in a correct way. And I replace all the lock in frame and std, but it would cause jinux hang for long time. So I will pull request those code after I fix the problem. The current PR code replace all the locks in std and run well."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T12:30:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/prelude.rs",
+          "line": 23,
+          "diff_hunk": "@@ -17,9 +17,10 @@ pub(crate) use core::ffi::CStr;\n pub(crate) use jinux_frame::config::PAGE_SIZE;\n pub(crate) use jinux_frame::vm::Vaddr;\n pub(crate) use jinux_frame::{print, println};\n+pub(crate) use jinux_frame::sync::{Mutex, MutexGuard};\n pub(crate) use log::{debug, error, info, trace, warn};\n pub(crate) use pod::Pod;\n-pub(crate) use spin::{Mutex, RwLock};\n+pub(crate) use spin::RwLock;",
+          "body": "Ok, I will implement Rwlock in another PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T06:38:39Z",
+      "body": "Thanks for the new version. It improves a lot, but still has some room for improvement. See my comments below.",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => (\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+    );\n+\n+    // multiple declarations\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    // single declaration\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => (\n+        // TODO: reimplement per-cpu variable to support multi-core\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+    );\n+}\n+\n+/// Per-CPU objects.\n+///\n+/// A per-CPU object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n+/// objects (e.g., `RefCell`).\n+///\n+/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n+/// because different CPUs access static per-cpu variables in different positions.\n+pub struct PerCpu<T>(UnsafeCell<T>);\n+// safety\n+unsafe impl<T> Sync for PerCpu<T> {}",
+          "body": "Add a blank line before implementation block.\r\n\r\nBetter explain why it is sound to implement `Sync` for `PerCpu<T>`."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 68,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => (\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+    );\n+\n+    // multiple declarations\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    // single declaration\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => (\n+        // TODO: reimplement per-cpu variable to support multi-core\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+    );\n+}\n+\n+/// Per-CPU objects.\n+///\n+/// A per-CPU object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n+/// objects (e.g., `RefCell`).\n+///\n+/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n+/// because different CPUs access static per-cpu variables in different positions.\n+pub struct PerCpu<T>(UnsafeCell<T>);\n+// safety\n+unsafe impl<T> Sync for PerCpu<T> {}\n+\n+impl<T> PerCpu<T> {\n+    /// Initialize per-CPU object\n+    /// unsafe\n+    pub const fn new(val: T) -> Self {\n+        Self(UnsafeCell::new(val))\n+    }\n+    /// Borrow an immutable reference to the underlying value and feed it to a closure.",
+          "body": "Every method should be separated with a blank line."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 29,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);",
+          "body": "I have never seen the code pattern of keyword `const` plus an expression. Could you provide any reference to this syntax? And let's assume that this syntax is supported, why need to explicitly require const expressions?\r\n\r\n> ```\r\n> static mut? IDENTIFIER : Type ( = Expression )? ;\r\n> ```\r\n>\r\n> The static initializer is a [constant expression](https://doc.rust-lang.org/reference/const_eval.html#constant-expressions) evaluated at compile time. Static initializers may refer to other statics.\r\n\r\nA static item must be initialized with a constant expression. So I don't think the macro needs to require const  expressions explicitly.\r\n"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {",
+          "body": "Remove the unnecessary brackets. (But leave a blank line.)"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example",
+          "body": "Add a blank line before the beginning of a section."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 65,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => (\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+    );\n+\n+    // multiple declarations\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    // single declaration\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => (\n+        // TODO: reimplement per-cpu variable to support multi-core\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+    );\n+}\n+\n+/// Per-CPU objects.\n+///\n+/// A per-CPU object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n+/// objects (e.g., `RefCell`).\n+///\n+/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n+/// because different CPUs access static per-cpu variables in different positions.\n+pub struct PerCpu<T>(UnsafeCell<T>);\n+// safety\n+unsafe impl<T> Sync for PerCpu<T> {}\n+\n+impl<T> PerCpu<T> {\n+    /// Initialize per-CPU object\n+    /// unsafe\n+    pub const fn new(val: T) -> Self {",
+          "body": "Make this constructor unsafe because one cannot construct a valid `PerCpu` object without giving it some special compiler attributes."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 56,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => (\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+    );\n+\n+    // multiple declarations\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    // single declaration\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => (\n+        // TODO: reimplement per-cpu variable to support multi-core\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+    );\n+}\n+\n+/// Per-CPU objects.\n+///\n+/// A per-CPU object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n+/// objects (e.g., `RefCell`).\n+///\n+/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,",
+          "body": "With `thread_local`, really? My gut feeling tells my this is not feasible. CPU locals are more low-level than thread locals. How can a low-level feature be implemented with a high-level feature?"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);",
+          "body": "The current API of `PerCpu` needs to be overhauled. I agreed with the current interface, but at that time `PerCpu` was supposed to be used directly. Not through a macro. This example shows exactly why the current interface is far from ideal: both `PerCpu<T>` and `RefCell<T>` have `borrow` and `borrow_with` methods. Which set of methods `PerCpu<RefCell<T>>` is supposed to use?\r\n\r\nNow we have added a macro, then the interface must be designed differently. First of all, the user is not aware of the real type of a cpu local variable is `CpuLocal<T>` after the macro expansion. So `CpuLocal<T>` must behave as if it is `T`. Sounds familiar? This means `CpuLocal<T: Sync>` should implement `Deref<T>` to expose every methods of `T`.\r\n\r\nThe next question is how to get a mutable reference to `T` out of `CpuLocal<T>`? All smart pointer types in Rust (e.g., `RefCell<T>` and `Arc<T>`) avoid method name conflicts with `T` by defining _associated functions_, rather than methods. In the same spirit, we should define an associated function.\r\n\r\n```rust\r\nimpl<T> CpuLocal<T> {\r\n    pub fn borrow_with<U, F: FnOnce(&T) -> U>(this: &Self, f: F) -> U {\r\n        // ...\r\n    }\r\n}\r\n```\r\n\r\nNeed to add document to emphasize that only variables of `CpuLocal<T: Sync>` can be used directly. Otherwise, the CPU local variable must be used through `CpuLocal::borrow_with`. I am not quite happy with this inconvenience, but I don't have any better idea. If you have any better solutions, I'm all ears.\r\n"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 72,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,\n+    // interrupt state before calling dec()/inc()\n+    interrupt_enable: AtomicBool,\n+}\n+\n+impl IrqInfo {\n+    const fn new() -> Self {\n+        Self {\n+            off_num: AtomicU32::new(0),\n+            interrupt_enable: AtomicBool::new(false),\n+        }\n+    }\n+\n+    fn inc(&self) {\n+        let enabled = interrupts::are_enabled();",
+          "body": "Now that we have an `arch` module, add this IP to arch. So that you can simply write.\r\n\r\n```\r\nlet enabled = crate::arch::irq::is_enabled();\r\n```\r\n\r\n\"Simply\" means you do not have to add  conditionally-compiled, CPU-specific code."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 84,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,\n+    // interrupt state before calling dec()/inc()\n+    interrupt_enable: AtomicBool,\n+}\n+\n+impl IrqInfo {\n+    const fn new() -> Self {\n+        Self {\n+            off_num: AtomicU32::new(0),\n+            interrupt_enable: AtomicBool::new(false),\n+        }\n+    }\n+\n+    fn inc(&self) {\n+        let enabled = interrupts::are_enabled();\n+        let off_num = self.off_num.load(Ordering::Relaxed);\n+        if off_num == 0 {\n+            self.interrupt_enable.store(enabled, Ordering::Relaxed);\n+        }\n+        if enabled {\n+            interrupts::disable();\n+        }\n+        self.off_num.fetch_add(1, Ordering::Relaxed);\n+    }\n+\n+    fn dec(&self) {\n+        let off_num = self.off_num.load(Ordering::Relaxed);",
+          "body": "This `load` is unnecessary because it is what the _fetch_ part of `fetch_sub` does."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 58,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,",
+          "body": "What is an \"off\"? This is a poorly-chosen name without a clear definition. Choose a better name."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,\n+    // interrupt state before calling dec()/inc()\n+    interrupt_enable: AtomicBool,",
+          "body": "`is_irq_enabled` makes a better name. Because 1) it is more consistent with other code by using IRQs instead of interrupts, 2) the name makes it apparent that the field is a boolean value."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,\n+    // interrupt state before calling dec()/inc()\n+    interrupt_enable: AtomicBool,\n+}\n+\n+impl IrqInfo {\n+    const fn new() -> Self {\n+        Self {\n+            off_num: AtomicU32::new(0),\n+            interrupt_enable: AtomicBool::new(false),\n+        }\n+    }\n+\n+    fn inc(&self) {\n+        let enabled = interrupts::are_enabled();\n+        let off_num = self.off_num.load(Ordering::Relaxed);\n+        if off_num == 0 {\n+            self.interrupt_enable.store(enabled, Ordering::Relaxed);\n+        }\n+        if enabled {\n+            interrupts::disable();\n+        }\n+        self.off_num.fetch_add(1, Ordering::Relaxed);",
+          "body": "If I were you, I would import `Ordering::Relaxed` so that I do not have to write `Ordering` repeatedly. A pain in the ass."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 7,
+          "diff_hunk": "@@ -1,47 +1,106 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+",
+          "body": "Remove unnecessary blank line. Or if the line is to be preserved, move the `core::fmt`  to the code block above and leave only imports begnining with `crate::`."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 42,
+          "diff_hunk": "@@ -1,47 +1,106 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+\n+use crate::sync::disable_local;\n+use crate::sync::irq::DisabledLocalIrqGuard;\n+use core::fmt;\n \n /// A spin lock.\n-pub struct SpinLock<T: ?Sized> {\n-    val: T,\n+pub struct SpinLock<T> {\n+    val: UnsafeCell<T>,\n+    lock: AtomicBool,\n }\n \n impl<T> SpinLock<T> {\n     /// Creates a new spin lock.\n-    pub fn new(val: T) -> Self {\n-        todo!()\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            val: UnsafeCell::new(val),\n+            lock: AtomicBool::new(false),\n+        }\n     }\n \n     /// Acquire the spin lock.\n     ///\n     /// This method runs in a busy loop until the lock can be acquired.\n     /// After acquiring the spin lock, all interrupts are disabled.\n-    pub fn lock<'a>(&self) -> SpinLockGuard<'a, T> {\n-        todo!()\n+    pub fn lock(&self) -> SpinLockGuard<T> {\n+        // FIXME: add disable_preemption\n+        let guard = disable_local();\n+        self.access_lock();\n+        SpinLockGuard {\n+            lock: &self,\n+            irq_guard: guard,\n+        }\n+    }\n+\n+    /// Access the spin lock, otherwise busy waiting\n+    fn access_lock(&self) {",
+          "body": "A more accurate verb is to _acquire_. One already have access to the lock; one need to _acquire_ the lock or its lock guard in order to _access_ its protected value."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 48,
+          "diff_hunk": "@@ -1,47 +1,106 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+\n+use crate::sync::disable_local;\n+use crate::sync::irq::DisabledLocalIrqGuard;\n+use core::fmt;\n \n /// A spin lock.\n-pub struct SpinLock<T: ?Sized> {\n-    val: T,\n+pub struct SpinLock<T> {\n+    val: UnsafeCell<T>,\n+    lock: AtomicBool,\n }\n \n impl<T> SpinLock<T> {\n     /// Creates a new spin lock.\n-    pub fn new(val: T) -> Self {\n-        todo!()\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            val: UnsafeCell::new(val),\n+            lock: AtomicBool::new(false),\n+        }\n     }\n \n     /// Acquire the spin lock.\n     ///\n     /// This method runs in a busy loop until the lock can be acquired.\n     /// After acquiring the spin lock, all interrupts are disabled.\n-    pub fn lock<'a>(&self) -> SpinLockGuard<'a, T> {\n-        todo!()\n+    pub fn lock(&self) -> SpinLockGuard<T> {\n+        // FIXME: add disable_preemption\n+        let guard = disable_local();\n+        self.access_lock();\n+        SpinLockGuard {\n+            lock: &self,\n+            irq_guard: guard,\n+        }\n+    }\n+\n+    /// Access the spin lock, otherwise busy waiting\n+    fn access_lock(&self) {\n+        while !self.try_access_lock() {\n+            core::hint::spin_loop();\n+        }\n+    }\n+\n+    fn try_access_lock(&self) -> bool {",
+          "body": "Implement a `try_lock` method.\r\n\r\n```rust\r\npub fn try_lock(&self) -> Option<SpinLockGuard<T>> {\r\n```"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 112,
+          "diff_hunk": "@@ -1,47 +1,106 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+\n+use crate::sync::disable_local;\n+use crate::sync::irq::DisabledLocalIrqGuard;\n+use core::fmt;\n \n /// A spin lock.\n-pub struct SpinLock<T: ?Sized> {\n-    val: T,\n+pub struct SpinLock<T> {\n+    val: UnsafeCell<T>,\n+    lock: AtomicBool,\n }\n \n impl<T> SpinLock<T> {\n     /// Creates a new spin lock.\n-    pub fn new(val: T) -> Self {\n-        todo!()\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            val: UnsafeCell::new(val),\n+            lock: AtomicBool::new(false),\n+        }\n     }\n \n     /// Acquire the spin lock.\n     ///\n     /// This method runs in a busy loop until the lock can be acquired.\n     /// After acquiring the spin lock, all interrupts are disabled.\n-    pub fn lock<'a>(&self) -> SpinLockGuard<'a, T> {\n-        todo!()\n+    pub fn lock(&self) -> SpinLockGuard<T> {\n+        // FIXME: add disable_preemption\n+        let guard = disable_local();\n+        self.access_lock();\n+        SpinLockGuard {\n+            lock: &self,\n+            irq_guard: guard,\n+        }\n+    }\n+\n+    /// Access the spin lock, otherwise busy waiting\n+    fn access_lock(&self) {\n+        while !self.try_access_lock() {\n+            core::hint::spin_loop();\n+        }\n+    }\n+\n+    fn try_access_lock(&self) -> bool {\n+        self.lock\n+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)\n+            .is_ok()\n+    }\n+\n+    fn release_lock(&self) {\n+        self.lock.store(false, Ordering::SeqCst);\n+    }\n+}\n+\n+impl<T: fmt::Debug> fmt::Debug for SpinLock<T> {\n+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n+        fmt::Debug::fmt(&self.val, f)\n     }\n }\n \n-unsafe impl<T: ?Sized + Send> Send for SpinLock<T> {}\n-unsafe impl<T: ?Sized + Send> Sync for SpinLock<T> {}\n+// Safety. Only a single lock holder is permitted to access the inner data of Spinlock.\n+unsafe impl<T: Send> Send for SpinLock<T> {}\n+unsafe impl<T: Send> Sync for SpinLock<T> {}\n \n /// The guard of a spin lock.\n-pub struct SpinLockGuard<'a, T: ?Sized + 'a> {\n+pub struct SpinLockGuard<'a, T> {\n     lock: &'a SpinLock<T>,\n+    irq_guard: DisabledLocalIrqGuard,\n }\n \n impl<'a, T> Deref for SpinLockGuard<'a, T> {\n     type Target = T;\n \n     fn deref(&self) -> &T {\n-        todo!()\n+        unsafe { &mut *self.lock.val.get() }\n     }\n }\n \n impl<'a, T> DerefMut for SpinLockGuard<'a, T> {\n     fn deref_mut(&mut self) -> &mut Self::Target {\n-        todo!()\n+        unsafe { &mut *self.lock.val.get() }\n+    }\n+}\n+\n+impl<'a, T> Drop for SpinLockGuard<'a, T> {\n+    fn drop(&mut self) {\n+        self.lock.release_lock();\n+    }\n+}\n+\n+impl<'a, T: fmt::Debug> fmt::Debug for SpinLockGuard<'a, T> {\n+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n+        fmt::Debug::fmt(&**self, f)\n     }\n }\n \n-impl<'a, T: ?Sized> !Send for SpinLockGuard<'a, T> {}\n+// SpinLockGuard cannot be sent between tasks/threads\n+impl<'a, T> !Send for SpinLockGuard<'a, T> {}",
+          "body": "This comment above is useless. It basically repeats the line of code."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/mutex.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,60 @@\n+use super::spin::{SpinLock, SpinLockGuard};\n+use core::ops::{Deref, DerefMut};\n+\n+use core::fmt;\n+\n+pub struct Mutex<T> {\n+    inner: SpinLock<T>,\n+}\n+\n+impl<T> Mutex<T> {\n+    #[inline(always)]\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            inner: SpinLock::new(val),\n+        }\n+    }\n+\n+    pub fn lock(&self) -> MutexGuard<T> {\n+        MutexGuard {",
+          "body": "Ok. Add an issue for this problem. And let's fix it in April's development iteration."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/mod.rs",
+          "line": 2,
+          "diff_hunk": "@@ -1,9 +1,14 @@\n mod atomic_bits;\n+mod irq;",
+          "body": "IRQ should not be part of `sync` module. Merge `sync::irq` into `trap::irq`."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:37:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => (\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+    );\n+\n+    // multiple declarations\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    // single declaration\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => (\n+        // TODO: reimplement per-cpu variable to support multi-core\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+    );\n+}\n+\n+/// Per-CPU objects.\n+///\n+/// A per-CPU object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n+/// objects (e.g., `RefCell`).\n+///\n+/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n+/// because different CPUs access static per-cpu variables in different positions.\n+pub struct PerCpu<T>(UnsafeCell<T>);\n+// safety\n+unsafe impl<T> Sync for PerCpu<T> {}",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:37:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 68,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => (\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+    );\n+\n+    // multiple declarations\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    // single declaration\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => (\n+        // TODO: reimplement per-cpu variable to support multi-core\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+    );\n+}\n+\n+/// Per-CPU objects.\n+///\n+/// A per-CPU object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n+/// objects (e.g., `RefCell`).\n+///\n+/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n+/// because different CPUs access static per-cpu variables in different positions.\n+pub struct PerCpu<T>(UnsafeCell<T>);\n+// safety\n+unsafe impl<T> Sync for PerCpu<T> {}\n+\n+impl<T> PerCpu<T> {\n+    /// Initialize per-CPU object\n+    /// unsafe\n+    pub const fn new(val: T) -> Self {\n+        Self(UnsafeCell::new(val))\n+    }\n+    /// Borrow an immutable reference to the underlying value and feed it to a closure.",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:37:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 29,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);",
+          "body": "Done."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:37:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:37:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:37:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 42,
+          "diff_hunk": "@@ -1,47 +1,106 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+\n+use crate::sync::disable_local;\n+use crate::sync::irq::DisabledLocalIrqGuard;\n+use core::fmt;\n \n /// A spin lock.\n-pub struct SpinLock<T: ?Sized> {\n-    val: T,\n+pub struct SpinLock<T> {\n+    val: UnsafeCell<T>,\n+    lock: AtomicBool,\n }\n \n impl<T> SpinLock<T> {\n     /// Creates a new spin lock.\n-    pub fn new(val: T) -> Self {\n-        todo!()\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            val: UnsafeCell::new(val),\n+            lock: AtomicBool::new(false),\n+        }\n     }\n \n     /// Acquire the spin lock.\n     ///\n     /// This method runs in a busy loop until the lock can be acquired.\n     /// After acquiring the spin lock, all interrupts are disabled.\n-    pub fn lock<'a>(&self) -> SpinLockGuard<'a, T> {\n-        todo!()\n+    pub fn lock(&self) -> SpinLockGuard<T> {\n+        // FIXME: add disable_preemption\n+        let guard = disable_local();\n+        self.access_lock();\n+        SpinLockGuard {\n+            lock: &self,\n+            irq_guard: guard,\n+        }\n+    }\n+\n+    /// Access the spin lock, otherwise busy waiting\n+    fn access_lock(&self) {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:40:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 48,
+          "diff_hunk": "@@ -1,47 +1,106 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+\n+use crate::sync::disable_local;\n+use crate::sync::irq::DisabledLocalIrqGuard;\n+use core::fmt;\n \n /// A spin lock.\n-pub struct SpinLock<T: ?Sized> {\n-    val: T,\n+pub struct SpinLock<T> {\n+    val: UnsafeCell<T>,\n+    lock: AtomicBool,\n }\n \n impl<T> SpinLock<T> {\n     /// Creates a new spin lock.\n-    pub fn new(val: T) -> Self {\n-        todo!()\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            val: UnsafeCell::new(val),\n+            lock: AtomicBool::new(false),\n+        }\n     }\n \n     /// Acquire the spin lock.\n     ///\n     /// This method runs in a busy loop until the lock can be acquired.\n     /// After acquiring the spin lock, all interrupts are disabled.\n-    pub fn lock<'a>(&self) -> SpinLockGuard<'a, T> {\n-        todo!()\n+    pub fn lock(&self) -> SpinLockGuard<T> {\n+        // FIXME: add disable_preemption\n+        let guard = disable_local();\n+        self.access_lock();\n+        SpinLockGuard {\n+            lock: &self,\n+            irq_guard: guard,\n+        }\n+    }\n+\n+    /// Access the spin lock, otherwise busy waiting\n+    fn access_lock(&self) {\n+        while !self.try_access_lock() {\n+            core::hint::spin_loop();\n+        }\n+    }\n+\n+    fn try_access_lock(&self) -> bool {",
+          "body": "Done. Actually I had implement this function in my commit of  mutex waitqueue, which has not been PR. The function try_lock is necessary for some Struct in upper layer, such as mutex."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:40:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 112,
+          "diff_hunk": "@@ -1,47 +1,106 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+\n+use crate::sync::disable_local;\n+use crate::sync::irq::DisabledLocalIrqGuard;\n+use core::fmt;\n \n /// A spin lock.\n-pub struct SpinLock<T: ?Sized> {\n-    val: T,\n+pub struct SpinLock<T> {\n+    val: UnsafeCell<T>,\n+    lock: AtomicBool,\n }\n \n impl<T> SpinLock<T> {\n     /// Creates a new spin lock.\n-    pub fn new(val: T) -> Self {\n-        todo!()\n+    pub const fn new(val: T) -> Self {\n+        Self {\n+            val: UnsafeCell::new(val),\n+            lock: AtomicBool::new(false),\n+        }\n     }\n \n     /// Acquire the spin lock.\n     ///\n     /// This method runs in a busy loop until the lock can be acquired.\n     /// After acquiring the spin lock, all interrupts are disabled.\n-    pub fn lock<'a>(&self) -> SpinLockGuard<'a, T> {\n-        todo!()\n+    pub fn lock(&self) -> SpinLockGuard<T> {\n+        // FIXME: add disable_preemption\n+        let guard = disable_local();\n+        self.access_lock();\n+        SpinLockGuard {\n+            lock: &self,\n+            irq_guard: guard,\n+        }\n+    }\n+\n+    /// Access the spin lock, otherwise busy waiting\n+    fn access_lock(&self) {\n+        while !self.try_access_lock() {\n+            core::hint::spin_loop();\n+        }\n+    }\n+\n+    fn try_access_lock(&self) -> bool {\n+        self.lock\n+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)\n+            .is_ok()\n+    }\n+\n+    fn release_lock(&self) {\n+        self.lock.store(false, Ordering::SeqCst);\n+    }\n+}\n+\n+impl<T: fmt::Debug> fmt::Debug for SpinLock<T> {\n+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n+        fmt::Debug::fmt(&self.val, f)\n     }\n }\n \n-unsafe impl<T: ?Sized + Send> Send for SpinLock<T> {}\n-unsafe impl<T: ?Sized + Send> Sync for SpinLock<T> {}\n+// Safety. Only a single lock holder is permitted to access the inner data of Spinlock.\n+unsafe impl<T: Send> Send for SpinLock<T> {}\n+unsafe impl<T: Send> Sync for SpinLock<T> {}\n \n /// The guard of a spin lock.\n-pub struct SpinLockGuard<'a, T: ?Sized + 'a> {\n+pub struct SpinLockGuard<'a, T> {\n     lock: &'a SpinLock<T>,\n+    irq_guard: DisabledLocalIrqGuard,\n }\n \n impl<'a, T> Deref for SpinLockGuard<'a, T> {\n     type Target = T;\n \n     fn deref(&self) -> &T {\n-        todo!()\n+        unsafe { &mut *self.lock.val.get() }\n     }\n }\n \n impl<'a, T> DerefMut for SpinLockGuard<'a, T> {\n     fn deref_mut(&mut self) -> &mut Self::Target {\n-        todo!()\n+        unsafe { &mut *self.lock.val.get() }\n+    }\n+}\n+\n+impl<'a, T> Drop for SpinLockGuard<'a, T> {\n+    fn drop(&mut self) {\n+        self.lock.release_lock();\n+    }\n+}\n+\n+impl<'a, T: fmt::Debug> fmt::Debug for SpinLockGuard<'a, T> {\n+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n+        fmt::Debug::fmt(&**self, f)\n     }\n }\n \n-impl<'a, T: ?Sized> !Send for SpinLockGuard<'a, T> {}\n+// SpinLockGuard cannot be sent between tasks/threads\n+impl<'a, T> !Send for SpinLockGuard<'a, T> {}",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:41:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:42:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 72,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,\n+    // interrupt state before calling dec()/inc()\n+    interrupt_enable: AtomicBool,\n+}\n+\n+impl IrqInfo {\n+    const fn new() -> Self {\n+        Self {\n+            off_num: AtomicU32::new(0),\n+            interrupt_enable: AtomicBool::new(false),\n+        }\n+    }\n+\n+    fn inc(&self) {\n+        let enabled = interrupts::are_enabled();",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:44:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 84,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,\n+    // interrupt state before calling dec()/inc()\n+    interrupt_enable: AtomicBool,\n+}\n+\n+impl IrqInfo {\n+    const fn new() -> Self {\n+        Self {\n+            off_num: AtomicU32::new(0),\n+            interrupt_enable: AtomicBool::new(false),\n+        }\n+    }\n+\n+    fn inc(&self) {\n+        let enabled = interrupts::are_enabled();\n+        let off_num = self.off_num.load(Ordering::Relaxed);\n+        if off_num == 0 {\n+            self.interrupt_enable.store(enabled, Ordering::Relaxed);\n+        }\n+        if enabled {\n+            interrupts::disable();\n+        }\n+        self.off_num.fetch_add(1, Ordering::Relaxed);\n+    }\n+\n+    fn dec(&self) {\n+        let off_num = self.off_num.load(Ordering::Relaxed);",
+          "body": "Done. The check is removed, since the RAII pattern guarantee dec()/inc() always come in pairs. The level can not be zero before `fetch_sub`."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:45:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 58,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,",
+          "body": "Done. I use level to replace it. The level means the interrupt disabling level."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:45:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,\n+    // interrupt state before calling dec()/inc()\n+    interrupt_enable: AtomicBool,",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:45:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/irq.rs",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,95 @@\n+use super::percpu::PerCpu;\n+use crate::cpu_local;\n+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n+use x86_64::instructions::interrupts;\n+\n+/// Disable all IRQs on the current CPU (i.e., locally).\n+///\n+/// This function returns a guard object, which will automatically enable local IRQs again when\n+/// it is dropped. This function works correctly even when it is called in a _nested_ way.\n+/// The local IRQs shall only be re-enabled when the most outer guard is dropped.\n+///\n+/// This function can play nicely with `SpinLock` as the type uses this function internally.\n+/// One can invoke this function even after acquiring a spin lock. And the reversed order is also ok.\n+///\n+/// # Example\n+///\n+/// ``rust\n+/// use jinux_frame::irq;\n+///\n+/// {\n+///     let _ = irq::disable_local();\n+///     todo!(\"do something when irqs are disabled\");\n+/// }\n+/// ```\n+#[must_use]\n+pub fn disable_local() -> DisabledLocalIrqGuard {\n+    DisabledLocalIrqGuard::new()\n+}\n+\n+/// A guard for disabled local IRQs.\n+pub struct DisabledLocalIrqGuard {\n+    // Having a private field prevents user from constructing values of this type directly.\n+    private: (),\n+}\n+\n+impl !Send for DisabledLocalIrqGuard {}\n+\n+cpu_local! {\n+    static IRQ_OFF_COUNT: IrqInfo = IrqInfo::new();\n+}\n+\n+impl DisabledLocalIrqGuard {\n+    fn new() -> Self {\n+        IRQ_OFF_COUNT.borrow().inc();\n+        Self { private: () }\n+    }\n+}\n+\n+impl Drop for DisabledLocalIrqGuard {\n+    fn drop(&mut self) {\n+        IRQ_OFF_COUNT.borrow().dec();\n+    }\n+}\n+\n+#[derive(Debug, Default)]\n+struct IrqInfo {\n+    // number of interrupt counterpart\n+    off_num: AtomicU32,\n+    // interrupt state before calling dec()/inc()\n+    interrupt_enable: AtomicBool,\n+}\n+\n+impl IrqInfo {\n+    const fn new() -> Self {\n+        Self {\n+            off_num: AtomicU32::new(0),\n+            interrupt_enable: AtomicBool::new(false),\n+        }\n+    }\n+\n+    fn inc(&self) {\n+        let enabled = interrupts::are_enabled();\n+        let off_num = self.off_num.load(Ordering::Relaxed);\n+        if off_num == 0 {\n+            self.interrupt_enable.store(enabled, Ordering::Relaxed);\n+        }\n+        if enabled {\n+            interrupts::disable();\n+        }\n+        self.off_num.fetch_add(1, Ordering::Relaxed);",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:45:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/spin.rs",
+          "line": 7,
+          "diff_hunk": "@@ -1,47 +1,106 @@\n-use core::ops::{Deref, DerefMut};\n+use core::cell::UnsafeCell;\n+use core::sync::atomic::Ordering;\n+use core::{\n+    ops::{Deref, DerefMut},\n+    sync::atomic::AtomicBool,\n+};\n+",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T12:45:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/mod.rs",
+          "line": 2,
+          "diff_hunk": "@@ -1,9 +1,14 @@\n mod atomic_bits;\n+mod irq;",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-06T05:32:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 65,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => (\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+    );\n+\n+    // multiple declarations\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    // single declaration\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => (\n+        // TODO: reimplement per-cpu variable to support multi-core\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+    );\n+}\n+\n+/// Per-CPU objects.\n+///\n+/// A per-CPU object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n+/// objects (e.g., `RefCell`).\n+///\n+/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n+/// because different CPUs access static per-cpu variables in different positions.\n+pub struct PerCpu<T>(UnsafeCell<T>);\n+// safety\n+unsafe impl<T> Sync for PerCpu<T> {}\n+\n+impl<T> PerCpu<T> {\n+    /// Initialize per-CPU object\n+    /// unsafe\n+    pub const fn new(val: T) -> Self {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-06T05:35:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/percpu.rs",
+          "line": 56,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::sync::disable_local;\n+use core::cell::UnsafeCell;\n+\n+/// Defines a CPU-local variable.\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+/// {\n+///     cpu_local! {\n+///         static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///         #[allow(unused)]\n+///         pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+///     }\n+///\n+///     FOO.borrow_with(|val| {\n+///         println!(\"FOO VAL: {:?}\", *val);\n+///     });\n+/// }\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    // empty\n+    () => {};\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => (\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new(const $init);\n+    );\n+\n+    // multiple declarations\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+        crate::cpu_local!($($rest)*);\n+    };\n+\n+    // single declaration\n+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => (\n+        // TODO: reimplement per-cpu variable to support multi-core\n+        $(#[$attr])* $vis static $name: PerCpu<$t> = PerCpu::new($init);\n+    );\n+}\n+\n+/// Per-CPU objects.\n+///\n+/// A per-CPU object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n+/// objects (e.g., `RefCell`).\n+///\n+/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,",
+          "body": "Done. The previous anotations were inexplicit and I revised them. I mean we can refer the access function in thread_local! to our cpu_local! implemention."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-06T06:24:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/arch/x86/irq.rs",
+          "line": 27,
+          "diff_hunk": "@@ -23,3 +23,11 @@ pub(crate) fn init() {\n pub(crate) fn enable_interrupts() {\n     x86_64::instructions::interrupts::enable();\n }\n+\n+pub(crate) fn disable_interrupts() {",
+          "body": "Let's rename this functions to `enable_local`, `disable_local`, and `is_local_enabled`. These names are more consistent with other IRQ-related code.\r\n\r\nThe user side should be modified to call these function with the module name. So there won't be any confusions.\r\n\r\n```rust\r\n// Sample user code\r\nuse crate::arch::irq;\r\n\r\nfn test() {\r\n    irq::disable_local();\r\n    assert!(irq::is_local_enabled() == false);\r\n    irq::enable_local();\r\n}\r\n```\r\n"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/cpu_local.rs",
+          "line": 51,
+          "diff_hunk": "@@ -53,31 +47,37 @@ macro_rules! cpu_local {\n /// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n /// objects (e.g., `RefCell`).\n ///\n-/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n-/// because different CPUs access static per-cpu variables in different positions.\n-pub struct PerCpu<T>(UnsafeCell<T>);\n-// safety\n-unsafe impl<T> Sync for PerCpu<T> {}\n+/// The CpuLocal<T: Sync> can be used directly.\n+/// Otherwise, the CpuLocal<T> must be used through CpuLocal::borrow_with.",
+          "body": "Wrap type names with ``"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/cpu_local.rs",
+          "line": 55,
+          "diff_hunk": "@@ -53,31 +47,37 @@ macro_rules! cpu_local {\n /// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n /// objects (e.g., `RefCell`).\n ///\n-/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n-/// because different CPUs access static per-cpu variables in different positions.\n-pub struct PerCpu<T>(UnsafeCell<T>);\n-// safety\n-unsafe impl<T> Sync for PerCpu<T> {}\n+/// The CpuLocal<T: Sync> can be used directly.\n+/// Otherwise, the CpuLocal<T> must be used through CpuLocal::borrow_with.\n+///\n+/// TODO: re-implementing CpuLocal with access function, refer to the implementation of thread_local! macro.\n+/// Because different CPUs access static per-cpu variables in different positions,\n+/// as an indirection layer，access function is an available implemention.",
+          "body": "No, I don't think `cpu_local` should be reimplemented with the so-called \"access functions\".\r\n\r\nThanks to working with you on this PR, I have gained more insights about thread local variables. One major difference between our implementation of `cpu_local` and std's implementation of `thread_local` is whether the variables can have _non-const initializers_. Our `cpu_local` does not support, while `thread_local` does. And it is because of this support for non-const initializers, `thread_local` must be implemented as `LocalKey` objects holding a reference to a function. But this flexibility comes with a runtime cost.\r\n\r\nDoes `cpu_local` need to support _non-const initializers_? I don't think so. Because we can achieve the same goal by composition.\r\n\r\n```rust\r\ncpu_local! {\r\n    static STATICALLY_INITIALIZED: [u32; 4] = [1, 2, 3, 4];\r\n    static DYNAMICALLY_INITIALIZED: Once<Vec<u32>> = Once::new();\r\n}\r\n\r\npub fn init_local() -> Result<()> {\r\n    // Fallible initialization\r\n    let nums = {\r\n        let mut nums = Vec::new();\r\n        nums.try_push(1)?; // a potential OOM error\r\n        nums.try_push(2)?; // a potential OOM error\r\n        nums.try_push(3)?; // a potential OOM error\r\n        nums.try_push(4)?; // a potential OOM error\r\n        nums\r\n    };\r\n    DYNAMICALLY_INITIALIZED.with(move |once| {\r\n        once.init(move || nums)\r\n    });\r\n    Ok(())\r\n}\r\n```\r\n\r\n`Once` has its strength and weakness. The weakness is that one has to call the `init` method manually. The strength is that it gives the user an opportunity to handle any potential error while doing the initialization. And the user can control the timing of the initialization. From the perspective of a kernel, `Once`'s strength greatly outweighs its weakness because a kernel---unlike an application---must be really careful about crashes, and when crashes are unavoidable, do a decent job to report fatal errors gracefully.\r\n\r\nTo summarize, `thread_local` is designed to suit the needs of developing Rust applications, while `cpu_local` is tailed for the demands of developing an OS kernel.\r\n"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/sync/mod.rs",
+          "line": 2,
+          "diff_hunk": "@@ -1,9 +1,13 @@\n mod atomic_bits;\n+mod cpu_local;",
+          "body": "I am not entirely sure if `cpu_local` should be part of `sync` module, whose name means synchronization for concurrent/parallel execution. A more fitting place for `cpu_local` could be the `cpu` module, as std's `thread_local` lives in the `thread` module."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-06T08:54:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/arch/x86/irq.rs",
+          "line": 27,
+          "diff_hunk": "@@ -23,3 +23,11 @@ pub(crate) fn init() {\n pub(crate) fn enable_interrupts() {\n     x86_64::instructions::interrupts::enable();\n }\n+\n+pub(crate) fn disable_interrupts() {",
+          "body": "Ok，but irq::disable_local() is a little conflict with crate::trap::disable_local()."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-06T09:09:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/arch/x86/irq.rs",
+          "line": 27,
+          "diff_hunk": "@@ -23,3 +23,11 @@ pub(crate) fn init() {\n pub(crate) fn enable_interrupts() {\n     x86_64::instructions::interrupts::enable();\n }\n+\n+pub(crate) fn disable_interrupts() {",
+          "body": "No worry. Just write the full paths."
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-06T09:15:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/cpu_local.rs",
+          "line": 51,
+          "diff_hunk": "@@ -53,31 +47,37 @@ macro_rules! cpu_local {\n /// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n /// objects (e.g., `RefCell`).\n ///\n-/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n-/// because different CPUs access static per-cpu variables in different positions.\n-pub struct PerCpu<T>(UnsafeCell<T>);\n-// safety\n-unsafe impl<T> Sync for PerCpu<T> {}\n+/// The CpuLocal<T: Sync> can be used directly.\n+/// Otherwise, the CpuLocal<T> must be used through CpuLocal::borrow_with.",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-06T09:15:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/cpu_local.rs",
+          "line": 55,
+          "diff_hunk": "@@ -53,31 +47,37 @@ macro_rules! cpu_local {\n /// To mutate the value, one can use atomic values (e.g., `AtomicU32`) or internally mutable\n /// objects (e.g., `RefCell`).\n ///\n-/// TODO: reimplement PerCpu inner UnsafeCell with access function as thread_local! macro,\n-/// because different CPUs access static per-cpu variables in different positions.\n-pub struct PerCpu<T>(UnsafeCell<T>);\n-// safety\n-unsafe impl<T> Sync for PerCpu<T> {}\n+/// The CpuLocal<T: Sync> can be used directly.\n+/// Otherwise, the CpuLocal<T> must be used through CpuLocal::borrow_with.\n+///\n+/// TODO: re-implementing CpuLocal with access function, refer to the implementation of thread_local! macro.\n+/// Because different CPUs access static per-cpu variables in different positions,\n+/// as an indirection layer，access function is an available implemention.",
+          "body": "Ok, thanks!"
+        }
+      ]
+    },
+    {
+      "reviewer": "ClawSeven",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-06T09:16:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/sync/mod.rs",
+          "line": 2,
+          "diff_hunk": "@@ -1,9 +1,13 @@\n mod atomic_bits;\n+mod cpu_local;",
+          "body": "Done. I moved the cpu_local to cpu module. I think it is reasonable that cpu_local! belongs to cpu."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-04-09T13:16:23Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

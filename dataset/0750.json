@@ -1,0 +1,328 @@
+{
+  "number": 750,
+  "title": "Modify the virtio block to async",
+  "url": "https://github.com/asterinas/asterinas/pull/750",
+  "author": "liqinggd",
+  "state": "MERGED",
+  "created_at": "2024-04-11T05:11:43Z",
+  "merged_at": "2024-04-26T06:36:46Z",
+  "reviews": [
+    {
+      "reviewer": "yingdi-shan",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-12T09:20:22Z",
+      "body": "This PR modifies the virtio block to async. I think this PR is critical for further improving the performance of our storage stack.",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 148,
+          "diff_hunk": "@@ -148,76 +92,95 @@ struct DeviceInner {\n     transport: Box<dyn VirtioTransport>,\n     block_requests: DmaStream,\n     block_responses: DmaStream,\n-    id_allocator: SpinLock<Vec<u8>>,\n     device_id: Option<String>,\n+    id_allocator: SpinLock<IdAlloc>,\n+    submitted_requests: SpinLock<BTreeMap<u16, SubmittedRequest>>,\n }\n \n impl DeviceInner {\n+    const QUEUE_SIZE: u16 = 64;\n+\n     /// Creates and inits the device.\n-    pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n+    fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n         let config = VirtioBlockConfig::new(transport.as_mut());\n         let num_queues = transport.num_queues();\n         if num_queues != 1 {\n             return Err(VirtioDeviceError::QueuesAmountDoNotMatch(num_queues, 1));\n         }\n-\n-        let queue = VirtQueue::new(0, 64, transport.as_mut()).expect(\"create virtqueue failed\");\n+        let queue = VirtQueue::new(0, Self::QUEUE_SIZE, transport.as_mut())\n+            .expect(\"create virtqueue failed\");\n         let block_requests = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * REQ_SIZE <= block_requests.nbytes());\n         let block_responses = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * RESP_SIZE <= block_responses.nbytes());\n+\n         let mut device = Self {\n             config,\n             queue: SpinLock::new(queue),\n             transport,\n             block_requests,\n             block_responses,\n-            id_allocator: SpinLock::new((0..64).collect()),\n             device_id: None,\n+            id_allocator: SpinLock::new(IdAlloc::with_capacity(Self::QUEUE_SIZE as usize)),\n+            submitted_requests: SpinLock::new(BTreeMap::new()),\n         };\n \n-        let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n-\n-        let handle_block_device = move |_: &TrapFrame| {\n-            aster_block::get_device(device_id.as_str())\n-                .unwrap()\n-                .handle_irq();\n-        };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n         device\n             .transport\n             .register_cfg_callback(Box::new(config_space_change))\n             .unwrap();\n \n         device\n             .transport\n-            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n             .unwrap();",
+          "body": "It is unclear why a placeholder block device handler is necessary here. It seems that we will always invoke the `get_id` function prior to the completion of the device's initialization process, regardless of the presence of the placeholder."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 150,
+          "diff_hunk": "@@ -148,76 +92,95 @@ struct DeviceInner {\n     transport: Box<dyn VirtioTransport>,\n     block_requests: DmaStream,\n     block_responses: DmaStream,\n-    id_allocator: SpinLock<Vec<u8>>,\n     device_id: Option<String>,\n+    id_allocator: SpinLock<IdAlloc>,\n+    submitted_requests: SpinLock<BTreeMap<u16, SubmittedRequest>>,\n }\n \n impl DeviceInner {\n+    const QUEUE_SIZE: u16 = 64;\n+\n     /// Creates and inits the device.\n-    pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n+    fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n         let config = VirtioBlockConfig::new(transport.as_mut());\n         let num_queues = transport.num_queues();\n         if num_queues != 1 {\n             return Err(VirtioDeviceError::QueuesAmountDoNotMatch(num_queues, 1));\n         }\n-\n-        let queue = VirtQueue::new(0, 64, transport.as_mut()).expect(\"create virtqueue failed\");\n+        let queue = VirtQueue::new(0, Self::QUEUE_SIZE, transport.as_mut())\n+            .expect(\"create virtqueue failed\");\n         let block_requests = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * REQ_SIZE <= block_requests.nbytes());\n         let block_responses = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * RESP_SIZE <= block_responses.nbytes());\n+\n         let mut device = Self {\n             config,\n             queue: SpinLock::new(queue),\n             transport,\n             block_requests,\n             block_responses,\n-            id_allocator: SpinLock::new((0..64).collect()),\n             device_id: None,\n+            id_allocator: SpinLock::new(IdAlloc::with_capacity(Self::QUEUE_SIZE as usize)),\n+            submitted_requests: SpinLock::new(BTreeMap::new()),\n         };\n \n-        let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n-\n-        let handle_block_device = move |_: &TrapFrame| {\n-            aster_block::get_device(device_id.as_str())\n-                .unwrap()\n-                .handle_irq();\n-        };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n         device\n             .transport\n             .register_cfg_callback(Box::new(config_space_change))\n             .unwrap();\n \n         device\n             .transport\n-            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n             .unwrap();\n \n         fn config_space_change(_: &TrapFrame) {\n             info!(\"Virtio block device config space change\");\n         }\n-        device.transport.finish_init();\n+\n+        fn dummy_handle_block_device(_: &TrapFrame) {\n+            info!(\"Virtio block device handle block device\");\n+        }\n+\n         Ok(device)\n     }\n \n+    /// Finalizes the device initialization and assigns the device ID.\n+    pub fn finish_init(&mut self, device_id: String) {\n+        assert!(self.device_id.is_none());\n+\n+        let cloned_device_id = device_id.clone();\n+        self.device_id = Some(cloned_device_id);\n+\n+        let handle_block_device = move |_: &TrapFrame| {\n+            aster_block::get_device(device_id.as_str())\n+                .unwrap()\n+                .handle_irq();\n+        };\n+        self.transport\n+            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .unwrap();\n+\n+        self.transport.finish_init();\n+    }",
+          "body": "To ensure clarity, it is advisable to have the init function handle all setup tasks. It could lead to confusion if, after the `init` function has completed, the caller is then expected to execute an additional `finish_init` function to finalize the process."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 426,
+          "diff_hunk": "@@ -351,28 +394,53 @@ impl DeviceInner {\n         };\n \n         let inputs = {\n-            let mut inputs: Vec<&DmaStreamSlice> = bufs.iter().collect();\n-            inputs.insert(0, &req_slice);\n+            let mut inputs: Vec<&DmaStreamSlice> = Vec::with_capacity(dma_slices.len() + 1);\n+            inputs.push(&req_slice);\n+            inputs.extend(dma_slices.iter());\n             inputs\n         };\n \n-        let mut queue = self.queue.lock_irq_disabled();\n-        let token = queue\n-            .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n-            .expect(\"add queue failed\");\n-        queue.notify();\n-        while !queue.can_pop() {\n-            spin_loop();\n+        let num_used_descs = inputs.len() + 1;\n+        // FIXME: Split the request if it is too big\n+        if num_used_descs > Self::QUEUE_SIZE as usize {\n+            panic!(\"The request size surpasses the queue size\");\n         }\n-        queue.pop_used_with_token(token).expect(\"pop used failed\");\n+        loop {\n+            let mut queue = self.queue.lock_irq_disabled();\n+            if num_used_descs > queue.available_desc() {\n+                continue;\n+            }\n+            let token = queue\n+                .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n+                .expect(\"add queue failed\");\n+            if queue.should_notify() {\n+                queue.notify();\n+            }\n \n-        resp_slice.sync().unwrap();\n-        let resp: BlockResp = resp_slice.read_val(0).unwrap();\n-        self.id_allocator.lock().push(id as u8);\n-        match RespStatus::try_from(resp.status).unwrap() {\n-            RespStatus::Ok => {}\n-            _ => panic!(\"io error in block device:{:?}\", resp.status),\n-        };\n+            // Records the submitted request\n+            let submitted_request = SubmittedRequest::new(id as u16, bio_request, dma_streams);\n+            self.submitted_requests\n+                .lock()\n+                .insert(token, submitted_request);\n+            return;\n+        }\n+    }\n+}\n+\n+#[derive(Debug)]\n+struct SubmittedRequest {\n+    id: u16,\n+    bio_request: BioRequest,\n+    bufs: Vec<(DmaStream, usize, usize)>,",
+          "body": "Maybe we should give a better name or type to the tuple (DmaStream, usize, usize)."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 296,
+          "diff_hunk": "@@ -279,17 +244,72 @@ impl DeviceInner {\n         String::from_utf8(device_id).unwrap()\n     }\n \n-    /// Reads data from the block device, this function is blocking.\n-    pub fn read(&self, sector_id: Sid, bufs: &[DmaStreamSlice]) {\n-        // FIXME: Handling cases without id.\n-        let id = self.id_allocator.lock().pop().unwrap() as usize;\n+    /// Handles the irq issued from the device\n+    fn do_handle_irq(&self) {\n+        loop {\n+            // Pops the complete request\n+            let complete_request = {\n+                let mut queue = self.queue.lock_irq_disabled();\n+                let Ok((token, _)) = queue.pop_used() else {\n+                    return;\n+                };\n+                self.submitted_requests.lock().remove(&token).unwrap()\n+            };\n+\n+            // Handles the response\n+            let id = complete_request.id as usize;\n+            let resp_slice = DmaStreamSlice::new(&self.block_responses, id * RESP_SIZE, RESP_SIZE);\n+            resp_slice.sync().unwrap();\n+            let resp: BlockResp = resp_slice.read_val(0).unwrap();\n+            self.id_allocator.lock().free(id);\n+            match RespStatus::try_from(resp.status).unwrap() {\n+                RespStatus::Ok => {}\n+                // FIXME: Return an error instead of triggering a kernel panic\n+                _ => panic!(\"io error in block device\"),\n+            };\n+\n+            // Synchronize DMA mapping if read from the device\n+            if let BioType::Read = complete_request.bio_request.type_() {\n+                complete_request\n+                    .bufs\n+                    .iter()\n+                    .for_each(|(stream, offset, len)| {\n+                        stream.sync(*offset..*offset + *len).unwrap();\n+                    });\n+            }\n+\n+            // Completes the bio request\n+            complete_request.bio_request.bios().for_each(|bio| {\n+                bio.complete(BioStatus::Complete);\n+            });\n+        }\n+    }\n+\n+    /// Reads data from the device, this function is no-blocking.\n+    fn do_read(&self, bio_request: BioRequest) {\n+        let dma_streams: Vec<(DmaStream, usize, usize)> = bio_request\n+            .bios()\n+            .flat_map(|bio| {\n+                bio.segments().iter().map(|segment| {\n+                    let dma_stream =\n+                        DmaStream::map(segment.pages().clone(), DmaDirection::FromDevice, false)\n+                            .unwrap();\n+                    (dma_stream, segment.offset(), segment.nbytes())\n+                })\n+            })\n+            .collect();\n+        let dma_slices: Vec<DmaStreamSlice> = dma_streams\n+            .iter()\n+            .map(|(stream, offset, len)| DmaStreamSlice::new(stream, *offset, *len))\n+            .collect();",
+          "body": "The `do_write` function contains duplicated code segments. Refactoring this code into a standalone function would enhance readability and maintainability."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T02:38:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 148,
+          "diff_hunk": "@@ -148,76 +92,95 @@ struct DeviceInner {\n     transport: Box<dyn VirtioTransport>,\n     block_requests: DmaStream,\n     block_responses: DmaStream,\n-    id_allocator: SpinLock<Vec<u8>>,\n     device_id: Option<String>,\n+    id_allocator: SpinLock<IdAlloc>,\n+    submitted_requests: SpinLock<BTreeMap<u16, SubmittedRequest>>,\n }\n \n impl DeviceInner {\n+    const QUEUE_SIZE: u16 = 64;\n+\n     /// Creates and inits the device.\n-    pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n+    fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n         let config = VirtioBlockConfig::new(transport.as_mut());\n         let num_queues = transport.num_queues();\n         if num_queues != 1 {\n             return Err(VirtioDeviceError::QueuesAmountDoNotMatch(num_queues, 1));\n         }\n-\n-        let queue = VirtQueue::new(0, 64, transport.as_mut()).expect(\"create virtqueue failed\");\n+        let queue = VirtQueue::new(0, Self::QUEUE_SIZE, transport.as_mut())\n+            .expect(\"create virtqueue failed\");\n         let block_requests = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * REQ_SIZE <= block_requests.nbytes());\n         let block_responses = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * RESP_SIZE <= block_responses.nbytes());\n+\n         let mut device = Self {\n             config,\n             queue: SpinLock::new(queue),\n             transport,\n             block_requests,\n             block_responses,\n-            id_allocator: SpinLock::new((0..64).collect()),\n             device_id: None,\n+            id_allocator: SpinLock::new(IdAlloc::with_capacity(Self::QUEUE_SIZE as usize)),\n+            submitted_requests: SpinLock::new(BTreeMap::new()),\n         };\n \n-        let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n-\n-        let handle_block_device = move |_: &TrapFrame| {\n-            aster_block::get_device(device_id.as_str())\n-                .unwrap()\n-                .handle_irq();\n-        };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n         device\n             .transport\n             .register_cfg_callback(Box::new(config_space_change))\n             .unwrap();\n \n         device\n             .transport\n-            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n             .unwrap();",
+          "body": "The reason the interruption stopped working before is because in the previous implementation, there was no callback function set when calling `get_id`. This led to the inability to receive interruptions later on, even after setting a callback function."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T02:42:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 150,
+          "diff_hunk": "@@ -148,76 +92,95 @@ struct DeviceInner {\n     transport: Box<dyn VirtioTransport>,\n     block_requests: DmaStream,\n     block_responses: DmaStream,\n-    id_allocator: SpinLock<Vec<u8>>,\n     device_id: Option<String>,\n+    id_allocator: SpinLock<IdAlloc>,\n+    submitted_requests: SpinLock<BTreeMap<u16, SubmittedRequest>>,\n }\n \n impl DeviceInner {\n+    const QUEUE_SIZE: u16 = 64;\n+\n     /// Creates and inits the device.\n-    pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n+    fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n         let config = VirtioBlockConfig::new(transport.as_mut());\n         let num_queues = transport.num_queues();\n         if num_queues != 1 {\n             return Err(VirtioDeviceError::QueuesAmountDoNotMatch(num_queues, 1));\n         }\n-\n-        let queue = VirtQueue::new(0, 64, transport.as_mut()).expect(\"create virtqueue failed\");\n+        let queue = VirtQueue::new(0, Self::QUEUE_SIZE, transport.as_mut())\n+            .expect(\"create virtqueue failed\");\n         let block_requests = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * REQ_SIZE <= block_requests.nbytes());\n         let block_responses = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * RESP_SIZE <= block_responses.nbytes());\n+\n         let mut device = Self {\n             config,\n             queue: SpinLock::new(queue),\n             transport,\n             block_requests,\n             block_responses,\n-            id_allocator: SpinLock::new((0..64).collect()),\n             device_id: None,\n+            id_allocator: SpinLock::new(IdAlloc::with_capacity(Self::QUEUE_SIZE as usize)),\n+            submitted_requests: SpinLock::new(BTreeMap::new()),\n         };\n \n-        let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n-\n-        let handle_block_device = move |_: &TrapFrame| {\n-            aster_block::get_device(device_id.as_str())\n-                .unwrap()\n-                .handle_irq();\n-        };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n         device\n             .transport\n             .register_cfg_callback(Box::new(config_space_change))\n             .unwrap();\n \n         device\n             .transport\n-            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n             .unwrap();\n \n         fn config_space_change(_: &TrapFrame) {\n             info!(\"Virtio block device config space change\");\n         }\n-        device.transport.finish_init();\n+\n+        fn dummy_handle_block_device(_: &TrapFrame) {\n+            info!(\"Virtio block device handle block device\");\n+        }\n+\n         Ok(device)\n     }\n \n+    /// Finalizes the device initialization and assigns the device ID.\n+    pub fn finish_init(&mut self, device_id: String) {\n+        assert!(self.device_id.is_none());\n+\n+        let cloned_device_id = device_id.clone();\n+        self.device_id = Some(cloned_device_id);\n+\n+        let handle_block_device = move |_: &TrapFrame| {\n+            aster_block::get_device(device_id.as_str())\n+                .unwrap()\n+                .handle_irq();\n+        };\n+        self.transport\n+            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .unwrap();\n+\n+        self.transport.finish_init();\n+    }",
+          "body": "This logic actually follows the design of Transport, but indeed, it increases the likelihood of using the API incorrectly."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T02:44:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 426,
+          "diff_hunk": "@@ -351,28 +394,53 @@ impl DeviceInner {\n         };\n \n         let inputs = {\n-            let mut inputs: Vec<&DmaStreamSlice> = bufs.iter().collect();\n-            inputs.insert(0, &req_slice);\n+            let mut inputs: Vec<&DmaStreamSlice> = Vec::with_capacity(dma_slices.len() + 1);\n+            inputs.push(&req_slice);\n+            inputs.extend(dma_slices.iter());\n             inputs\n         };\n \n-        let mut queue = self.queue.lock_irq_disabled();\n-        let token = queue\n-            .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n-            .expect(\"add queue failed\");\n-        queue.notify();\n-        while !queue.can_pop() {\n-            spin_loop();\n+        let num_used_descs = inputs.len() + 1;\n+        // FIXME: Split the request if it is too big\n+        if num_used_descs > Self::QUEUE_SIZE as usize {\n+            panic!(\"The request size surpasses the queue size\");\n         }\n-        queue.pop_used_with_token(token).expect(\"pop used failed\");\n+        loop {\n+            let mut queue = self.queue.lock_irq_disabled();\n+            if num_used_descs > queue.available_desc() {\n+                continue;\n+            }\n+            let token = queue\n+                .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n+                .expect(\"add queue failed\");\n+            if queue.should_notify() {\n+                queue.notify();\n+            }\n \n-        resp_slice.sync().unwrap();\n-        let resp: BlockResp = resp_slice.read_val(0).unwrap();\n-        self.id_allocator.lock().push(id as u8);\n-        match RespStatus::try_from(resp.status).unwrap() {\n-            RespStatus::Ok => {}\n-            _ => panic!(\"io error in block device:{:?}\", resp.status),\n-        };\n+            // Records the submitted request\n+            let submitted_request = SubmittedRequest::new(id as u16, bio_request, dma_streams);\n+            self.submitted_requests\n+                .lock()\n+                .insert(token, submitted_request);\n+            return;\n+        }\n+    }\n+}\n+\n+#[derive(Debug)]\n+struct SubmittedRequest {\n+    id: u16,\n+    bio_request: BioRequest,\n+    bufs: Vec<(DmaStream, usize, usize)>,",
+          "body": "In actuality, it is a `DmsStreamSlice`; however, it needs to maintain ownership of `DmaStream` (this is because `DmaStreamSlice` does not retain ownership but is merely a reference)."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T02:45:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 296,
+          "diff_hunk": "@@ -279,17 +244,72 @@ impl DeviceInner {\n         String::from_utf8(device_id).unwrap()\n     }\n \n-    /// Reads data from the block device, this function is blocking.\n-    pub fn read(&self, sector_id: Sid, bufs: &[DmaStreamSlice]) {\n-        // FIXME: Handling cases without id.\n-        let id = self.id_allocator.lock().pop().unwrap() as usize;\n+    /// Handles the irq issued from the device\n+    fn do_handle_irq(&self) {\n+        loop {\n+            // Pops the complete request\n+            let complete_request = {\n+                let mut queue = self.queue.lock_irq_disabled();\n+                let Ok((token, _)) = queue.pop_used() else {\n+                    return;\n+                };\n+                self.submitted_requests.lock().remove(&token).unwrap()\n+            };\n+\n+            // Handles the response\n+            let id = complete_request.id as usize;\n+            let resp_slice = DmaStreamSlice::new(&self.block_responses, id * RESP_SIZE, RESP_SIZE);\n+            resp_slice.sync().unwrap();\n+            let resp: BlockResp = resp_slice.read_val(0).unwrap();\n+            self.id_allocator.lock().free(id);\n+            match RespStatus::try_from(resp.status).unwrap() {\n+                RespStatus::Ok => {}\n+                // FIXME: Return an error instead of triggering a kernel panic\n+                _ => panic!(\"io error in block device\"),\n+            };\n+\n+            // Synchronize DMA mapping if read from the device\n+            if let BioType::Read = complete_request.bio_request.type_() {\n+                complete_request\n+                    .bufs\n+                    .iter()\n+                    .for_each(|(stream, offset, len)| {\n+                        stream.sync(*offset..*offset + *len).unwrap();\n+                    });\n+            }\n+\n+            // Completes the bio request\n+            complete_request.bio_request.bios().for_each(|bio| {\n+                bio.complete(BioStatus::Complete);\n+            });\n+        }\n+    }\n+\n+    /// Reads data from the device, this function is no-blocking.\n+    fn do_read(&self, bio_request: BioRequest) {\n+        let dma_streams: Vec<(DmaStream, usize, usize)> = bio_request\n+            .bios()\n+            .flat_map(|bio| {\n+                bio.segments().iter().map(|segment| {\n+                    let dma_stream =\n+                        DmaStream::map(segment.pages().clone(), DmaDirection::FromDevice, false)\n+                            .unwrap();\n+                    (dma_stream, segment.offset(), segment.nbytes())\n+                })\n+            })\n+            .collect();\n+        let dma_slices: Vec<DmaStreamSlice> = dma_streams\n+            .iter()\n+            .map(|(stream, offset, len)| DmaStreamSlice::new(stream, *offset, *len))\n+            .collect();",
+          "body": "This code is just do some dma mapping, we must store the `DmaStream` and `DmaStreamSlice` both"
+        }
+      ]
+    },
+    {
+      "reviewer": "yingdi-shan",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T02:56:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 426,
+          "diff_hunk": "@@ -351,28 +394,53 @@ impl DeviceInner {\n         };\n \n         let inputs = {\n-            let mut inputs: Vec<&DmaStreamSlice> = bufs.iter().collect();\n-            inputs.insert(0, &req_slice);\n+            let mut inputs: Vec<&DmaStreamSlice> = Vec::with_capacity(dma_slices.len() + 1);\n+            inputs.push(&req_slice);\n+            inputs.extend(dma_slices.iter());\n             inputs\n         };\n \n-        let mut queue = self.queue.lock_irq_disabled();\n-        let token = queue\n-            .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n-            .expect(\"add queue failed\");\n-        queue.notify();\n-        while !queue.can_pop() {\n-            spin_loop();\n+        let num_used_descs = inputs.len() + 1;\n+        // FIXME: Split the request if it is too big\n+        if num_used_descs > Self::QUEUE_SIZE as usize {\n+            panic!(\"The request size surpasses the queue size\");\n         }\n-        queue.pop_used_with_token(token).expect(\"pop used failed\");\n+        loop {\n+            let mut queue = self.queue.lock_irq_disabled();\n+            if num_used_descs > queue.available_desc() {\n+                continue;\n+            }\n+            let token = queue\n+                .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n+                .expect(\"add queue failed\");\n+            if queue.should_notify() {\n+                queue.notify();\n+            }\n \n-        resp_slice.sync().unwrap();\n-        let resp: BlockResp = resp_slice.read_val(0).unwrap();\n-        self.id_allocator.lock().push(id as u8);\n-        match RespStatus::try_from(resp.status).unwrap() {\n-            RespStatus::Ok => {}\n-            _ => panic!(\"io error in block device:{:?}\", resp.status),\n-        };\n+            // Records the submitted request\n+            let submitted_request = SubmittedRequest::new(id as u16, bio_request, dma_streams);\n+            self.submitted_requests\n+                .lock()\n+                .insert(token, submitted_request);\n+            return;\n+        }\n+    }\n+}\n+\n+#[derive(Debug)]\n+struct SubmittedRequest {\n+    id: u16,\n+    bio_request: BioRequest,\n+    bufs: Vec<(DmaStream, usize, usize)>,",
+          "body": "Maybe we should consider implementing an owned type for `DmaStreamSlice` ?"
+        }
+      ]
+    },
+    {
+      "reviewer": "yingdi-shan",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T03:17:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 148,
+          "diff_hunk": "@@ -148,76 +92,95 @@ struct DeviceInner {\n     transport: Box<dyn VirtioTransport>,\n     block_requests: DmaStream,\n     block_responses: DmaStream,\n-    id_allocator: SpinLock<Vec<u8>>,\n     device_id: Option<String>,\n+    id_allocator: SpinLock<IdAlloc>,\n+    submitted_requests: SpinLock<BTreeMap<u16, SubmittedRequest>>,\n }\n \n impl DeviceInner {\n+    const QUEUE_SIZE: u16 = 64;\n+\n     /// Creates and inits the device.\n-    pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n+    fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n         let config = VirtioBlockConfig::new(transport.as_mut());\n         let num_queues = transport.num_queues();\n         if num_queues != 1 {\n             return Err(VirtioDeviceError::QueuesAmountDoNotMatch(num_queues, 1));\n         }\n-\n-        let queue = VirtQueue::new(0, 64, transport.as_mut()).expect(\"create virtqueue failed\");\n+        let queue = VirtQueue::new(0, Self::QUEUE_SIZE, transport.as_mut())\n+            .expect(\"create virtqueue failed\");\n         let block_requests = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * REQ_SIZE <= block_requests.nbytes());\n         let block_responses = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * RESP_SIZE <= block_responses.nbytes());\n+\n         let mut device = Self {\n             config,\n             queue: SpinLock::new(queue),\n             transport,\n             block_requests,\n             block_responses,\n-            id_allocator: SpinLock::new((0..64).collect()),\n             device_id: None,\n+            id_allocator: SpinLock::new(IdAlloc::with_capacity(Self::QUEUE_SIZE as usize)),\n+            submitted_requests: SpinLock::new(BTreeMap::new()),\n         };\n \n-        let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n-\n-        let handle_block_device = move |_: &TrapFrame| {\n-            aster_block::get_device(device_id.as_str())\n-                .unwrap()\n-                .handle_irq();\n-        };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n         device\n             .transport\n             .register_cfg_callback(Box::new(config_space_change))\n             .unwrap();\n \n         device\n             .transport\n-            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n             .unwrap();",
+          "body": "The root of our issue appears to be the need to obtain the `device_id` for locating the `block_device`, which is essential for handling block interrupts. However, this step might be unnecessary. By passing the `block_device` pointer directly into the init function, we could defer retrieving the `device_id` until after all other initialization functions have completed. This approach could streamline our initialization process."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T05:35:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 148,
+          "diff_hunk": "@@ -148,76 +92,95 @@ struct DeviceInner {\n     transport: Box<dyn VirtioTransport>,\n     block_requests: DmaStream,\n     block_responses: DmaStream,\n-    id_allocator: SpinLock<Vec<u8>>,\n     device_id: Option<String>,\n+    id_allocator: SpinLock<IdAlloc>,\n+    submitted_requests: SpinLock<BTreeMap<u16, SubmittedRequest>>,\n }\n \n impl DeviceInner {\n+    const QUEUE_SIZE: u16 = 64;\n+\n     /// Creates and inits the device.\n-    pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n+    fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n         let config = VirtioBlockConfig::new(transport.as_mut());\n         let num_queues = transport.num_queues();\n         if num_queues != 1 {\n             return Err(VirtioDeviceError::QueuesAmountDoNotMatch(num_queues, 1));\n         }\n-\n-        let queue = VirtQueue::new(0, 64, transport.as_mut()).expect(\"create virtqueue failed\");\n+        let queue = VirtQueue::new(0, Self::QUEUE_SIZE, transport.as_mut())\n+            .expect(\"create virtqueue failed\");\n         let block_requests = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * REQ_SIZE <= block_requests.nbytes());\n         let block_responses = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * RESP_SIZE <= block_responses.nbytes());\n+\n         let mut device = Self {\n             config,\n             queue: SpinLock::new(queue),\n             transport,\n             block_requests,\n             block_responses,\n-            id_allocator: SpinLock::new((0..64).collect()),\n             device_id: None,\n+            id_allocator: SpinLock::new(IdAlloc::with_capacity(Self::QUEUE_SIZE as usize)),\n+            submitted_requests: SpinLock::new(BTreeMap::new()),\n         };\n \n-        let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n-\n-        let handle_block_device = move |_: &TrapFrame| {\n-            aster_block::get_device(device_id.as_str())\n-                .unwrap()\n-                .handle_irq();\n-        };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n         device\n             .transport\n             .register_cfg_callback(Box::new(config_space_change))\n             .unwrap();\n \n         device\n             .transport\n-            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n             .unwrap();",
+          "body": "I moved the code into `init` function, and add some comments here to explain why we set the callback function twice"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T05:41:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 296,
+          "diff_hunk": "@@ -279,17 +244,72 @@ impl DeviceInner {\n         String::from_utf8(device_id).unwrap()\n     }\n \n-    /// Reads data from the block device, this function is blocking.\n-    pub fn read(&self, sector_id: Sid, bufs: &[DmaStreamSlice]) {\n-        // FIXME: Handling cases without id.\n-        let id = self.id_allocator.lock().pop().unwrap() as usize;\n+    /// Handles the irq issued from the device\n+    fn do_handle_irq(&self) {\n+        loop {\n+            // Pops the complete request\n+            let complete_request = {\n+                let mut queue = self.queue.lock_irq_disabled();\n+                let Ok((token, _)) = queue.pop_used() else {\n+                    return;\n+                };\n+                self.submitted_requests.lock().remove(&token).unwrap()\n+            };\n+\n+            // Handles the response\n+            let id = complete_request.id as usize;\n+            let resp_slice = DmaStreamSlice::new(&self.block_responses, id * RESP_SIZE, RESP_SIZE);\n+            resp_slice.sync().unwrap();\n+            let resp: BlockResp = resp_slice.read_val(0).unwrap();\n+            self.id_allocator.lock().free(id);\n+            match RespStatus::try_from(resp.status).unwrap() {\n+                RespStatus::Ok => {}\n+                // FIXME: Return an error instead of triggering a kernel panic\n+                _ => panic!(\"io error in block device\"),\n+            };\n+\n+            // Synchronize DMA mapping if read from the device\n+            if let BioType::Read = complete_request.bio_request.type_() {\n+                complete_request\n+                    .bufs\n+                    .iter()\n+                    .for_each(|(stream, offset, len)| {\n+                        stream.sync(*offset..*offset + *len).unwrap();\n+                    });\n+            }\n+\n+            // Completes the bio request\n+            complete_request.bio_request.bios().for_each(|bio| {\n+                bio.complete(BioStatus::Complete);\n+            });\n+        }\n+    }\n+\n+    /// Reads data from the device, this function is no-blocking.\n+    fn do_read(&self, bio_request: BioRequest) {\n+        let dma_streams: Vec<(DmaStream, usize, usize)> = bio_request\n+            .bios()\n+            .flat_map(|bio| {\n+                bio.segments().iter().map(|segment| {\n+                    let dma_stream =\n+                        DmaStream::map(segment.pages().clone(), DmaDirection::FromDevice, false)\n+                            .unwrap();\n+                    (dma_stream, segment.offset(), segment.nbytes())\n+                })\n+            })\n+            .collect();\n+        let dma_slices: Vec<DmaStreamSlice> = dma_streams\n+            .iter()\n+            .map(|(stream, offset, len)| DmaStreamSlice::new(stream, *offset, *len))\n+            .collect();",
+          "body": "Add `dma_stream_map`."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T05:56:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 426,
+          "diff_hunk": "@@ -351,28 +394,53 @@ impl DeviceInner {\n         };\n \n         let inputs = {\n-            let mut inputs: Vec<&DmaStreamSlice> = bufs.iter().collect();\n-            inputs.insert(0, &req_slice);\n+            let mut inputs: Vec<&DmaStreamSlice> = Vec::with_capacity(dma_slices.len() + 1);\n+            inputs.push(&req_slice);\n+            inputs.extend(dma_slices.iter());\n             inputs\n         };\n \n-        let mut queue = self.queue.lock_irq_disabled();\n-        let token = queue\n-            .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n-            .expect(\"add queue failed\");\n-        queue.notify();\n-        while !queue.can_pop() {\n-            spin_loop();\n+        let num_used_descs = inputs.len() + 1;\n+        // FIXME: Split the request if it is too big\n+        if num_used_descs > Self::QUEUE_SIZE as usize {\n+            panic!(\"The request size surpasses the queue size\");\n         }\n-        queue.pop_used_with_token(token).expect(\"pop used failed\");\n+        loop {\n+            let mut queue = self.queue.lock_irq_disabled();\n+            if num_used_descs > queue.available_desc() {\n+                continue;\n+            }\n+            let token = queue\n+                .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n+                .expect(\"add queue failed\");\n+            if queue.should_notify() {\n+                queue.notify();\n+            }\n \n-        resp_slice.sync().unwrap();\n-        let resp: BlockResp = resp_slice.read_val(0).unwrap();\n-        self.id_allocator.lock().push(id as u8);\n-        match RespStatus::try_from(resp.status).unwrap() {\n-            RespStatus::Ok => {}\n-            _ => panic!(\"io error in block device:{:?}\", resp.status),\n-        };\n+            // Records the submitted request\n+            let submitted_request = SubmittedRequest::new(id as u16, bio_request, dma_streams);\n+            self.submitted_requests\n+                .lock()\n+                .insert(token, submitted_request);\n+            return;\n+        }\n+    }\n+}\n+\n+#[derive(Debug)]\n+struct SubmittedRequest {\n+    id: u16,\n+    bio_request: BioRequest,\n+    bufs: Vec<(DmaStream, usize, usize)>,",
+          "body": "I think using a tuple is simple enough to represent the `DmaStream`, and we can use it to construct the `DmaStreamSlice`"
+        }
+      ]
+    },
+    {
+      "reviewer": "yingdi-shan",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T06:46:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 148,
+          "diff_hunk": "@@ -148,76 +92,95 @@ struct DeviceInner {\n     transport: Box<dyn VirtioTransport>,\n     block_requests: DmaStream,\n     block_responses: DmaStream,\n-    id_allocator: SpinLock<Vec<u8>>,\n     device_id: Option<String>,\n+    id_allocator: SpinLock<IdAlloc>,\n+    submitted_requests: SpinLock<BTreeMap<u16, SubmittedRequest>>,\n }\n \n impl DeviceInner {\n+    const QUEUE_SIZE: u16 = 64;\n+\n     /// Creates and inits the device.\n-    pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n+    fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Self, VirtioDeviceError> {\n         let config = VirtioBlockConfig::new(transport.as_mut());\n         let num_queues = transport.num_queues();\n         if num_queues != 1 {\n             return Err(VirtioDeviceError::QueuesAmountDoNotMatch(num_queues, 1));\n         }\n-\n-        let queue = VirtQueue::new(0, 64, transport.as_mut()).expect(\"create virtqueue failed\");\n+        let queue = VirtQueue::new(0, Self::QUEUE_SIZE, transport.as_mut())\n+            .expect(\"create virtqueue failed\");\n         let block_requests = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * REQ_SIZE <= block_requests.nbytes());\n         let block_responses = {\n             let vm_segment = VmAllocOptions::new(1)\n                 .is_contiguous(true)\n                 .alloc_contiguous()\n                 .unwrap();\n             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()\n         };\n+        assert!(Self::QUEUE_SIZE as usize * RESP_SIZE <= block_responses.nbytes());\n+\n         let mut device = Self {\n             config,\n             queue: SpinLock::new(queue),\n             transport,\n             block_requests,\n             block_responses,\n-            id_allocator: SpinLock::new((0..64).collect()),\n             device_id: None,\n+            id_allocator: SpinLock::new(IdAlloc::with_capacity(Self::QUEUE_SIZE as usize)),\n+            submitted_requests: SpinLock::new(BTreeMap::new()),\n         };\n \n-        let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n-\n-        let handle_block_device = move |_: &TrapFrame| {\n-            aster_block::get_device(device_id.as_str())\n-                .unwrap()\n-                .handle_irq();\n-        };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n         device\n             .transport\n             .register_cfg_callback(Box::new(config_space_change))\n             .unwrap();\n \n         device\n             .transport\n-            .register_queue_callback(0, Box::new(handle_block_device), false)\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n             .unwrap();",
+          "body": "Thanks~"
+        }
+      ]
+    },
+    {
+      "reviewer": "yingdi-shan",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-15T06:47:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 426,
+          "diff_hunk": "@@ -351,28 +394,53 @@ impl DeviceInner {\n         };\n \n         let inputs = {\n-            let mut inputs: Vec<&DmaStreamSlice> = bufs.iter().collect();\n-            inputs.insert(0, &req_slice);\n+            let mut inputs: Vec<&DmaStreamSlice> = Vec::with_capacity(dma_slices.len() + 1);\n+            inputs.push(&req_slice);\n+            inputs.extend(dma_slices.iter());\n             inputs\n         };\n \n-        let mut queue = self.queue.lock_irq_disabled();\n-        let token = queue\n-            .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n-            .expect(\"add queue failed\");\n-        queue.notify();\n-        while !queue.can_pop() {\n-            spin_loop();\n+        let num_used_descs = inputs.len() + 1;\n+        // FIXME: Split the request if it is too big\n+        if num_used_descs > Self::QUEUE_SIZE as usize {\n+            panic!(\"The request size surpasses the queue size\");\n         }\n-        queue.pop_used_with_token(token).expect(\"pop used failed\");\n+        loop {\n+            let mut queue = self.queue.lock_irq_disabled();\n+            if num_used_descs > queue.available_desc() {\n+                continue;\n+            }\n+            let token = queue\n+                .add_dma_buf(inputs.as_slice(), &[&resp_slice])\n+                .expect(\"add queue failed\");\n+            if queue.should_notify() {\n+                queue.notify();\n+            }\n \n-        resp_slice.sync().unwrap();\n-        let resp: BlockResp = resp_slice.read_val(0).unwrap();\n-        self.id_allocator.lock().push(id as u8);\n-        match RespStatus::try_from(resp.status).unwrap() {\n-            RespStatus::Ok => {}\n-            _ => panic!(\"io error in block device:{:?}\", resp.status),\n-        };\n+            // Records the submitted request\n+            let submitted_request = SubmittedRequest::new(id as u16, bio_request, dma_streams);\n+            self.submitted_requests\n+                .lock()\n+                .insert(token, submitted_request);\n+            return;\n+        }\n+    }\n+}\n+\n+#[derive(Debug)]\n+struct SubmittedRequest {\n+    id: u16,\n+    bio_request: BioRequest,\n+    bufs: Vec<(DmaStream, usize, usize)>,",
+          "body": "Okay"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-17T03:18:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/lib.rs",
+          "line": 85,
+          "diff_hunk": "@@ -80,6 +80,7 @@ fn init_thread() {\n         \"[kernel] Spawn init thread, tid = {}\",\n         current_thread!().tid()\n     );\n+    aster_frame::enable_interrupts();",
+          "body": "I don't understand. Is this single-line change a bugfix? When are the local IRQs enabled before this change?"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-17T03:46:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/lib.rs",
+          "line": 85,
+          "diff_hunk": "@@ -80,6 +80,7 @@ fn init_thread() {\n         \"[kernel] Spawn init thread, tid = {}\",\n         current_thread!().tid()\n     );\n+    aster_frame::enable_interrupts();",
+          "body": "> I don't understand. Is this single-line change a bugfix?\r\n\r\nWe must enable interrupts before loading the fs, I think If we use `mount` syscall to do the mounting in the init process. this API can be removed. I will add some comments here to expain it.\r\n\r\n> When are the local IRQs enabled before this change?\r\n\r\nI searched the code and I found it is enabled in the `execute` function of User Context."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T08:38:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 205,
+          "diff_hunk": "@@ -186,31 +185,40 @@ impl DeviceInner {\n             device_id: None,\n         };\n \n+        fn config_space_change(_: &TrapFrame) {\n+            info!(\"Virtio block device config space change\");\n+        }\n+        fn dummy_handle_block_device(_: &TrapFrame) {\n+            info!(\"Virtio block device handle block device\");\n+        }\n+        device\n+            .transport\n+            .register_cfg_callback(Box::new(config_space_change))\n+            .unwrap();\n+        device\n+            .transport\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n+            .unwrap();\n+\n+        // Sets the queue callback function properly before calling `get_id`;\n+        // otherwise, the interrupt mechanism cannot work.\n         let device_id = device.get_id();",
+          "body": "The verb get is usually reserved for light-weight methods. This `get_id` method involves I/O and blocking. So it should be considered heavy-weight. I suggest renaming it to `fetch_id` or `request_device_id`."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 217,
+          "diff_hunk": "@@ -186,31 +185,40 @@ impl DeviceInner {\n             device_id: None,\n         };\n \n+        fn config_space_change(_: &TrapFrame) {\n+            info!(\"Virtio block device config space change\");\n+        }\n+        fn dummy_handle_block_device(_: &TrapFrame) {\n+            info!(\"Virtio block device handle block device\");\n+        }\n+        device\n+            .transport\n+            .register_cfg_callback(Box::new(config_space_change))\n+            .unwrap();\n+        device\n+            .transport\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n+            .unwrap();\n+\n+        // Sets the queue callback function properly before calling `get_id`;\n+        // otherwise, the interrupt mechanism cannot work.\n         let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n \n+        // Assigns the device ID and resets the queue callback function\n+        let cloned_device_id = device_id.clone();\n+        device.device_id = Some(cloned_device_id);\n         let handle_block_device = move |_: &TrapFrame| {\n             aster_block::get_device(device_id.as_str())\n                 .unwrap()\n                 .handle_irq();\n         };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n-        device\n-            .transport\n-            .register_cfg_callback(Box::new(config_space_change))\n-            .unwrap();\n-\n         device\n             .transport\n             .register_queue_callback(0, Box::new(handle_block_device), false)",
+          "body": "The device ID is required before registering this callback because the `handle_block_device` uses the ID internally.\r\n\r\n```rust\r\n        let handle_block_device = move |_: &TrapFrame| {\r\n            aster_block::get_device(device_id.as_str())\r\n                .unwrap()\r\n                .handle_irq();\r\n        };\r\n```\r\n\r\nBut the `handle_irq` method is implemented by the virtio-block driver.\r\n\r\n```rust\r\nimpl aster_block::BlockDevice for BlockDevice {\r\n    fn enqueue(&self, bio: SubmittedBio) -> Result<(), BioEnqueueError> {\r\n        self.queue.enqueue(bio)\r\n    }\r\n\r\n    fn handle_irq(&self) {\r\n        info!(\"Virtio block device handle irq\");\r\n        self.device.do_handle_irq();\r\n    }\r\n}\r\n```\r\n\r\nIn other words, the driver of a block device---in this case, the virtio-block driver---has all the needed information to process the IRQ. It does not need to rely on the block component to process the IRQ. As such, requesting the device ID before registering the IRQ callback is unnecessary. I think this issue has been identified by @yingdi-shan. And the comment is marked resolved. But I don't think this is resolved.\r\n\r\nA simple fix is shown below.\r\n\r\n```rust\r\nimpl DeviceInner {\r\n    // The return type is modified to return `Arc<Self>` on success.\r\n    fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Arc<Self>, VirtioDeviceError> {\r\n        // ...\r\n\r\n        let mut device = Arc::new(Self {\r\n            // ...\r\n        });\r\n\r\n        // === Removed ===\r\n        // device\r\n        //    .transport\r\n        //    .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\r\n        //    .unwrap();\r\n        // let device_id = device.get_id();\r\n        // === Removed ===\r\n\r\n        let handle_block_device = {\r\n            let cloned = device.clone();\r\n            move |_: &TrapFrame| {\r\n                cloned.handle_irq();\r\n            };\r\n        };\r\n        device\r\n            .transport\r\n            .register_queue_callback(0, Box::new(handle_block_device), false)\r\n            .unwrap();\r\n\r\n        Ok(device)\r\n    }\r\n}\r\n\r\n```\r\n\r\nThe new version simplifies the `init` method. More importantly, it avoids looking the block device table every time a IRQ is fired. So the new version also improve efficiency.\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/lib.rs",
+          "line": 85,
+          "diff_hunk": "@@ -80,6 +80,7 @@ fn init_thread() {\n         \"[kernel] Spawn init thread, tid = {}\",\n         current_thread!().tid()\n     );\n+    aster_frame::enable_interrupts();",
+          "body": "> I searched the code and I found it is enabled in the execute function of User Context.\r\n\r\nOk. Then, this is a bugfix. Interrupts should be enabled far earlier. I will accept this line of change as a quick fix. But a permanent solution should be discussed and fixed in a separate PR. Could you add a FIXME comment to this line?"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T09:54:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 205,
+          "diff_hunk": "@@ -186,31 +185,40 @@ impl DeviceInner {\n             device_id: None,\n         };\n \n+        fn config_space_change(_: &TrapFrame) {\n+            info!(\"Virtio block device config space change\");\n+        }\n+        fn dummy_handle_block_device(_: &TrapFrame) {\n+            info!(\"Virtio block device handle block device\");\n+        }\n+        device\n+            .transport\n+            .register_cfg_callback(Box::new(config_space_change))\n+            .unwrap();\n+        device\n+            .transport\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n+            .unwrap();\n+\n+        // Sets the queue callback function properly before calling `get_id`;\n+        // otherwise, the interrupt mechanism cannot work.\n         let device_id = device.get_id();",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T09:55:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 217,
+          "diff_hunk": "@@ -186,31 +185,40 @@ impl DeviceInner {\n             device_id: None,\n         };\n \n+        fn config_space_change(_: &TrapFrame) {\n+            info!(\"Virtio block device config space change\");\n+        }\n+        fn dummy_handle_block_device(_: &TrapFrame) {\n+            info!(\"Virtio block device handle block device\");\n+        }\n+        device\n+            .transport\n+            .register_cfg_callback(Box::new(config_space_change))\n+            .unwrap();\n+        device\n+            .transport\n+            .register_queue_callback(0, Box::new(dummy_handle_block_device), false)\n+            .unwrap();\n+\n+        // Sets the queue callback function properly before calling `get_id`;\n+        // otherwise, the interrupt mechanism cannot work.\n         let device_id = device.get_id();\n-        let cloned_device_id = device_id.clone();\n \n+        // Assigns the device ID and resets the queue callback function\n+        let cloned_device_id = device_id.clone();\n+        device.device_id = Some(cloned_device_id);\n         let handle_block_device = move |_: &TrapFrame| {\n             aster_block::get_device(device_id.as_str())\n                 .unwrap()\n                 .handle_irq();\n         };\n-\n-        device.device_id = Some(cloned_device_id);\n-\n-        device\n-            .transport\n-            .register_cfg_callback(Box::new(config_space_change))\n-            .unwrap();\n-\n         device\n             .transport\n             .register_queue_callback(0, Box::new(handle_block_device), false)",
+          "body": "This gives me a good hint; in fact, the device id does not need to be stored in the device information. Following this idea, I have rewritten this part of the logic."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T10:21:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/lib.rs",
+          "line": 85,
+          "diff_hunk": "@@ -80,6 +80,7 @@ fn init_thread() {\n         \"[kernel] Spawn init thread, tid = {}\",\n         current_thread!().tid()\n     );\n+    aster_frame::enable_interrupts();",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-24T12:08:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/lib.rs",
+          "line": 76,
+          "diff_hunk": "@@ -69,6 +69,16 @@ pub fn init() {\n     invoke_ffi_init_funcs();\n }\n \n+/// Currently, since the filesystems are mounted during the OS initialization phase,\n+/// it is necessary to have this API to enable interrupts for the proper functioning of block devices.\n+/// If we move the step of mounting the filesystems to be done within the init process,\n+/// this API can be removed.\n+pub fn enable_interrupts() {",
+          "body": "First of all, this function should not be added the root module of `aster-frame`. There is the `trap` module, which is most related to IRQ. Move the function to this module. In fact, you can simple make the existing `arch::irq::enable_local()` function public. The proposed `enable_interrupts` and the existing `enable_local` are basically the same thing.\r\n\r\nSecond, the soundness of this function is questionable as exposing this function allows the Framework's users to enable interrupts when she should not. For example, she may write code.\r\n\r\n```rust\r\nlet guard = lock.lock_irq_disabled();\r\nenable_interrupts();\r\n```\r\n\r\nTo say the least, exposing `enable_interrupts` breaks the assumption of `SpinLock::lock_irq_disabled()`. So it should be avoided.\r\n\r\nSo I suggest ading a FIXME.\r\n\r\n```rust\r\n// FIXME: this method may be unsound.\r\npub fn enable_interrupts() {\r\n```\r\n\r\nThird, the Rust doc seems to miss the point.\r\n\r\n```rust\r\n/// Currently, since the filesystems are mounted during the OS initialization phase,\r\n/// it is necessary to have this API to enable interrupts for the proper functioning of block devices.\r\n/// If we move the step of mounting the filesystems to be done within the init process,\r\n/// this API can be removed.\r\n```\r\n\r\nThe point is that _IRQs should be enabled as early as possible_. The quick fix in this PR, including adding this `enable_interrupts` method, suggests that IRQs are enabled as late as the time the CPU enters the user space for the first time. This is too late.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-25T02:25:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/lib.rs",
+          "line": 76,
+          "diff_hunk": "@@ -69,6 +69,16 @@ pub fn init() {\n     invoke_ffi_init_funcs();\n }\n \n+/// Currently, since the filesystems are mounted during the OS initialization phase,\n+/// it is necessary to have this API to enable interrupts for the proper functioning of block devices.\n+/// If we move the step of mounting the filesystems to be done within the init process,\n+/// this API can be removed.\n+pub fn enable_interrupts() {",
+          "body": "I am not quite familiar with the code structure of `trap`, so I just add an API in lib.rs. \r\n\r\nI have moved the code into the irq.rs of trap module, and refine the expalin of this API."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-04-26T06:36:40Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

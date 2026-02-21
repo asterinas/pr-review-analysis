@@ -1,0 +1,285 @@
+{
+  "number": 645,
+  "title": "Finish implementing OSDK and switch to OSDK development workflow",
+  "url": "https://github.com/asterinas/asterinas/pull/645",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-02-21T02:35:17Z",
+  "merged_at": "2024-02-28T08:30:48Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-26T11:59:07Z",
+      "body": "Thanks for your contribution to OSDK!",
+      "comments": [
+        {
+          "path": "Makefile",
+          "line": 100,
+          "diff_hunk": "@@ -100,31 +80,45 @@ USERMODE_TESTABLE := \\\n     services/libs/typeflags \\\n     services/libs/typeflags-util\n \n-.PHONY: all setup build tools run test docs check clean update_initramfs\n+# Maintain a list of kernel crates that can be tested with `cargo osdk test`\n+KTEST_TESTABLE := \\\n+    \"framework/aster-frame\" \\\n+    \"services/aster-nix\" \\\n+    \"services/comps/block\" \\\n+    \"services/comps/console\" \\\n+    \"services/comps/framebuffer\" \\\n+    \"services/comps/input\" \\\n+    \"services/comps/network\" \\\n+    \"services/comps/time\" \\\n+    \"services/comps/virtio\"\n+\n+.PHONY: all install_osdk build tools run test docs check clean update_initramfs\n \n all: build\n \n-setup:\n-\t@rustup component add rust-src\n-\t@rustup component add rustc-dev\n-\t@rustup component add llvm-tools-preview\n-\t@cargo install mdbook\n+install_osdk:\n+\t@cargo install cargo-osdk --path osdk --force",
+          "body": "Just use `cargo install --path osdk` here. The old binary will also be replaced without `--force`."
+        },
+        {
+          "path": "osdk/README.md",
+          "line": 55,
+          "diff_hunk": "@@ -47,6 +44,17 @@ cargo install --force cargo-osdk\n \n Here we provide a simple demo to demonstrate how to create and run a simple kernel with `cargo-osdk`.\n \n+Suppose you are on a x86_64 ubuntu machine, to run a kernel with QEMU, the following tools should be installed:\n+- qemu-system-x86_64\n+- grub-mkrescue\n+- ovmf \n+- xorriso\n+\n+If these tools are missing, they can be installed by\n+```bash\n+apt install grub2-common qemu-system-x86 ovmf xorriso",
+          "body": "It seems the `README.md` of OSDK does not rebase to the newest main branch? The `README.md` file content have been updated. You can copy the lastest content from main branch."
+        },
+        {
+          "path": "osdk/src/bundle.rs",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,196 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use std::{\n+    path::{Path, PathBuf},\n+    process::Command,\n+};\n+\n+use crate::{\n+    bin::AsterBin,\n+    cli::CargoArgs,\n+    config_manager::{\n+        boot::Boot,\n+        qemu::{Qemu, QemuMachine},\n+        RunConfig,\n+    },\n+    error::Errno,\n+    error_msg,\n+    vm_image::AsterVmImage,\n+};\n+\n+/// The osdk bundle artifact that stores as `bundle` directory.\n+///\n+/// This `Bundle` struct is used to track a bundle on a filesystem. Every modification to the bundle\n+/// would result in file system writes. But the bundle will not be removed from the file system when\n+/// the `Bundle` is dropped.\n+pub struct Bundle {\n+    manifest: BundleManifest,\n+    path: PathBuf,\n+}\n+\n+impl Bundle {\n+    pub fn new(manifest: BundleManifest, path: impl AsRef<Path>) -> Self {\n+        std::fs::create_dir_all(path.as_ref()).unwrap();\n+        let created = Self {\n+            manifest,\n+            path: path.as_ref().to_path_buf(),\n+        };\n+        created.write_manifest_content();\n+        created\n+    }\n+\n+    // FIXME: the load function should be used when implementing build cache, but it is not\n+    // implemented yet.\n+    #[allow(dead_code)]\n+    pub fn load(path: impl AsRef<Path>) -> Self {\n+        let manifest_file_path = path.as_ref().join(\"bundle.toml\");\n+        let manifest_file_content = std::fs::read_to_string(manifest_file_path).unwrap();\n+        let manifest: BundleManifest = toml::from_str(&manifest_file_content).unwrap();\n+        // TODO: check integrity of the loaded bundle.\n+        Self {\n+            manifest,\n+            path: path.as_ref().to_path_buf(),\n+        }\n+    }\n+\n+    pub fn can_run_with_config(&self, config: &RunConfig) -> bool {\n+        // TODO: This pairwise comparison will result in some false negatives. We may\n+        // fix it by pondering upon each fields with more care.\n+        self.manifest.kcmd_args == config.manifest.kcmd_args\n+            && self.manifest.initramfs == config.manifest.initramfs",
+          "body": "Should the hash value of initramfs be checked here? Otherwise false positive may occur."
+        },
+        {
+          "path": "osdk/src/commands/build/bin.rs",
+          "line": 100,
+          "diff_hunk": "@@ -0,0 +1,170 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use std::{\n+    fs::OpenOptions,\n+    io::{Seek, SeekFrom, Write},\n+    path::{Path, PathBuf},\n+    process::Command,\n+};\n+\n+use linux_bzimage_builder::{legacy32_rust_target_json, make_bzimage, BzImageType};\n+\n+use crate::{\n+    bin::{AsterBin, AsterBinType, AsterBzImageMeta, AsterElfMeta},\n+    config_manager::boot::BootProtocol,\n+    utils::get_current_crate_info,\n+};\n+\n+pub fn make_install_bzimage(\n+    install_dir: impl AsRef<Path>,\n+    target_dir: impl AsRef<Path>,\n+    aster_elf: &AsterBin,\n+    protocol: &BootProtocol,\n+) -> AsterBin {\n+    let target_name = get_current_crate_info().name;\n+    let image_type = match protocol {\n+        BootProtocol::LinuxLegacy32 => BzImageType::Legacy32,\n+        BootProtocol::LinuxEfiHandover64 => BzImageType::Efi64,\n+        _ => unreachable!(),\n+    };\n+    let setup_bin = {\n+        let setup_install_dir = target_dir.as_ref();\n+        let setup_target_dir = &target_dir.as_ref().join(\"linux-bzimage-setup\");\n+        match image_type {\n+            BzImageType::Legacy32 => {\n+                let target_json = legacy32_rust_target_json();\n+                let gen_target_json_path = target_dir.as_ref().join(\"x86_64-i386_pm-none.json\");\n+                std::fs::write(&gen_target_json_path, target_json).unwrap();\n+                let arch = SetupInstallArch::Other(gen_target_json_path.canonicalize().unwrap());\n+                install_setup_with_arch(setup_install_dir, setup_target_dir, &arch);\n+            }\n+            BzImageType::Efi64 => {\n+                install_setup_with_arch(\n+                    setup_install_dir,\n+                    setup_target_dir,\n+                    &SetupInstallArch::X86_64,\n+                );\n+            }\n+        };\n+        setup_install_dir.join(\"bin\").join(\"linux-bzimage-setup\")\n+    };\n+    // Make the `bzImage`-compatible kernel image and place it in the boot directory.\n+    let install_path = install_dir.as_ref().join(target_name);\n+    info!(\"Building bzImage\");\n+    println!(\"install_path: {:?}\", install_path);\n+    make_bzimage(&install_path, image_type, &aster_elf.path, &setup_bin);\n+\n+    AsterBin {\n+        path: install_path,\n+        typ: AsterBinType::BzImage(AsterBzImageMeta {\n+            support_legacy32_boot: matches!(protocol, BootProtocol::LinuxLegacy32),\n+            support_efi_boot: false,\n+            support_efi_handover: matches!(protocol, BootProtocol::LinuxEfiHandover64),\n+        }),\n+        version: aster_elf.version.clone(),\n+        sha256sum: \"TODO\".to_string(),\n+        stripped: aster_elf.stripped,\n+    }\n+}\n+\n+pub fn strip_elf_for_qemu(install_dir: impl AsRef<Path>, elf: &AsterBin) -> AsterBin {\n+    let stripped_elf_path = {\n+        let elf_name = elf.path.file_name().unwrap().to_str().unwrap().to_string();\n+        install_dir.as_ref().join(elf_name + \".stripped.elf\")\n+    };\n+\n+    // We use rust-strip to reduce the kernel image size.\n+    let status = Command::new(\"rust-strip\")\n+        .arg(&elf.path)\n+        .arg(\"-o\")\n+        .arg(stripped_elf_path.as_os_str())\n+        .status();\n+\n+    match status {\n+        Ok(status) => {\n+            if !status.success() {\n+                panic!(\"Failed to strip kernel elf.\");\n+            }\n+        }\n+        Err(err) => match err.kind() {\n+            std::io::ErrorKind::NotFound => panic!(\n+                \"`rust-strip` command not found. Please \n+                try `cargo install cargo-binutils` and then rerun.\"",
+          "body": "How about adding `cargo install cargo-binutils` to the README.md, `Requirements` section?"
+        },
+        {
+          "path": "osdk/src/commands/new/kernel.template",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+#![no_std]\n+#![no_main]\n+#![forbid(unsafe_code)]\n+\n+#[macro_use]\n+extern crate ktest;\n+\n+use aster_frame::prelude::*;\n+\n+#[aster_main]\n+fn kernel_main() -> ! {\n+    println!(\"Hello world from guest kernel!\");\n+    loop {}",
+          "body": "Can we avoid using `loop {}` here? For example, using Qemu::exit(Exitcode::Success) may be better."
+        },
+        {
+          "path": "osdk/src/commands/new/kernel.template",
+          "line": 22,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+#![no_std]\n+#![no_main]\n+#![forbid(unsafe_code)]\n+\n+#[macro_use]\n+extern crate ktest;\n+\n+use aster_frame::prelude::*;\n+\n+#[aster_main]\n+fn kernel_main() -> ! {\n+    println!(\"Hello world from guest kernel!\");\n+    loop {}\n+}\n+\n+#[cfg(ktest)]\n+mod test {\n+    #[ktest]\n+    fn trivial_test() {\n+        assert_eq!(1 + 1, 2);\n+    }",
+          "body": "The test can use the same case from `lib.template`."
+        },
+        {
+          "path": "osdk/src/commands/new/mod.rs",
+          "line": 33,
+          "diff_hunk": "@@ -22,6 +28,14 @@ pub fn execute_new_command(args: &NewArgs) {\n     add_rust_toolchain(&cargo_metadata);\n }\n \n+/// OSDK assumes that the toolchain used by the kernel should be same same as the toolchain\n+/// specified in the asterinas workspace.\n+macro_rules! aster_rust_toolchain {",
+          "body": "`aster_rust_toolchain` can be a function, instead of a macro."
+        },
+        {
+          "path": "osdk/src/config_manager/test/OSDK.toml.full",
+          "line": 12,
+          "diff_hunk": "@@ -9,7 +8,6 @@ grub-mkrescue = \"/usr/bin/grub-mkrescue\"\n ovmf = \"/usr/bin/ovmf\"\n \n [qemu]\n-path = \"/usr/bin/qemu-system-x86_64\"",
+          "body": "The configuration file is named `OSDK.toml.full` and should contain all possible configurations. I suggest creating `/tmp/initramfs.cpio.gz` and `/tmp/qemu-system-x86_64` to pass the test."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-27T01:39:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/commands/new/kernel.template",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+#![no_std]\n+#![no_main]\n+#![forbid(unsafe_code)]\n+\n+#[macro_use]\n+extern crate ktest;\n+\n+use aster_frame::prelude::*;\n+\n+#[aster_main]\n+fn kernel_main() -> ! {\n+    println!(\"Hello world from guest kernel!\");\n+    loop {}",
+          "body": "Qemu exit depends on an additional debug exit device. I suggest adding a proper shutdown facility in the framework."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-27T04:03:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": ".github/workflows/osdk_ci.yml",
+          "line": 6,
+          "diff_hunk": "@@ -2,6 +2,8 @@ name: OSDK CI\n \n on:\n   pull_request:\n+    paths:\n+      - osdk/**",
+          "body": "I think there are some other stuff that may affect the outcomes of OSDK CI. For example, OSDK relies on the Framework and a breaking change could be made to the interface of the Framework. So to be more robust, I think the `paths` should be expanded.\r\n\r\n```yaml\r\n    paths:\r\n      - framework/**\r\n      - osdk/**\r\n      - tools/**\r\n      - Cargo.toml\r\n```"
+        },
+        {
+          "path": ".github/workflows/aster_ci.yml",
+          "line": 1,
+          "diff_hunk": "@@ -1,4 +1,4 @@\n-name: Integration test\n+name: Asterinas CI",
+          "body": "There are three sub-projects: the Framework, the OSDK, and the Kernel. I suggest organizing the CI files according to the three sub-projects. The content of this file targets the kernel. So I think it should be named \"Kernel Test\".\r\n\r\nBy the way, I think having a separate \"Framework Test\" is appropriate."
+        },
+        {
+          "path": "README.md",
+          "line": 67,
+          "diff_hunk": "@@ -52,11 +54,17 @@ git clone https://github.com/asterinas/asterinas\n docker run -it --privileged --network=host --device=/dev/kvm -v ./asterinas:/root/asterinas asterinas/asterinas:0.3.0\n ```\n \n-3. Inside the container, go to the project folder to build and run Asterinas.\n+3. Install the Asterinas OSDK from source.\n+\n+```bash\n+make install_osdk\n+```\n+\n+4. Inside the container, go to the project folder to build and run Asterinas.\n \n ```bash\n-make build\n-make run\n+cargo osdk build\n+cargo osdk run",
+          "body": "I think the build, installation, and usage of OSDK should be hidden behind the Makefile targets. Keep the original three-step workflow. If required, building and installing OSDK behind the scene."
+        },
+        {
+          "path": "README_CN.md",
+          "line": 6,
+          "diff_hunk": "@@ -3,6 +3,8 @@\n     一个安全、快速、通用的操作系统内核，使用Rust编写，并与Linux兼容\n </p>\n \n+[![Asterinas CI](https://github.com/asterinas/asterinas/actions/workflows/aster_ci.yml/badge.svg)](https://github.com/asterinas/asterinas/actions/workflows/aster_ci.yml)",
+          "body": "Avoid prefixing every term with Asterinas. It is apparent that the CI is for the Asterinas project. Simply call it \"Kernel Test\". And \"OSDK Test\" workflow badge can also be added."
+        },
+        {
+          "path": ".github/workflows/osdk_ci.yml",
+          "line": 2,
+          "diff_hunk": "@@ -2,6 +2,8 @@ name: OSDK CI\n ",
+          "body": "To be more precise, I suggest renaming this workflow to \"OSDK Test\". The concept of CI is broader than testing."
+        },
+        {
+          "path": ".github/workflows/osdk_publish.yml",
+          "line": 7,
+          "diff_hunk": "@@ -0,0 +1,23 @@\n+name: OSDK Publish\n+\n+on:\n+  workflow_dispatch:\n+  push:\n+    paths:\n+      - osdk/Cargo.toml",
+          "body": "Does this bump_version tool also update the version number in this `osdk/Cargo.toml`? Since we are publishing OSDK, it is essential that the OSDK has a _real_ version number (not a fixed `0.0.1`). To keep things simple, I think we can use a single, unified version number for the Framework, the Kernel, and the OSDK. In the future, we may give each of the three projects a separate version number."
+        },
+        {
+          "path": "services/libs/comp-sys/cargo-component/tests/trait_method_test/Components.toml",
+          "line": 3,
+          "diff_hunk": "@@ -1,19 +1,19 @@\n [components]\n-foo = { name = \"foo\" }\n-bar = { name = \"bar\" }\n+foo2 = { name = \"foo2\" }\n+bar2 = { name = \"bar2\" }",
+          "body": "What is the motivation behind these changes?"
+        },
+        {
+          "path": "osdk/src/utils.rs",
+          "line": 17,
+          "diff_hunk": "@@ -1,13 +1,20 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use std::{ffi::OsStr, path::Path, process::Command};\n+use std::{\n+    ffi::OsStr,\n+    path::{Path, PathBuf},\n+    process::Command,\n+};\n \n use crate::{error::Errno, error_msg};\n \n // FIXME: Crates belonging to Asterinas require a different dependency format. The dependency\n // should be specified using a relative path instead of a URL.\n+// TODO: The dependency should be corrected when this branch is merged.\n pub const ASTER_FRAME_DEP: &str =\n-    \"aster-frame = { git = \\\"https://github.com/asterinas/asterinas\\\", rev = \\\"f2f991b\\\" }\";\n+    \"aster-frame = { git = \\\"https://github.com/junyang-zh/asterinas\\\", branch = \\\"osdk\\\" }\";\n+pub const KTEST_DEP: &str =\n+    \"ktest = { git = \\\"https://github.com/junyang-zh/asterinas\\\", branch = \\\"osdk\\\" }\";",
+          "body": "Since we are going to publish OSDK to crates.io, the dependencies should also be downloaded from crates.io. So I think we should add a CI to publish `aster-frame` and `aster-ktest` (obviously, you can't calling it ktest on crates.io can easily lead to name conflicts). If you think there is already too much in this PR, then we can add an Issue for it and leave it to a future PR.\r\n\r\nBy the way, we can't ktest be part of the aster-frame so that the user does not have to import it explicitly?"
+        },
+        {
+          "path": "src/lib.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,16 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#![no_std]\n+#![no_main]\n+#![forbid(unsafe_code)]\n+extern crate aster_frame;\n+\n+use aster_frame::prelude::*;\n+\n+#[aster_main]\n+pub fn main() -> ! {\n+    println!(\"[kernel] finish init aster_frame\");\n+    component::init_all(component::parse_metadata!()).unwrap();\n+    aster_nix::init();\n+    aster_nix::run_first_process();",
+          "body": "Could you move `src/lib.rs` to `kernel/src/lib.rs`"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-27T06:44:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/comp-sys/cargo-component/tests/trait_method_test/Components.toml",
+          "line": 3,
+          "diff_hunk": "@@ -1,19 +1,19 @@\n [components]\n-foo = { name = \"foo\" }\n-bar = { name = \"bar\" }\n+foo2 = { name = \"foo2\" }\n+bar2 = { name = \"bar2\" }",
+          "body": "I don't know, this appears to be the out come of manual rebasing, maybe @StevenJiang1110 knows."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-27T07:46:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/comp-sys/cargo-component/tests/trait_method_test/Components.toml",
+          "line": 3,
+          "diff_hunk": "@@ -1,19 +1,19 @@\n [components]\n-foo = { name = \"foo\" }\n-bar = { name = \"bar\" }\n+foo2 = { name = \"foo2\" }\n+bar2 = { name = \"bar2\" }",
+          "body": "When some project depends on `aster-frame` from GitHub url, `cargo` will warn that it founds multiple packages with the same name. Since these crates are only for test input, I simply rename them."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-28T04:23:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "README.md",
+          "line": 6,
+          "diff_hunk": "@@ -3,6 +3,9 @@\n     A secure, fast, and general-purpose OS kernel written in Rust and compatible with Linux\n </p>\n \n+[![Check License](https://github.com/asterinas/asterinas/actions/workflows/license_check.yml/badge.svg)](https://github.com/asterinas/asterinas/actions/workflows/license_check.yml)",
+          "body": "I suggest replacing the badge for check license with that for OSDK test. The former is not that important to have a badge.\r\n\r\nAnother suggestion is to adjust the position of the badges. The current version renders as below.\r\n\r\n<img width=\"1233\" alt=\"image\" src=\"https://github.com/asterinas/asterinas/assets/568208/e767bc79-a1be-4c3e-b750-dfbe690a9c9e\">\r\n\r\nI gave it some tries and ended up with the following version. I think it looks better.\r\n\r\n<img width=\"1203\" alt=\"image\" src=\"https://github.com/asterinas/asterinas/assets/568208/e0c538f2-4423-42f1-b05a-78bd34ce5544\">\r\n\r\nThe code is below.\r\n\r\n```html\r\n<p align=\"center\">\r\n    <img src=\"docs/src/images/logo_en.svg\" alt=\"asterinas-logo\" width=\"620\"><br>\r\n    A secure, fast, and general-purpose OS kernel written in Rust and compatible with Linux<br/>\r\n    <a href=\"https://github.com/asterinas/asterinas/actions/workflows/osdk_test.yml\"><img src=\"https://github.com/asterinas/asterinas/actions/workflows/osdk_test.yml/badge.svg\" alt=\"OSDK Test\" style=\"max-width: 100%;\"></a>\r\n    <a href=\"https://github.com/asterinas/asterinas/actions/workflows/kernel_test.yml\"><img src=\"https://github.com/asterinas/asterinas/actions/workflows/kernel_test.yml/badge.svg\" alt=\"Kernel Test\" style=\"max-width: 100%;\"></a>\r\n    <br/>\r\n</p>\r\n\r\nEnglish | [中文版](README_CN.md)\r\n```\r\n\r\n"
+        },
+        {
+          "path": "README.md",
+          "line": 62,
+          "diff_hunk": "@@ -49,10 +52,16 @@ git clone https://github.com/asterinas/asterinas\n 2. Run a Docker container as the development environment.\n \n ```bash\n-docker run -it --privileged --network=host --device=/dev/kvm -v ./asterinas:/root/asterinas asterinas/asterinas:0.3.1\n+docker run -it --privileged --network=host --device=/dev/kvm -v ./asterinas:/root/asterinas asterinas/asterinas:0.4.0\n+```\n+\n+3. Install the Asterinas OSDK from source.\n+\n+```bash\n+make install_osdk\n ```",
+          "body": "Is it possible to hide this step? I really don't want to expose the concept of OSDK to a newcomer of Asterinas Kernel. He or she wants to build and test the kernel. That's all. He or she should not be forced to learn the new concept of an internal tool called OSDK that is used to build the kernel."
+        },
+        {
+          "path": "README_CN.md",
+          "line": 6,
+          "diff_hunk": "@@ -3,6 +3,8 @@\n     一个安全、快速、通用的操作系统内核，使用Rust编写，并与Linux兼容\n </p>\n \n+[![Asterinas CI](https://github.com/asterinas/asterinas/actions/workflows/aster_ci.yml/badge.svg)](https://github.com/asterinas/asterinas/actions/workflows/aster_ci.yml)",
+          "body": "The badge section in the Chinese version of README is not in sync with the English one."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-28T05:01:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "README.md",
+          "line": 62,
+          "diff_hunk": "@@ -49,10 +52,16 @@ git clone https://github.com/asterinas/asterinas\n 2. Run a Docker container as the development environment.\n \n ```bash\n-docker run -it --privileged --network=host --device=/dev/kvm -v ./asterinas:/root/asterinas asterinas/asterinas:0.3.1\n+docker run -it --privileged --network=host --device=/dev/kvm -v ./asterinas:/root/asterinas asterinas/asterinas:0.4.0\n+```\n+\n+3. Install the Asterinas OSDK from source.\n+\n+```bash\n+make install_osdk\n ```",
+          "body": "We can have a explicit makefile dependency on `$CARGO_HOME/bin/cargo-osdk`."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-28T07:05:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/README.md",
+          "line": 4,
+          "diff_hunk": "@@ -1,6 +1,7 @@\n # Accelerate OS development with Asterinas OSDK\n \n [![Crates.io](https://img.shields.io/crates/v/cargo-osdk.svg)](https://crates.io/crates/cargo-osdk)\n+[![OSDK CI](https://github.com/asterinas/asterinas/actions/workflows/osdk_ci.yml/badge.svg)](https://github.com/asterinas/asterinas/actions/workflows/osdk_ci.yml)",
+          "body": "The workflow file name in the badge should be renamed as `osdk_test.yml`."
+        },
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 121,
+          "diff_hunk": "@@ -114,20 +111,26 @@ pub struct TestArgs {\n     pub osdk_args: OsdkArgs,\n }\n \n-#[derive(Debug, Args, Default)]\n+#[derive(Debug, Args, Default, Clone, Eq, PartialEq, Serialize, Deserialize)]\n pub struct CargoArgs {\n     #[arg(\n         long,\n-        help = \"Build artifacts in release mode\",\n-        default_value = \"false\"\n+        help = \"The Cargo build profile (built-in candidates are 'debug', 'release', 'dev' and 'bench')\",\n+        default_value = \"dev\"\n     )]\n-    pub release: bool,\n+    pub profile: String,",
+          "body": "The [built-in profile](https://doc.rust-lang.org/cargo/reference/profiles.html) includes `test` and does not include `debug`.\r\n\r\nFurthur, the profile should be an enum since it only can have limited values.\r\n\r\n```rust\r\n#[Default]\r\npub enum Profile {\r\n    #[default]\r\n    Dev,\r\n    Release,\r\n    Test,\r\n    Bench,\r\n}\r\n\r\nimpl From<&str> for Profile {\r\n    fn from(value: &str) -> Profile {\r\n        match value {\r\n            \"dev\" => Self::Dev,\r\n            \"release\" => Self::Release,\r\n            \"test\" => Self::Test,\r\n            \"bench\" => Self::Bench,\r\n            _ => std::process::exit(-1),\r\n        }\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "osdk/src/config_manager/manifest.rs",
+          "line": 153,
+          "diff_hunk": "@@ -111,12 +149,25 @@ fn check_args(arg_name: &str, args: &[String]) {\n \n /// Check cfg that is in the form that we can accept\n fn check_cfg(cfg: &str) {\n-    if FEATURE_REGEX.captures(cfg).is_none() {\n-        error_msg!(\"{} is not allowed to used after `qemu` in `OSDK.toml`. Currently we only allowed cfg like `cfg(feature=\\\"foo\\\")`\", cfg);\n+    if SELECT_REGEX.captures(cfg).is_none() {\n+        error_msg!(\"{} is not allowed to used after `qemu` in `OSDK.toml`. Currently we only allow cfgs like `cfg(select=\\\"foo\\\")`\", cfg);",
+          "body": "The original sentence contains typo. `not allowed to used` => `not allowed to be used`"
+        },
+        {
+          "path": "Makefile",
+          "line": 107,
+          "diff_hunk": "@@ -1,141 +1,157 @@\n # SPDX-License-Identifier: MPL-2.0\n \n-# Make varaiables and defaults, you should refer to aster-runner for more details\n+# The Makefile provides a way to run arbitrary tests in the kernel\n+# mode using the kernel command line.\n+# Here are the options for the auto test feature.\n AUTO_TEST ?= none\n-BOOT_METHOD ?= qemu-grub\n+BOOT_LOADER ?= grub\n BOOT_PROTOCOL ?= multiboot2\n+QEMU_MACHINE ?= q35\n BUILD_SYSCALL_TEST ?= 0\n EMULATE_IOMMU ?= 0\n ENABLE_KVM ?= 1\n-GDB_CLIENT ?= 0\n-GDB_SERVER ?= 0\n INTEL_TDX ?= 0\n-KTEST ?= 0\n-KTEST_CRATES ?= all\n-KTEST_WHITELIST ?=\n SKIP_GRUB_MENU ?= 1\n SYSCALL_TEST_DIR ?= /tmp\n RELEASE_MODE ?= 0\n-# End of setting up Make varaiables\n+# End of auto test features.\n+\n+CARGO_OSDK_ARGS :=\n \n-KERNEL_CMDLINE := SHELL=\"/bin/sh\" LOGNAME=\"root\" HOME=\"/\" USER=\"root\" PATH=\"/bin:/benchmark\" init=/usr/bin/busybox\n-KERNEL_CMDLINE += ktest.whitelist=\"$(KTEST_WHITELIST)\"\n-INIT_CMDLINE := sh -l\n ifeq ($(AUTO_TEST), syscall)\n BUILD_SYSCALL_TEST := 1\n-KERNEL_CMDLINE += SYSCALL_TEST_DIR=$(SYSCALL_TEST_DIR)\n-INIT_CMDLINE += /opt/syscall_test/run_syscall_test.sh\n+CARGO_OSDK_ARGS += --kcmd_args=\"SYSCALL_TEST_DIR=$(SYSCALL_TEST_DIR)\"\n+CARGO_OSDK_ARGS += --init_args=\"/opt/syscall_test/run_syscall_test.sh\"\n endif\n ifeq ($(AUTO_TEST), regression)\n-INIT_CMDLINE += /regression/run_regression_test.sh\n+CARGO_OSDK_ARGS += --init_args=\"/regression/run_regression_test.sh\"\n endif\n ifeq ($(AUTO_TEST), boot)\n-INIT_CMDLINE += -c exit 0\n+CARGO_OSDK_ARGS += --init_args=\"-c exit 0\"\n endif\n \n-CARGO_KBUILD_ARGS :=\n-CARGO_KRUN_ARGS :=\n-GLOBAL_RUSTC_FLAGS :=\n-\n ifeq ($(RELEASE_MODE), 1)\n-CARGO_KBUILD_ARGS += --release\n-CARGO_KRUN_ARGS += --release\n+CARGO_OSDK_ARGS += --profile release\n endif\n \n ifeq ($(INTEL_TDX), 1)\n-CARGO_KBUILD_ARGS += --features intel_tdx\n-CARGO_KRUN_ARGS += --features intel_tdx\n+CARGO_OSDK_ARGS += --features intel_tdx\n endif\n \n-RUNNER_ARGS := '$(KERNEL_CMDLINE) -- $(INIT_CMDLINE)'\n-RUNNER_ARGS += --boot-method=\"$(BOOT_METHOD)\"\n-RUNNER_ARGS += --boot-protocol=\"$(BOOT_PROTOCOL)\"\n+CARGO_OSDK_ARGS += --boot.loader=\"$(BOOT_LOADER)\"\n+CARGO_OSDK_ARGS += --boot.protocol=\"$(BOOT_PROTOCOL)\"\n+CARGO_OSDK_ARGS += --qemu.machine=\"$(QEMU_MACHINE)\"\n \n-ifeq ($(EMULATE_IOMMU), 1)\n-RUNNER_ARGS += --emulate-iommu\n+ifeq ($(QEMU_MACHINE), microvm)\n+CARGO_OSDK_ARGS += --select microvm\n endif\n \n-ifeq ($(ENABLE_KVM), 1)\n-RUNNER_ARGS += --enable-kvm\n+# To test the linux-efi-handover64 boot protocol, we need to use Debian's\n+# GRUB release, which is installed in /usr/bin in our Docker image.\n+ifeq ($(BOOT_PROTOCOL), linux-efi-handover64)\n+CARGO_OSDK_ARGS += --boot.grub-mkrescue=/usr/bin/grub-mkrescue\n endif\n \n-ifeq ($(GDB_SERVER), 1)\n-ENABLE_KVM := 0\n-RUNNER_ARGS += --halt-for-gdb\n-endif\n-\n-ifeq ($(GDB_CLIENT), 1)\n-RUNNER_ARGS += --run-gdb-client\n-endif\n-\n-ifeq ($(KTEST), 1)\n-comma := ,\n-GLOBAL_RUSTC_FLAGS += --cfg ktest --cfg ktest=\\\"$(subst $(comma),\\\" --cfg ktest=\\\",$(KTEST_CRATES))\\\"\n+ifeq ($(EMULATE_IOMMU), 1)\n+CARGO_OSDK_ARGS += --select iommu\n endif\n \n-ifeq ($(SKIP_GRUB_MENU), 1)\n-RUNNER_ARGS += --skip-grub-menu\n+ifeq ($(ENABLE_KVM), 1)\n+CARGO_OSDK_ARGS += --qemu.args=\"--enable-kvm\"\n endif\n \n # Pass make variables to all subdirectory makes\n export\n \n-# Toolchain variables that are used when building the Linux setup header\n-export CARGO := cargo\n-\n-# Maintain a list of usermode crates that can be tested with `cargo test`\n-USERMODE_TESTABLE := \\\n-    runner \\\n-    framework/libs/align_ext \\\n+# Basically, non-OSDK crates do not depend on Aster Frame and can be checked\n+# or tested without OSDK.\n+NON_OSDK_CRATES := \\\n+\tframework/libs/align_ext \\\n+\tframework/libs/aster-main \\\n \tframework/libs/linux-bzimage/builder \\\n \tframework/libs/linux-bzimage/boot-params \\\n-    framework/libs/ktest \\\n-    framework/libs/ktest-proc-macro \\\n-    services/libs/cpio-decoder \\\n-    services/libs/int-to-c-enum \\\n-    services/libs/int-to-c-enum/derive \\\n-    services/libs/aster-rights \\\n-    services/libs/aster-rights-proc \\\n-    services/libs/keyable-arc \\\n-    services/libs/typeflags \\\n-    services/libs/typeflags-util\n-\n-.PHONY: all setup build tools run test docs check clean update_initramfs\n+\tframework/libs/ktest \\\n+\tframework/libs/ktest-proc-macro \\\n+\tframework/libs/tdx-guest \\\n+\tkernel/libs/cpio-decoder \\\n+\tkernel/libs/int-to-c-enum \\\n+\tkernel/libs/int-to-c-enum/derive \\\n+\tkernel/libs/aster-rights \\\n+\tkernel/libs/aster-rights-proc \\\n+\tkernel/libs/keyable-arc \\\n+\tkernel/libs/typeflags \\\n+\tkernel/libs/typeflags-util\n+\n+# In contrast, OSDK crates depend on Aster Frame (or being aster-frame itself)\n+# and need to be built or tested with OSDK.\n+OSDK_CRATES := \\\n+\tframework/aster-frame \\\n+\tframework/libs/linux-bzimage/setup \\\n+\tkernel \\\n+\tkernel/aster-nix \\\n+\tkernel/comps/block \\\n+\tkernel/comps/console \\\n+\tkernel/comps/framebuffer \\\n+\tkernel/comps/input \\\n+\tkernel/comps/network \\\n+\tkernel/comps/time \\\n+\tkernel/comps/virtio \\\n+\tkernel/libs/aster-util\n+\n+.PHONY: all build install_osdk tools run test docs check clean update_initramfs\n \n all: build\n \n-setup:\n-\t@rustup component add rust-src\n-\t@rustup component add rustc-dev\n-\t@rustup component add llvm-tools-preview\n-\t@cargo install mdbook\n+# Install or update OSDK from source\n+# To uninstall, do `cargo uninstall cargo-osdk`\n+install_osdk:",
+          "body": "`install_osdk` should track the change of code under `osdk/`, like\r\n```\r\ninstall_osdk: osdk\r\n```\r\n\r\nWe may only need to re-install `cargo-osdk` if code under `osdk` changes.\r\n\r\nSimilarly,`build`, `run` and `test` should also track the code under `osdk/`, like\r\n```Makefile\r\ninstall_osdk: osdk\r\n    @cargo install --path osdk\r\n\r\nbuild: install_osdk ~/.cargo/bin/cargo-osdk\r\n    #......\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-28T07:41:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 121,
+          "diff_hunk": "@@ -114,20 +111,26 @@ pub struct TestArgs {\n     pub osdk_args: OsdkArgs,\n }\n \n-#[derive(Debug, Args, Default)]\n+#[derive(Debug, Args, Default, Clone, Eq, PartialEq, Serialize, Deserialize)]\n pub struct CargoArgs {\n     #[arg(\n         long,\n-        help = \"Build artifacts in release mode\",\n-        default_value = \"false\"\n+        help = \"The Cargo build profile (built-in candidates are 'debug', 'release', 'dev' and 'bench')\",\n+        default_value = \"dev\"\n     )]\n-    pub release: bool,\n+    pub profile: String,",
+          "body": "We allow users defining their own profiles. Just write it in the workspace Cargo.toml and OSDK will copy it for you to the base crate."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-28T08:10:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 121,
+          "diff_hunk": "@@ -114,20 +111,26 @@ pub struct TestArgs {\n     pub osdk_args: OsdkArgs,\n }\n \n-#[derive(Debug, Args, Default)]\n+#[derive(Debug, Args, Default, Clone, Eq, PartialEq, Serialize, Deserialize)]\n pub struct CargoArgs {\n     #[arg(\n         long,\n-        help = \"Build artifacts in release mode\",\n-        default_value = \"false\"\n+        help = \"The Cargo build profile (built-in candidates are 'debug', 'release', 'dev' and 'bench')\",\n+        default_value = \"dev\"\n     )]\n-    pub release: bool,\n+    pub profile: String,",
+          "body": "The built in profile comment is fixed, and still the profile should be a string. It would be reported by cargo if user specified a invalid profile argument."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-02-28T08:21:23Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-02-28T08:30:42Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,275 @@
+{
+  "number": 2550,
+  "title": "Fix the behavior about closing pty",
+  "url": "https://github.com/asterinas/asterinas/pull/2550",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2025-11-03T09:53:34Z",
+  "merged_at": "2025-11-07T12:22:16Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-03T11:14:51Z",
+      "body": "## Pull Request Overview\n\nThis PR adds support for properly handling PTY (pseudoterminal) closure scenarios by tracking master and slave lifetimes and implementing appropriate error handling. The changes enable correct behavior when PTY endpoints are closed, including notifying the other end, preventing operations on closed PTYs, and cleaning up resources.\n\nKey changes:\n- Introduced reference counting for open slave file descriptors to track active slave connections\n- Added hangup (HUP) event notifications when PTY endpoints are closed\n- Replaced custom `PushCharError` with standard `Result<usize>` for consistency\n- Added comprehensive test coverage for various PTY close scenarios\n\n### Reviewed Changes\n\nCopilot reviewed 14 out of 14 changed files in this pull request and generated 1 comment.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/src/apps/scripts/process.sh | Added close_pty test to the test suite |\r\n| test/src/apps/pty/close_pty.c | New comprehensive test suite covering PTY close scenarios including dup, close slave/master, unlink, and reopen cases |\r\n| kernel/src/fs/devpts/slave.rs | Updated to return PtySlaveFile wrapper instead of direct device reference |\r\n| kernel/src/fs/devpts/ptmx.rs | Changed devpts() return type to Option to handle dropped DevPts filesystem |\r\n| kernel/src/fs/devpts/mod.rs | Made Ptmx publicly visible |\r\n| kernel/src/device/tty/n_tty.rs | Updated push_output signature to return Result<usize> |\r\n| kernel/src/device/tty/mod.rs | Added HUP notification support and closed state checks |\r\n| kernel/src/device/tty/line_discipline.rs | Updated to use Result instead of PushCharError |\r\n| kernel/src/device/tty/driver.rs | Removed PushCharError, added is_closed() method to TtyDriver trait |\r\n| kernel/src/device/pty/mod.rs | Updated imports and type signatures for Ptmx |\r\n| kernel/src/device/pty/master.rs | Added HUP handling, closed master tracking, and cleanup on drop |\r\n| kernel/src/device/pty/file.rs | New file wrapper that tracks open slave count and manages lifecycle |\r\n| kernel/src/device/pty/driver.rs | Added master closed flag and slave reference counting |\r\n| kernel/src/device/mod.rs | Exported PtySlaveFile |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/driver.rs",
+          "line": 94,
+          "diff_hunk": "@@ -73,7 +91,7 @@ impl TtyDriver for PtyDriver {\n             } else if *ch != b'\\n' && !output.is_full() {\n                 output.push(*ch).unwrap();\n             } else if len == 0 {\n-                return Err(PushCharError);\n+                return_errno_with_message!(Errno::EAGAIN, \"the \");",
+          "body": "The error message is incomplete. It should provide a meaningful description of why the operation failed, such as 'the output buffer is full'.\n```suggestion\n                return_errno_with_message!(Errno::EAGAIN, \"the output buffer is full\");\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-06T02:45:20Z",
+      "body": "Thanks for fixing the PTY behavior!\r\n\r\nI'm not sure if we can easily enable some gVisor tests here. Perhaps the current form is okay, as the regression tests seem clear.",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/driver.rs",
+          "line": 78,
+          "diff_hunk": "@@ -57,10 +63,22 @@ impl PtyDriver {\n     pub(super) fn buffer_len(&self) -> usize {\n         self.output.lock().len()\n     }\n+\n+    pub(super) fn set_master_closed(&self) {\n+        self.is_master_closed.store(true, Ordering::Relaxed);\n+    }\n+\n+    pub(super) fn opened_slaves(&self) -> &SpinLock<usize> {\n+        &self.opened_slaves\n+    }\n }\n \n impl TtyDriver for PtyDriver {\n-    fn push_output(&self, chs: &[u8]) -> core::result::Result<usize, PushCharError> {\n+    fn push_output(&self, chs: &[u8]) -> Result<usize> {\n+        if self.is_master_closed.load(Ordering::Relaxed) {",
+          "body": "Actually we can call `is_closed()` here?"
+        },
+        {
+          "path": "kernel/src/device/pty/driver.rs",
+          "line": 94,
+          "diff_hunk": "@@ -57,10 +63,22 @@ impl PtyDriver {\n     pub(super) fn buffer_len(&self) -> usize {\n         self.output.lock().len()\n     }\n+\n+    pub(super) fn set_master_closed(&self) {\n+        self.is_master_closed.store(true, Ordering::Relaxed);\n+    }\n+\n+    pub(super) fn opened_slaves(&self) -> &SpinLock<usize> {\n+        &self.opened_slaves\n+    }\n }\n \n impl TtyDriver for PtyDriver {\n-    fn push_output(&self, chs: &[u8]) -> core::result::Result<usize, PushCharError> {\n+    fn push_output(&self, chs: &[u8]) -> Result<usize> {\n+        if self.is_master_closed.load(Ordering::Relaxed) {\n+            return_errno_with_message!(Errno::EIO, \"the pty master has been closed\");",
+          "body": "It seems that we're going to prefer \"pty\" instead of \"PTY\", especially after this PR:\r\n\r\n```\r\n> grep -R \" pty \" kernel\r\nkernel/src/fs/devpts/mod.rs:/// The max number of pty pairs.\r\nkernel/src/fs/devpts/ptmx.rs:/// Every time the multiplexing master is opened, a new instance of pty master inode is returned\r\nkernel/src/fs/devpts/ptmx.rs:/// and an corresponding pty slave inode is also created.\r\nkernel/src/fs/devpts/ptmx.rs:// it returns the pty master. So the ptmx can not be used at upper layer.\r\n> grep -R \" PTY \" kernel\r\nkernel/src/device/pty/driver.rs:/// This is contained in the PTY slave, but it maintains the output buffer and the pollee of the\r\n```\r\n\r\nCould you please remove the only usage of \"PTY\" in this PR?"
+        },
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 91,
+          "diff_hunk": "@@ -79,7 +84,19 @@ impl FileIo for PtyMaster {\n         // TODO: Add support for non-blocking mode and timeout\n         let mut buf = vec![0u8; writer.avail().min(IO_CAPACITY)];\n         let read_len = self.wait_events(IoEvents::IN, None, || {\n-            self.slave.driver().try_read(&mut buf)\n+            let res = self.slave.driver().try_read(&mut buf);\n+\n+            if res.as_ref().is_err_and(|e| e.error() == Errno::EAGAIN) {\n+                let opened_slaves = self.slave.driver().opened_slaves().lock();\n+                if *opened_slaves == 0 {",
+          "body": "Shouldn't this logic resides in the `try_read` method?"
+        },
+        {
+          "path": "kernel/src/device/tty/mod.rs",
+          "line": 321,
+          "diff_hunk": "@@ -304,6 +317,10 @@ impl<D: TtyDriver> FileIo for Tty<D> {\n                 current_userspace!().write_val(arg, &idx)?;\n             }\n             IoctlCmd::FIONREAD => {\n+                if self.driver().is_closed() {\n+                    return_errno_with_message!(Errno::EIO, \"the tty is closed\");",
+          "body": "```suggestion\r\n                    return_errno_with_message!(Errno::EIO, \"the TTY is closed\");\r\n```"
+        },
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 41,
+          "diff_hunk": "@@ -43,6 +33,14 @@ pub trait TtyDriver: Send + Sync + 'static {\n     /// This method should return `false` if the output buffer is full.\n     fn can_push(&self) -> bool;\n \n+    /// Returns whether the TTY is closed.\n+    ///\n+    /// For a pty slave, this method returns true only if its associated master has been closed.\n+    /// For other TTY types, this method returns false.\n+    fn is_closed(&self) -> bool {\n+        false",
+          "body": "Given that there is only two instances that implement this trait in our codebase now. I think it's clearer to move the \"return false\" implementation to the `impl TtyDriver for ConsoleDriver` code? I'm not sure what other TTY types will be."
+        },
+        {
+          "path": "kernel/src/fs/devpts/slave.rs",
+          "line": 155,
+          "diff_hunk": "@@ -152,6 +152,6 @@ impl Inode for PtySlaveInode {\n         access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Option<Result<Arc<dyn FileIo>>> {\n-        self.device.open()\n+        Some(Ok(Arc::new(PtySlaveFile::new(self.device.clone()))))",
+          "body": "Actually we need to find a way to implement the `Device` trait separately for the TTY devices and the PTY devices?\r\n```rust\r\nimpl<D: TtyDriver> Device for Tty<D> {\r\n    fn type_(&self) -> DeviceType {\r\n        DeviceType::Char\r\n    }\r\n\r\n    fn id(&self) -> DeviceId {\r\n        DeviceId::new(4, self.index)\r\n    }\r\n}\r\n```\r\nThe device ID is not correct for the PTY case:\r\n```\r\ncrw------- 1 x11 tty 136, 4 Nov  4 15:01 /dev/pts/4\r\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 177,
+          "diff_hunk": "@@ -176,11 +176,10 @@ impl FileIo for PtyMaster {\n \n impl Drop for PtyMaster {\n     fn drop(&mut self) {\n-        let fs = self.ptmx.fs();\n-        let devpts = fs.downcast_ref::<DevPts>().unwrap();\n-\n-        let index = self.slave.index();\n-        devpts.remove_slave(index);\n+        if let Some(devpts) = self.ptmx.devpts() {",
+          "body": "> The third commit fixes another issue: when running Podman, PtyMaster's Drop implementation could panic because devpts had already been dropped. I couldn't determine the root cause, so as a workaround the code now skips the unwrapping step when devpts has been dropped.\r\n\r\nUnless someone unmounts `/dev/pts`... I don't understand why this can happen?"
+        },
+        {
+          "path": "kernel/src/device/pty/driver.rs",
+          "line": 27,
+          "diff_hunk": "@@ -21,6 +23,8 @@ const BUFFER_CAPACITY: usize = 8192;\n pub struct PtyDriver {\n     output: SpinLock<RingBuffer<u8>>,\n     pollee: Pollee,\n+    is_master_closed: AtomicBool,\n+    opened_slaves: SpinLock<usize>,",
+          "body": "I don't understand why this is a spin lock instead of an atomic variable?"
+        },
+        {
+          "path": "test/src/apps/pty/close_pty.c",
+          "line": 45,
+          "diff_hunk": "@@ -0,0 +1,154 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <termios.h>\n+#include <pty.h>\n+#include <poll.h>\n+#include \"../test.h\"\n+\n+int master;\n+int slave;\n+char slave_name[256];\n+\n+#define POLL_EVENTS (POLLIN | POLLOUT | POLLRDHUP)\n+\n+void open_and_set_slave_raw_mode()\n+{\n+\tmemset(slave_name, 0, sizeof(slave_name));\n+\tCHECK(openpty(&master, &slave, slave_name, NULL, NULL));\n+\tstruct termios term;\n+\tCHECK(tcgetattr(slave, &term));\n+\tterm.c_lflag &= ~(ICANON | ECHO);\n+\tterm.c_cc[VMIN] = 1;\n+\tterm.c_cc[VTIME] = 0;\n+\tCHECK(tcsetattr(slave, TCSANOW, &term));\n+}\n+\n+FN_TEST(dup_master_then_closed)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'a' };\n+\n+\tint dupped_master = TEST_SUCC(dup(master));\n+\tint dupped_slave = TEST_SUCC(dup(slave));\n+\tTEST_SUCC(close(master));\n+\tTEST_SUCC(close(slave));\n+\n+\t// Note that when writing to one end of a pty, the data at the other end may not\n+\t// be available immediately. Therefore, we should sleep for a short time to ensure the\n+\t// other end can receive the data.\n+\t// All subsequent tests follow this convention.",
+          "body": "The data may not be available immediately, but `read()` will block anyway? If we need to wait for the data, we can also use `poll()`. I don't think we need to use `sleep(1)`?"
+        },
+        {
+          "path": "test/src/apps/pty/close_pty.c",
+          "line": 83,
+          "diff_hunk": "@@ -0,0 +1,154 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <termios.h>\n+#include <pty.h>\n+#include <poll.h>\n+#include \"../test.h\"\n+\n+int master;\n+int slave;\n+char slave_name[256];\n+\n+#define POLL_EVENTS (POLLIN | POLLOUT | POLLRDHUP)\n+\n+void open_and_set_slave_raw_mode()\n+{\n+\tmemset(slave_name, 0, sizeof(slave_name));\n+\tCHECK(openpty(&master, &slave, slave_name, NULL, NULL));\n+\tstruct termios term;\n+\tCHECK(tcgetattr(slave, &term));\n+\tterm.c_lflag &= ~(ICANON | ECHO);\n+\tterm.c_cc[VMIN] = 1;\n+\tterm.c_cc[VTIME] = 0;\n+\tCHECK(tcsetattr(slave, TCSANOW, &term));\n+}\n+\n+FN_TEST(dup_master_then_closed)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'a' };\n+\n+\tint dupped_master = TEST_SUCC(dup(master));\n+\tint dupped_slave = TEST_SUCC(dup(slave));\n+\tTEST_SUCC(close(master));\n+\tTEST_SUCC(close(slave));\n+\n+\t// Note that when writing to one end of a pty, the data at the other end may not\n+\t// be available immediately. Therefore, we should sleep for a short time to ensure the\n+\t// other end can receive the data.\n+\t// All subsequent tests follow this convention.\n+\t// Reference: https://man7.org/linux/man-pages/man7/pty.7.html\n+\t// \"Data written to the slave will be available at the master promptly, but may not\n+\t// be available immediately. Similarly, there may be a small processing delay\n+\t// between a write to the master, and the effect being visible at the slave.\"\n+\tTEST_SUCC(write(dupped_master, buf, sizeof(buf)));\n+\tTEST_SUCC(write(dupped_slave, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\tTEST_RES(read(dupped_master, buf, sizeof(buf)),\n+\t\t _ret == 1 && buf[0] == 'a');\n+\tTEST_RES(read(dupped_slave, buf, sizeof(buf)),\n+\t\t _ret == 1 && buf[0] == 'a');\n+\n+\tTEST_SUCC(close(dupped_master));\n+\tTEST_SUCC(close(dupped_slave));\n+}\n+END_TEST()\n+\n+FN_TEST(close_slave)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'b' };\n+\tint bytes;\n+\tstruct pollfd pfd = { .fd = master, .events = POLL_EVENTS };\n+\n+\tTEST_SUCC(write(slave, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\tTEST_SUCC(close(slave));\n+\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLIN | POLLOUT | POLLHUP);\n+\tTEST_RES(ioctl(master, FIONREAD, &bytes), bytes == 1);\n+\tTEST_RES(read(master, buf, sizeof(buf)), _ret == 1 && buf[0] == 'b');\n+\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLOUT | POLLHUP);\n+\tTEST_RES(ioctl(master, FIONREAD, &bytes), bytes == 0);\n+\tTEST_ERRNO(read(master, buf, sizeof(buf)), EIO);\n+\tTEST_RES(read(master, buf, 0), _ret == 0);\n+\tTEST_SUCC(close(master));",
+          "body": "Make `TEST_SUCC(close(master));` into a separate code block."
+        },
+        {
+          "path": "test/src/apps/pty/close_pty.c",
+          "line": 166,
+          "diff_hunk": "@@ -0,0 +1,154 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <termios.h>\n+#include <pty.h>\n+#include <poll.h>\n+#include \"../test.h\"\n+\n+int master;\n+int slave;\n+char slave_name[256];\n+\n+#define POLL_EVENTS (POLLIN | POLLOUT | POLLRDHUP)\n+\n+void open_and_set_slave_raw_mode()\n+{\n+\tmemset(slave_name, 0, sizeof(slave_name));\n+\tCHECK(openpty(&master, &slave, slave_name, NULL, NULL));\n+\tstruct termios term;\n+\tCHECK(tcgetattr(slave, &term));\n+\tterm.c_lflag &= ~(ICANON | ECHO);\n+\tterm.c_cc[VMIN] = 1;\n+\tterm.c_cc[VTIME] = 0;\n+\tCHECK(tcsetattr(slave, TCSANOW, &term));\n+}\n+\n+FN_TEST(dup_master_then_closed)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'a' };\n+\n+\tint dupped_master = TEST_SUCC(dup(master));\n+\tint dupped_slave = TEST_SUCC(dup(slave));\n+\tTEST_SUCC(close(master));\n+\tTEST_SUCC(close(slave));\n+\n+\t// Note that when writing to one end of a pty, the data at the other end may not\n+\t// be available immediately. Therefore, we should sleep for a short time to ensure the\n+\t// other end can receive the data.\n+\t// All subsequent tests follow this convention.\n+\t// Reference: https://man7.org/linux/man-pages/man7/pty.7.html\n+\t// \"Data written to the slave will be available at the master promptly, but may not\n+\t// be available immediately. Similarly, there may be a small processing delay\n+\t// between a write to the master, and the effect being visible at the slave.\"\n+\tTEST_SUCC(write(dupped_master, buf, sizeof(buf)));\n+\tTEST_SUCC(write(dupped_slave, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\tTEST_RES(read(dupped_master, buf, sizeof(buf)),\n+\t\t _ret == 1 && buf[0] == 'a');\n+\tTEST_RES(read(dupped_slave, buf, sizeof(buf)),\n+\t\t _ret == 1 && buf[0] == 'a');\n+\n+\tTEST_SUCC(close(dupped_master));\n+\tTEST_SUCC(close(dupped_slave));\n+}\n+END_TEST()\n+\n+FN_TEST(close_slave)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'b' };\n+\tint bytes;\n+\tstruct pollfd pfd = { .fd = master, .events = POLL_EVENTS };\n+\n+\tTEST_SUCC(write(slave, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\tTEST_SUCC(close(slave));\n+\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLIN | POLLOUT | POLLHUP);\n+\tTEST_RES(ioctl(master, FIONREAD, &bytes), bytes == 1);\n+\tTEST_RES(read(master, buf, sizeof(buf)), _ret == 1 && buf[0] == 'b');\n+\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLOUT | POLLHUP);\n+\tTEST_RES(ioctl(master, FIONREAD, &bytes), bytes == 0);\n+\tTEST_ERRNO(read(master, buf, sizeof(buf)), EIO);\n+\tTEST_RES(read(master, buf, 0), _ret == 0);\n+\tTEST_SUCC(close(master));\n+}\n+END_TEST()\n+\n+FN_TEST(unlink_slave)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tTEST_ERRNO(unlink(slave_name), EPERM);\n+\tTEST_SUCC(close(slave));\n+\tTEST_ERRNO(unlink(slave_name), EPERM);\n+\n+\tTEST_SUCC(close(master));\n+}\n+END_TEST()\n+\n+FN_TEST(close_master)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'c' };\n+\tint bytes;\n+\tstruct pollfd pfd = { .fd = slave, .events = POLL_EVENTS };\n+\n+\tTEST_SUCC(write(master, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLIN | POLLOUT);\n+\tTEST_RES(ioctl(slave, FIONREAD, &bytes), bytes == 1);\n+\n+\tTEST_SUCC(close(master));\n+\tTEST_ERRNO(unlink(slave_name), ENOENT);\n+\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLOUT | POLLHUP);\n+\tTEST_ERRNO(ioctl(slave, FIONREAD, &bytes), EIO);\n+\tTEST_RES(read(slave, buf, sizeof(buf)), _ret == 0);\n+\tTEST_ERRNO(write(slave, buf, sizeof(buf)), EIO);\n+\tTEST_ERRNO(write(slave, buf, 0), EIO);\n+\n+\tTEST_SUCC(close(slave));\n+}\n+END_TEST()\n+\n+FN_TEST(reopen_slave_after_close)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'd' };\n+\tint bytes;\n+\tstruct pollfd pfd = { .fd = master, .events = POLL_EVENTS };\n+\n+\tTEST_SUCC(close(slave));\n+\tslave = TEST_SUCC(open(slave_name, O_RDWR));\n+\tint slave2 = TEST_SUCC(open(slave_name, O_RDWR));\n+\n+\tTEST_RES(ioctl(slave2, FIONREAD, &bytes), bytes == 0);\n+\n+\tTEST_SUCC(write(slave2, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLIN | POLLOUT);\n+\tTEST_RES(ioctl(master, FIONREAD, &bytes), bytes == 1);\n+\tTEST_RES(read(master, buf, sizeof(buf)), _ret == 1 && buf[0] == 'd');\n+\n+\tTEST_SUCC(write(master, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\tTEST_RES(ioctl(slave, FIONREAD, &bytes), bytes == 1);\n+\tTEST_RES(ioctl(slave2, FIONREAD, &bytes), bytes == 1);\n+\tTEST_RES(read(slave2, buf, sizeof(buf)), _ret == 1 && buf[0] == 'd');\n+\tTEST_RES(ioctl(slave, FIONREAD, &bytes), bytes == 0);\n+\tTEST_RES(ioctl(slave2, FIONREAD, &bytes), bytes == 0);",
+          "body": "`TEST_SUCC(close(master/slave/slave1));`"
+        },
+        {
+          "path": "test/src/apps/pty/close_pty.c",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,154 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <termios.h>\n+#include <pty.h>\n+#include <poll.h>\n+#include \"../test.h\"\n+\n+int master;\n+int slave;\n+char slave_name[256];\n+\n+#define POLL_EVENTS (POLLIN | POLLOUT | POLLRDHUP)\n+\n+void open_and_set_slave_raw_mode()\n+{\n+\tmemset(slave_name, 0, sizeof(slave_name));\n+\tCHECK(openpty(&master, &slave, slave_name, NULL, NULL));\n+\tstruct termios term;\n+\tCHECK(tcgetattr(slave, &term));\n+\tterm.c_lflag &= ~(ICANON | ECHO);\n+\tterm.c_cc[VMIN] = 1;\n+\tterm.c_cc[VTIME] = 0;\n+\tCHECK(tcsetattr(slave, TCSANOW, &term));\n+}\n+\n+FN_TEST(dup_master_then_closed)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'a' };\n+\n+\tint dupped_master = TEST_SUCC(dup(master));\n+\tint dupped_slave = TEST_SUCC(dup(slave));\n+\tTEST_SUCC(close(master));\n+\tTEST_SUCC(close(slave));\n+\n+\t// Note that when writing to one end of a pty, the data at the other end may not\n+\t// be available immediately. Therefore, we should sleep for a short time to ensure the\n+\t// other end can receive the data.\n+\t// All subsequent tests follow this convention.\n+\t// Reference: https://man7.org/linux/man-pages/man7/pty.7.html\n+\t// \"Data written to the slave will be available at the master promptly, but may not\n+\t// be available immediately. Similarly, there may be a small processing delay\n+\t// between a write to the master, and the effect being visible at the slave.\"\n+\tTEST_SUCC(write(dupped_master, buf, sizeof(buf)));\n+\tTEST_SUCC(write(dupped_slave, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\tTEST_RES(read(dupped_master, buf, sizeof(buf)),\n+\t\t _ret == 1 && buf[0] == 'a');\n+\tTEST_RES(read(dupped_slave, buf, sizeof(buf)),\n+\t\t _ret == 1 && buf[0] == 'a');\n+\n+\tTEST_SUCC(close(dupped_master));\n+\tTEST_SUCC(close(dupped_slave));\n+}\n+END_TEST()\n+\n+FN_TEST(close_slave)\n+{\n+\topen_and_set_slave_raw_mode();\n+\n+\tchar buf[1] = { 'b' };\n+\tint bytes;\n+\tstruct pollfd pfd = { .fd = master, .events = POLL_EVENTS };\n+\n+\tTEST_SUCC(write(slave, buf, sizeof(buf)));\n+\tTEST_SUCC(sleep(1));\n+\tTEST_SUCC(close(slave));\n+\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLIN | POLLOUT | POLLHUP);\n+\tTEST_RES(ioctl(master, FIONREAD, &bytes), bytes == 1);\n+\tTEST_RES(read(master, buf, sizeof(buf)), _ret == 1 && buf[0] == 'b');\n+\n+\tTEST_RES(poll(&pfd, 1, -1), pfd.revents == POLLOUT | POLLHUP);\n+\tTEST_RES(ioctl(master, FIONREAD, &bytes), bytes == 0);\n+\tTEST_ERRNO(read(master, buf, sizeof(buf)), EIO);\n+\tTEST_RES(read(master, buf, 0), _ret == 0);",
+          "body": "Need to test the `write()` behavior after closing all the slaves?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-06T10:42:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 177,
+          "diff_hunk": "@@ -176,11 +176,10 @@ impl FileIo for PtyMaster {\n \n impl Drop for PtyMaster {\n     fn drop(&mut self) {\n-        let fs = self.ptmx.fs();\n-        let devpts = fs.downcast_ref::<DevPts>().unwrap();\n-\n-        let index = self.slave.index();\n-        devpts.remove_slave(index);\n+        if let Some(devpts) = self.ptmx.devpts() {",
+          "body": "> Unless someone unmounts /dev/pts...\r\n\r\nYes — that appears to be the case. When I attach a shell to the container, a new devpts filesystem is created and mounted inside it. When I exit the shell, the devpts mount is removed, and opened pty master is cleaned up afterward......"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T07:17:03Z",
+      "body": "Thanks for the revision. The changes look almost prefect. Just a few minor issues.",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/driver.rs",
+          "line": 56,
+          "diff_hunk": "@@ -41,6 +47,13 @@ impl PtyDriver {\n \n         let mut output = self.output.lock();\n         if output.is_empty() {\n+            if self.opened_slaves.load(Ordering::Relaxed) == 0 {\n+                return_errno_with_message!(\n+                    Errno::EIO,\n+                    \"the pty master does not have opened slaves\"\n+                );\n+            }\n+",
+          "body": "Prefer not to have this blank line because it's related to `if output.is_empty() {`?"
+        },
+        {
+          "path": "kernel/src/fs/devpts/ptmx.rs",
+          "line": 52,
+          "diff_hunk": "@@ -48,12 +48,13 @@ impl Ptmx {\n     ///\n     /// Creates a master and slave pair and returns the master inode.\n     pub fn open(&self) -> Result<Arc<PtyMaster>> {\n-        let (master, _) = self.devpts().create_master_slave_pair()?;\n+        // FIXME: The below code may panic if the devpts is dropped.\n+        let (master, _) = self.devpts().unwrap().create_master_slave_pair()?;",
+          "body": "This is dead code after you did:\r\n```patch\r\n-        self.device.open()\r\n+        Some(Ok(Arc::new(PtySlaveFile::new(self.device.clone()))))\r\n```\r\n\r\nPrefer to remove the dead code?\r\n```patch\r\ndiff --git a/kernel/src/fs/devpts/ptmx.rs b/kernel/src/fs/devpts/ptmx.rs\r\nindex 4fc8d22b9..e2c5a58de 100644\r\n--- a/kernel/src/fs/devpts/ptmx.rs\r\n+++ b/kernel/src/fs/devpts/ptmx.rs\r\n@@ -1,8 +1,5 @@\r\n // SPDX-License-Identifier: MPL-2.0\r\n \r\n-#![expect(dead_code)]\r\n-#![expect(unused_variables)]\r\n-\r\n use super::*;\r\n use crate::fs::{\r\n     inode_handle::FileIo,\r\n@@ -40,25 +37,9 @@ impl Ptmx {\r\n         })\r\n     }\r\n \r\n-    /// The open method for ptmx.\r\n-    ///\r\n-    /// Creates a master and slave pair and returns the master inode.\r\n-    pub fn open(&self) -> Result<Box<PtyMaster>> {\r\n-        let (master, _) = self.devpts().create_master_slave_pair()?;\r\n-        Ok(master)\r\n-    }\r\n-\r\n     pub fn devpts(&self) -> Arc<DevPts> {\r\n         self.inner.0.upgrade().unwrap()\r\n     }\r\n-\r\n-    pub fn device_type(&self) -> DeviceType {\r\n-        self.inner.type_()\r\n-    }\r\n-\r\n-    pub fn device_id(&self) -> DeviceId {\r\n-        self.inner.id()\r\n-    }\r\n }\r\n \r\n // Many methods are left to do nothing because every time the ptmx is being opened,\r\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 177,
+          "diff_hunk": "@@ -176,11 +176,10 @@ impl FileIo for PtyMaster {\n \n impl Drop for PtyMaster {\n     fn drop(&mut self) {\n-        let fs = self.ptmx.fs();\n-        let devpts = fs.downcast_ref::<DevPts>().unwrap();\n-\n-        let index = self.slave.index();\n-        devpts.remove_slave(index);\n+        if let Some(devpts) = self.ptmx.devpts() {",
+          "body": "It sounds reasonable. Then this seems to be an issue that affects other file systems/inodes as well?"
+        },
+        {
+          "path": "kernel/src/fs/devpts/mod.rs",
+          "line": 9,
+          "diff_hunk": "@@ -6,8 +6,9 @@ use core::time::Duration;\n \n use aster_util::slot_vec::SlotVec;\n use id_alloc::IdAlloc;\n+pub use ptmx::Ptmx;",
+          "body": "I think we should write `self::ptmx` to be consistent with the existing code."
+        },
+        {
+          "path": "kernel/src/fs/devpts/mod.rs",
+          "line": 178,
+          "diff_hunk": "@@ -172,6 +172,18 @@ impl RootInode {\n         };\n         Some(removed_slave)\n     }\n+\n+    fn lookup_slave(&self, name: &str) -> Option<Arc<PtySlaveInode>> {\n+        let slaves = self.slaves.read();\n+        let inode = slaves.iter().find_map(|(child_name, inode)| {",
+          "body": "Actually we may want to extend `DirEntryVecExt` and remove this method:\r\nhttps://github.com/asterinas/asterinas/blob/cdeb9ec5fd68603e48ec543c4f8ea88cfc97b2f4/kernel/src/fs/utils/direntry_vec.rs#L24-L30"
+        },
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 56,
+          "diff_hunk": "@@ -51,4 +51,7 @@ pub trait TtyDriver: Send + Sync + 'static {\n     ///\n     /// If the TTY is not associated with any console device, this method will return `None`.\n     fn console(&self) -> Option<&dyn AnyConsoleDevice>;\n+\n+    /// Returns the device major ID.\n+    fn device_major_id(&self) -> Option<u32>;",
+          "body": "Can't this be an associated constant?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T08:34:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 177,
+          "diff_hunk": "@@ -176,11 +176,10 @@ impl FileIo for PtyMaster {\n \n impl Drop for PtyMaster {\n     fn drop(&mut self) {\n-        let fs = self.ptmx.fs();\n-        let devpts = fs.downcast_ref::<DevPts>().unwrap();\n-\n-        let index = self.slave.index();\n-        devpts.remove_slave(index);\n+        if let Some(devpts) = self.ptmx.devpts() {",
+          "body": "Yes — it appears so. I searched the implementations of method `Inode::fs` in our codebase, and they all assume the filesystem exists. Any code that unwraps the result of `Weak::upgrade` in `Inode::fs` is likely to exhibit the same problem. Maybe we should let the `fs` method on `Inode` trait returns `Option<Arc<dyn FileSystem>>`"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-07T09:13:25Z",
+      "body": "Thanks for addressing the comments. One small point, otherwise LGTM.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/n_tty.rs",
+          "line": 15,
+          "diff_hunk": "@@ -12,6 +12,8 @@ pub struct ConsoleDriver {\n }\n \n impl TtyDriver for ConsoleDriver {\n+    const DEVICE_MAJOR_ID: Option<u32> = None;",
+          "body": "Shouldn't we write?\r\n```rust\r\n    // Reference: <https://elixir.bootlin.com/linux/v6.17/source/include/uapi/linux/major.h#L18>.\r\n    const DEVICE_MAJOR_ID: u32 = 4;\r\n```\r\n\r\nOur codebase doesn't include the third type of TTY driver anyway. The current code is fine _if_ most TTY drivers use 4 as their major ID. However, I don't know how the code will evolve in the future. *For now,* having the symmetry seems like a good idea, before we have the knowledge to figure out more details."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T09:29:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/n_tty.rs",
+          "line": 15,
+          "diff_hunk": "@@ -12,6 +12,8 @@ pub struct ConsoleDriver {\n }\n \n impl TtyDriver for ConsoleDriver {\n+    const DEVICE_MAJOR_ID: Option<u32> = None;",
+          "body": "Sounds reasonable! I also have no idea about how we should assign device ID to console drivers. "
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-07T09:32:08Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T09:38:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/devpts/slave.rs",
+          "line": 155,
+          "diff_hunk": "@@ -152,6 +152,6 @@ impl Inode for PtySlaveInode {\n         access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Option<Result<Arc<dyn FileIo>>> {\n-        self.device.open()\n+        Some(Ok(Arc::new(PtySlaveFile::new(self.device.clone()))))",
+          "body": "Sorry. I missed a problem here.\r\n\r\nWe cannot do this because we may set the pty slave as the controlling TTY. Then `open(\"/dev/tty\")` will create a pty slave but it does not go through the code here (so the `opened_slaves` count will become incorrect):\r\nhttps://github.com/asterinas/asterinas/blob/cdeb9ec5fd68603e48ec543c4f8ea88cfc97b2f4/kernel/src/device/tty/device.rs#L19-L28\r\n\r\nWe must fix `Tty::open` instead. Then we can convert `TtyDevice::open` to call `Device::open`. For example:\r\n```rust\r\nimpl<D: TtyDriver> Device for Tty<D> {\r\n    fn open(&self) -> Option<Result<Arc<dyn FileIo>>> {\r\n        Some(D::open(self.weak_self.upgrade()))\r\n    }\r\n}\r\n```\r\n\r\n`TtyDevice::open` should also be fixed:\r\n```rust\r\n    fn open(&self) -> Option<Result<Arc<dyn FileIo>>> {\r\n        let Some(terminal) = current!().terminal() else {\r\n            return Some(Err(Error::with_message(\r\n                Errno::ENOTTY,\r\n                \"the process does not have a controlling terminal\",\r\n            )));\r\n        };\r\n\r\n        Some(terminal.open().unwrap())\r\n    }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T10:14:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/devpts/slave.rs",
+          "line": 155,
+          "diff_hunk": "@@ -152,6 +152,6 @@ impl Inode for PtySlaveInode {\n         access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Option<Result<Arc<dyn FileIo>>> {\n-        self.device.open()\n+        Some(Ok(Arc::new(PtySlaveFile::new(self.device.clone()))))",
+          "body": "Good catch! This problem should be fixed in a new commit."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T10:29:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/devpts/slave.rs",
+          "line": 155,
+          "diff_hunk": "@@ -152,6 +152,6 @@ impl Inode for PtySlaveInode {\n         access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Option<Result<Arc<dyn FileIo>>> {\n-        Some(Ok(Arc::new(PtySlaveFile::new(self.device.clone()))))",
+          "body": "Then you should remove the public re-export of `PtySlaveFile` in `device/mod.rs` & `device/pty/mod.rs`?\r\n\r\nThe type `PtySlaveFile` and its methods can also be `pub(super)`, I suppose."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T11:36:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/mod.rs",
+          "line": 18,
+          "diff_hunk": "@@ -15,7 +15,7 @@ mod file;\n mod master;\n \n pub use driver::PtySlave;\n-pub use file::PtySlaveFile;\n+use file::PtySlaveFile;",
+          "body": "But this will compile.\r\n```patch\r\ndiff --git a/kernel/src/device/pty/driver.rs b/kernel/src/device/pty/driver.rs\r\nindex 9e07fd2b2..faded1dfb 100644\r\n--- a/kernel/src/device/pty/driver.rs\r\n+++ b/kernel/src/device/pty/driver.rs\r\n@@ -5,11 +5,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};\r\n use aster_console::AnyConsoleDevice;\r\n use ostd::sync::SpinLock;\r\n \r\n+use super::file::PtySlaveFile;\r\n use crate::{\r\n-    device::{\r\n-        pty::PtySlaveFile,\r\n-        tty::{Tty, TtyDriver},\r\n-    },\r\n+    device::tty::{Tty, TtyDriver},\r\n     events::IoEvents,\r\n     fs::inode_handle::FileIo,\r\n     prelude::*,\r\ndiff --git a/kernel/src/device/pty/mod.rs b/kernel/src/device/pty/mod.rs\r\nindex 5d2c693bf..cbdfab259 100644\r\n--- a/kernel/src/device/pty/mod.rs\r\n+++ b/kernel/src/device/pty/mod.rs\r\n@@ -15,7 +15,6 @@ mod file;\r\n mod master;\r\n \r\n pub use driver::PtySlave;\r\n-use file::PtySlaveFile;\r\n pub use master::PtyMaster;\r\n use spin::Once;\r\n ```\r\nThe current form is still quite odd..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-07T12:22:09Z",
+      "body": "Thank you!",
+      "comments": []
+    }
+  ]
+}

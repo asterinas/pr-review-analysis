@@ -1,0 +1,79 @@
+{
+  "number": 2629,
+  "title": "Pass virtual address to TDX `unprotect_gpa_range`",
+  "url": "https://github.com/asterinas/asterinas/pull/2629",
+  "author": "taosue",
+  "state": "CLOSED",
+  "created_at": "2025-11-27T11:50:49Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-27T11:53:17Z",
+      "body": "## Pull request overview\n\nThis PR updates TDX guest support to properly handle virtual addresses when unprotecting GPA ranges, particularly for IO memory that isn't in the linear mapping. The key motivation is that `IoMem` ranges are mapped at arbitrary virtual addresses, not necessarily in the linear mapping region.\n\nKey changes:\n- Added `gva` parameter to `unprotect_gpa_range()` to accept the actual mapped virtual address\n- Removed boot page table operations from `protect_gpa_range()` and `unprotect_gpa_range()`\n- Updated callers to pass appropriate virtual addresses: `paddr_to_vaddr()` for linear-mapped memory (USegment) and `kva.start()` for IO memory\n\n### Reviewed changes\n\nCopilot reviewed 6 out of 6 changed files in this pull request and generated 2 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| ostd/src/arch/x86/tdx_guest.rs | Added `gva` parameter to `unprotect_gpa_range`, removed boot page table operations, added GPA range validation in `protect_gpa_range` |\r\n| ostd/src/mm/dma/dma_stream.rs | Updated to pass `paddr_to_vaddr(paddr)` as the virtual address for USegment memory |\r\n| ostd/src/mm/dma/dma_coherent.rs | Updated to pass `paddr_to_vaddr(paddr)` as the virtual address for USegment memory |\r\n| ostd/src/io/io_mem/mod.rs | Moved mapping creation before `unprotect_gpa_range` call, passes `kva.start()` as the actual mapped virtual address |\r\n| ostd/src/arch/x86/irq/chip/ioapic.rs | Attempts to call `unprotect_gpa_range` with `paddr_to_vaddr(base_address)`, but this is problematic |\r\n| ostd/src/mm/frame/mod.rs | Widened visibility of `max_paddr()` from `pub(in crate::mm)` to `pub(crate)` |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/irq/chip/ioapic.rs",
+          "line": 208,
+          "diff_hunk": "@@ -195,12 +197,15 @@ impl IoApicAccess {\n             //  - The caller guarantees that the address range represents the MMIO region for I/O\n             //    APICs, so the address range must fall in the GPA limit.\n             //  - FIXME: The I/O memory can be at a high address, so it may not be contained in the\n-            //    linear mapping.\n+            //    linear mapping, i.e., `paddr_to_vaddr(base_address)` may not map to `base_address`.\n             //  - Operations on the I/O memory can have side effects that may cause soundness\n             //    problems, so the pages are not trivially untyped memory. However, since\n             //    `io_mem_builder.remove()` ensures exclusive ownership, it's still fine to\n             //    unprotect only once, before the I/O memory is used.\n-            unsafe { tdx_guest::unprotect_gpa_range(base_address, 1).unwrap() };\n+            unsafe {\n+                tdx_guest::unprotect_gpa_range(paddr_to_vaddr(base_address), base_address, 1)\n+                    .unwrap()\n+            };",
+          "body": "This call to `unprotect_gpa_range` is redundant. The `io_mem_builder.reserve()` method at line 183 calls `IoMem::new()`, which already performs `unprotect_gpa_range` internally (see `ostd/src/io/io_mem/mod.rs` lines 116-123). This duplicate call should be removed entirely."
+        },
+        {
+          "path": "ostd/src/arch/x86/irq/chip/ioapic.rs",
+          "line": 200,
+          "diff_hunk": "@@ -195,12 +197,15 @@ impl IoApicAccess {\n             //  - The caller guarantees that the address range represents the MMIO region for I/O\n             //    APICs, so the address range must fall in the GPA limit.\n             //  - FIXME: The I/O memory can be at a high address, so it may not be contained in the\n-            //    linear mapping.\n+            //    linear mapping, i.e., `paddr_to_vaddr(base_address)` may not map to `base_address`.",
+          "body": "This comment is now outdated. Since `unprotect_gpa_range` is already called within `IoMem::new()` (which has access to the actual mapped virtual address via `kva.start()`), this FIXME comment is no longer relevant and should be removed along with the duplicate `unprotect_gpa_range` call."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-28T03:20:06Z",
+      "body": "Thanks for fixing up the `IoMem` support for TDX.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 65,
+          "diff_hunk": "@@ -54,21 +58,11 @@ pub unsafe fn unprotect_gpa_range(gpa: Paddr, page_num: usize) -> Result<(), Pag\n             priv_flags: prop.priv_flags | PrivFlags::SHARED,\n         }\n     };\n-    let _ = boot_pt::with_borrow(|boot_pt| {\n-        for i in 0..page_num {\n-            let vaddr = paddr_to_vaddr(gpa + i * PAGE_SIZE);\n-            // SAFETY: The caller ensures that the address range exists in the linear mapping and\n-            // can be mapped as shared pages.\n-            unsafe { boot_pt.protect_base_page(vaddr, protect_op) };\n-        }\n-    });\n \n     // Protect the page in the kernel page table.\n     let pt = KERNEL_PAGE_TABLE.get().unwrap();\n-    let vaddr = paddr_to_vaddr(gpa);\n-    // SAFETY: The caller ensures that the address range exists in the linear mapping and can be\n-    // mapped as shared pages.\n-    unsafe { pt.protect_flush_tlb(&(vaddr..vaddr + page_num * PAGE_SIZE), protect_op) }\n+    // SAFETY: The caller ensures that the address range can be mapped as shared pages.\n+    unsafe { pt.protect_flush_tlb(&(gva..gva + page_num * PAGE_SIZE), protect_op) }",
+          "body": "I think both `unprotect_gpa_range` and `protect_gpa_range` methods should remove the call to `protect_flush_tlb`. There are two users of the two methods: `IoMem` and `DmaXxx`. In both cases, before calling `unprotect_gpa_range`, they manipulate the page table, creating new mappings or updating protection bits. Either way, they already have the chance to add the SHARED bit. Calling `protect_flush_tlb` here, simply to set the SHARED bit, doubles the work.\r\n\r\nTo fix this inefficiency, remove the call to `protect_flush_tlb` from the two functions and let their callers to set the SHARE bit properly when they manipulate the page table."
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 99,
+          "diff_hunk": "@@ -100,6 +94,14 @@ pub unsafe fn protect_gpa_range(gpa: Paddr, page_num: usize) -> Result<(), PageC\n         warn!(\"Misaligned address: {:x}\", gpa);\n     }\n \n+    if gpa + page_num * PAGE_SIZE > crate::mm::frame::max_paddr() {\n+        warn!(\n+            \"GPA range [{:#x}, {:#x}) is not within the linear mapping\",",
+          "body": "I suppose that you want to print the warning in case that this function is misused by `IoMem` in the future when it implements the `Drop` trait. But why not make the function right so that it can't be misused? The protect function is symmetric to the unprotect function. So I suppose the protect function should be refactored in the same way as the unprotect function."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-28T14:25:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 65,
+          "diff_hunk": "@@ -54,21 +58,11 @@ pub unsafe fn unprotect_gpa_range(gpa: Paddr, page_num: usize) -> Result<(), Pag\n             priv_flags: prop.priv_flags | PrivFlags::SHARED,\n         }\n     };\n-    let _ = boot_pt::with_borrow(|boot_pt| {\n-        for i in 0..page_num {\n-            let vaddr = paddr_to_vaddr(gpa + i * PAGE_SIZE);\n-            // SAFETY: The caller ensures that the address range exists in the linear mapping and\n-            // can be mapped as shared pages.\n-            unsafe { boot_pt.protect_base_page(vaddr, protect_op) };\n-        }\n-    });\n \n     // Protect the page in the kernel page table.\n     let pt = KERNEL_PAGE_TABLE.get().unwrap();\n-    let vaddr = paddr_to_vaddr(gpa);\n-    // SAFETY: The caller ensures that the address range exists in the linear mapping and can be\n-    // mapped as shared pages.\n-    unsafe { pt.protect_flush_tlb(&(vaddr..vaddr + page_num * PAGE_SIZE), protect_op) }\n+    // SAFETY: The caller ensures that the address range can be mapped as shared pages.\n+    unsafe { pt.protect_flush_tlb(&(gva..gva + page_num * PAGE_SIZE), protect_op) }",
+          "body": "I agree. But currently implementing it for DMA without #2351 would look like a wrong-to-wrong fix, since it would force the DMA implementation to protect the linear mapping when it does not have to."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-29T00:11:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 65,
+          "diff_hunk": "@@ -54,21 +58,11 @@ pub unsafe fn unprotect_gpa_range(gpa: Paddr, page_num: usize) -> Result<(), Pag\n             priv_flags: prop.priv_flags | PrivFlags::SHARED,\n         }\n     };\n-    let _ = boot_pt::with_borrow(|boot_pt| {\n-        for i in 0..page_num {\n-            let vaddr = paddr_to_vaddr(gpa + i * PAGE_SIZE);\n-            // SAFETY: The caller ensures that the address range exists in the linear mapping and\n-            // can be mapped as shared pages.\n-            unsafe { boot_pt.protect_base_page(vaddr, protect_op) };\n-        }\n-    });\n \n     // Protect the page in the kernel page table.\n     let pt = KERNEL_PAGE_TABLE.get().unwrap();\n-    let vaddr = paddr_to_vaddr(gpa);\n-    // SAFETY: The caller ensures that the address range exists in the linear mapping and can be\n-    // mapped as shared pages.\n-    unsafe { pt.protect_flush_tlb(&(vaddr..vaddr + page_num * PAGE_SIZE), protect_op) }\n+    // SAFETY: The caller ensures that the address range can be mapped as shared pages.\n+    unsafe { pt.protect_flush_tlb(&(gva..gva + page_num * PAGE_SIZE), protect_op) }",
+          "body": "> I agree. But currently implementing it for DMA without #2351 would look like a wrong-to-wrong fix, since it would force the DMA implementation to protect the linear mapping when it does not have to.\r\n\r\nThanks for the insight. I will need to squeeze the time to review #2351 ... "
+        }
+      ]
+    }
+  ]
+}

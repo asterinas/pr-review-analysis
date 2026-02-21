@@ -1,0 +1,45 @@
+{
+  "number": 1786,
+  "title": "Better safety reasoning about CPU-local variables",
+  "url": "https://github.com/asterinas/asterinas/pull/1786",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-01-10T02:59:30Z",
+  "merged_at": "2025-04-03T02:50:22Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T02:37:53Z",
+      "body": "Good work! I have only two minor comments.",
+      "comments": [
+        {
+          "path": "ostd/src/boot/smp.rs",
+          "line": 74,
+          "diff_hunk": "@@ -50,57 +62,73 @@ static AP_LATE_ENTRY: Once<fn()> = Once::new();\n ///\n /// This function can only be called in the boot context of the BSP where APs have\n /// not yet been booted.\n-pub fn boot_all_aps() {\n-    let num_cpus = num_cpus() as u32;\n+pub(crate) unsafe fn boot_all_aps() {\n+    let num_cpus = crate::cpu::num_cpus();\n+\n     if num_cpus == 1 {\n         return;\n     }\n-    log::info!(\"Booting {} processors.\", num_cpus - 1);\n-\n-    // We currently assumes that bootstrap processor (BSP) have always the\n-    // processor ID 0. And the processor ID starts from 0 to `num_cpus - 1`.\n-\n-    AP_BOOT_INFO.call_once(|| {\n-        let mut per_ap_info = BTreeMap::new();\n-        // Use two pages to place stack pointers of all APs, thus support up to 1024 APs.\n-        let boot_stack_array = FrameAllocOptions::new()\n+    log::info!(\"Booting {} processors\", num_cpus - 1);\n+\n+    // We support up to 1024 APs.\n+    assert!(num_cpus < 1024, \"There are too many CPUs\");",
+          "body": "We used to allocate only two pages for the per-AP info array. Now I see you allocate pages according to the number of APs. So I think we can remove the assert now? As no code elsewhere have this assumption (`CpuSet` is implemented by a `SmallVec` so it can be dynamically off-stack if number of CPUs are large)."
+        },
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 93,
+          "diff_hunk": "@@ -50,46 +49,62 @@ impl TryFrom<usize> for CpuId {\n }\n \n /// The number of CPUs.\n-static NUM_CPUS: Once<u32> = Once::new();\n+static mut NUM_CPUS: u32 = 1;\n \n /// Initializes the number of CPUs.\n ///\n /// # Safety\n ///\n-/// The caller must ensure that this function is called only once on the BSP\n-/// at the correct time when the number of CPUs is available from the platform.\n-pub(crate) unsafe fn init_num_cpus() {\n-    let num_processors = get_num_processors().unwrap_or(1);\n-    NUM_CPUS.call_once(|| num_processors);\n-}\n-\n-/// Initializes the number of the current CPU.\n-///\n-/// # Safety\n-///\n-/// The caller must ensure that this function is called only once on the\n-/// correct CPU with the correct CPU ID.\n-pub(crate) unsafe fn set_this_cpu_id(id: u32) {\n-    CURRENT_CPU.store(id);\n+/// The caller must ensure that\n+/// 1. We're in the boot context of the BSP and APs have not yet booted.\n+/// 2. The argument is the correct value of the number of CPUs (which\n+///    is a constant, since we don't support CPU hot-plugging anyway).\n+unsafe fn init_num_cpus(num_cpus: u32) {\n+    assert!(num_cpus >= 1);\n+\n+    // SAFETY: It is safe to mutate this global variable because we\n+    // are in the boot context.\n+    unsafe { NUM_CPUS = num_cpus };\n+\n+    // Note that decreasing the number of CPUs may break existing\n+    // `CpuId`s (which have a type invariant to say that the ID is\n+    // less than the number of CPUs).\n+    //\n+    // However, this never happens: due to the safety conditions\n+    // it's only legal to call this function to increase the number\n+    // of CPUs from one (the initial value) to the actual number of\n+    // CPUs.\n }\n \n /// Returns the number of CPUs.\n pub fn num_cpus() -> usize {\n-    debug_assert!(\n-        NUM_CPUS.get().is_some(),\n-        \"The number of CPUs is not initialized\"\n-    );\n-    // SAFETY: The number of CPUs is initialized. The unsafe version is used\n-    // to avoid the overhead of the check.\n-    let num = unsafe { *NUM_CPUS.get_unchecked() };\n-    num as usize\n+    // SAFETY: As far as the safe APIs are concerned, `NUM_CPUS` is\n+    // read-only, so it is always valid to read.\n+    (unsafe { NUM_CPUS }) as usize\n }\n \n /// Returns an iterator over all CPUs.\n pub fn all_cpus() -> impl Iterator<Item = CpuId> {\n     (0..num_cpus()).map(|id| CpuId(id as u32))\n }\n \n+cpu_local_cell! {\n+    /// The ID of the current CPU.\n+    static CURRENT_CPU: u32 = 0;",
+          "body": "The initial value is zero while the `current_cpu_racy` function at line 136 asserts if it is initialized by checking if it equals to `u32::MAX`. I think we could make this value initialized as `u32::MAX` as we previously did."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T06:01:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 93,
+          "diff_hunk": "@@ -50,46 +49,62 @@ impl TryFrom<usize> for CpuId {\n }\n \n /// The number of CPUs.\n-static NUM_CPUS: Once<u32> = Once::new();\n+static mut NUM_CPUS: u32 = 1;\n \n /// Initializes the number of CPUs.\n ///\n /// # Safety\n ///\n-/// The caller must ensure that this function is called only once on the BSP\n-/// at the correct time when the number of CPUs is available from the platform.\n-pub(crate) unsafe fn init_num_cpus() {\n-    let num_processors = get_num_processors().unwrap_or(1);\n-    NUM_CPUS.call_once(|| num_processors);\n-}\n-\n-/// Initializes the number of the current CPU.\n-///\n-/// # Safety\n-///\n-/// The caller must ensure that this function is called only once on the\n-/// correct CPU with the correct CPU ID.\n-pub(crate) unsafe fn set_this_cpu_id(id: u32) {\n-    CURRENT_CPU.store(id);\n+/// The caller must ensure that\n+/// 1. We're in the boot context of the BSP and APs have not yet booted.\n+/// 2. The argument is the correct value of the number of CPUs (which\n+///    is a constant, since we don't support CPU hot-plugging anyway).\n+unsafe fn init_num_cpus(num_cpus: u32) {\n+    assert!(num_cpus >= 1);\n+\n+    // SAFETY: It is safe to mutate this global variable because we\n+    // are in the boot context.\n+    unsafe { NUM_CPUS = num_cpus };\n+\n+    // Note that decreasing the number of CPUs may break existing\n+    // `CpuId`s (which have a type invariant to say that the ID is\n+    // less than the number of CPUs).\n+    //\n+    // However, this never happens: due to the safety conditions\n+    // it's only legal to call this function to increase the number\n+    // of CPUs from one (the initial value) to the actual number of\n+    // CPUs.\n }\n \n /// Returns the number of CPUs.\n pub fn num_cpus() -> usize {\n-    debug_assert!(\n-        NUM_CPUS.get().is_some(),\n-        \"The number of CPUs is not initialized\"\n-    );\n-    // SAFETY: The number of CPUs is initialized. The unsafe version is used\n-    // to avoid the overhead of the check.\n-    let num = unsafe { *NUM_CPUS.get_unchecked() };\n-    num as usize\n+    // SAFETY: As far as the safe APIs are concerned, `NUM_CPUS` is\n+    // read-only, so it is always valid to read.\n+    (unsafe { NUM_CPUS }) as usize\n }\n \n /// Returns an iterator over all CPUs.\n pub fn all_cpus() -> impl Iterator<Item = CpuId> {\n     (0..num_cpus()).map(|id| CpuId(id as u32))\n }\n \n+cpu_local_cell! {\n+    /// The ID of the current CPU.\n+    static CURRENT_CPU: u32 = 0;",
+          "body": "Thanks for the review!\r\n\r\nThe reason I change the initialization value from `u32::MAX` to `0` is because if it is initialized as `u32::MAX`, we will have a period of time (during the early boot stage) where creating `CpuId(current_cpu()) == CpuId(u32::MAX)` is legal, breaking the type invariant of the `CpuId` type.\r\n\r\nThis is not really important because the period in question is quite short. But if we can avoid it, it should be better.\r\n\r\nOn second thought, I think adding another `debug_assertions`-only boolean variable (`IS_CURRENT_CPU_INITED`) to keep track of whether `CURRENT_CPU` is set sounds good, I'll give it a try."
+        }
+      ]
+    }
+  ]
+}

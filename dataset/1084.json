@@ -1,0 +1,79 @@
+{
+  "number": 1084,
+  "title": "Unpack `Arc`s in UNIX sockets",
+  "url": "https://github.com/asterinas/asterinas/pull/1084",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-07-22T07:02:28Z",
+  "merged_at": "2024-07-25T13:38:18Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-23T11:38:38Z",
+      "body": "This PR looks good to me! I only have minor comments!",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/socket.rs",
+          "line": 103,
+          "diff_hunk": "@@ -27,85 +31,104 @@ use crate::{\n     util::IoVec,\n };\n \n-pub struct UnixStreamSocket(RwLock<State>);\n+pub struct UnixStreamSocket {\n+    state: RwLock<State>,\n+    is_nonblocking: AtomicBool,\n+}\n \n impl UnixStreamSocket {\n-    pub(super) fn new_init(init: Init) -> Self {\n-        Self(RwLock::new(State::Init(Arc::new(init))))\n+    pub(super) fn new_init(init: Init, is_nonblocking: bool) -> Arc<Self> {\n+        Arc::new(Self {\n+            state: RwLock::new(State::Init(init)),\n+            is_nonblocking: AtomicBool::new(is_nonblocking),\n+        })\n     }\n \n-    pub(super) fn new_connected(connected: Connected) -> Self {\n-        Self(RwLock::new(State::Connected(Arc::new(connected))))\n+    pub(super) fn new_connected(connected: Connected, is_nonblocking: bool) -> Arc<Self> {\n+        Arc::new(Self {\n+            state: RwLock::new(State::Connected(connected)),\n+            is_nonblocking: AtomicBool::new(is_nonblocking),\n+        })\n     }\n }\n \n enum State {\n-    Init(Arc<Init>),\n-    Listen(Arc<Listener>),\n-    Connected(Arc<Connected>),\n+    Init(Init),\n+    Listen(Listener),\n+    Connected(Connected),\n }\n \n impl UnixStreamSocket {\n-    pub fn new(nonblocking: bool) -> Self {\n-        let init = Init::new(nonblocking);\n-        Self::new_init(init)\n+    pub fn new(is_nonblocking: bool) -> Arc<Self> {\n+        Self::new_init(Init::new(), is_nonblocking)\n     }\n \n-    pub fn new_pair(nonblocking: bool) -> Result<(Arc<Self>, Arc<Self>)> {\n-        let (end_a, end_b) = Endpoint::new_pair(nonblocking)?;\n-        let connected_a = {\n-            let connected = Connected::new(end_a);\n-            Self::new_connected(connected)\n-        };\n-        let connected_b = {\n-            let connected = Connected::new(end_b);\n-            Self::new_connected(connected)\n-        };\n-        Ok((Arc::new(connected_a), Arc::new(connected_b)))\n+    pub fn new_pair(is_nonblocking: bool) -> (Arc<Self>, Arc<Self>) {\n+        let (end_a, end_b) = Endpoint::new_pair(None, None);\n+        (\n+            Self::new_connected(Connected::new(end_a), is_nonblocking),\n+            Self::new_connected(Connected::new(end_b), is_nonblocking),\n+        )\n     }\n \n     fn bound_addr(&self) -> Option<UnixSocketAddrBound> {\n-        let status = self.0.read();\n-        match &*status {\n+        let state = self.state.read();\n+        match &*state {\n             State::Init(init) => init.addr(),\n             State::Listen(listen) => Some(listen.addr().clone()),\n-            State::Connected(connected) => connected.addr(),\n+            State::Connected(connected) => connected.addr().cloned(),\n         }\n     }\n \n-    fn mask_flags(status_flags: &StatusFlags) -> StatusFlags {\n-        const SUPPORTED_FLAGS: StatusFlags = StatusFlags::O_NONBLOCK;\n-        const UNSUPPORTED_FLAGS: StatusFlags = SUPPORTED_FLAGS.complement();\n+    fn send(&self, buf: &[u8], flags: SendRecvFlags) -> Result<usize> {\n+        if self.is_nonblocking() {\n+            self.try_send(buf, flags)\n+        } else {\n+            self.wait_events(IoEvents::OUT, || self.try_send(buf, flags))\n+        }\n+    }\n \n-        if status_flags.intersects(UNSUPPORTED_FLAGS) {\n-            warn!(\"ignore unsupported flags\");\n+    fn try_send(&self, buf: &[u8], _flags: SendRecvFlags) -> Result<usize> {\n+        match &*self.state.read() {\n+            State::Connected(connected) => connected.try_write(buf),\n+            _ => return_errno_with_message!(Errno::ENOTCONN, \"the socket is not connected\"),\n         }\n+    }\n \n-        status_flags.intersection(SUPPORTED_FLAGS)\n+    fn recv(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<usize> {\n+        if self.is_nonblocking() {\n+            self.try_recv(buf, flags)\n+        } else {\n+            self.wait_events(IoEvents::IN, || self.try_send(buf, flags))\n+        }",
+          "body": "Typo: `try_send` -> `try_recv`"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/pipe.rs",
+          "line": 46,
+          "diff_hunk": "@@ -33,10 +33,21 @@ pub fn sys_pipe2(fds: Vaddr, flags: u32) -> Result<SyscallReturn> {\n \n     let current = current!();\n     let mut file_table = current.file_table().lock();\n-    pipe_fds.reader_fd = file_table.insert(pipe_reader, fd_flags);\n-    pipe_fds.writer_fd = file_table.insert(pipe_writer, fd_flags);\n+\n+    let pipe_fds = PipeFds {\n+        reader_fd: file_table.insert(pipe_reader, fd_flags),\n+        writer_fd: file_table.insert(pipe_writer, fd_flags),\n+    };\n     debug!(\"pipe_fds: {:?}\", pipe_fds);\n-    write_val_to_user(fds, &pipe_fds)?;\n+\n+    match write_val_to_user(fds, &pipe_fds) {\n+        Ok(()) => (),\n+        Err(err) => {\n+            file_table.close_file(pipe_fds.reader_fd).unwrap();",
+          "body": "Since the Ok branch is not used, maybe using `if let` is better.\r\n\r\n```rust\r\nif let Err(err) = write_val_to_user(fds, &pipe_fds) {\r\n......\r\n}\r\n``` "
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 28,
+          "diff_hunk": "@@ -21,15 +20,13 @@ pub struct Channel<T> {\n }\n \n impl<T> Channel<T> {\n-    pub fn with_capacity(capacity: usize) -> Result<Self> {\n-        Self::with_capacity_and_flags(capacity, StatusFlags::empty())\n-    }\n+    pub fn new(capacity: usize) -> Self {",
+          "body": "The original `Common::with_capacity_and_flags` checks `capacity` to ensure `capacity` is not zero, because `HeapRb::new` will panic if capacity is zero. I suggest documenting the panic case for the `new` method or add a `debug\r\n_assert!(capacity!=0)`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-23T15:31:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/utils/channel.rs",
+          "line": 28,
+          "diff_hunk": "@@ -21,15 +20,13 @@ pub struct Channel<T> {\n }\n \n impl<T> Channel<T> {\n-    pub fn with_capacity(capacity: usize) -> Result<Self> {\n-        Self::with_capacity_and_flags(capacity, StatusFlags::empty())\n-    }\n+    pub fn new(capacity: usize) -> Self {",
+          "body": "This makes sense. I forgot to check the panic case for `HeapRb::new`. I've added documentation for `Channel::new`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-23T16:27:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/socket.rs",
+          "line": 237,
+          "diff_hunk": "@@ -220,36 +225,28 @@ impl Socket for UnixStreamSocket {\n             }\n         };\n \n-        let addr = init.addr().ok_or(Error::with_message(\n-            Errno::EINVAL,\n-            \"the socket is not bound\",\n-        ))?;\n-\n-        let listener = Listener::new(addr.clone(), backlog, init.is_nonblocking())?;\n-        *self.0.write() = State::Listen(Arc::new(listener));\n+        let listener = Listener::new(addr, backlog)?;\n+        *self.state.write() = State::Listen(listener);\n         Ok(())\n     }\n \n     fn accept(&self) -> Result<(Arc<dyn FileLike>, SocketAddr)> {\n-        let listen = match &*self.0.read() {\n-            State::Listen(listen) => listen.clone(),\n-            _ => return_errno_with_message!(Errno::EINVAL, \"the socket is not listening\"),\n-        };\n-\n-        listen.accept()\n+        if self.is_nonblocking() {\n+            self.try_accept()\n+        } else {\n+            self.wait_events(IoEvents::OUT, || self.try_accept())",
+          "body": "There is another typo: `IoEvents::OUT` -> `IoEvents::IN`. My fault, I'm so careless. (Interestingly, the CI will pass if _both_ typos are present, but the CI will fail if the first typo is fixed)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-24T06:16:29Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-25T13:38:12Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

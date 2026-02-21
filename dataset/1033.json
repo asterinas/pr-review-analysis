@@ -1,0 +1,118 @@
+{
+  "number": 1033,
+  "title": "Make `Pauser` work in kernel threads",
+  "url": "https://github.com/asterinas/asterinas/pull/1033",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-07-07T13:21:26Z",
+  "merged_at": "2024-07-14T08:42:08Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-08T03:09:33Z",
+      "body": "This PR looks good to me! I only have some minor comments.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 195,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();\n-        let posix_thread = current_thread.as_posix_thread().unwrap();\n+        let sig_queue_waiter = SigQueueWaiter::new(&current_thread, self.sig_mask, self.clone());\n \n-        // Block `self.sig_mask`\n-        let (old_mask, filter) = {\n-            let mut current_mask = posix_thread.sig_mask().lock();\n-            let old_mask = *current_mask;\n+        let cond = || {\n+            if let Some(res) = cond() {\n+                return Some(Ok(res));\n+            }\n \n-            let new_mask = {\n-                current_mask.block(self.sig_mask.as_u64());\n-                *current_mask\n-            };\n+            if sig_queue_waiter.is_interrupted() {\n+                return Some(Err(Error::with_message(\n+                    Errno::EINTR,\n+                    \"the current thread is interrupted by a signal\",\n+                )));\n+            }\n \n-            (old_mask, SigEventsFilter::new(new_mask))\n+            None\n         };\n \n-        // Register observer on sigqueue\n-        let observer = SigQueueObserver::new(self.clone());\n-        let weak_observer = Arc::downgrade(&observer) as Weak<dyn Observer<SigEvents>>;\n-        posix_thread.register_sigqueue_observer(weak_observer.clone(), filter);\n-\n-        // Some signal may come before we register observer, so we do another check here.\n-        if posix_thread.has_pending() {\n-            observer.set_interrupted();\n+        if let Some(timeout) = timeout {\n+            self.wait_queue\n+                .wait_until_or_timeout(cond, timeout)\n+                .ok_or_else(|| Error::with_message(Errno::ETIME, \"the time limit is reached\"))?\n+        } else {\n+            self.wait_queue.wait_until(cond)\n         }\n+    }\n \n-        enum Res<R> {\n-            Ok(R),\n-            Interrupted,\n-        }\n+    /// Resumes all paused threads on this pauser.\n+    pub fn resume_all(&self) {\n+        self.wait_queue.wake_all();\n+    }\n \n-        let cond = {\n-            let cloned_observer = observer.clone();\n-            move || {\n-                if let Some(res) = cond() {\n-                    return Some(Res::Ok(res));\n-                }\n+    /// Resumes one paused thread on this pauser.\n+    pub fn resume_one(&self) {\n+        self.wait_queue.wake_one();\n+    }\n+}\n \n-                if cloned_observer.is_interrupted() {\n-                    return Some(Res::Interrupted);\n-                }\n+enum SigQueueWaiter<'a> {\n+    // A POSIX thread may be interrupted by a signal if the signal is not masked.\n+    PosixThread {\n+        thread: &'a PosixThread,\n+        old_mask: SigMask,\n+        observer: Arc<SigQueueObserver>,\n+    },\n+    // A kernel thread ignores all signals. It is not necessary to wait for them.\n+    KernelThread,\n+}\n \n-                None\n-            }\n+impl<'a> SigQueueWaiter<'a> {\n+    fn new(current_thread: &'a Arc<Thread>, sig_mask: SigMask, pauser: Arc<Pauser>) -> Self {\n+        let Some(thread) = current_thread.as_posix_thread() else {\n+            return Self::KernelThread;\n         };\n \n-        let res = if let Some(timeout) = timeout {\n-            self.wait_queue\n-                .wait_until_or_timeout(cond, timeout)\n-                .ok_or_else(|| Error::with_message(Errno::ETIME, \"timeout is reached\"))\n-        } else {\n-            Ok(self.wait_queue.wait_until(cond))\n+        // Block `sig_mask`.\n+        let (old_mask, filter) = {\n+            let mut locked_mask = thread.sig_mask().lock();\n+\n+            let old_mask = *locked_mask;\n+            let new_mask = {\n+                locked_mask.block(sig_mask.as_u64());\n+                *locked_mask\n+            };\n+\n+            (old_mask, SigEventsFilter::new(new_mask))\n         };\n \n-        // Restore the state\n-        posix_thread.unregiser_sigqueue_observer(&weak_observer);\n-        posix_thread.sig_mask().lock().set(old_mask.as_u64());\n+        // Register `SigQueueObserver`.\n+        let observer = SigQueueObserver::new(pauser.clone());",
+          "body": "Can the `clone` be avoided here?"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 164,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();\n-        let posix_thread = current_thread.as_posix_thread().unwrap();\n+        let sig_queue_waiter = SigQueueWaiter::new(&current_thread, self.sig_mask, self.clone());\n \n-        // Block `self.sig_mask`\n-        let (old_mask, filter) = {\n-            let mut current_mask = posix_thread.sig_mask().lock();\n-            let old_mask = *current_mask;\n+        let cond = || {\n+            if let Some(res) = cond() {\n+                return Some(Ok(res));\n+            }\n \n-            let new_mask = {\n-                current_mask.block(self.sig_mask.as_u64());\n-                *current_mask\n-            };\n+            if sig_queue_waiter.is_interrupted() {\n+                return Some(Err(Error::with_message(\n+                    Errno::EINTR,\n+                    \"the current thread is interrupted by a signal\",\n+                )));\n+            }\n \n-            (old_mask, SigEventsFilter::new(new_mask))\n+            None\n         };\n \n-        // Register observer on sigqueue\n-        let observer = SigQueueObserver::new(self.clone());\n-        let weak_observer = Arc::downgrade(&observer) as Weak<dyn Observer<SigEvents>>;\n-        posix_thread.register_sigqueue_observer(weak_observer.clone(), filter);\n-\n-        // Some signal may come before we register observer, so we do another check here.\n-        if posix_thread.has_pending() {\n-            observer.set_interrupted();\n+        if let Some(timeout) = timeout {\n+            self.wait_queue\n+                .wait_until_or_timeout(cond, timeout)\n+                .ok_or_else(|| Error::with_message(Errno::ETIME, \"the time limit is reached\"))?\n+        } else {\n+            self.wait_queue.wait_until(cond)\n         }\n+    }\n \n-        enum Res<R> {\n-            Ok(R),\n-            Interrupted,\n-        }\n+    /// Resumes all paused threads on this pauser.\n+    pub fn resume_all(&self) {\n+        self.wait_queue.wake_all();\n+    }\n \n-        let cond = {\n-            let cloned_observer = observer.clone();\n-            move || {\n-                if let Some(res) = cond() {\n-                    return Some(Res::Ok(res));\n-                }\n+    /// Resumes one paused thread on this pauser.\n+    pub fn resume_one(&self) {\n+        self.wait_queue.wake_one();\n+    }\n+}\n \n-                if cloned_observer.is_interrupted() {\n-                    return Some(Res::Interrupted);\n-                }\n+enum SigQueueWaiter<'a> {",
+          "body": "It may be more appropriate to assign a different name to this enum, as it is not used for waiting. One possible candidate could be `SignalObserverRegistrar`, or perhaps there are even better names to consider."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 126,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();",
+          "body": "Would you like to extend the support of `Pauser` to include `Task` context as well? Although currently, aster-nix only runs kernel threads and POSIX threads, adding support for `Task` context would make `Pauser` easier to use in unit tests. Implementing this support should be relatively straightforward based on the current PR, as `Task` context is similar to kernel threads. However, it's important not to use the `current_thread!` macro and instead rely on the logic in `Thread::current` to determine whether the `Task` is a thread."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-09T14:13:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 195,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();\n-        let posix_thread = current_thread.as_posix_thread().unwrap();\n+        let sig_queue_waiter = SigQueueWaiter::new(&current_thread, self.sig_mask, self.clone());\n \n-        // Block `self.sig_mask`\n-        let (old_mask, filter) = {\n-            let mut current_mask = posix_thread.sig_mask().lock();\n-            let old_mask = *current_mask;\n+        let cond = || {\n+            if let Some(res) = cond() {\n+                return Some(Ok(res));\n+            }\n \n-            let new_mask = {\n-                current_mask.block(self.sig_mask.as_u64());\n-                *current_mask\n-            };\n+            if sig_queue_waiter.is_interrupted() {\n+                return Some(Err(Error::with_message(\n+                    Errno::EINTR,\n+                    \"the current thread is interrupted by a signal\",\n+                )));\n+            }\n \n-            (old_mask, SigEventsFilter::new(new_mask))\n+            None\n         };\n \n-        // Register observer on sigqueue\n-        let observer = SigQueueObserver::new(self.clone());\n-        let weak_observer = Arc::downgrade(&observer) as Weak<dyn Observer<SigEvents>>;\n-        posix_thread.register_sigqueue_observer(weak_observer.clone(), filter);\n-\n-        // Some signal may come before we register observer, so we do another check here.\n-        if posix_thread.has_pending() {\n-            observer.set_interrupted();\n+        if let Some(timeout) = timeout {\n+            self.wait_queue\n+                .wait_until_or_timeout(cond, timeout)\n+                .ok_or_else(|| Error::with_message(Errno::ETIME, \"the time limit is reached\"))?\n+        } else {\n+            self.wait_queue.wait_until(cond)\n         }\n+    }\n \n-        enum Res<R> {\n-            Ok(R),\n-            Interrupted,\n-        }\n+    /// Resumes all paused threads on this pauser.\n+    pub fn resume_all(&self) {\n+        self.wait_queue.wake_all();\n+    }\n \n-        let cond = {\n-            let cloned_observer = observer.clone();\n-            move || {\n-                if let Some(res) = cond() {\n-                    return Some(Res::Ok(res));\n-                }\n+    /// Resumes one paused thread on this pauser.\n+    pub fn resume_one(&self) {\n+        self.wait_queue.wake_one();\n+    }\n+}\n \n-                if cloned_observer.is_interrupted() {\n-                    return Some(Res::Interrupted);\n-                }\n+enum SigQueueWaiter<'a> {\n+    // A POSIX thread may be interrupted by a signal if the signal is not masked.\n+    PosixThread {\n+        thread: &'a PosixThread,\n+        old_mask: SigMask,\n+        observer: Arc<SigQueueObserver>,\n+    },\n+    // A kernel thread ignores all signals. It is not necessary to wait for them.\n+    KernelThread,\n+}\n \n-                None\n-            }\n+impl<'a> SigQueueWaiter<'a> {\n+    fn new(current_thread: &'a Arc<Thread>, sig_mask: SigMask, pauser: Arc<Pauser>) -> Self {\n+        let Some(thread) = current_thread.as_posix_thread() else {\n+            return Self::KernelThread;\n         };\n \n-        let res = if let Some(timeout) = timeout {\n-            self.wait_queue\n-                .wait_until_or_timeout(cond, timeout)\n-                .ok_or_else(|| Error::with_message(Errno::ETIME, \"timeout is reached\"))\n-        } else {\n-            Ok(self.wait_queue.wait_until(cond))\n+        // Block `sig_mask`.\n+        let (old_mask, filter) = {\n+            let mut locked_mask = thread.sig_mask().lock();\n+\n+            let old_mask = *locked_mask;\n+            let new_mask = {\n+                locked_mask.block(sig_mask.as_u64());\n+                *locked_mask\n+            };\n+\n+            (old_mask, SigEventsFilter::new(new_mask))\n         };\n \n-        // Restore the state\n-        posix_thread.unregiser_sigqueue_observer(&weak_observer);\n-        posix_thread.sig_mask().lock().set(old_mask.as_u64());\n+        // Register `SigQueueObserver`.\n+        let observer = SigQueueObserver::new(pauser.clone());",
+          "body": "Good catch! That's a copy-paste error."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 164,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();\n-        let posix_thread = current_thread.as_posix_thread().unwrap();\n+        let sig_queue_waiter = SigQueueWaiter::new(&current_thread, self.sig_mask, self.clone());\n \n-        // Block `self.sig_mask`\n-        let (old_mask, filter) = {\n-            let mut current_mask = posix_thread.sig_mask().lock();\n-            let old_mask = *current_mask;\n+        let cond = || {\n+            if let Some(res) = cond() {\n+                return Some(Ok(res));\n+            }\n \n-            let new_mask = {\n-                current_mask.block(self.sig_mask.as_u64());\n-                *current_mask\n-            };\n+            if sig_queue_waiter.is_interrupted() {\n+                return Some(Err(Error::with_message(\n+                    Errno::EINTR,\n+                    \"the current thread is interrupted by a signal\",\n+                )));\n+            }\n \n-            (old_mask, SigEventsFilter::new(new_mask))\n+            None\n         };\n \n-        // Register observer on sigqueue\n-        let observer = SigQueueObserver::new(self.clone());\n-        let weak_observer = Arc::downgrade(&observer) as Weak<dyn Observer<SigEvents>>;\n-        posix_thread.register_sigqueue_observer(weak_observer.clone(), filter);\n-\n-        // Some signal may come before we register observer, so we do another check here.\n-        if posix_thread.has_pending() {\n-            observer.set_interrupted();\n+        if let Some(timeout) = timeout {\n+            self.wait_queue\n+                .wait_until_or_timeout(cond, timeout)\n+                .ok_or_else(|| Error::with_message(Errno::ETIME, \"the time limit is reached\"))?\n+        } else {\n+            self.wait_queue.wait_until(cond)\n         }\n+    }\n \n-        enum Res<R> {\n-            Ok(R),\n-            Interrupted,\n-        }\n+    /// Resumes all paused threads on this pauser.\n+    pub fn resume_all(&self) {\n+        self.wait_queue.wake_all();\n+    }\n \n-        let cond = {\n-            let cloned_observer = observer.clone();\n-            move || {\n-                if let Some(res) = cond() {\n-                    return Some(Res::Ok(res));\n-                }\n+    /// Resumes one paused thread on this pauser.\n+    pub fn resume_one(&self) {\n+        self.wait_queue.wake_one();\n+    }\n+}\n \n-                if cloned_observer.is_interrupted() {\n-                    return Some(Res::Interrupted);\n-                }\n+enum SigQueueWaiter<'a> {",
+          "body": "Actually, I had a hard time coming up with a name for this enum, but no name I can come up with is good enough.\r\n\r\nI think `Registrar` is better, and perhaps I cannot think of a better name for now."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 126,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();",
+          "body": "I don't mind this, and I think allowing the `Task` context to use `Pauser` is reasonable.\r\n\r\nHowever, I'm not sure it's really useful. For unit tests that use `Pauser`, perhaps most of them need to spawn another thread/task? Since another thread is spawned, just spawning two threads is fine, like the unit test introduced in this PR:\r\n```rust\r\n        let thread1 = Thread::spawn_kernel_thread(ThreadOptions::new(move || {\r\n            pauser\r\n                .pause_until(|| boolean.load(Ordering::Relaxed).then_some(()))\r\n                .unwrap();\r\n        }));\r\n\r\n        let thread2 = Thread::spawn_kernel_thread(ThreadOptions::new(move || {\r\n            Thread::yield_now();\r\n            boolean_cloned.store(true, Ordering::Relaxed);\r\n            pauser_cloned.resume_all();\r\n        }));\r\n```\r\n\r\nSo it does not need to use `Pauser` in the `Task` context. Of course, it's just one example, perhaps it can be useful in other tasks."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 126,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();",
+          "body": "Also, I don't think I can use `Thread::current`. This method still returns `Arc<Thread>` instead of `Option<Arc<Thread>>`. Duplicating the internal logic in `Thread::current` in this file does not sound right to me, so maybe changing `Thread::current` to return `Option<Arc<Thread>>` is a bit better."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-10T02:26:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 126,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();",
+          "body": "> However, I'm not sure it's really useful. For unit tests that use Pauser, perhaps most of them need to spawn another thread/task?\r\n\r\nI think It would be beneficial to offer greater flexibility in writing unit tests. For example, instead of spawning a kernel thread for the waiting thread, it would be possible to allow it to wait within the test task context. In the code below, if `thread1` starts after `poller.wait`, it will result in a panic(Alghouth currently it won't panic, our scheduler strategy ensures `thread1` runs first).\r\n\r\n```rust\r\n#[ktest]\r\nfn test_pollee {\r\n    let pollee = Pollee::new(IoEvents::empty());\r\n    let thread1 = Thread::spawn_kernel_thread(ThreadOptions::new(|| {\r\n        pollee.add_events(IoEvents::IN);        \r\n    }));\r\n    let poller = Poller::new();\r\n    if pollee.poll(IoEvents::IN, Some(&poller)).is_empty() {\r\n        poller.wait();\r\n    }\r\n}\r\n```\r\n\r\n> Also, I don't think I can use Thread::current. This method still returns Arc<Thread> instead of Option<Arc<Thread>>. Duplicating the internal logic in Thread::current in this file does not sound right to me, so maybe changing Thread::current to return Option<Arc<Thread>> is a bit better.\r\n\r\nYes, I agree that `Thread::current` should return `Option<Arc<Thread>>`, and the `unwrap` operation can be performed within the `current_thread` macro so that the macro still returns `Arc<Thread>`. Additionally, it may be beneficial to document the possible panic situation for the macro, as this information is currently missing"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-11T01:49:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 126,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();",
+          "body": "> In the code below, if `thread1` starts after `poller.wait`, it will result in a panic\r\n\r\nDo you mean that the reference count in `thread1` (`Arc<Thread>`) hits zero, so `current_thread!()` cannot upgrade `Waek<Thread>` to `Arc<Thread>`? It looks like this problem is not unit testing related. This is wired behavior, and I don't even know how to document the behavior properly. Maybe we need to find a better way to fix it.\r\n\r\n> Yes, I agree that `Thread::current` should return `Option<Arc<Thread>>`\r\n\r\nThis has been done in a new commit. Perhaps `current!` and `Process::current` have the same problem, but it has not been addressed yet."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-12T05:38:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/signal/pauser.rs",
+          "line": 126,
+          "diff_hunk": "@@ -120,77 +124,112 @@ impl Pauser {\n         F: FnMut() -> Option<R>,\n     {\n         let current_thread = current_thread!();",
+          "body": "> Do you mean that the reference count in thread1 (Arc<Thread>) hits zero, so current_thread!() cannot upgrade Waek<Thread> to Arc<Thread>? It looks like this problem is not unit testing related. This is wired behavior, and I don't even know how to document the behavior properly. Maybe we need to find a better way to fix it.\r\n\r\nI just mean that `poller.wait` will panic since the unit test task is not accociated with a thread. This should already be fixed by your  latest commit.\r\n\r\n```rust\r\nlet poller = Poller::new();\r\nif pollee.poll(IoEvents::IN, Some(&poller)).is_empty() {\r\n    poller.wait();\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-12T05:40:39Z",
+      "body": "This PR now looks good to me!",
+      "comments": []
+    }
+  ]
+}

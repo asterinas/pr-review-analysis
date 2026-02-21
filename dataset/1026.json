@@ -1,0 +1,72 @@
+{
+  "number": 1026,
+  "title": "Refactor the `VmSpace` API and work around misuses",
+  "url": "https://github.com/asterinas/asterinas/pull/1026",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-07-04T11:40:07Z",
+  "merged_at": "2024-07-20T12:56:29Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T03:17:33Z",
+      "body": "Good job!",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 221,
+          "diff_hunk": "@@ -194,22 +196,41 @@ impl VmMapping {\n         let write_perms = VmPerms::WRITE;\n         self.check_perms(&write_perms)?;\n \n-        let mut page_addr =\n-            self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;\n-        for page_idx in page_idx_range {\n-            let parent = self.parent.upgrade().unwrap();\n-            let vm_space = parent.vm_space();\n-\n-            // The `VmMapping` has the write permission but the corresponding PTE is present and is read-only.\n-            // This means this PTE is set to read-only due to the COW mechanism. In this situation we need to trigger a\n-            // page fault before writing at the VMO to guarantee the consistency between VMO and the page table.\n-            let need_page_fault = vm_space\n-                .query(page_addr)?\n-                .is_some_and(|prop| !prop.flags.contains(PageFlags::W));\n-            if need_page_fault {\n-                self.handle_page_fault(page_addr, false, true)?;\n+        // We need to make sure the mapping exists.\n+        //\n+        // Also, if the `VmMapping` has the write permission but the corresponding\n+        // PTE is present and is read-only, it would be a copy-on-write page. In\n+        // this situation we need to trigger a page fault before writing at the\n+        // VMO to guarantee the consistency between VMO and the page table.\n+        {\n+            let virt_addr =\n+                self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;\n+            let virt_range = virt_addr..virt_addr + page_idx_range.len() * PAGE_SIZE;\n+\n+            // FIXME: any sane developer would recommend using `parent.vm_space().cursor(&virt_range)`\n+            // to lock the range and check the mapping status. However, this will cause a deadlock because\n+            // `Self::handle_page_fault` would like to create a cursor again. The following implementation\n+            // indeed introduces a TOCTOU bug.\n+            for page_va in virt_range.step_by(PAGE_SIZE) {\n+                let parent = self.parent.upgrade().unwrap();\n+                let mut cursor = parent\n+                    .vm_space()\n+                    .cursor(&(page_va..page_va + PAGE_SIZE))\n+                    .unwrap();\n+                let map_info = cursor.query().unwrap();\n+                drop(cursor);",
+          "body": "This refactor indeed addresses the race conditions caused by the original `VmSpace` API like `query`. What I concern is in this way it may be easy to make cursor locking longer without realizing it.  For example, one gets a VmSpace cursor to do instructions, and forgets to drop it and then do some other things. \r\n\r\nHow about adding the following methods?\r\n```rust\r\nfn operate<R, F>(&self, va: &Range<usize>, func: F) -> R\r\nwhere F: FnOnce(&mut Cursor) -> R {\r\n    func(self.pt.cursor(va).map(Cursor)?)\r\n}\r\n\r\nfn operate_mut<R, F>(&self, va: &Range<usize>, func: F) -> R\r\nwhere F: FnOnce(&mut CursorMut) -> R {\r\n    func(self.pt.cursor_mut(va).map(CursorMut)?)\r\n}\r\n```\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 213,
+          "diff_hunk": "@@ -194,22 +196,41 @@ impl VmMapping {\n         let write_perms = VmPerms::WRITE;\n         self.check_perms(&write_perms)?;\n \n-        let mut page_addr =\n-            self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;\n-        for page_idx in page_idx_range {\n-            let parent = self.parent.upgrade().unwrap();\n-            let vm_space = parent.vm_space();\n-\n-            // The `VmMapping` has the write permission but the corresponding PTE is present and is read-only.\n-            // This means this PTE is set to read-only due to the COW mechanism. In this situation we need to trigger a\n-            // page fault before writing at the VMO to guarantee the consistency between VMO and the page table.\n-            let need_page_fault = vm_space\n-                .query(page_addr)?\n-                .is_some_and(|prop| !prop.flags.contains(PageFlags::W));\n-            if need_page_fault {\n-                self.handle_page_fault(page_addr, false, true)?;\n+        // We need to make sure the mapping exists.\n+        //\n+        // Also, if the `VmMapping` has the write permission but the corresponding\n+        // PTE is present and is read-only, it would be a copy-on-write page. In\n+        // this situation we need to trigger a page fault before writing at the\n+        // VMO to guarantee the consistency between VMO and the page table.\n+        {\n+            let virt_addr =\n+                self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;\n+            let virt_range = virt_addr..virt_addr + page_idx_range.len() * PAGE_SIZE;\n+\n+            // FIXME: any sane developer would recommend using `parent.vm_space().cursor(&virt_range)`\n+            // to lock the range and check the mapping status. However, this will cause a deadlock because\n+            // `Self::handle_page_fault` would like to create a cursor again. The following implementation\n+            // indeed introduces a TOCTOU bug.",
+          "body": "Don't worry, the read/write methods in `VmMapping` will be removed soon. In fact, the `handle_page_fault` here just wants to do copy-on-write. Keeping this `cursor` can also achieve this semantics to avoid the issue."
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 70,
+          "diff_hunk": "@@ -0,0 +1,354 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Virtual memory space management.\n+//!\n+//! The [`VmSpace`] struct is provided to manage the virtual memory space of a\n+//! user. Cursors are used to traverse and modify over the virtual memory space\n+//! concurrently.\n+\n+use core::ops::Range;\n+\n+use spin::Once;\n+\n+use super::{\n+    io::UserSpace,\n+    kspace::KERNEL_PAGE_TABLE,\n+    page_table::{PageTable, UserMode},\n+    PageProperty, VmReader, VmWriter,\n+};\n+use crate::{\n+    arch::mm::{\n+        current_page_table_paddr, tlb_flush_addr_range, tlb_flush_all_excluding_global,\n+        PageTableEntry, PagingConsts,\n+    },\n+    cpu::CpuExceptionInfo,\n+    mm::{\n+        page_table::{self, PageTableQueryResult as PtQr},\n+        Frame, MAX_USERSPACE_VADDR,\n+    },\n+    prelude::*,\n+    Error,\n+};\n+\n+/// Virtual memory space.\n+///\n+/// A virtual memory space (`VmSpace`) can be created and assigned to a user space so that\n+/// the virtual memory of the user space can be manipulated safely. For example,\n+/// given an arbitrary user-space pointer, one can read and write the memory\n+/// location referred to by the user-space pointer without the risk of breaking the\n+/// memory safety of the kernel space.\n+///\n+/// A newly-created `VmSpace` is not backed by any physical memory pages.\n+/// To provide memory pages for a `VmSpace`, one can allocate and map\n+/// physical memory ([`Frame`]s) to the `VmSpace`.\n+///\n+/// A `VmSpace` can also attach a page fault handler, which will be invoked to handle\n+/// page faults generated from user space.\n+#[allow(clippy::type_complexity)]\n+pub struct VmSpace {\n+    pt: PageTable<UserMode>,\n+    page_fault_handler: Once<fn(&VmSpace, &CpuExceptionInfo) -> core::result::Result<(), ()>>,\n+}\n+\n+// Notes on TLB flushing:\n+//\n+// We currently assume that:\n+// 1. `VmSpace` _might_ be activated on the current CPU and the user memory _might_ be used\n+//    immediately after we make changes to the page table entries. So we must invalidate the\n+//    corresponding TLB caches accordingly.\n+// 2. `VmSpace` must _not_ be activated on another CPU. This assumption is trivial, since SMP\n+//    support is not yet available. But we need to consider this situation in the future (TODO).\n+impl VmSpace {\n+    /// Creates a new VM address space.\n+    pub fn new() -> Self {\n+        Self {\n+            pt: KERNEL_PAGE_TABLE.get().unwrap().create_user_page_table(),\n+            page_fault_handler: Once::new(),\n+        }\n+    }\n+\n+    /// Get a immutable cursor in the virtual address range.",
+          "body": "-> Gets an"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T10:28:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 213,
+          "diff_hunk": "@@ -194,22 +196,41 @@ impl VmMapping {\n         let write_perms = VmPerms::WRITE;\n         self.check_perms(&write_perms)?;\n \n-        let mut page_addr =\n-            self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;\n-        for page_idx in page_idx_range {\n-            let parent = self.parent.upgrade().unwrap();\n-            let vm_space = parent.vm_space();\n-\n-            // The `VmMapping` has the write permission but the corresponding PTE is present and is read-only.\n-            // This means this PTE is set to read-only due to the COW mechanism. In this situation we need to trigger a\n-            // page fault before writing at the VMO to guarantee the consistency between VMO and the page table.\n-            let need_page_fault = vm_space\n-                .query(page_addr)?\n-                .is_some_and(|prop| !prop.flags.contains(PageFlags::W));\n-            if need_page_fault {\n-                self.handle_page_fault(page_addr, false, true)?;\n+        // We need to make sure the mapping exists.\n+        //\n+        // Also, if the `VmMapping` has the write permission but the corresponding\n+        // PTE is present and is read-only, it would be a copy-on-write page. In\n+        // this situation we need to trigger a page fault before writing at the\n+        // VMO to guarantee the consistency between VMO and the page table.\n+        {\n+            let virt_addr =\n+                self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;\n+            let virt_range = virt_addr..virt_addr + page_idx_range.len() * PAGE_SIZE;\n+\n+            // FIXME: any sane developer would recommend using `parent.vm_space().cursor(&virt_range)`\n+            // to lock the range and check the mapping status. However, this will cause a deadlock because\n+            // `Self::handle_page_fault` would like to create a cursor again. The following implementation\n+            // indeed introduces a TOCTOU bug.",
+          "body": "I intended to leave it to you, as you already refactored it. Thanks."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T10:30:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 221,
+          "diff_hunk": "@@ -194,22 +196,41 @@ impl VmMapping {\n         let write_perms = VmPerms::WRITE;\n         self.check_perms(&write_perms)?;\n \n-        let mut page_addr =\n-            self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;\n-        for page_idx in page_idx_range {\n-            let parent = self.parent.upgrade().unwrap();\n-            let vm_space = parent.vm_space();\n-\n-            // The `VmMapping` has the write permission but the corresponding PTE is present and is read-only.\n-            // This means this PTE is set to read-only due to the COW mechanism. In this situation we need to trigger a\n-            // page fault before writing at the VMO to guarantee the consistency between VMO and the page table.\n-            let need_page_fault = vm_space\n-                .query(page_addr)?\n-                .is_some_and(|prop| !prop.flags.contains(PageFlags::W));\n-            if need_page_fault {\n-                self.handle_page_fault(page_addr, false, true)?;\n+        // We need to make sure the mapping exists.\n+        //\n+        // Also, if the `VmMapping` has the write permission but the corresponding\n+        // PTE is present and is read-only, it would be a copy-on-write page. In\n+        // this situation we need to trigger a page fault before writing at the\n+        // VMO to guarantee the consistency between VMO and the page table.\n+        {\n+            let virt_addr =\n+                self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;\n+            let virt_range = virt_addr..virt_addr + page_idx_range.len() * PAGE_SIZE;\n+\n+            // FIXME: any sane developer would recommend using `parent.vm_space().cursor(&virt_range)`\n+            // to lock the range and check the mapping status. However, this will cause a deadlock because\n+            // `Self::handle_page_fault` would like to create a cursor again. The following implementation\n+            // indeed introduces a TOCTOU bug.\n+            for page_va in virt_range.step_by(PAGE_SIZE) {\n+                let parent = self.parent.upgrade().unwrap();\n+                let mut cursor = parent\n+                    .vm_space()\n+                    .cursor(&(page_va..page_va + PAGE_SIZE))\n+                    .unwrap();\n+                let map_info = cursor.query().unwrap();\n+                drop(cursor);",
+          "body": "I do not strongly prefer this API design as it may make it over-complicated and hard to document. However it is indeed better to describe the locking behavior in the doc."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-20T12:56:21Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

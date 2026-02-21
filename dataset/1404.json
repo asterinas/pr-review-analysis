@@ -1,0 +1,218 @@
+{
+  "number": 1404,
+  "title": "Refactor PCI access in OSTD",
+  "url": "https://github.com/asterinas/asterinas/pull/1404",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2024-10-01T05:46:00Z",
+  "merged_at": "2025-03-29T01:16:41Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-22T08:54:39Z",
+      "body": "We should probably abstract the way to access the PCI configuration space as a trait, since even on x86 we have multiple ways to access it (the I/O port way is really outdated and inefficient).\r\n\r\nBut that's totally future work. This PR looks reasonable as a first step. Moving the access mechanisms into separate files seems to be a good idea.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 32,
+          "diff_hunk": "@@ -1,8 +1,43 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n-use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use spin::Once;\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0) };\n+use super::boot::DEVICE_TREE;\n+use crate::{bus::pci::PciDeviceLocation, io_mem::IoMem, mm::VmIoOnce, prelude::*, Error};\n+\n+static PCI_BASE_PORT: Once<IoMem> = Once::new();\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_BASE_PORT.get().ok_or(Error::IoError)?.write_once(\n+        (location.encode_as_address_value() | (offset & 0xfc)) as usize,\n+        &value,\n+    )\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_BASE_PORT\n+        .get()\n+        .ok_or(Error::IoError)?\n+        .read_once((location.encode_as_address_value() | (offset & 0xfc)) as usize)\n+}\n+\n+pub fn has_pci_bus() -> bool {\n+    PCI_BASE_PORT.is_completed()\n+}\n+\n+pub(crate) fn init() {\n+    if let Some(pci) = DEVICE_TREE.get().unwrap().find_node(\"/soc/pci\") {\n+        if let Some(reg) = pci.reg() {",
+          "body": "Could you please avoid excessive levels of indentation?\r\n\r\nPerhaps we can do something like this:\r\n```rust\r\n    let Some(pci) = ... else {\r\n        return;\r\n    };\r\n```"
+        },
+        {
+          "path": "ostd/src/bus/pci/device_info.rs",
+          "line": 85,
+          "diff_hunk": "@@ -70,16 +69,23 @@ impl PciDeviceLocation {\n     const MAX_DEVICE: u8 = 31;\n     const MIN_FUNCTION: u8 = 0;\n     const MAX_FUNCTION: u8 = 7;\n-    /// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value.\n+\n+    /// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value to the address port.\n     #[inline(always)]\n-    pub fn encode_as_x86_address_value(self) -> u32 {\n+    pub fn encode_as_x86_port_value(&self) -> u32 {\n         // 1 << 31: Configuration enable\n         (1 << 31)\n             | ((self.bus as u32) << 16)\n             | (((self.device as u32) & 0b11111) << 11)\n             | (((self.function as u32) & 0b111) << 8)\n     }\n \n+    /// By encoding bus, device, and function into u32, user can access a PCI device by accessing the returned address.\n+    #[inline(always)]\n+    pub fn encode_as_address_value(&self) -> u32 {",
+          "body": "This method and `encode_as_x86_port_value` look to be architecture-specific. Maybe we can move it to `arch/*/pci.rs`?\r\n\r\nSomething like:\r\n```rust\r\nfn read32(location: &PciDeviceLocation, ...) {}\r\nfn write32(location: &PciDeviceLocation, ...) {}\r\n\r\nfn adress_from_location(location: &PciDeviceLocation) -> u32 {\r\n    todo!()\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 33,
+          "diff_hunk": "@@ -1,8 +1,43 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n-use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use spin::Once;\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0) };\n+use super::boot::DEVICE_TREE;\n+use crate::{bus::pci::PciDeviceLocation, io_mem::IoMem, mm::VmIoOnce, prelude::*, Error};\n+\n+static PCI_BASE_PORT: Once<IoMem> = Once::new();\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_BASE_PORT.get().ok_or(Error::IoError)?.write_once(\n+        (location.encode_as_address_value() | (offset & 0xfc)) as usize,\n+        &value,\n+    )\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_BASE_PORT\n+        .get()\n+        .ok_or(Error::IoError)?\n+        .read_once((location.encode_as_address_value() | (offset & 0xfc)) as usize)\n+}\n+\n+pub fn has_pci_bus() -> bool {\n+    PCI_BASE_PORT.is_completed()\n+}\n+\n+pub(crate) fn init() {\n+    if let Some(pci) = DEVICE_TREE.get().unwrap().find_node(\"/soc/pci\") {\n+        if let Some(reg) = pci.reg() {\n+            for region in reg {",
+          "body": "What if `reg` has multiple regions? If it should contain only one region, let's do something like this:\r\n```rust\r\n    assert_eq!(reg.size(), 1);\r\n    let region = reg[0];\r\n```"
+        },
+        {
+          "path": "ostd/src/bus/pci/cfg_space.rs",
+          "line": 322,
+          "diff_hunk": "@@ -317,8 +319,15 @@ impl IoBar {\n         unsafe { Ok(T::read_from_port((self.base + offset) as u16)) }\n     }\n \n+    #[cfg(target_arch = \"x86_64\")]",
+          "body": "Should we move the attribute below the doc comments?"
+        },
+        {
+          "path": "ostd/src/bus/pci/cfg_space.rs",
+          "line": 11,
+          "diff_hunk": "@@ -5,7 +5,6 @@\n //! Reference: <https://wiki.osdev.org/PCI>\n \n use alloc::sync::Arc;\n-use core::mem::size_of;\n \n use bitflags::bitflags;\n ",
+          "body": "This file still contains `use crate::arch::device::io_port::{PortRead, PortWrite}` as global imports. I don't believe it compiles under RISC-V since the traits are removed in the second commit."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-27T01:49:54Z",
+      "body": "Great work. The PR looks mostly good to me.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 35,
+          "diff_hunk": "@@ -1,8 +1,43 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n-use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use spin::Once;\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0) };\n+use super::boot::DEVICE_TREE;\n+use crate::{bus::pci::PciDeviceLocation, io_mem::IoMem, mm::VmIoOnce, prelude::*, Error};\n+\n+static PCI_BASE_PORT: Once<IoMem> = Once::new();\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_BASE_PORT.get().ok_or(Error::IoError)?.write_once(\n+        (location.encode_as_address_value() | (offset & 0xfc)) as usize,\n+        &value,\n+    )\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_BASE_PORT\n+        .get()\n+        .ok_or(Error::IoError)?\n+        .read_once((location.encode_as_address_value() | (offset & 0xfc)) as usize)\n+}\n+\n+pub fn has_pci_bus() -> bool {\n+    PCI_BASE_PORT.is_completed()\n+}\n+\n+pub(crate) fn init() {\n+    if let Some(pci) = DEVICE_TREE.get().unwrap().find_node(\"/soc/pci\") {\n+        if let Some(reg) = pci.reg() {\n+            for region in reg {\n+                PCI_BASE_PORT.call_once(|| unsafe {\n+                    IoMem::new(",
+          "body": "Can we use `IoMem::acquire` here?"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-27T08:08:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci/cfg_space.rs",
+          "line": 11,
+          "diff_hunk": "@@ -5,7 +5,6 @@\n //! Reference: <https://wiki.osdev.org/PCI>\n \n use alloc::sync::Arc;\n-use core::mem::size_of;\n \n use bitflags::bitflags;\n ",
+          "body": "Oh, thanks for pointing that out. I have tried to deal with this problem, but it seems to require a lot of work, enough to make it another PR.\r\n\r\nI will remove the commit `[RISCV] Remove IoPort` and only refactor the PCI access."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-27T08:09:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 35,
+          "diff_hunk": "@@ -1,8 +1,43 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n-use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use spin::Once;\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0) };\n+use super::boot::DEVICE_TREE;\n+use crate::{bus::pci::PciDeviceLocation, io_mem::IoMem, mm::VmIoOnce, prelude::*, Error};\n+\n+static PCI_BASE_PORT: Once<IoMem> = Once::new();\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_BASE_PORT.get().ok_or(Error::IoError)?.write_once(\n+        (location.encode_as_address_value() | (offset & 0xfc)) as usize,\n+        &value,\n+    )\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_BASE_PORT\n+        .get()\n+        .ok_or(Error::IoError)?\n+        .read_once((location.encode_as_address_value() | (offset & 0xfc)) as usize)\n+}\n+\n+pub fn has_pci_bus() -> bool {\n+    PCI_BASE_PORT.is_completed()\n+}\n+\n+pub(crate) fn init() {\n+    if let Some(pci) = DEVICE_TREE.get().unwrap().find_node(\"/soc/pci\") {\n+        if let Some(reg) = pci.reg() {\n+            for region in reg {\n+                PCI_BASE_PORT.call_once(|| unsafe {\n+                    IoMem::new(",
+          "body": "Yes, I have rebased and used `IoMem::acquire` here."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-27T08:12:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci/device_info.rs",
+          "line": 85,
+          "diff_hunk": "@@ -70,16 +69,23 @@ impl PciDeviceLocation {\n     const MAX_DEVICE: u8 = 31;\n     const MIN_FUNCTION: u8 = 0;\n     const MAX_FUNCTION: u8 = 7;\n-    /// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value.\n+\n+    /// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value to the address port.\n     #[inline(always)]\n-    pub fn encode_as_x86_address_value(self) -> u32 {\n+    pub fn encode_as_x86_port_value(&self) -> u32 {\n         // 1 << 31: Configuration enable\n         (1 << 31)\n             | ((self.bus as u32) << 16)\n             | (((self.device as u32) & 0b11111) << 11)\n             | (((self.function as u32) & 0b111) << 8)\n     }\n \n+    /// By encoding bus, device, and function into u32, user can access a PCI device by accessing the returned address.\n+    #[inline(always)]\n+    pub fn encode_as_address_value(&self) -> u32 {",
+          "body": "`encode_as_x86_port_value` has been moved into `arc/*/pci.rs`, but `encode_as_address_value` can be used in multiple architectures. Actually, `encode_as_address_offset` seems more precise."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-27T08:55:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/pci/device_info.rs",
+          "line": 73,
+          "diff_hunk": "@@ -70,14 +69,11 @@ impl PciDeviceLocation {\n     const MAX_DEVICE: u8 = 31;\n     const MIN_FUNCTION: u8 = 0;\n     const MAX_FUNCTION: u8 = 7;\n-    /// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value.\n+\n+    /// By encoding bus, device, and function into u32, user can access a PCI device by using the returned offset.",
+          "body": "Try to make doc comments follow the Rust standard. Perhaps:\r\n```rust\r\n/// Encodes the bus, device, and function into an address offset in the PCI MMIO region.\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/pci.rs",
+          "line": 24,
+          "diff_hunk": "@@ -1,8 +1,36 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use crate::{bus::pci::PciDeviceLocation, prelude::*};\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0CF8) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0CFC) };\n+static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0CF8) };\n+static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0CFC) };\n+\n+const BIT32_ALIGN_MASK: u32 = 0xFFFC;\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_ADDRESS_PORT.write(encode_as_port(location) | (offset & BIT32_ALIGN_MASK));\n+    PCI_DATA_PORT.write(value.to_le());\n+    Ok(())\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_ADDRESS_PORT.write(encode_as_port(location) | (offset & BIT32_ALIGN_MASK));\n+    Ok(PCI_DATA_PORT.read().to_le())\n+}\n+\n+/// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value to the address port.",
+          "body": "```rust\r\n/// Encodes the bus, device, and function into a port address for use with the PCI I/O port.\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 30,
+          "diff_hunk": "@@ -1,8 +1,54 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n-use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use spin::Once;\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0) };\n+use super::boot::DEVICE_TREE;\n+use crate::{bus::pci::PciDeviceLocation, io::IoMem, mm::VmIoOnce, prelude::*, Error};\n+\n+static PCI_BASE_ADDR: Once<IoMem> = Once::new();\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_BASE_ADDR.get().ok_or(Error::IoError)?.write_once(\n+        (location.encode_as_address_offset() | (offset & 0xfc)) as usize,\n+        &value,\n+    )\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_BASE_ADDR\n+        .get()\n+        .ok_or(Error::IoError)?\n+        .read_once((location.encode_as_address_offset() | (offset & 0xfc)) as usize)\n+}\n+\n+pub fn has_pci_bus() -> bool {\n+    PCI_BASE_ADDR.is_completed()\n+}\n+\n+pub(crate) fn init() -> Result<()> {",
+          "body": "This will trigger a lint warning unless we do:\r\n```rust\r\nlet _ = pci::init();\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/pci.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "It seems all methods in `arch/*/pci.rs` can be `pub(crate)`."
+        },
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 48,
+          "diff_hunk": "@@ -1,8 +1,54 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n-use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use spin::Once;\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0) };\n+use super::boot::DEVICE_TREE;\n+use crate::{bus::pci::PciDeviceLocation, io::IoMem, mm::VmIoOnce, prelude::*, Error};\n+\n+static PCI_BASE_ADDR: Once<IoMem> = Once::new();\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_BASE_ADDR.get().ok_or(Error::IoError)?.write_once(\n+        (location.encode_as_address_offset() | (offset & 0xfc)) as usize,\n+        &value,\n+    )\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_BASE_ADDR\n+        .get()\n+        .ok_or(Error::IoError)?\n+        .read_once((location.encode_as_address_offset() | (offset & 0xfc)) as usize)\n+}\n+\n+pub fn has_pci_bus() -> bool {\n+    PCI_BASE_ADDR.is_completed()\n+}\n+\n+pub(crate) fn init() -> Result<()> {\n+    let pci = DEVICE_TREE\n+        .get()\n+        .unwrap()\n+        .find_node(\"/soc/pci\")\n+        .ok_or(Error::IoError)?;\n+\n+    let mut reg = pci.reg().ok_or(Error::IoError)?;\n+    let region = reg.next().unwrap();\n+    PCI_BASE_ADDR.call_once(|| {\n+        IoMem::acquire(\n+            (region.starting_address as usize)\n+                ..(region.starting_address as usize + region.size.unwrap()),\n+        )\n+        .unwrap()\n+    });\n+\n+    assert_eq!(\n+        reg.count(),",
+          "body": "The current behavior is:\r\n - `reg.len() == 0`: Fail with `IoError`.\r\n - `reg.len() == 1`: Succeed.\r\n - `reg.len() > 1`: Panic.\r\n\r\nI'm not sure if this is a good idea or if there is enough rationale to justify the inconsistent behavior for `len() == 0` and `len() > 1`. I suppose we can make both fail with an `IoError` or both panic."
+        },
+        {
+          "path": "ostd/src/bus/pci/device_info.rs",
+          "line": 85,
+          "diff_hunk": "@@ -70,16 +69,23 @@ impl PciDeviceLocation {\n     const MAX_DEVICE: u8 = 31;\n     const MIN_FUNCTION: u8 = 0;\n     const MAX_FUNCTION: u8 = 7;\n-    /// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value.\n+\n+    /// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value to the address port.\n     #[inline(always)]\n-    pub fn encode_as_x86_address_value(self) -> u32 {\n+    pub fn encode_as_x86_port_value(&self) -> u32 {\n         // 1 << 31: Configuration enable\n         (1 << 31)\n             | ((self.bus as u32) << 16)\n             | (((self.device as u32) & 0b11111) << 11)\n             | (((self.function as u32) & 0b111) << 8)\n     }\n \n+    /// By encoding bus, device, and function into u32, user can access a PCI device by accessing the returned address.\n+    #[inline(always)]\n+    pub fn encode_as_address_value(&self) -> u32 {",
+          "body": "Yes, I don't mean to change the name. The names in my comments are just placeholders.\r\n\r\n> `encode_as_x86_port_value` has been moved into `arc/*/pci.rs`, but `encode_as_address_value` can be used in multiple architectures\r\n\r\nIt's more precise to say `encode_as_port`/`encode_as_address_offset` is accessor-specific (instead of architecture-specific).\r\n\r\nSuppose we have a `PciConfigIo` trait:\r\n```rust\r\ntrait PciConfigIo {\r\n    fn read(&self, loc: &PciDeviceLocation) -> Result<u32>;\r\n    fn write(&self, loc: &PciDeviceLocation, val: u32) -> Result<()>;\r\n}\r\n```\r\n\r\nI guess this actually means that the MMIO-based `PciConfigIo`, as a whole, can be used in multiple architectures, right?\r\n\r\nThe `encode_as_address_value` method is more appreciate to belong to the MMIO-based `PciConfigIo`, not to belong to the `PciDeviceLocation`.\r\n\r\nIf so, I think placing `encode_as_xxx` close to `read32`/`write32` should be a bit better.\r\n"
+        },
+        {
+          "path": "ostd/src/bus/pci/cfg_space.rs",
+          "line": 11,
+          "diff_hunk": "@@ -5,7 +5,6 @@\n //! Reference: <https://wiki.osdev.org/PCI>\n \n use alloc::sync::Arc;\n-use core::mem::size_of;\n \n use bitflags::bitflags;\n ",
+          "body": "Yeah, if it's not appropriate to do it in this PR, we can do it in future PRs."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-27T09:01:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/pci.rs",
+          "line": 25,
+          "diff_hunk": "@@ -1,8 +1,36 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use crate::{bus::pci::PciDeviceLocation, prelude::*};\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0CF8) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0CFC) };\n+static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0CF8) };\n+static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0CFC) };\n+\n+const BIT32_ALIGN_MASK: u32 = 0xFFFC;\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_ADDRESS_PORT.write(encode_as_port(location) | (offset & BIT32_ALIGN_MASK));\n+    PCI_DATA_PORT.write(value.to_le());\n+    Ok(())\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_ADDRESS_PORT.write(encode_as_port(location) | (offset & BIT32_ALIGN_MASK));\n+    Ok(PCI_DATA_PORT.read().to_le())\n+}\n+\n+/// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value to the address port.\n+#[inline(always)]",
+          "body": "According to the [Rust standard library policy](https://std-dev-guide.rust-lang.org/policy/inline.html) or this [well-written blog](https://matklad.github.io/2021/07/09/inline-in-rust.html), `#[inline]` is only useful on public, small, non-generic methods, and is generally not useful on private methods (since the compiler will try to make smart choices automatically).\r\n\r\nSo I think we should just avoid using `#[inline]` here."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-27T10:53:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/pci.rs",
+          "line": 25,
+          "diff_hunk": "@@ -1,8 +1,36 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use crate::{bus::pci::PciDeviceLocation, prelude::*};\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0CF8) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0CFC) };\n+static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0CF8) };\n+static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0CFC) };\n+\n+const BIT32_ALIGN_MASK: u32 = 0xFFFC;\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_ADDRESS_PORT.write(encode_as_port(location) | (offset & BIT32_ALIGN_MASK));\n+    PCI_DATA_PORT.write(value.to_le());\n+    Ok(())\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_ADDRESS_PORT.write(encode_as_port(location) | (offset & BIT32_ALIGN_MASK));\n+    Ok(PCI_DATA_PORT.read().to_le())\n+}\n+\n+/// By encoding bus, device, and function into u32, user can access a PCI device in x86 by passing in this value to the address port.\n+#[inline(always)]",
+          "body": "I have repeated posted the same argument. This is a common pitfall. It should be written in our Contributing page so that we don't have to repeat ourselves."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-27T13:00:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 48,
+          "diff_hunk": "@@ -1,8 +1,54 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n-use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use spin::Once;\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0) };\n+use super::boot::DEVICE_TREE;\n+use crate::{bus::pci::PciDeviceLocation, io::IoMem, mm::VmIoOnce, prelude::*, Error};\n+\n+static PCI_BASE_ADDR: Once<IoMem> = Once::new();\n+\n+pub fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_BASE_ADDR.get().ok_or(Error::IoError)?.write_once(\n+        (location.encode_as_address_offset() | (offset & 0xfc)) as usize,\n+        &value,\n+    )\n+}\n+\n+pub fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_BASE_ADDR\n+        .get()\n+        .ok_or(Error::IoError)?\n+        .read_once((location.encode_as_address_offset() | (offset & 0xfc)) as usize)\n+}\n+\n+pub fn has_pci_bus() -> bool {\n+    PCI_BASE_ADDR.is_completed()\n+}\n+\n+pub(crate) fn init() -> Result<()> {\n+    let pci = DEVICE_TREE\n+        .get()\n+        .unwrap()\n+        .find_node(\"/soc/pci\")\n+        .ok_or(Error::IoError)?;\n+\n+    let mut reg = pci.reg().ok_or(Error::IoError)?;\n+    let region = reg.next().unwrap();\n+    PCI_BASE_ADDR.call_once(|| {\n+        IoMem::acquire(\n+            (region.starting_address as usize)\n+                ..(region.starting_address as usize + region.size.unwrap()),\n+        )\n+        .unwrap()\n+    });\n+\n+    assert_eq!(\n+        reg.count(),",
+          "body": "I think failing with `IoError` and outputting a warning message when `reg.len() > 1` seems good, since I have no idea in which situation `reg.len() > 1` would occur."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-28T01:59:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/pci.rs",
+          "line": 50,
+          "diff_hunk": "@@ -1,8 +1,60 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! PCI bus io port\n+//! PCI bus access\n \n-use super::device::io_port::{IoPort, ReadWriteAccess, WriteOnlyAccess};\n+use spin::Once;\n \n-pub static PCI_ADDRESS_PORT: IoPort<u32, WriteOnlyAccess> = unsafe { IoPort::new(0x0) };\n-pub static PCI_DATA_PORT: IoPort<u32, ReadWriteAccess> = unsafe { IoPort::new(0x0) };\n+use super::boot::DEVICE_TREE;\n+use crate::{bus::pci::PciDeviceLocation, io::IoMem, mm::VmIoOnce, prelude::*, Error};\n+\n+static PCI_BASE_ADDR: Once<IoMem> = Once::new();\n+\n+pub(crate) fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<()> {\n+    PCI_BASE_ADDR.get().ok_or(Error::IoError)?.write_once(\n+        (encode_as_address_offset(location) | (offset & 0xfc)) as usize,\n+        &value,\n+    )\n+}\n+\n+pub(crate) fn read32(location: &PciDeviceLocation, offset: u32) -> Result<u32> {\n+    PCI_BASE_ADDR\n+        .get()\n+        .ok_or(Error::IoError)?\n+        .read_once((encode_as_address_offset(location) | (offset & 0xfc)) as usize)\n+}\n+\n+pub(crate) fn has_pci_bus() -> bool {\n+    PCI_BASE_ADDR.is_completed()\n+}\n+\n+pub(crate) fn init() -> Result<()> {\n+    let pci = DEVICE_TREE\n+        .get()\n+        .unwrap()\n+        .find_node(\"/soc/pci\")\n+        .ok_or(Error::IoError)?;\n+\n+    let mut reg = pci.reg().ok_or(Error::IoError)?;\n+    let region = reg.next().ok_or(Error::IoError)?;\n+    PCI_BASE_ADDR.call_once(|| {\n+        IoMem::acquire(\n+            (region.starting_address as usize)\n+                ..(region.starting_address as usize + region.size.unwrap()),\n+        )\n+        .unwrap()\n+    });\n+\n+    if reg.count() != 0 {\n+        warn!(\"PCI node should have exactly one reg property\");\n+        return Err(Error::IoError);\n+    }",
+          "body": "Since you cannot figure out in what scenario the PCI node can contain 2 `reg`s, how about:\r\n```rust\r\n    let mut reg = pci.reg().ok_or(Error::IoError)?;\r\n    if reg.len() != 1 {\r\n        warn!(\"PCI node should have exactly one `reg` property, but found {} `reg`s\", reg.len());\r\n        return Err(Error::IoError);\r\n    }\r\n\r\n    let region = reg[0];\r\n    PCI_BASE_ADDR.call_once(|| {\r\n        IoMem::acquire(\r\n            (region.starting_address as usize)\r\n                ..(region.starting_address as usize + region.size.unwrap()),\r\n        )\r\n        .unwrap()\r\n    });\r\n```\r\n\r\nEDIT: Oh, I didn't realize that `pci.reg()` returns an iterator. Sorry about that.\r\n\r\nSo if we want the same effect, we have to do this (it gets a bit verbose):\r\n```rust\r\n    let mut reg = pci.reg().ok_or(Error::IoError)?;\r\n\r\n    let Ok(region) = reg.next() else {\r\n        warn!(\"PCI node should have exactly one `reg` property, but found zero `reg`s\");\r\n        return Err(Error::IoError);\r\n    }\r\n    if reg.next().is_some() {\r\n        warn!(\"PCI node should have exactly one `reg` property, but found {} `reg`s\", reg.count() + 2);\r\n        return Err(Error::IoError);\r\n    }\r\n\r\n    PCI_BASE_ADDR.call_once(|| {\r\n        IoMem::acquire(\r\n            (region.starting_address as usize)\r\n                ..(region.starting_address as usize + region.size.unwrap()),\r\n        )\r\n        .unwrap()\r\n    });\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-29T01:01:09Z",
+      "body": "Thanks! The changes look good to me.",
+      "comments": []
+    }
+  ]
+}

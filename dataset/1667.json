@@ -1,0 +1,184 @@
+{
+  "number": 1667,
+  "title": "Move FS things to `PosixThread`",
+  "url": "https://github.com/asterinas/asterinas/pull/1667",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-12-01T14:01:03Z",
+  "merged_at": "2024-12-05T05:44:09Z",
+  "reviews": [
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-03T03:24:17Z",
+      "body": "This PR looks overall good to me. It corrects an important flag check on `clone` syscalls. And it provides a good start on completing file-related operations at a fine-grained level for cloning tasks. I've left a few minor comments that needs to be addressed.",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 217,
+          "diff_hunk": "@@ -202,19 +202,36 @@ fn clone_child_task(\n     parent_context: &UserContext,\n     clone_args: CloneArgs,\n ) -> Result<Arc<Task>> {\n+    let clone_flags = clone_args.flags;\n+\n+    // This combination is not valid, according to the Linux man pages. See\n+    // <https://www.man7.org/linux/man-pages/man2/clone.2.html>.\n+    if !clone_flags.contains(CloneFlags::CLONE_VM | CloneFlags::CLONE_SIGHAND) {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"`CLONE_THREAD` without `CLONE_VM` and `CLONE_SIGHAND` is not valid\"\n+        );\n+    }\n+\n+    // This is valid combination in Linux. But we do not support it yet.\n+    if !clone_flags.contains(CloneFlags::CLONE_FILES | CloneFlags::CLONE_FS) {",
+          "body": "It seems the two file-related flags are not required to be combined together after a brief skim on the man page. Is using 'or' more appropriate?\r\n```rust\r\nif !clone_flags.contains(CloneFlags::CLONE_FILES) || !clone_flags.contains(CloneFlags::CLONE_FS) {\r\n    return_errno_with_message!(\r\n        Errno::EINVAL,\r\n        \"`CLONE_THREAD` without `CLONE_FILES` or `CLONE_FS` is not supported\"\r\n    );\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/pty.rs",
+          "line": 196,
+          "diff_hunk": "@@ -191,7 +192,8 @@ impl FileIo for PtyMaster {\n                 Ok(0)\n             }\n             IoctlCmd::TIOCGPTPEER => {\n-                let current = current!();\n+                let current = current_thread!();\n+                let current = current.as_posix_thread().unwrap();",
+          "body": "Can the above two lines of code be written into a single one if the first temporary variable (L195 this case) will never be used later? Elsewhere as well."
+        },
+        {
+          "path": "kernel/src/fs/thread_fs.rs",
+          "line": 8,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::sync::{RwLock, RwMutex};\n+\n+use super::{fs_resolver::FsResolver, utils::FileCreationMask};\n+\n+/// FS information for a POSIX thread.\n+pub struct ThreadFs {",
+          "body": "I wonder is the name `ThreadFsInfo` more appropriate? It's a little bit longer, but more precise - align with the \"filesystem information\" wording in the man page, and less ambiguous - typically the name `XXXFs` indicates a specific type of filesystem itself."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-04T12:39:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 217,
+          "diff_hunk": "@@ -202,19 +202,36 @@ fn clone_child_task(\n     parent_context: &UserContext,\n     clone_args: CloneArgs,\n ) -> Result<Arc<Task>> {\n+    let clone_flags = clone_args.flags;\n+\n+    // This combination is not valid, according to the Linux man pages. See\n+    // <https://www.man7.org/linux/man-pages/man2/clone.2.html>.\n+    if !clone_flags.contains(CloneFlags::CLONE_VM | CloneFlags::CLONE_SIGHAND) {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"`CLONE_THREAD` without `CLONE_VM` and `CLONE_SIGHAND` is not valid\"\n+        );\n+    }\n+\n+    // This is valid combination in Linux. But we do not support it yet.\n+    if !clone_flags.contains(CloneFlags::CLONE_FILES | CloneFlags::CLONE_FS) {",
+          "body": "Not sure if I understand your comments correctly, but it seems that the code you provided has the same semantics as the original code?\r\n\r\n```rust\r\nclone_flags.contains(CloneFlags::CLONE_FILES | CloneFlags::CLONE_FS)\r\n```\r\n$\\iff$\r\n```rust\r\nclone_flags.contains(CloneFlags::CLONE_FILES) && clone_flags.contains(CloneFlags::CLONE_FS)\r\n```\r\n\r\nSo,\r\n```rust\r\n!clone_flags.contains(CloneFlags::CLONE_FILES | CloneFlags::CLONE_FS)\r\n```\r\n$\\iff$\r\n```rust\r\n!clone_flags.contains(CloneFlags::CLONE_FILES) || !clone_flags.contains(CloneFlags::CLONE_FS)\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-04T12:43:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/pty.rs",
+          "line": 196,
+          "diff_hunk": "@@ -191,7 +192,8 @@ impl FileIo for PtyMaster {\n                 Ok(0)\n             }\n             IoctlCmd::TIOCGPTPEER => {\n-                let current = current!();\n+                let current = current_thread!();\n+                let current = current.as_posix_thread().unwrap();",
+          "body": "Unfortunately, no. `current_thread!()` must outlive `as_posix_thread()`. If I write it in one line, the Rust compiler will complain about the lifetime violation.\r\n\r\n```\r\nerror[E0716]: temporary value dropped while borrowed\r\n   --> kernel/src/prelude.rs:46:9\r\n    |\r\n46  |         $crate::thread::Thread::current().expect(\"the current task is not associated with a thread\")\r\n    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use\r\n    |\r\n   ::: kernel/src/device/pty/pty.rs:195:75\r\n    |\r\n195 |                 let current = current_thread!().as_posix_thread().unwrap();\r\n    |                               ----------------- in this macro invocation  - temporary value is freed at the end of this statement\r\n...\r\n207 |                         let fs = current.fs().resolver().read();\r\n    |                                  ------- borrow later used here\r\n    |\r\n    = note: consider using a `let` binding to create a longer lived value\r\n    = note: this error originates in the macro `current_thread` (in Nightly builds, run with -Z macro-backtrace for more info)\r\n\r\nFor more information about this error, try `rustc --explain E0716`.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-04T12:58:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/thread_fs.rs",
+          "line": 8,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::sync::{RwLock, RwMutex};\n+\n+use super::{fs_resolver::FsResolver, utils::FileCreationMask};\n+\n+/// FS information for a POSIX thread.\n+pub struct ThreadFs {",
+          "body": "In another direction, `ThreadFs` is a bit more consistent with `ProcessVm`.\r\n\r\n> typically the name `XXXFs` indicates a specific type of filesystem itself.\r\n\r\nBut this also sounds reasonable. Theoretically, if we have procfs, maybe we can have threadfs, but that's certainly not what this type means."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-05T02:53:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 217,
+          "diff_hunk": "@@ -202,19 +202,36 @@ fn clone_child_task(\n     parent_context: &UserContext,\n     clone_args: CloneArgs,\n ) -> Result<Arc<Task>> {\n+    let clone_flags = clone_args.flags;\n+\n+    // This combination is not valid, according to the Linux man pages. See\n+    // <https://www.man7.org/linux/man-pages/man2/clone.2.html>.\n+    if !clone_flags.contains(CloneFlags::CLONE_VM | CloneFlags::CLONE_SIGHAND) {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"`CLONE_THREAD` without `CLONE_VM` and `CLONE_SIGHAND` is not valid\"\n+        );\n+    }\n+\n+    // This is valid combination in Linux. But we do not support it yet.\n+    if !clone_flags.contains(CloneFlags::CLONE_FILES | CloneFlags::CLONE_FS) {",
+          "body": "Oh, my mistake. The original version conveys the same meaning as mine.\r\n\r\nBut I actually want to point out that the flags `CLONE_VM` and `CLONE_SIGHAND` have a dependency relationship (according to the man page, \"Since Linux 2.6.0, the flags mask must also include CLONE_VM if CLONE_SIGHAND is specified.\") that `CLONE_FILES` and `CLONE_FS` do not have.\r\n\r\nWhile the code in L209 and L217 looks the same, it's a little bit confused. So maybe the formation `!clone_flags.contains(CloneFlags::CLONE_FILES) || !clone_flags.contains(CloneFlags::CLONE_FS)` is less confused? If not, at least change the word \"**and**\" to \"**or**\" in the error message to show they're independent flags."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-05T02:53:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/thread_fs.rs",
+          "line": 8,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::sync::{RwLock, RwMutex};\n+\n+use super::{fs_resolver::FsResolver, utils::FileCreationMask};\n+\n+/// FS information for a POSIX thread.\n+pub struct ThreadFs {",
+          "body": "> In another direction, `ThreadFs` is a bit more consistent with `ProcessVm`.\r\n\r\n`ThreadFs` and `ProcessVm` might have slight differences. `ProcessVm` basically have everything it needs to describe a \"user space virtual memory\". While `ThreadFs` basically contains `FsResolver` only, which is used for file path lookup in a filesystem, that's a small part of a `Fs`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-05T02:53:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/pty.rs",
+          "line": 196,
+          "diff_hunk": "@@ -191,7 +192,8 @@ impl FileIo for PtyMaster {\n                 Ok(0)\n             }\n             IoctlCmd::TIOCGPTPEER => {\n-                let current = current!();\n+                let current = current_thread!();\n+                let current = current.as_posix_thread().unwrap();",
+          "body": "Got it"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-05T03:29:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 217,
+          "diff_hunk": "@@ -202,19 +202,36 @@ fn clone_child_task(\n     parent_context: &UserContext,\n     clone_args: CloneArgs,\n ) -> Result<Arc<Task>> {\n+    let clone_flags = clone_args.flags;\n+\n+    // This combination is not valid, according to the Linux man pages. See\n+    // <https://www.man7.org/linux/man-pages/man2/clone.2.html>.\n+    if !clone_flags.contains(CloneFlags::CLONE_VM | CloneFlags::CLONE_SIGHAND) {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"`CLONE_THREAD` without `CLONE_VM` and `CLONE_SIGHAND` is not valid\"\n+        );\n+    }\n+\n+    // This is valid combination in Linux. But we do not support it yet.\n+    if !clone_flags.contains(CloneFlags::CLONE_FILES | CloneFlags::CLONE_FS) {",
+          "body": "Thanks for the explanation! This is a good point."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-05T03:31:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/thread_fs.rs",
+          "line": 8,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::sync::{RwLock, RwMutex};\n+\n+use super::{fs_resolver::FsResolver, utils::FileCreationMask};\n+\n+/// FS information for a POSIX thread.\n+pub struct ThreadFs {",
+          "body": "I generally want to avoid `XxxInfo` as a type name, but on a case-by-case basis I cannot think of a better name. \r\n\r\nSince I agree that `ThreadFsInfo` might be a bit clearer than `ThreadFs`, I have renamed it as such."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-05T03:34:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/thread_fs.rs",
+          "line": 8,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::sync::{RwLock, RwMutex};\n+\n+use super::{fs_resolver::FsResolver, utils::FileCreationMask};\n+\n+/// FS information for a POSIX thread.\n+pub struct ThreadFs {",
+          "body": "> I generally want to avoid XxxInfo as a type name\r\n\r\nAgreed on that, so feel free to decide it yourself."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-05T03:41:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/thread_fs.rs",
+          "line": 8,
+          "diff_hunk": "@@ -0,0 +1,41 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::sync::{RwLock, RwMutex};\n+\n+use super::{fs_resolver::FsResolver, utils::FileCreationMask};\n+\n+/// FS information for a POSIX thread.\n+pub struct ThreadFs {",
+          "body": "> Since I agree that `ThreadFsInfo` might be a bit clearer than `ThreadFs`, I have renamed it as such.\r\n\r\nSorry. I forgot to run `git commit --amend`, so the changes got lost in the `git push`. My mistake."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-05T05:44:03Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

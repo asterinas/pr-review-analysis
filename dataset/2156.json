@@ -1,0 +1,66 @@
+{
+  "number": 2156,
+  "title": "Never queue an ignored signal",
+  "url": "https://github.com/asterinas/asterinas/pull/2156",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-06-11T06:34:29Z",
+  "merged_at": "2025-06-12T08:15:53Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-11T09:47:47Z",
+      "body": "Mostly looks good to me! Thanks for your contribution!",
+      "comments": [
+        {
+          "path": "kernel/src/process/kill.rs",
+          "line": 144,
+          "diff_hunk": "@@ -132,16 +136,16 @@ fn kill_process(process: &Process, signal: Option<UserSignal>, ctx: &Context) ->\n             .is_ok()\n         {\n             let Some(ref signum) = signum else {\n-                // If signal is None, only permission check is required\n+                // If `signal` is `None`, only permission check is required.\n                 return Ok(());\n             };\n \n             if !posix_thread.has_signal_blocked(*signum) {\n-                // Send signal to any thread that does not blocks the signal.\n-                let signal = signal.unwrap();\n-                posix_thread.enqueue_signal(Box::new(signal));\n-                return Ok(());\n+                // Send the signal to any thread that does not blocks the signal.",
+          "body": "blocks -> block"
+        },
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 230,
+          "diff_hunk": "@@ -199,14 +199,41 @@ impl PosixThread {\n         *self.signalled_waker.lock() = None;\n     }\n \n-    /// Enqueues a thread-directed signal. This method should only be used for enqueue kernel\n-    /// signal and fault signal.\n+    /// Enqueues a thread-directed signal.\n+    ///\n+    /// This method does not perform permission checks on user signals. Therefore, unless the\n+    /// caller can ensure that there are no permission issues, this method should be used for\n+    /// enqueue kernel signals or fault signals.\n     pub fn enqueue_signal(&self, signal: Box<dyn Signal>) {\n-        let signal_number = signal.num();\n+        let process = self.process();\n+        let sig_dispositions = process.sig_dispositions().lock();\n+\n+        let signum = signal.num();\n+        if sig_dispositions.get(signum).will_ignore(signum) {\n+            return;\n+        }\n+\n+        self.enqueue_signal_locked(signal, sig_dispositions);\n+    }\n+\n+    /// Enqueues a thread-directed signal with locked dispositions.\n+    ///\n+    /// By locking dispositions, the caller should have already checked the signal is not to be\n+    /// ignored.\n+    //\n+    // FIXME: According to Linux behavior, we should enqueue ignored signals blocked by all\n+    // threads, as a thread may change the signal handler and unblock them in the future. However,\n+    // achieving this behavior properly without maintaining a process-wide signal queue is\n+    // difficult. For instance, if we randomly select a thread-wide signal queue, the thread that\n+    // modifies the signal handler and unblocks the signal may not be the same one. Consequently,\n+    // the current implementation uses a simpler mechanism that never enqueues any ignored signals.\n+    pub(in crate::process) fn enqueue_signal_locked(",
+          "body": "Can we consider maintaining another invariant: all signals in the sigqueue are either blocked or not ignored?\r\n\r\nFor signals that are blocked by all threads but should be ignored, could we also enqueue the signal to a random thread to better mimic Linux behavior? Additionally, we may need to discard signals in another scenario: once any signal is unblocked (if any thread calls sigprocmask), we should scan the sigqueue of the calling thread and discard any signals that are ignored.\r\n\r\nThis approach seems to allow the failed test to pass. Could this introduce any issues?\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-12T07:43:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 230,
+          "diff_hunk": "@@ -199,14 +199,41 @@ impl PosixThread {\n         *self.signalled_waker.lock() = None;\n     }\n \n-    /// Enqueues a thread-directed signal. This method should only be used for enqueue kernel\n-    /// signal and fault signal.\n+    /// Enqueues a thread-directed signal.\n+    ///\n+    /// This method does not perform permission checks on user signals. Therefore, unless the\n+    /// caller can ensure that there are no permission issues, this method should be used for\n+    /// enqueue kernel signals or fault signals.\n     pub fn enqueue_signal(&self, signal: Box<dyn Signal>) {\n-        let signal_number = signal.num();\n+        let process = self.process();\n+        let sig_dispositions = process.sig_dispositions().lock();\n+\n+        let signum = signal.num();\n+        if sig_dispositions.get(signum).will_ignore(signum) {\n+            return;\n+        }\n+\n+        self.enqueue_signal_locked(signal, sig_dispositions);\n+    }\n+\n+    /// Enqueues a thread-directed signal with locked dispositions.\n+    ///\n+    /// By locking dispositions, the caller should have already checked the signal is not to be\n+    /// ignored.\n+    //\n+    // FIXME: According to Linux behavior, we should enqueue ignored signals blocked by all\n+    // threads, as a thread may change the signal handler and unblock them in the future. However,\n+    // achieving this behavior properly without maintaining a process-wide signal queue is\n+    // difficult. For instance, if we randomly select a thread-wide signal queue, the thread that\n+    // modifies the signal handler and unblocks the signal may not be the same one. Consequently,\n+    // the current implementation uses a simpler mechanism that never enqueues any ignored signals.\n+    pub(in crate::process) fn enqueue_signal_locked(",
+          "body": "> all signals in the sigqueue are either blocked or not ignored\r\n\r\n`sig_mask` is an atomic variable. Nobody can enforce this invariant because it's always possible that the thread is running and concurrently modifying its signal mask. We don't seem to acquire any lock when modifying the signal mask:\r\nhttps://github.com/asterinas/asterinas/blob/3e32a38316a9b134bea3121fb89887c41eb93dc8/kernel/src/syscall/rt_sigprocmask.rs#L46-L62\r\n\r\n> random thread to better mimic Linux behavior\r\n\r\nThere is no difference between enqueuing to the main thread and to a random thread. They both differ from the Linux behavior. I don't understand why \"randomness\" helps here.\r\n\r\nPerhaps making this PR more complex won't be worth it unless it fixes the inconsistent behavior with Linux. Your proposed solution still differs from the Linux one and is more complex, so I don't understand why it's better."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-12T08:01:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 230,
+          "diff_hunk": "@@ -199,14 +199,41 @@ impl PosixThread {\n         *self.signalled_waker.lock() = None;\n     }\n \n-    /// Enqueues a thread-directed signal. This method should only be used for enqueue kernel\n-    /// signal and fault signal.\n+    /// Enqueues a thread-directed signal.\n+    ///\n+    /// This method does not perform permission checks on user signals. Therefore, unless the\n+    /// caller can ensure that there are no permission issues, this method should be used for\n+    /// enqueue kernel signals or fault signals.\n     pub fn enqueue_signal(&self, signal: Box<dyn Signal>) {\n-        let signal_number = signal.num();\n+        let process = self.process();\n+        let sig_dispositions = process.sig_dispositions().lock();\n+\n+        let signum = signal.num();\n+        if sig_dispositions.get(signum).will_ignore(signum) {\n+            return;\n+        }\n+\n+        self.enqueue_signal_locked(signal, sig_dispositions);\n+    }\n+\n+    /// Enqueues a thread-directed signal with locked dispositions.\n+    ///\n+    /// By locking dispositions, the caller should have already checked the signal is not to be\n+    /// ignored.\n+    //\n+    // FIXME: According to Linux behavior, we should enqueue ignored signals blocked by all\n+    // threads, as a thread may change the signal handler and unblock them in the future. However,\n+    // achieving this behavior properly without maintaining a process-wide signal queue is\n+    // difficult. For instance, if we randomly select a thread-wide signal queue, the thread that\n+    // modifies the signal handler and unblocks the signal may not be the same one. Consequently,\n+    // the current implementation uses a simpler mechanism that never enqueues any ignored signals.\n+    pub(in crate::process) fn enqueue_signal_locked(",
+          "body": "> sig_mask is an atomic variable. Nobody can enforce this invariant because it's always possible that the thread is running and concurrently modifying its signal mask.\r\n\r\nGot it. Since there’s no lock on the signal mask, we cannot simply discard ignored signals after changing it.\r\n\r\n> There is no difference between enqueuing to the main thread and to a random thread. They both differ from the Linux behavior. I don't understand why \"randomness\" helps here.\r\n\r\nI didn't mean to emphasize \"random\" here. What I meant is that maintaining the invariant—\"all signals in the sigqueue are either blocked or not ignored\"—can better mimic Linux behavior.\r\n\r\n> Perhaps making this PR more complex won't be worth it unless it fixes the inconsistent behavior with Linux. Your proposed solution still differs from the Linux one and is more complex, so I don't understand why it's better.\r\n\r\nYes, I admit that maintaining this invariant may not be a significant improvement. However, I think it could help the failed regression test pass, which is why I consider it somewhat better.\r\n\r\nThat said, it seems unreliable since the signal mask lacks a lock, so the current implementation is acceptable to me."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-12T08:15:44Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

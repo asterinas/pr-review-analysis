@@ -1,0 +1,113 @@
+{
+  "number": 2412,
+  "title": "Support UNIX datagram sockets",
+  "url": "https://github.com/asterinas/asterinas/pull/2412",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-09-07T15:57:15Z",
+  "merged_at": "2025-09-10T12:01:30Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-09T03:00:24Z",
+      "body": "This PR mostly looks good to me! Just a few minor comments.",
+      "comments": [
+        {
+          "path": "test/src/apps/network/unix_streamlike_prologue.h",
+          "line": 273,
+          "diff_hunk": "@@ -269,8 +270,24 @@ FN_TEST(bind_connected)\n \tTEST_SUCC(bind(fildes[1], (struct sockaddr *)&UNNAMED_ADDR,\n \t\t       UNNAMED_ADDRLEN));\n \n+\t// Close the socket will release the bound address.",
+          "body": "```suggestion\r\n    // Closing the socket will release the bound address.\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/unix/datagram/message.rs",
+          "line": 117,
+          "diff_hunk": "@@ -0,0 +1,271 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{\n+    collections::{btree_map::BTreeMap, vec_deque::VecDeque},\n+    sync::Arc,\n+};\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use ostd::sync::{RwLock, WaitQueue};\n+use spin::Once;\n+\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        unix::{\n+            addr::{UnixSocketAddrBound, UnixSocketAddrKey},\n+            ctrl_msg::AuxiliaryData,\n+            UnixSocketAddr,\n+        },\n+        util::ControlMessage,\n+    },\n+    prelude::*,\n+    process::signal::Pollee,\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+pub(super) struct MessageQueue {\n+    addr: Once<UnixSocketAddr>,\n+    inner: Mutex<Option<Inner>>,\n+    is_pass_cred: AtomicBool,\n+    pollee: Pollee,\n+    wait_queue: WaitQueue,\n+}\n+\n+struct Inner {\n+    messages: VecDeque<Message>,\n+    total_length: usize,\n+    is_shutdown: bool,\n+}\n+\n+struct Message {\n+    bytes: Vec<u8>,\n+    aux: AuxiliaryData,\n+    src: UnixSocketAddr,\n+}\n+\n+impl MessageQueue {\n+    pub(super) fn get(addr: &UnixSocketAddrKey) -> Result<Arc<MessageQueue>> {\n+        QUEUE_TABLE.get_queue(addr).ok_or_else(|| {\n+            Error::with_message(Errno::ECONNREFUSED, \"the target socket does not exist\")\n+        })\n+    }\n+\n+    pub(super) fn try_send(\n+        &self,\n+        reader: &mut dyn MultiRead,\n+        aux_data: &mut AuxiliaryData,\n+        source: &MessageReceiver,\n+    ) -> Result<usize> {\n+        let mut inner = self.inner.lock();\n+        let Some(inner) = inner.as_mut() else {\n+            return_errno_with_message!(Errno::ECONNREFUSED, \"the target socket is closed\");\n+        };\n+        if inner.is_shutdown {\n+            return_errno_with_message!(Errno::EPIPE, \"the target socket is shut down\");\n+        }\n+\n+        let len = reader.sum_lens();\n+        if len > UNIX_DATAGRAM_DEFAULT_BUF_SIZE {\n+            return_errno_with_message!(Errno::EMSGSIZE, \"the message is too large\");\n+        }\n+        if UNIX_DATAGRAM_DEFAULT_BUF_SIZE - inner.total_length < len {\n+            return_errno_with_message!(\n+                Errno::EAGAIN,\n+                \"the receive buffer does not have enough space\"\n+            );\n+        }\n+\n+        let msg = {\n+            let mut bytes = vec![0; len];\n+            reader.read(&mut VmWriter::from(bytes.as_mut_slice()))?;\n+\n+            let mut aux = core::mem::take(aux_data);\n+            if self.is_pass_cred.load(Ordering::Relaxed)\n+                || source.queue.is_pass_cred.load(Ordering::Relaxed)\n+            {\n+                aux.fill_cred();\n+            }\n+\n+            let src = source.addr.clone().into();\n+\n+            Message { bytes, aux, src }\n+        };\n+\n+        inner.total_length += msg.bytes.len();\n+        inner.messages.push_back(msg);\n+\n+        self.pollee.notify(IoEvents::IN);\n+\n+        Ok(len)\n+    }\n+\n+    pub(super) fn addr(&self) -> UnixSocketAddr {\n+        self.addr.get().cloned().unwrap_or(UnixSocketAddr::Unnamed)\n+    }\n+\n+    pub(super) fn pause_until<F, R>(&self, mut cond: F) -> Result<R>\n+    where\n+        F: FnMut() -> Result<R>,\n+    {\n+        self.wait_queue.pause_until(|| match cond() {\n+            Err(err) if err.error() == Errno::EAGAIN => None,\n+            result => Some(result),\n+        })?\n+    }",
+          "body": "Is this method used only for `send`? `receive` should not rely on it. I recommend renaming `cond` to `try_send`, renaming the method to `block_send`, and renaming `self.wait_queue` to `self.send_wait_queue`."
+        },
+        {
+          "path": "kernel/src/net/socket/unix/datagram/message.rs",
+          "line": 53,
+          "diff_hunk": "@@ -0,0 +1,271 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{\n+    collections::{btree_map::BTreeMap, vec_deque::VecDeque},\n+    sync::Arc,\n+};\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use ostd::sync::{RwLock, WaitQueue};\n+use spin::Once;\n+\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        unix::{\n+            addr::{UnixSocketAddrBound, UnixSocketAddrKey},\n+            ctrl_msg::AuxiliaryData,\n+            UnixSocketAddr,\n+        },\n+        util::ControlMessage,\n+    },\n+    prelude::*,\n+    process::signal::Pollee,\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+pub(super) struct MessageQueue {\n+    addr: Once<UnixSocketAddr>,\n+    inner: Mutex<Option<Inner>>,\n+    is_pass_cred: AtomicBool,\n+    pollee: Pollee,\n+    wait_queue: WaitQueue,\n+}\n+\n+struct Inner {\n+    messages: VecDeque<Message>,\n+    total_length: usize,\n+    is_shutdown: bool,\n+}\n+\n+struct Message {\n+    bytes: Vec<u8>,\n+    aux: AuxiliaryData,\n+    src: UnixSocketAddr,\n+}\n+\n+impl MessageQueue {\n+    pub(super) fn get(addr: &UnixSocketAddrKey) -> Result<Arc<MessageQueue>> {\n+        QUEUE_TABLE.get_queue(addr).ok_or_else(|| {\n+            Error::with_message(Errno::ECONNREFUSED, \"the target socket does not exist\")\n+        })\n+    }",
+          "body": "Exposing `QUEUE_TABLE.lookup_queue` directly might be preferable to using MessageQueue:get, since MessageQueue::get can be unclear about where the queue is from."
+        },
+        {
+          "path": "kernel/src/net/socket/unix/datagram/socket.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,321 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use ostd::sync::RwMutex;\n+\n+use super::message::{MessageQueue, MessageReceiver};\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        options::SocketOption,\n+        private::SocketPrivate,\n+        unix::{ctrl_msg::AuxiliaryData, UnixSocketAddr},\n+        util::{\n+            options::{GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet},\n+            ControlMessage, MessageHeader, SendRecvFlags, SockShutdownCmd, SocketAddr,\n+        },\n+        Socket,\n+    },\n+    prelude::*,\n+    process::signal::{PollHandle, Pollable, Pollee},\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+pub struct UnixDatagramSocket {\n+    // Lock order: `inner` first, `options` second\n+    inner: RwMutex<Inner>,",
+          "body": "Since we no longer have distinct bound and unbound states, I don't think we need a separate `Inner` type: we never replace `Inner` as a whole (previously we switched `Inner::Unbound` to `Inner::Bound`). Likewise, if we manage the local address separately, a dedicated `MessageReceiver` type becomes unnecessary. The `RwMutex` only needs to protect the local address, not the local queue, so we can drop the separate `Pollee` in `UnixDatagramSocket`. That simplifies the code and makes the code easier to follow. What's your opinion about it?\r\n\r\n```rust\r\npub struct UnixDatagramSocket {\r\n    local_queue: Arc<MessageQueue>,\r\n    local_addr: RwMutex<Option<UnixSocketAddrBound>>,\r\n    remote_queue: RwMutex<Option<Arc<MessageQueue>>>,\r\n    is_nonblocking: AtomicBool,\r\n    is_write_shutdown: AtomicBool,\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-09T05:10:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/unix/datagram/message.rs",
+          "line": 117,
+          "diff_hunk": "@@ -0,0 +1,271 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{\n+    collections::{btree_map::BTreeMap, vec_deque::VecDeque},\n+    sync::Arc,\n+};\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use ostd::sync::{RwLock, WaitQueue};\n+use spin::Once;\n+\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        unix::{\n+            addr::{UnixSocketAddrBound, UnixSocketAddrKey},\n+            ctrl_msg::AuxiliaryData,\n+            UnixSocketAddr,\n+        },\n+        util::ControlMessage,\n+    },\n+    prelude::*,\n+    process::signal::Pollee,\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+pub(super) struct MessageQueue {\n+    addr: Once<UnixSocketAddr>,\n+    inner: Mutex<Option<Inner>>,\n+    is_pass_cred: AtomicBool,\n+    pollee: Pollee,\n+    wait_queue: WaitQueue,\n+}\n+\n+struct Inner {\n+    messages: VecDeque<Message>,\n+    total_length: usize,\n+    is_shutdown: bool,\n+}\n+\n+struct Message {\n+    bytes: Vec<u8>,\n+    aux: AuxiliaryData,\n+    src: UnixSocketAddr,\n+}\n+\n+impl MessageQueue {\n+    pub(super) fn get(addr: &UnixSocketAddrKey) -> Result<Arc<MessageQueue>> {\n+        QUEUE_TABLE.get_queue(addr).ok_or_else(|| {\n+            Error::with_message(Errno::ECONNREFUSED, \"the target socket does not exist\")\n+        })\n+    }\n+\n+    pub(super) fn try_send(\n+        &self,\n+        reader: &mut dyn MultiRead,\n+        aux_data: &mut AuxiliaryData,\n+        source: &MessageReceiver,\n+    ) -> Result<usize> {\n+        let mut inner = self.inner.lock();\n+        let Some(inner) = inner.as_mut() else {\n+            return_errno_with_message!(Errno::ECONNREFUSED, \"the target socket is closed\");\n+        };\n+        if inner.is_shutdown {\n+            return_errno_with_message!(Errno::EPIPE, \"the target socket is shut down\");\n+        }\n+\n+        let len = reader.sum_lens();\n+        if len > UNIX_DATAGRAM_DEFAULT_BUF_SIZE {\n+            return_errno_with_message!(Errno::EMSGSIZE, \"the message is too large\");\n+        }\n+        if UNIX_DATAGRAM_DEFAULT_BUF_SIZE - inner.total_length < len {\n+            return_errno_with_message!(\n+                Errno::EAGAIN,\n+                \"the receive buffer does not have enough space\"\n+            );\n+        }\n+\n+        let msg = {\n+            let mut bytes = vec![0; len];\n+            reader.read(&mut VmWriter::from(bytes.as_mut_slice()))?;\n+\n+            let mut aux = core::mem::take(aux_data);\n+            if self.is_pass_cred.load(Ordering::Relaxed)\n+                || source.queue.is_pass_cred.load(Ordering::Relaxed)\n+            {\n+                aux.fill_cred();\n+            }\n+\n+            let src = source.addr.clone().into();\n+\n+            Message { bytes, aux, src }\n+        };\n+\n+        inner.total_length += msg.bytes.len();\n+        inner.messages.push_back(msg);\n+\n+        self.pollee.notify(IoEvents::IN);\n+\n+        Ok(len)\n+    }\n+\n+    pub(super) fn addr(&self) -> UnixSocketAddr {\n+        self.addr.get().cloned().unwrap_or(UnixSocketAddr::Unnamed)\n+    }\n+\n+    pub(super) fn pause_until<F, R>(&self, mut cond: F) -> Result<R>\n+    where\n+        F: FnMut() -> Result<R>,\n+    {\n+        self.wait_queue.pause_until(|| match cond() {\n+            Err(err) if err.error() == Errno::EAGAIN => None,\n+            result => Some(result),\n+        })?\n+    }",
+          "body": "I will do similar things for:\r\nhttps://github.com/asterinas/asterinas/blob/c1b80f0f0f42be5f9be90e0d2e5d7314895185f2/kernel/src/net/socket/unix/stream/listener.rs#L163\r\nhttps://github.com/asterinas/asterinas/blob/c1b80f0f0f42be5f9be90e0d2e5d7314895185f2/kernel/src/net/socket/unix/stream/listener.rs#L304\r\n\r\n**EDIT:** Done in the commit \"Reorder methods and fix minor issues\"."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-09T05:11:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/unix/datagram/message.rs",
+          "line": 53,
+          "diff_hunk": "@@ -0,0 +1,271 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{\n+    collections::{btree_map::BTreeMap, vec_deque::VecDeque},\n+    sync::Arc,\n+};\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use ostd::sync::{RwLock, WaitQueue};\n+use spin::Once;\n+\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        unix::{\n+            addr::{UnixSocketAddrBound, UnixSocketAddrKey},\n+            ctrl_msg::AuxiliaryData,\n+            UnixSocketAddr,\n+        },\n+        util::ControlMessage,\n+    },\n+    prelude::*,\n+    process::signal::Pollee,\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+pub(super) struct MessageQueue {\n+    addr: Once<UnixSocketAddr>,\n+    inner: Mutex<Option<Inner>>,\n+    is_pass_cred: AtomicBool,\n+    pollee: Pollee,\n+    wait_queue: WaitQueue,\n+}\n+\n+struct Inner {\n+    messages: VecDeque<Message>,\n+    total_length: usize,\n+    is_shutdown: bool,\n+}\n+\n+struct Message {\n+    bytes: Vec<u8>,\n+    aux: AuxiliaryData,\n+    src: UnixSocketAddr,\n+}\n+\n+impl MessageQueue {\n+    pub(super) fn get(addr: &UnixSocketAddrKey) -> Result<Arc<MessageQueue>> {\n+        QUEUE_TABLE.get_queue(addr).ok_or_else(|| {\n+            Error::with_message(Errno::ECONNREFUSED, \"the target socket does not exist\")\n+        })\n+    }",
+          "body": "I prefer not to expose `QUEUE_TABLE`. Do you think the following is okay?\r\n```rust\r\n    /// Looks up a message queue bound to the specific address in the global table.\r\n    pub(super) fn lookup_bound(addr: &UnixSocketAddrKey) -> Result<Arc<MessageQueue>>;\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-09T05:49:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/unix/datagram/socket.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,321 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use ostd::sync::RwMutex;\n+\n+use super::message::{MessageQueue, MessageReceiver};\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        options::SocketOption,\n+        private::SocketPrivate,\n+        unix::{ctrl_msg::AuxiliaryData, UnixSocketAddr},\n+        util::{\n+            options::{GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet},\n+            ControlMessage, MessageHeader, SendRecvFlags, SockShutdownCmd, SocketAddr,\n+        },\n+        Socket,\n+    },\n+    prelude::*,\n+    process::signal::{PollHandle, Pollable, Pollee},\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+pub struct UnixDatagramSocket {\n+    // Lock order: `inner` first, `options` second\n+    inner: RwMutex<Inner>,",
+          "body": "> a dedicated `MessageReceiver` type becomes unnecessary\r\n\r\nIt exists for a reason:\r\nhttps://github.com/asterinas/asterinas/blob/a9849f85cd2f2196f4a525bf50e1a9f1d27b7929/kernel/src/net/socket/unix/datagram/message.rs#L120-L123\r\n\r\nBesides, it implements `Drop`:\r\nhttps://github.com/asterinas/asterinas/blob/a9849f85cd2f2196f4a525bf50e1a9f1d27b7929/kernel/src/net/socket/unix/datagram/message.rs#L243-L247\r\n\r\nSo I don't think we should remove it.\r\n\r\n---\r\n\r\nThe other comments are helpful and insightful. I overlooked those points because my initial design creates a `MessageQueue` in `bind()`, but that design cannot work for `socketpair(SOCK_DGRAM)`. I changed the design without thinking it through.\r\n\r\nThanks for all your comments!"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-09T06:11:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/unix/datagram/message.rs",
+          "line": 53,
+          "diff_hunk": "@@ -0,0 +1,271 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{\n+    collections::{btree_map::BTreeMap, vec_deque::VecDeque},\n+    sync::Arc,\n+};\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use ostd::sync::{RwLock, WaitQueue};\n+use spin::Once;\n+\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        unix::{\n+            addr::{UnixSocketAddrBound, UnixSocketAddrKey},\n+            ctrl_msg::AuxiliaryData,\n+            UnixSocketAddr,\n+        },\n+        util::ControlMessage,\n+    },\n+    prelude::*,\n+    process::signal::Pollee,\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+pub(super) struct MessageQueue {\n+    addr: Once<UnixSocketAddr>,\n+    inner: Mutex<Option<Inner>>,\n+    is_pass_cred: AtomicBool,\n+    pollee: Pollee,\n+    wait_queue: WaitQueue,\n+}\n+\n+struct Inner {\n+    messages: VecDeque<Message>,\n+    total_length: usize,\n+    is_shutdown: bool,\n+}\n+\n+struct Message {\n+    bytes: Vec<u8>,\n+    aux: AuxiliaryData,\n+    src: UnixSocketAddr,\n+}\n+\n+impl MessageQueue {\n+    pub(super) fn get(addr: &UnixSocketAddrKey) -> Result<Arc<MessageQueue>> {\n+        QUEUE_TABLE.get_queue(addr).ok_or_else(|| {\n+            Error::with_message(Errno::ECONNREFUSED, \"the target socket does not exist\")\n+        })\n+    }",
+          "body": "> Do you think the following is okay?\r\n\r\nYes, the code looks fine to me."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-10T02:17:31Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-10T12:01:22Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

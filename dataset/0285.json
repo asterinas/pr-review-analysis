@@ -1,0 +1,320 @@
+{
+  "number": 285,
+  "title": "Use Grub as our bootloader",
+  "url": "https://github.com/asterinas/asterinas/pull/285",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2023-07-06T03:35:38Z",
+  "merged_at": "2023-07-24T08:31:38Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-19T07:47:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "build/src/main.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "To suppress QEMU warning."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-19T07:48:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "tools/docker/Dockerfile.ubuntu22.04",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "Just found that grub-common alone won't work, need the grub-pc package."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-19T07:50:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "build/build.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "I once used this build script for configuring limine and grub. Now it does nothing."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-20T16:19:25Z",
+      "body": "Very impressive! The code is well organized and documented. Although I raised some minor issues, I think the PR is very close to get merged.",
+      "comments": [
+        {
+          "path": "Cargo.toml",
+          "line": 11,
+          "diff_hunk": "@@ -8,8 +8,7 @@ name = \"jinux\"\n path = \"kernel/main.rs\"\n \n [dependencies]\n-limine = \"0.1.10\"\n-jinux-frame = { path = \"framework/jinux-frame\" }\n+jinux-frame = { path = \"framework/jinux-frame\", features = [\"multiboot2\"] }",
+          "body": "`multiboot2` should not be made an optional feature because the kernel cannot boot without a boot protocol and we have no choice but to support Multiboot."
+        },
+        {
+          "path": "build/build.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,5 @@\n+use std::error::Error;\n+\n+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {",
+          "body": "So will `build.rs` be of any use in the future? Can it be removed?"
+        },
+        {
+          "path": "build/grub/scripts/build-grub-image.sh",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,17 @@\n+#! /bin/sh\n+set -eux\n+\n+# Cargo passes the path to the built executable as the first argument.\n+KERNEL=$1\n+\n+# Copy the needed files into an ISO image.\n+mkdir -p target/iso_root/boot",
+          "body": "It is probably a good idea to remove the folder first to make it clear that the `boot` folder is built from an empty one."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/mod.rs",
+          "line": 4,
+          "diff_hunk": "@@ -1,6 +1,94 @@\n-mod limine;\n+//! The boot module defines the entrypoints of Jinux and the corresponding\n+//! headers for different bootloaders.\n+//!\n+//! We currently support Multiboot2 and the Limine Boot Protocol. The",
+          "body": "Remove Limine."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/multiboot2/mod.rs",
+          "line": 190,
+          "diff_hunk": "@@ -0,0 +1,195 @@\n+use alloc::{string::ToString, vec::Vec};\n+use multiboot2::{BootInformation, BootInformationHeader, MemoryAreaType};\n+\n+use super::{\n+    BootloaderAcpiArg, BootloaderFramebufferArg, MemoryRegion, MemoryRegionType, ACPI_RSDP,\n+    BOOTLOADER_NAME, FRAMEBUFFER_INFO, INITRAMFS, KERNEL_COMMANDLINE, MEMORY_REGIONS,\n+};\n+use core::{arch::global_asm, mem::swap};\n+use spin::Once;\n+\n+use crate::{config::PHYS_OFFSET, vm::paddr_to_vaddr};\n+\n+global_asm!(include_str!(\"boot.S\"));\n+\n+static MB2_INFO: Once<BootInformation> = Once::new();\n+\n+pub fn init_bootloader_name() {\n+    BOOTLOADER_NAME.call_once(|| {\n+        MB2_INFO\n+            .get()\n+            .unwrap()\n+            .boot_loader_name_tag()\n+            .expect(\"Bootloader name not found from the Multiboot2 header!\")\n+            .name()\n+            .expect(\"UTF-8 error: failed to parse bootloader name!\")\n+            .to_string()\n+    });\n+}\n+\n+pub fn init_kernel_commandline() {\n+    KERNEL_COMMANDLINE.call_once(|| {\n+        MB2_INFO\n+            .get()\n+            .unwrap()\n+            .command_line_tag()\n+            .expect(\"Kernel commandline not found from the Multiboot2 header!\")\n+            .cmdline()\n+            .expect(\"UTF-8 error: failed to parse kernel commandline!\")\n+            .to_string()\n+    });\n+}\n+\n+pub fn init_initramfs() {\n+    let mb2_module_tag = MB2_INFO\n+        .get()\n+        .unwrap()\n+        .module_tags()\n+        .next()\n+        .expect(\"No Multiboot2 modules found!\");\n+    let base_addr = mb2_module_tag.start_address() as usize;\n+    // We must return a slice composed by VA since kernel should read every in VA.\n+    let base_va = if base_addr < PHYS_OFFSET {\n+        paddr_to_vaddr(base_addr)\n+    } else {\n+        base_addr\n+    };\n+    let length = mb2_module_tag.module_size() as usize;\n+    INITRAMFS.call_once(|| unsafe { core::slice::from_raw_parts(base_va as *const u8, length) });\n+}\n+\n+pub fn init_acpi_rsdp() {\n+    ACPI_RSDP.call_once(|| {\n+        if let Some(v2_tag) = MB2_INFO.get().unwrap().rsdp_v2_tag() {\n+            // check for rsdp v2\n+            BootloaderAcpiArg::Xsdt(v2_tag.xsdt_address())\n+        } else if let Some(v1_tag) = MB2_INFO.get().unwrap().rsdp_v1_tag() {\n+            // fall back to rsdp v1\n+            BootloaderAcpiArg::Rsdt(v1_tag.rsdt_address())\n+        } else {\n+            panic!(\"No ACPI RDSP information found!\");\n+        }\n+    });\n+}\n+\n+pub fn init_framebuffer_info() {\n+    let fb_tag = MB2_INFO.get().unwrap().framebuffer_tag().unwrap().unwrap();\n+    FRAMEBUFFER_INFO.call_once(|| BootloaderFramebufferArg {\n+        address: fb_tag.address() as usize,\n+        width: fb_tag.width() as usize,\n+        height: fb_tag.height() as usize,\n+        bpp: fb_tag.bpp() as usize,\n+    });\n+}\n+\n+impl From<MemoryAreaType> for MemoryRegionType {\n+    fn from(value: MemoryAreaType) -> Self {\n+        match value {\n+            MemoryAreaType::Available => Self::Usable,\n+            MemoryAreaType::Reserved => Self::Reserved,\n+            MemoryAreaType::AcpiAvailable => Self::Reclaimable,\n+            MemoryAreaType::ReservedHibernate => Self::NonVolatileSleep,\n+            _ => Self::BadMemory,\n+        }\n+    }\n+}\n+\n+pub fn init_memory_regions() {\n+    // We should later use regions in `regions_unusable` to truncate all\n+    // regions in `regions_usable`.\n+    // The difference is that regions in `regions_usable` could be used by\n+    // the frame allocator.\n+    let mut regions_usable = Vec::<MemoryRegion>::new();\n+    let mut regions_unusable = Vec::<MemoryRegion>::new();\n+\n+    // Add the regions returned by Grub.\n+    let memory_regions_tag = MB2_INFO\n+        .get()\n+        .unwrap()\n+        .memory_map_tag()\n+        .expect(\"Memory region not found from the Multiboot2 header!\");\n+    let num_memory_regions = memory_regions_tag.memory_areas().len();\n+    for i in 0..num_memory_regions {\n+        let start = memory_regions_tag.memory_areas()[i].start_address();\n+        let end = memory_regions_tag.memory_areas()[i].end_address();\n+        let area_typ: MemoryRegionType = memory_regions_tag.memory_areas()[i].typ().into();\n+        let region = MemoryRegion::new(\n+            start.try_into().unwrap(),\n+            (end - start).try_into().unwrap(),\n+            area_typ,\n+        );\n+        match area_typ {\n+            MemoryRegionType::Usable | MemoryRegionType::Reclaimable => {\n+                regions_usable.push(region);\n+            }\n+            _ => {\n+                regions_unusable.push(region);\n+            }\n+        }\n+    }\n+    // Add the framebuffer region since Grub does not specify it.\n+    let fb_tag = MB2_INFO.get().unwrap().framebuffer_tag().unwrap().unwrap();\n+    let fb = BootloaderFramebufferArg {\n+        address: fb_tag.address() as usize,\n+        width: fb_tag.width() as usize,\n+        height: fb_tag.height() as usize,\n+        bpp: fb_tag.bpp() as usize,\n+    };\n+    regions_unusable.push(MemoryRegion::new(\n+        fb.address,\n+        (fb.width * fb.height * fb.bpp + 7) / 8, // round up when divide with 8 (bits/Byte)\n+        MemoryRegionType::Framebuffer,\n+    ));\n+    // Add the kernel region since Grub does not specify it.\n+    // These are physical addresses provided by the linker script.\n+    extern \"C\" {\n+        fn __kernel_start();\n+        fn __kernel_end();\n+    }\n+    regions_unusable.push(MemoryRegion::new(\n+        __kernel_start as usize,\n+        __kernel_end as usize - __kernel_start as usize,\n+        MemoryRegionType::Kernel,\n+    ));\n+    // Add the boot module region since Grub does not specify it.\n+    let mb2_module_tag = MB2_INFO.get().unwrap().module_tags();\n+    for m in mb2_module_tag {\n+        regions_unusable.push(MemoryRegion::new(\n+            m.start_address() as usize,\n+            m.module_size() as usize,\n+            MemoryRegionType::Module,\n+        ));\n+    }\n+\n+    // `regions_*` are 2 rolling vectors since we are going to truncate\n+    // the regions in a iterative manner.\n+    let mut regions = Vec::<MemoryRegion>::new();\n+    let regions_src = &mut regions_usable;\n+    let regions_dst = &mut regions;\n+    // Truncate the usable regions.\n+    for &r_unusable in &regions_unusable {\n+        regions_dst.clear();\n+        for r_usable in &*regions_src {\n+            regions_dst.append(&mut r_usable.truncate(r_unusable));\n+        }\n+        swap(regions_src, regions_dst);\n+    }\n+\n+    // Initialize with regions_unusable + regions_src\n+    regions_unusable.append(regions_src);\n+    MEMORY_REGIONS.call_once(|| regions_unusable);\n+}\n+\n+extern \"Rust\" {\n+    fn jinux_main() -> !;\n+}\n+\n+#[no_mangle]\n+/// The entry point of Rust code called by inline asm.\n+unsafe extern \"C\" fn boot(boot_magic: u32, boot_params: u64) -> ! {\n+    assert_eq!(boot_magic, 0x36d76289_u32);",
+          "body": "Better give the const a name to make its origin apparent."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/mod.rs",
+          "line": 46,
+          "diff_hunk": "@@ -1,6 +1,94 @@\n-mod limine;\n+//! The boot module defines the entrypoints of Jinux and the corresponding\n+//! headers for different bootloaders.\n+//!\n+//! We currently support Multiboot2 and the Limine Boot Protocol. The\n+//! support for Linux boot protocol is on its way.\n+//!\n+//! In this module, we use println! to print information on screen rather\n+//! than logging since the logger is not initialized here.\n+//!\n \n-/// init bootloader\n+#[cfg(feature = \"multiboot2\")]\n+pub mod multiboot2;\n+#[cfg(feature = \"multiboot2\")]\n+use self::multiboot2::*;\n+\n+pub mod memory_region;\n+pub use memory_region::*;\n+\n+use alloc::{string::String, vec::Vec};\n+use spin::Once;\n+\n+#[derive(Copy, Clone, Debug)]\n+/// The boot crate can choose either providing the raw RSDP physical address or\n+/// providing the RSDT/XSDT physical address after parsing RSDP.\n+/// This is because bootloaders differ in such behaviors.\n+pub enum BootloaderAcpiArg {\n+    /// Physical address of the RSDP.\n+    Rsdp(usize),\n+    /// Address of RSDT provided in RSDP v1.\n+    Rsdt(usize),\n+    /// Address of XSDT provided in RSDP v2+.\n+    Xsdt(usize),\n+}\n+\n+#[derive(Copy, Clone, Debug)]\n+/// The framebuffer arguments.\n+pub struct BootloaderFramebufferArg {\n+    pub address: usize,\n+    pub width: usize,\n+    pub height: usize,\n+    /// Bits per pixel of the buffer.\n+    pub bpp: usize,\n+}\n+\n+/// After initializing the boot module, the get_* functions could be called.\n+/// The initialization must be done after the heap is set and before physical\n+/// mappings are cancelled.\n pub fn init() {",
+          "body": "It is good to document the preconditions of this function. But this conditions cannot be checked statically by the compiler and if they were not held, serious problems could be caused. So I suggest declare this init function as unsafe. Actually, by this standard, many init functions should be declare as unsafe..."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/mod.rs",
+          "line": 17,
+          "diff_hunk": "@@ -1,6 +1,94 @@\n-mod limine;\n+//! The boot module defines the entrypoints of Jinux and the corresponding\n+//! headers for different bootloaders.\n+//!\n+//! We currently support Multiboot2 and the Limine Boot Protocol. The\n+//! support for Linux boot protocol is on its way.\n+//!\n+//! In this module, we use println! to print information on screen rather\n+//! than logging since the logger is not initialized here.\n+//!\n \n-/// init bootloader\n+#[cfg(feature = \"multiboot2\")]\n+pub mod multiboot2;\n+#[cfg(feature = \"multiboot2\")]\n+use self::multiboot2::*;\n+\n+pub mod memory_region;\n+pub use memory_region::*;",
+          "body": "Utilizing glob-like imports is recognized as an anti-pattern, and thus, should be avoided in nearly all circumstances, with the exception of importing APIs from a prelude module. The main criticism against glob-like imports is their tendency to compromise readability. This is because they can make it challenging for a person reading the source code to identify the origin of a symbol without examining multiple source modules. Furthermore, they can introduce unanticipated symbols, which may lead to unexpected issues."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/memory_region.rs",
+          "line": 8,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+//! Information of memory regions in the boot phase.\n+//!\n+\n+use align_ext::AlignExt;\n+use alloc::{vec, vec::Vec};\n+\n+use crate::config::PAGE_SIZE;\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The type of initial memory regions that are needed for the kernel.\n+pub enum MemoryRegionType {",
+          "body": "As a coding convention, the attributes of a struct should be between the doc comments of the struct and the body of the struct."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/memory_region.rs",
+          "line": 51,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+//! Information of memory regions in the boot phase.\n+//!\n+\n+use align_ext::AlignExt;\n+use alloc::{vec, vec::Vec};\n+\n+use crate::config::PAGE_SIZE;\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The type of initial memory regions that are needed for the kernel.\n+pub enum MemoryRegionType {\n+    /// Maybe points to an unplugged DIMM module. It's bad anyway.\n+    BadMemory = 0,\n+    /// In ACPI spec, this area needs to be preserved when sleeping.\n+    NonVolatileSleep = 1,\n+    /// Reserved by BIOS or bootloader, do not use.\n+    Reserved = 2,\n+    /// The place where kernel sections are loaded.\n+    Kernel = 3,\n+    /// The place where kernel modules (e.g. initrd) are loaded, could be reused.\n+    Module = 4,\n+    /// The memory region provided as the framebuffer.\n+    Framebuffer = 5,\n+    /// Once used in the boot phase. Kernel can reclaim it after initialization.\n+    Reclaimable = 6,\n+    /// Directly usable by the frame allocator.\n+    Usable = 7,\n+}\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The information of initial memory regions that are needed by the kernel.\n+/// The sections are **not** guaranteed to not overlap. The region must be page aligned.\n+pub struct MemoryRegion {\n+    base: usize,\n+    len: usize,\n+    typ: MemoryRegionType,\n+}\n+\n+impl MemoryRegion {\n+    /// Construct a page aligned memory region.\n+    pub fn new(base: usize, len: usize, typ: MemoryRegionType) -> Self {\n+        let aligned_base;\n+        let aligned_end;\n+        match typ {\n+            MemoryRegionType::Usable | MemoryRegionType::Reclaimable => {\n+                // Align shrinked.\n+                aligned_base = base.align_up(PAGE_SIZE);\n+                aligned_end = (base + len).align_down(PAGE_SIZE);\n+            }\n+            _ => {\n+                // Align bloated.",
+          "body": "It is not immediately clear to me why the rest of the memory types (e.g., the framebuffer) should be bloated. I think it is worth to document the reasons."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/memory_region.rs",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+//! Information of memory regions in the boot phase.\n+//!\n+\n+use align_ext::AlignExt;\n+use alloc::{vec, vec::Vec};\n+\n+use crate::config::PAGE_SIZE;\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The type of initial memory regions that are needed for the kernel.\n+pub enum MemoryRegionType {\n+    /// Maybe points to an unplugged DIMM module. It's bad anyway.\n+    BadMemory = 0,\n+    /// In ACPI spec, this area needs to be preserved when sleeping.\n+    NonVolatileSleep = 1,\n+    /// Reserved by BIOS or bootloader, do not use.\n+    Reserved = 2,\n+    /// The place where kernel sections are loaded.\n+    Kernel = 3,\n+    /// The place where kernel modules (e.g. initrd) are loaded, could be reused.\n+    Module = 4,\n+    /// The memory region provided as the framebuffer.\n+    Framebuffer = 5,\n+    /// Once used in the boot phase. Kernel can reclaim it after initialization.\n+    Reclaimable = 6,\n+    /// Directly usable by the frame allocator.\n+    Usable = 7,\n+}\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The information of initial memory regions that are needed by the kernel.\n+/// The sections are **not** guaranteed to not overlap. The region must be page aligned.\n+pub struct MemoryRegion {\n+    base: usize,\n+    len: usize,\n+    typ: MemoryRegionType,\n+}\n+\n+impl MemoryRegion {\n+    /// Construct a page aligned memory region.\n+    pub fn new(base: usize, len: usize, typ: MemoryRegionType) -> Self {\n+        let aligned_base;\n+        let aligned_end;\n+        match typ {\n+            MemoryRegionType::Usable | MemoryRegionType::Reclaimable => {\n+                // Align shrinked.\n+                aligned_base = base.align_up(PAGE_SIZE);\n+                aligned_end = (base + len).align_down(PAGE_SIZE);",
+          "body": "Apparently, the post-condition of `aligned_base <= aligned_end` is required; otherwise, the subsequent `aligned_end - aligned_base` may underflow. But the alignment adjustment cannot guarantee the post-condition."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/memory_region.rs",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+//! Information of memory regions in the boot phase.\n+//!\n+\n+use align_ext::AlignExt;\n+use alloc::{vec, vec::Vec};\n+\n+use crate::config::PAGE_SIZE;\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The type of initial memory regions that are needed for the kernel.\n+pub enum MemoryRegionType {\n+    /// Maybe points to an unplugged DIMM module. It's bad anyway.\n+    BadMemory = 0,\n+    /// In ACPI spec, this area needs to be preserved when sleeping.\n+    NonVolatileSleep = 1,\n+    /// Reserved by BIOS or bootloader, do not use.\n+    Reserved = 2,\n+    /// The place where kernel sections are loaded.\n+    Kernel = 3,\n+    /// The place where kernel modules (e.g. initrd) are loaded, could be reused.\n+    Module = 4,\n+    /// The memory region provided as the framebuffer.\n+    Framebuffer = 5,\n+    /// Once used in the boot phase. Kernel can reclaim it after initialization.\n+    Reclaimable = 6,\n+    /// Directly usable by the frame allocator.\n+    Usable = 7,\n+}\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The information of initial memory regions that are needed by the kernel.\n+/// The sections are **not** guaranteed to not overlap. The region must be page aligned.\n+pub struct MemoryRegion {\n+    base: usize,\n+    len: usize,\n+    typ: MemoryRegionType,\n+}\n+\n+impl MemoryRegion {\n+    /// Construct a page aligned memory region.\n+    pub fn new(base: usize, len: usize, typ: MemoryRegionType) -> Self {\n+        let aligned_base;\n+        let aligned_end;\n+        match typ {\n+            MemoryRegionType::Usable | MemoryRegionType::Reclaimable => {\n+                // Align shrinked.\n+                aligned_base = base.align_up(PAGE_SIZE);\n+                aligned_end = (base + len).align_down(PAGE_SIZE);\n+            }\n+            _ => {\n+                // Align bloated.\n+                aligned_base = base.align_down(PAGE_SIZE);\n+                aligned_end = (base + len).align_up(PAGE_SIZE);\n+            }\n+        }\n+        MemoryRegion {\n+            base: aligned_base,\n+            len: aligned_end - aligned_base,\n+            typ: typ,\n+        }\n+    }\n+\n+    /// The physical address of the base of the region.\n+    pub fn base(&self) -> usize {\n+        self.base\n+    }\n+\n+    /// The length in bytes of the region.\n+    pub fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// The type of the region.\n+    pub fn typ(&self) -> MemoryRegionType {\n+        self.typ\n+    }\n+\n+    /// Remove range t from self, resulting in 0, 1 or 2 truncated ranges.\n+    /// We need to have this method since memory regions can overlap.\n+    pub fn truncate(&self, t: MemoryRegion) -> Vec<MemoryRegion> {",
+          "body": "Taking a `&MemoryRegion` seems a better choice. The semantics of the method do not require consuming another memory region in order to truncate. So it looks weird to do so."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/multiboot2/boot.S",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,290 @@\n+// The boot header, initial boot setup code, temporary GDT and page tables are\n+// in the boot section. The boot section is mapped writable since kernel may\n+// modify the initial page table.",
+          "body": "Is the assembly code written (almost) independently or derived from an original version? If so, we should include the license of the original version."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T02:16:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "Cargo.toml",
+          "line": 11,
+          "diff_hunk": "@@ -8,8 +8,7 @@ name = \"jinux\"\n path = \"kernel/main.rs\"\n \n [dependencies]\n-limine = \"0.1.10\"\n-jinux-frame = { path = \"framework/jinux-frame\" }\n+jinux-frame = { path = \"framework/jinux-frame\", features = [\"multiboot2\"] }",
+          "body": "Maybe Linux Boot Protocol, need reasons to justify it though. We can add back the configuring options when we introduce a new protocol."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T02:16:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "build/build.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,5 @@\n+use std::error::Error;\n+\n+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {",
+          "body": "I'll remove it later."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T02:17:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "build/grub/scripts/build-grub-image.sh",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,17 @@\n+#! /bin/sh\n+set -eux\n+\n+# Cargo passes the path to the built executable as the first argument.\n+KERNEL=$1\n+\n+# Copy the needed files into an ISO image.\n+mkdir -p target/iso_root/boot",
+          "body": "Good idea. Forgot to do so."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T02:18:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/multiboot2/mod.rs",
+          "line": 190,
+          "diff_hunk": "@@ -0,0 +1,195 @@\n+use alloc::{string::ToString, vec::Vec};\n+use multiboot2::{BootInformation, BootInformationHeader, MemoryAreaType};\n+\n+use super::{\n+    BootloaderAcpiArg, BootloaderFramebufferArg, MemoryRegion, MemoryRegionType, ACPI_RSDP,\n+    BOOTLOADER_NAME, FRAMEBUFFER_INFO, INITRAMFS, KERNEL_COMMANDLINE, MEMORY_REGIONS,\n+};\n+use core::{arch::global_asm, mem::swap};\n+use spin::Once;\n+\n+use crate::{config::PHYS_OFFSET, vm::paddr_to_vaddr};\n+\n+global_asm!(include_str!(\"boot.S\"));\n+\n+static MB2_INFO: Once<BootInformation> = Once::new();\n+\n+pub fn init_bootloader_name() {\n+    BOOTLOADER_NAME.call_once(|| {\n+        MB2_INFO\n+            .get()\n+            .unwrap()\n+            .boot_loader_name_tag()\n+            .expect(\"Bootloader name not found from the Multiboot2 header!\")\n+            .name()\n+            .expect(\"UTF-8 error: failed to parse bootloader name!\")\n+            .to_string()\n+    });\n+}\n+\n+pub fn init_kernel_commandline() {\n+    KERNEL_COMMANDLINE.call_once(|| {\n+        MB2_INFO\n+            .get()\n+            .unwrap()\n+            .command_line_tag()\n+            .expect(\"Kernel commandline not found from the Multiboot2 header!\")\n+            .cmdline()\n+            .expect(\"UTF-8 error: failed to parse kernel commandline!\")\n+            .to_string()\n+    });\n+}\n+\n+pub fn init_initramfs() {\n+    let mb2_module_tag = MB2_INFO\n+        .get()\n+        .unwrap()\n+        .module_tags()\n+        .next()\n+        .expect(\"No Multiboot2 modules found!\");\n+    let base_addr = mb2_module_tag.start_address() as usize;\n+    // We must return a slice composed by VA since kernel should read every in VA.\n+    let base_va = if base_addr < PHYS_OFFSET {\n+        paddr_to_vaddr(base_addr)\n+    } else {\n+        base_addr\n+    };\n+    let length = mb2_module_tag.module_size() as usize;\n+    INITRAMFS.call_once(|| unsafe { core::slice::from_raw_parts(base_va as *const u8, length) });\n+}\n+\n+pub fn init_acpi_rsdp() {\n+    ACPI_RSDP.call_once(|| {\n+        if let Some(v2_tag) = MB2_INFO.get().unwrap().rsdp_v2_tag() {\n+            // check for rsdp v2\n+            BootloaderAcpiArg::Xsdt(v2_tag.xsdt_address())\n+        } else if let Some(v1_tag) = MB2_INFO.get().unwrap().rsdp_v1_tag() {\n+            // fall back to rsdp v1\n+            BootloaderAcpiArg::Rsdt(v1_tag.rsdt_address())\n+        } else {\n+            panic!(\"No ACPI RDSP information found!\");\n+        }\n+    });\n+}\n+\n+pub fn init_framebuffer_info() {\n+    let fb_tag = MB2_INFO.get().unwrap().framebuffer_tag().unwrap().unwrap();\n+    FRAMEBUFFER_INFO.call_once(|| BootloaderFramebufferArg {\n+        address: fb_tag.address() as usize,\n+        width: fb_tag.width() as usize,\n+        height: fb_tag.height() as usize,\n+        bpp: fb_tag.bpp() as usize,\n+    });\n+}\n+\n+impl From<MemoryAreaType> for MemoryRegionType {\n+    fn from(value: MemoryAreaType) -> Self {\n+        match value {\n+            MemoryAreaType::Available => Self::Usable,\n+            MemoryAreaType::Reserved => Self::Reserved,\n+            MemoryAreaType::AcpiAvailable => Self::Reclaimable,\n+            MemoryAreaType::ReservedHibernate => Self::NonVolatileSleep,\n+            _ => Self::BadMemory,\n+        }\n+    }\n+}\n+\n+pub fn init_memory_regions() {\n+    // We should later use regions in `regions_unusable` to truncate all\n+    // regions in `regions_usable`.\n+    // The difference is that regions in `regions_usable` could be used by\n+    // the frame allocator.\n+    let mut regions_usable = Vec::<MemoryRegion>::new();\n+    let mut regions_unusable = Vec::<MemoryRegion>::new();\n+\n+    // Add the regions returned by Grub.\n+    let memory_regions_tag = MB2_INFO\n+        .get()\n+        .unwrap()\n+        .memory_map_tag()\n+        .expect(\"Memory region not found from the Multiboot2 header!\");\n+    let num_memory_regions = memory_regions_tag.memory_areas().len();\n+    for i in 0..num_memory_regions {\n+        let start = memory_regions_tag.memory_areas()[i].start_address();\n+        let end = memory_regions_tag.memory_areas()[i].end_address();\n+        let area_typ: MemoryRegionType = memory_regions_tag.memory_areas()[i].typ().into();\n+        let region = MemoryRegion::new(\n+            start.try_into().unwrap(),\n+            (end - start).try_into().unwrap(),\n+            area_typ,\n+        );\n+        match area_typ {\n+            MemoryRegionType::Usable | MemoryRegionType::Reclaimable => {\n+                regions_usable.push(region);\n+            }\n+            _ => {\n+                regions_unusable.push(region);\n+            }\n+        }\n+    }\n+    // Add the framebuffer region since Grub does not specify it.\n+    let fb_tag = MB2_INFO.get().unwrap().framebuffer_tag().unwrap().unwrap();\n+    let fb = BootloaderFramebufferArg {\n+        address: fb_tag.address() as usize,\n+        width: fb_tag.width() as usize,\n+        height: fb_tag.height() as usize,\n+        bpp: fb_tag.bpp() as usize,\n+    };\n+    regions_unusable.push(MemoryRegion::new(\n+        fb.address,\n+        (fb.width * fb.height * fb.bpp + 7) / 8, // round up when divide with 8 (bits/Byte)\n+        MemoryRegionType::Framebuffer,\n+    ));\n+    // Add the kernel region since Grub does not specify it.\n+    // These are physical addresses provided by the linker script.\n+    extern \"C\" {\n+        fn __kernel_start();\n+        fn __kernel_end();\n+    }\n+    regions_unusable.push(MemoryRegion::new(\n+        __kernel_start as usize,\n+        __kernel_end as usize - __kernel_start as usize,\n+        MemoryRegionType::Kernel,\n+    ));\n+    // Add the boot module region since Grub does not specify it.\n+    let mb2_module_tag = MB2_INFO.get().unwrap().module_tags();\n+    for m in mb2_module_tag {\n+        regions_unusable.push(MemoryRegion::new(\n+            m.start_address() as usize,\n+            m.module_size() as usize,\n+            MemoryRegionType::Module,\n+        ));\n+    }\n+\n+    // `regions_*` are 2 rolling vectors since we are going to truncate\n+    // the regions in a iterative manner.\n+    let mut regions = Vec::<MemoryRegion>::new();\n+    let regions_src = &mut regions_usable;\n+    let regions_dst = &mut regions;\n+    // Truncate the usable regions.\n+    for &r_unusable in &regions_unusable {\n+        regions_dst.clear();\n+        for r_usable in &*regions_src {\n+            regions_dst.append(&mut r_usable.truncate(r_unusable));\n+        }\n+        swap(regions_src, regions_dst);\n+    }\n+\n+    // Initialize with regions_unusable + regions_src\n+    regions_unusable.append(regions_src);\n+    MEMORY_REGIONS.call_once(|| regions_unusable);\n+}\n+\n+extern \"Rust\" {\n+    fn jinux_main() -> !;\n+}\n+\n+#[no_mangle]\n+/// The entry point of Rust code called by inline asm.\n+unsafe extern \"C\" fn boot(boot_magic: u32, boot_params: u64) -> ! {\n+    assert_eq!(boot_magic, 0x36d76289_u32);",
+          "body": "yup, this is not intuitive enough."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T02:20:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/memory_region.rs",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+//! Information of memory regions in the boot phase.\n+//!\n+\n+use align_ext::AlignExt;\n+use alloc::{vec, vec::Vec};\n+\n+use crate::config::PAGE_SIZE;\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The type of initial memory regions that are needed for the kernel.\n+pub enum MemoryRegionType {\n+    /// Maybe points to an unplugged DIMM module. It's bad anyway.\n+    BadMemory = 0,\n+    /// In ACPI spec, this area needs to be preserved when sleeping.\n+    NonVolatileSleep = 1,\n+    /// Reserved by BIOS or bootloader, do not use.\n+    Reserved = 2,\n+    /// The place where kernel sections are loaded.\n+    Kernel = 3,\n+    /// The place where kernel modules (e.g. initrd) are loaded, could be reused.\n+    Module = 4,\n+    /// The memory region provided as the framebuffer.\n+    Framebuffer = 5,\n+    /// Once used in the boot phase. Kernel can reclaim it after initialization.\n+    Reclaimable = 6,\n+    /// Directly usable by the frame allocator.\n+    Usable = 7,\n+}\n+\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+/// The information of initial memory regions that are needed by the kernel.\n+/// The sections are **not** guaranteed to not overlap. The region must be page aligned.\n+pub struct MemoryRegion {\n+    base: usize,\n+    len: usize,\n+    typ: MemoryRegionType,\n+}\n+\n+impl MemoryRegion {\n+    /// Construct a page aligned memory region.\n+    pub fn new(base: usize, len: usize, typ: MemoryRegionType) -> Self {\n+        let aligned_base;\n+        let aligned_end;\n+        match typ {\n+            MemoryRegionType::Usable | MemoryRegionType::Reclaimable => {\n+                // Align shrinked.\n+                aligned_base = base.align_up(PAGE_SIZE);\n+                aligned_end = (base + len).align_down(PAGE_SIZE);\n+            }\n+            _ => {\n+                // Align bloated.\n+                aligned_base = base.align_down(PAGE_SIZE);\n+                aligned_end = (base + len).align_up(PAGE_SIZE);\n+            }\n+        }\n+        MemoryRegion {\n+            base: aligned_base,\n+            len: aligned_end - aligned_base,\n+            typ: typ,\n+        }\n+    }\n+\n+    /// The physical address of the base of the region.\n+    pub fn base(&self) -> usize {\n+        self.base\n+    }\n+\n+    /// The length in bytes of the region.\n+    pub fn len(&self) -> usize {\n+        self.len\n+    }\n+\n+    /// The type of the region.\n+    pub fn typ(&self) -> MemoryRegionType {\n+        self.typ\n+    }\n+\n+    /// Remove range t from self, resulting in 0, 1 or 2 truncated ranges.\n+    /// We need to have this method since memory regions can overlap.\n+    pub fn truncate(&self, t: MemoryRegion) -> Vec<MemoryRegion> {",
+          "body": "Good point."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T02:24:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/multiboot2/boot.S",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,290 @@\n+// The boot header, initial boot setup code, temporary GDT and page tables are\n+// in the boot section. The boot section is mapped writable since kernel may\n+// modify the initial page table.",
+          "body": "https://github.com/nuta/kerla/blob/main/runtime/x64/boot.S\r\nIf you diff those two files you will find it somewhat independent. Though the GDT maybe exactly the same.\r\nI could add both their license and ours into this file."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T02:36:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/mod.rs",
+          "line": 17,
+          "diff_hunk": "@@ -1,6 +1,94 @@\n-mod limine;\n+//! The boot module defines the entrypoints of Jinux and the corresponding\n+//! headers for different bootloaders.\n+//!\n+//! We currently support Multiboot2 and the Limine Boot Protocol. The\n+//! support for Linux boot protocol is on its way.\n+//!\n+//! In this module, we use println! to print information on screen rather\n+//! than logging since the logger is not initialized here.\n+//!\n \n-/// init bootloader\n+#[cfg(feature = \"multiboot2\")]\n+pub mod multiboot2;\n+#[cfg(feature = \"multiboot2\")]\n+use self::multiboot2::*;\n+\n+pub mod memory_region;\n+pub use memory_region::*;",
+          "body": "The use of `use self::multiboot2::*;` is a way to re-export APIs since we may choose to use any boot protocols in the future. Just as we do when we configure the x86 architecture. But there exists another mannered approach using [cfg_if](https://crates.io/crates/cfg-if). [My Example](https://github.com/junyang-zh/Runik/blob/master/runik/src/arch/mod.rs). Then you do not need to re-export in the arch module like `use x86::*;`.\r\n\r\n`pub use memory_region::*;` is screwed, I commit. I'll try to fix."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T03:04:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/mod.rs",
+          "line": 17,
+          "diff_hunk": "@@ -1,6 +1,94 @@\n-mod limine;\n+//! The boot module defines the entrypoints of Jinux and the corresponding\n+//! headers for different bootloaders.\n+//!\n+//! We currently support Multiboot2 and the Limine Boot Protocol. The\n+//! support for Linux boot protocol is on its way.\n+//!\n+//! In this module, we use println! to print information on screen rather\n+//! than logging since the logger is not initialized here.\n+//!\n \n-/// init bootloader\n+#[cfg(feature = \"multiboot2\")]\n+pub mod multiboot2;\n+#[cfg(feature = \"multiboot2\")]\n+use self::multiboot2::*;\n+\n+pub mod memory_region;\n+pub use memory_region::*;",
+          "body": "Yes, the case of `use self::multiboot2::*;` is different from `use memory_region::*;`. But still, I think it is more clear to import APIs explicitly from `multiboot2` module, as shown below.\r\n\r\n```rust\r\ncfg_if! {\r\n    if #[cfg(feature = \"multiboot2\")] {\r\n        mod multiboot2;\r\n        use self::multiboot2::{init_bootloader_name, init_kernel_commandline, /* more */};\r\n    } else if #[cfg(feature = \"linux_boot\")] {\r\n        mod linux;\r\n        use self::linux::{init_bootloader_name, init_kernel_commandline, /* more */};\r\n    } else {\r\n        compile_error!(\"At least one boot protocol must be supported\");\r\n    }\r\n}\r\n\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T03:13:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "Cargo.toml",
+          "line": 11,
+          "diff_hunk": "@@ -8,8 +8,7 @@ name = \"jinux\"\n path = \"kernel/main.rs\"\n \n [dependencies]\n-limine = \"0.1.10\"\n-jinux-frame = { path = \"framework/jinux-frame\" }\n+jinux-frame = { path = \"framework/jinux-frame\", features = [\"multiboot2\"] }",
+          "body": "I am ok with having a `multiboot2` feature although I am a bit of dubious as to whether such \"flexibility\" (making multiboot2 support a feature) is actually a good \"investment\" (the time and energy you have put into, the extra complexity of using cfg statements, and the future burden of maintaining it as a feature).\r\n\r\nMy understanding is that multiboot support can co-exist with other boot protocols like Linux. The code size is not a concern. And the multiboot support does not seem to be a fragile feature that is likely to get broken. So I can't foresee any use case where the multiboot support should be disabled. If it is not to be disabled, why bother making it a feature?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-21T03:25:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "Cargo.toml",
+          "line": 11,
+          "diff_hunk": "@@ -8,8 +8,7 @@ name = \"jinux\"\n path = \"kernel/main.rs\"\n \n [dependencies]\n-limine = \"0.1.10\"\n-jinux-frame = { path = \"framework/jinux-frame\" }\n+jinux-frame = { path = \"framework/jinux-frame\", features = [\"multiboot2\"] }",
+          "body": "Okay, I may be too aware of flexibility and code size."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-22T03:52:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/multiboot2/mod.rs",
+          "line": 182,
+          "diff_hunk": "@@ -0,0 +1,199 @@\n+use alloc::{string::ToString, vec::Vec};\n+use multiboot2::{BootInformation, BootInformationHeader, MemoryAreaType};\n+\n+use super::{\n+    BootloaderAcpiArg, BootloaderFramebufferArg, MemoryRegion, MemoryRegionType, ACPI_RSDP,\n+    BOOTLOADER_NAME, FRAMEBUFFER_INFO, INITRAMFS, KERNEL_COMMANDLINE, MEMORY_REGIONS,\n+};\n+use core::{arch::global_asm, mem::swap};\n+use spin::Once;\n+\n+use crate::{config::PHYS_OFFSET, vm::paddr_to_vaddr};\n+\n+global_asm!(include_str!(\"boot.S\"));\n+\n+const MULTIBOOT2_ENTRY_MAGIC: u32 = 0x36d76289;\n+\n+static MB2_INFO: Once<BootInformation> = Once::new();\n+\n+pub fn init_bootloader_name() {\n+    BOOTLOADER_NAME.call_once(|| {\n+        MB2_INFO\n+            .get()\n+            .unwrap()\n+            .boot_loader_name_tag()\n+            .expect(\"Bootloader name not found from the Multiboot2 header!\")\n+            .name()\n+            .expect(\"UTF-8 error: failed to parse bootloader name!\")\n+            .to_string()\n+    });\n+}\n+\n+pub fn init_kernel_commandline() {\n+    KERNEL_COMMANDLINE.call_once(|| {\n+        MB2_INFO\n+            .get()\n+            .unwrap()\n+            .command_line_tag()\n+            .expect(\"Kernel commandline not found from the Multiboot2 header!\")\n+            .cmdline()\n+            .expect(\"UTF-8 error: failed to parse kernel commandline!\")\n+            .to_string()\n+    });\n+}\n+\n+pub fn init_initramfs() {\n+    let mb2_module_tag = MB2_INFO\n+        .get()\n+        .unwrap()\n+        .module_tags()\n+        .next()\n+        .expect(\"No Multiboot2 modules found!\");\n+    let base_addr = mb2_module_tag.start_address() as usize;\n+    // We must return a slice composed by VA since kernel should read every in VA.\n+    let base_va = if base_addr < PHYS_OFFSET {\n+        paddr_to_vaddr(base_addr)\n+    } else {\n+        base_addr\n+    };\n+    let length = mb2_module_tag.module_size() as usize;\n+    INITRAMFS.call_once(|| unsafe { core::slice::from_raw_parts(base_va as *const u8, length) });\n+}\n+\n+pub fn init_acpi_rsdp() {\n+    ACPI_RSDP.call_once(|| {\n+        if let Some(v2_tag) = MB2_INFO.get().unwrap().rsdp_v2_tag() {\n+            // check for rsdp v2\n+            BootloaderAcpiArg::Xsdt(v2_tag.xsdt_address())\n+        } else if let Some(v1_tag) = MB2_INFO.get().unwrap().rsdp_v1_tag() {\n+            // fall back to rsdp v1\n+            BootloaderAcpiArg::Rsdt(v1_tag.rsdt_address())\n+        } else {\n+            panic!(\"No ACPI RDSP information found!\");\n+        }\n+    });\n+}\n+\n+pub fn init_framebuffer_info() {\n+    let fb_tag = MB2_INFO.get().unwrap().framebuffer_tag().unwrap().unwrap();\n+    FRAMEBUFFER_INFO.call_once(|| BootloaderFramebufferArg {\n+        address: fb_tag.address() as usize,\n+        width: fb_tag.width() as usize,\n+        height: fb_tag.height() as usize,\n+        bpp: fb_tag.bpp() as usize,\n+    });\n+}\n+\n+impl From<MemoryAreaType> for MemoryRegionType {\n+    fn from(value: MemoryAreaType) -> Self {\n+        match value {\n+            MemoryAreaType::Available => Self::Usable,\n+            MemoryAreaType::Reserved => Self::Reserved,\n+            MemoryAreaType::AcpiAvailable => Self::Reclaimable,\n+            MemoryAreaType::ReservedHibernate => Self::NonVolatileSleep,\n+            _ => Self::BadMemory,\n+        }\n+    }\n+}\n+\n+pub fn init_memory_regions() {\n+    // We should later use regions in `regions_unusable` to truncate all\n+    // regions in `regions_usable`.\n+    // The difference is that regions in `regions_usable` could be used by\n+    // the frame allocator.\n+    let mut regions_usable = Vec::<MemoryRegion>::new();\n+    let mut regions_unusable = Vec::<MemoryRegion>::new();\n+\n+    // Add the regions returned by Grub.\n+    let memory_regions_tag = MB2_INFO\n+        .get()\n+        .unwrap()\n+        .memory_map_tag()\n+        .expect(\"Memory region not found from the Multiboot2 header!\");\n+    let num_memory_regions = memory_regions_tag.memory_areas().len();\n+    for i in 0..num_memory_regions {\n+        let start = memory_regions_tag.memory_areas()[i].start_address();\n+        let end = memory_regions_tag.memory_areas()[i].end_address();\n+        let area_typ: MemoryRegionType = memory_regions_tag.memory_areas()[i].typ().into();\n+        let region = MemoryRegion::new(\n+            start.try_into().unwrap(),\n+            (end - start).try_into().unwrap(),\n+            area_typ,\n+        );\n+        match area_typ {\n+            MemoryRegionType::Usable | MemoryRegionType::Reclaimable => {\n+                regions_usable.push(region);\n+            }\n+            _ => {\n+                regions_unusable.push(region);\n+            }\n+        }\n+    }\n+    // Add the framebuffer region since Grub does not specify it.\n+    let fb_tag = MB2_INFO.get().unwrap().framebuffer_tag().unwrap().unwrap();\n+    let fb = BootloaderFramebufferArg {\n+        address: fb_tag.address() as usize,\n+        width: fb_tag.width() as usize,\n+        height: fb_tag.height() as usize,\n+        bpp: fb_tag.bpp() as usize,\n+    };\n+    regions_unusable.push(MemoryRegion::new(\n+        fb.address,\n+        (fb.width * fb.height * fb.bpp + 7) / 8, // round up when divide with 8 (bits/Byte)\n+        MemoryRegionType::Framebuffer,\n+    ));\n+    // Add the kernel region since Grub does not specify it.\n+    // These are physical addresses provided by the linker script.\n+    extern \"C\" {\n+        fn __kernel_start();\n+        fn __kernel_end();\n+    }\n+    regions_unusable.push(MemoryRegion::new(\n+        __kernel_start as usize,\n+        __kernel_end as usize - __kernel_start as usize,\n+        MemoryRegionType::Kernel,\n+    ));\n+    // Add the boot module region since Grub does not specify it.\n+    let mb2_module_tag = MB2_INFO.get().unwrap().module_tags();\n+    for m in mb2_module_tag {\n+        regions_unusable.push(MemoryRegion::new(\n+            m.start_address() as usize,\n+            m.module_size() as usize,\n+            MemoryRegionType::Module,\n+        ));\n+    }\n+\n+    // `regions_*` are 2 rolling vectors since we are going to truncate\n+    // the regions in a iterative manner.\n+    let mut regions = Vec::<MemoryRegion>::new();\n+    let regions_src = &mut regions_usable;\n+    let regions_dst = &mut regions;\n+    // Truncate the usable regions.\n+    for &r_unusable in &regions_unusable {\n+        regions_dst.clear();\n+        for r_usable in &*regions_src {\n+            regions_dst.append(&mut r_usable.truncate(&r_unusable));\n+        }\n+        swap(regions_src, regions_dst);\n+    }\n+\n+    // Initialize with regions_unusable + regions_src\n+    regions_unusable.append(regions_src);\n+    MEMORY_REGIONS.call_once(|| regions_unusable);",
+          "body": "Taking at the surface value, the code looks like `MEMORY_REGIONS` only contains `regions_unusable`.\r\n\r\nTo improve readability, the code can be refactored this way.\r\n\r\n```rust\r\n\r\n\r\nMEMORY_REGIONS.call_once(move || {\r\n    let mut all_regions = regions_unusable;\r\n    all_regions.append(regions_usable);\r\n    all_regions\r\n});\r\n```"
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/memory_region.rs",
+          "line": 54,
+          "diff_hunk": "@@ -0,0 +1,125 @@\n+//! Information of memory regions in the boot phase.\n+//!\n+\n+use align_ext::AlignExt;\n+use alloc::{vec, vec::Vec};\n+\n+use crate::config::PAGE_SIZE;\n+\n+/// The type of initial memory regions that are needed for the kernel.\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+pub enum MemoryRegionType {\n+    /// Maybe points to an unplugged DIMM module. It's bad anyway.\n+    BadMemory = 0,\n+    /// In ACPI spec, this area needs to be preserved when sleeping.\n+    NonVolatileSleep = 1,\n+    /// Reserved by BIOS or bootloader, do not use.\n+    Reserved = 2,\n+    /// The place where kernel sections are loaded.\n+    Kernel = 3,\n+    /// The place where kernel modules (e.g. initrd) are loaded, could be reused.\n+    Module = 4,\n+    /// The memory region provided as the framebuffer.\n+    Framebuffer = 5,\n+    /// Once used in the boot phase. Kernel can reclaim it after initialization.\n+    Reclaimable = 6,\n+    /// Directly usable by the frame allocator.\n+    Usable = 7,\n+}\n+\n+/// The information of initial memory regions that are needed by the kernel.\n+/// The sections are **not** guaranteed to not overlap. The region must be page aligned.\n+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]\n+pub struct MemoryRegion {\n+    base: usize,\n+    len: usize,\n+    typ: MemoryRegionType,\n+}\n+\n+impl MemoryRegion {\n+    /// Construct a page aligned memory region.\n+    pub fn new(base: usize, len: usize, typ: MemoryRegionType) -> Self {\n+        let aligned_base;\n+        let aligned_end;\n+        match typ {\n+            MemoryRegionType::Usable | MemoryRegionType::Reclaimable => {\n+                // Align shrinked. These regions may be used by the frame allocator.\n+                aligned_base = base.align_up(PAGE_SIZE);\n+                aligned_end = (base + len).align_down(PAGE_SIZE);\n+            }\n+            _ => {\n+                // We can align other regions in a bloated manner since we do not\n+                // use MemoryRegion as a way to deliver objects. They are just\n+                // markers of untouchable memory areas or areas that need special\n+                // treatments.",
+          "body": "Do not write good comments for bad code 😃 \r\n\r\nIt is confusing to put the shrinking and bloating logic here. The shrinking logic is ultimately required by the frame allocator because it must not allocate partially-usable frames. So if the shrinking logic is inside the frame allocators, you don't have to explain it (as done in the comments above).\r\n\r\nThe bloating logic is... actually I don't think it is really needed. When the frame allocator is to be initialized, usable memory regions have been truncated by unusable regions. Since the usable memory regions may or may not be page aligned, the frame allocator must shrink them. The frame allocator does not need to take into account the unusable memory regions. Not to mention bloating them up.\r\n\r\nFrom the perspective of correctness, the memory regions should still not be shrinked or bloated. The `boot::get_memory_regions` API may be used by users other than the frame allocator. For example, the driver of framebuffer-based display may decide to query the `boot::get_memory_regions` API to get the region of framebuffer. But the size of region has been \"bloated\", which may mislead the driver and cause correctness issues."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/mod.rs",
+          "line": 17,
+          "diff_hunk": "@@ -1,6 +1,94 @@\n-mod limine;\n+//! The boot module defines the entrypoints of Jinux and the corresponding\n+//! headers for different bootloaders.\n+//!\n+//! We currently support Multiboot2 and the Limine Boot Protocol. The\n+//! support for Linux boot protocol is on its way.\n+//!\n+//! In this module, we use println! to print information on screen rather\n+//! than logging since the logger is not initialized here.\n+//!\n \n-/// init bootloader\n+#[cfg(feature = \"multiboot2\")]\n+pub mod multiboot2;\n+#[cfg(feature = \"multiboot2\")]\n+use self::multiboot2::*;\n+\n+pub mod memory_region;\n+pub use memory_region::*;",
+          "body": "Is this issue to be fixed?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-24T07:05:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/mod.rs",
+          "line": 17,
+          "diff_hunk": "@@ -1,6 +1,94 @@\n-mod limine;\n+//! The boot module defines the entrypoints of Jinux and the corresponding\n+//! headers for different bootloaders.\n+//!\n+//! We currently support Multiboot2 and the Limine Boot Protocol. The\n+//! support for Linux boot protocol is on its way.\n+//!\n+//! In this module, we use println! to print information on screen rather\n+//! than logging since the logger is not initialized here.\n+//!\n \n-/// init bootloader\n+#[cfg(feature = \"multiboot2\")]\n+pub mod multiboot2;\n+#[cfg(feature = \"multiboot2\")]\n+use self::multiboot2::*;\n+\n+pub mod memory_region;\n+pub use memory_region::*;",
+          "body": "Yes, work in progress. The task of fixing this issue is preempted by the CI task. QwQ"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-07-24T08:31:29Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

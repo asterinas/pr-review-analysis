@@ -1,0 +1,402 @@
+{
+  "number": 2100,
+  "title": "Re-organize some code in `aster_systree` and fix some bugs ",
+  "url": "https://github.com/asterinas/asterinas/pull/2100",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-05-23T09:43:00Z",
+  "merged_at": "2025-06-09T03:13:48Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-26T02:58:21Z",
+      "body": "Thank you for your efforts! The newly added APIs for incorporating nodes into sysfs seem fine to me. However, I'm not familiar with the sysfs implementation, so I can't assess the appropriateness of the changes made to the internal sysfs APIs. \r\n\r\n",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/attr.rs",
+          "line": 3,
+          "diff_hunk": "@@ -1,9 +1,12 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use alloc::collections::BTreeMap;\n+#![expect(clippy::type_complexity)]",
+          "body": "Please avoid adding such module-level lint attributes. Instead, you can choose to:\r\n\r\n1. Add the lint attribute to each individual usage;\r\n2. Use a type alias or trait alias."
+        },
+        {
+          "path": "kernel/comps/systree/src/attr.rs",
+          "line": 55,
+          "diff_hunk": "@@ -29,23 +32,56 @@ impl Default for SysAttrFlags {\n \n /// An attribute may be fetched or updated via the methods of `SysNode`\n /// such as `SysNode::read_attr` and  `SysNode::write_attr`.\n-#[derive(Debug, Clone)]\n+#[derive(Clone)]\n pub struct SysAttr {\n     /// Local ID within the node's `SysAttrSet`. Unique within the set.\n     id: u8,\n     /// The name of the attribute. Used to look up the attribute in a `SysAttrSet`.\n     name: SysStr,\n     /// Flags defining the behavior and permissions of the attribute.\n     flags: SysAttrFlags,\n-    // Potentially add read/write handler functions or trait objects later\n-    // read_handler: fn(...) -> Result<usize>,\n-    // write_handler: fn(...) -> Result<usize>,\n+    /// Function to handle reading the attribute.\n+    read_handler: Arc<dyn Fn(&mut VmWriter) -> Result<usize> + Send + Sync>,\n+    /// Function to handle writing to the attribute.\n+    write_handler: Arc<dyn Fn(&mut VmReader) -> Result<usize> + Send + Sync>,\n+}\n+\n+impl Debug for SysAttr {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        f.debug_struct(\"SysAttr\")\n+            .field(\"id\", &self.id)\n+            .field(\"name\", &self.name)\n+            .field(\"flags\", &self.flags)\n+            .finish()",
+          "body": "Use `finish_nonexhausitive` instead of `finish`"
+        },
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 145,
+          "diff_hunk": "@@ -104,10 +105,47 @@ impl<C: SysObj + ?Sized> SysBranchNodeFields<C> {\n         Ok(())\n     }\n \n-    pub fn remove_child(&self, child_name: &str) -> Option<Arc<C>> {\n+    pub fn remove_child(&self, child_name: &str) -> Option<Arc<dyn SysObj>> {\n         let mut children = self.children.write();\n         children.remove(child_name)\n     }\n+\n+    pub fn visit_child_with(&self, name: &str, f: &mut dyn FnMut(Option<&dyn SysNode>)) {\n+        let children_guard = self.children.read();\n+        children_guard\n+            .get(name)\n+            .map(|child| {\n+                if let Some(node_ref) = child.arc_as_node().as_deref() {\n+                    f(Some(node_ref));\n+                } else {\n+                    f(None);\n+                }\n+            })\n+            .unwrap_or_else(|| f(None));\n+    }\n+\n+    pub fn visit_children_with(\n+        &self,\n+        _min_id: u64,\n+        f: &mut dyn FnMut(&Arc<dyn SysObj>) -> Option<()>,\n+    ) {\n+        let children_guard = self.children.read();\n+        for child_arc in children_guard.values() {\n+            if f(child_arc).is_none() {\n+                break;\n+            }\n+        }\n+    }\n+\n+    pub fn child(&self, name: &str) -> Option<Arc<dyn SysObj>> {\n+        let children = self.children.read();\n+        children.get(name).cloned()\n+    }\n+\n+    pub fn children(&self) -> Vec<Arc<dyn SysObj>> {",
+          "body": "children -> get_children\r\nchild -> get_child"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T05:04:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 391,
+          "diff_hunk": "@@ -373,14 +376,21 @@ impl Inode for SysFsInode {\n         self.read_direct_at(offset, buf)\n     }\n \n-    fn read_direct_at(&self, _offset: usize, buf: &mut VmWriter) -> Result<usize> {\n-        // TODO: it is unclear whether we should simply ignore the offset\n-        // or report errors if it is non-zero.\n-\n+    fn read_direct_at(&self, offset: usize, buf: &mut VmWriter) -> Result<usize> {\n         let InnerNode::Attr(attr, leaf) = &self.inner_node else {\n             return Err(Error::new(Errno::EINVAL));\n         };\n \n+        // Return zero if the `offset` is non-zero.\n+        //\n+        // The offset will be non-zero when doing some read operations that will determine\n+        // whether to proceed with the next read operation based on whether the current length\n+        // of the reading result is zero. In this situation, after the first read operation,\n+        // there will be a second read operation with a non-zero offset.\n+        if offset != 0 {\n+            return Ok(0);",
+          "body": "Did you test Linux's behaviors for non-zero offsets or read Linux's source code? I am not entirely sure that this is the correct behavior."
+        },
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 509,
+          "diff_hunk": "@@ -496,7 +506,7 @@ impl Inode for SysFsInode {\n                 }\n             }\n             count += 1;\n-            last_ino = dentry.ino;\n+            last_ino = max(last_ino, dentry.ino);",
+          "body": "This is a good catch.\r\n\r\nIn addition, I don't think the return value is correct.\r\n\r\n```rust\r\n            // Return absolute offset instead of an increment\r\n            Ok((last_ino + 1) as usize)\r\n```\r\n\r\nIn my original draft code, the returned value is the increment. I don't know why Fabing changed the semantics of the returned value.\r\n\r\nFurthermore, I don't think the call to `new_dentry_iter` should be provided with `start_ino` plus 1, rather than simply `start_ino`."
+        },
+        {
+          "path": "kernel/comps/systree/Cargo.toml",
+          "line": 12,
+          "diff_hunk": "@@ -9,6 +9,7 @@ edition = \"2021\"\n bitflags = \"2.5\"\n ostd = { path = \"../../../ostd\" }\n component = { path = \"../../libs/comp-sys/component\" }\n+inherit-methods-macro = {git = \"https://github.com/asterinas/inherit-methods-macro\", rev = \"98f7e3e\"}",
+          "body": "Add a whitespace between `{` and `git`"
+        },
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 189,
+          "diff_hunk": "@@ -128,11 +165,67 @@ impl SymlinkNodeFields {\n         self.base.id()\n     }\n \n-    pub fn name(&self) -> &str {\n+    pub fn name(&self) -> SysStr {\n         self.base.name()\n     }\n \n     pub fn target_path(&self) -> &str {\n         &self.target_path\n     }\n }\n+\n+/// A macro to automatically generate `arc_as_XXX` methods and `as_any` for [`SysObj`] trait implementation.\n+///\n+///\n+/// # Usage\n+/// ```rust\n+/// // `MyStruct` will implemented `SysNode` and `SysBranchNode` trait.\n+///\n+/// impl SysObj for MyStruct {\n+///     impl_arc_as!(node, branch); // Generates `as_any`, `arc_as_node`, and `arc_as_branch`\n+/// }\n+/// ```\n+///\n+/// **Note**: The struct must have a `self_ref: Weak<Self>` field for reference upgrades.",
+          "body": "Name this variable `weak_self`, which is more accurate than `self_ref`."
+        },
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 70,
+          "diff_hunk": "@@ -64,12 +65,12 @@ impl SysNormalNodeFields {\n }\n \n #[derive(Debug)]\n-pub struct SysBranchNodeFields<C: SysObj + ?Sized> {\n+pub struct SysBranchNodeFields {\n     base: SysNormalNodeFields,\n-    pub children: RwLock<BTreeMap<SysStr, Arc<C>>>,\n+    pub children: RwLock<BTreeMap<SysStr, Arc<dyn SysObj>>>,",
+          "body": "Why do you want to erase the type? In general, we should strive to keep the concrete type information and only erase them by casting objects to trait objects when we have to.\r\n\r\n```rust\r\npub struct SysBranchNodeFields<C: ?Sized> {\r\n```\r\n\r\nAnd since we can mark `C` as `?Sized`, we can actually provide `dyn SysObj` as the `C` type parameter."
+        },
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 191,
+          "diff_hunk": "@@ -128,11 +165,67 @@ impl SymlinkNodeFields {\n         self.base.id()\n     }\n \n-    pub fn name(&self) -> &str {\n+    pub fn name(&self) -> SysStr {\n         self.base.name()\n     }\n \n     pub fn target_path(&self) -> &str {\n         &self.target_path\n     }\n }\n+\n+/// A macro to automatically generate `arc_as_XXX` methods and `as_any` for [`SysObj`] trait implementation.\n+///\n+///\n+/// # Usage\n+/// ```rust\n+/// // `MyStruct` will implemented `SysNode` and `SysBranchNode` trait.\n+///\n+/// impl SysObj for MyStruct {\n+///     impl_arc_as!(node, branch); // Generates `as_any`, `arc_as_node`, and `arc_as_branch`\n+/// }\n+/// ```\n+///\n+/// **Note**: The struct must have a `self_ref: Weak<Self>` field for reference upgrades.\n+#[macro_export]\n+macro_rules! impl_arc_as {",
+          "body": "First of all, this macro name is not self-describing to me.\r\n\r\nSecond, the original method names desire a second thought.\r\n\r\n```rust\r\npub trait SysObj {\r\n    /// Returns a reference to this object as `Any` for downcasting.\r\n    fn as_any(&self) -> &dyn Any;\r\n\r\n    /// Attempts to get an Arc to this object as a `SysSymlink`.\r\n    fn arc_as_symlink(&self) -> Option<Arc<dyn SysSymlink>> {\r\n        None\r\n    }\r\n\r\n    /// Attempts to get an Arc to this object as a `SysNode`.\r\n    fn arc_as_node(&self) -> Option<Arc<dyn SysNode>> {\r\n        None\r\n    }\r\n\r\n    /// Attempts to get an Arc to this object as a `SysBranchNode`.\r\n    fn arc_as_branch(&self) -> Option<Arc<dyn SysBranchNode>> {\r\n        None\r\n    }\r\n}\r\n```\r\n\r\nBoth the method name and its description (\"get an Arc to this object as a `XxxNode`\") do not sound like a correct English. I suggest renaming the methods and rewriting their descriptions as follows.\r\n\r\n```rust\r\npub trait SysObj {\r\n    /// Returns a reference to a trait object of `Any`.\r\n    fn as_any(&self) -> &dyn Any;\r\n\r\n    /// Casts this object to a trait object of `SysTree` symlink.\r\n    fn cast_to_symlink(&self) -> Option<Arc<dyn SysSymlink>> {\r\n        None\r\n    }\r\n\r\n    /// Casts this object to a trait object of a `SysTree` node.\r\n    fn cast_to_node(&self) -> Option<Arc<dyn SysNode>> {\r\n        None\r\n    }\r\n\r\n    /// Casts this object to a trait object of a `SysTree` branch node.\r\n    fn cast_to_branch(&self) -> Option<Arc<dyn SysBranchNode>> {\r\n        None\r\n    }\r\n}\r\n```\r\n\r\nI choose the two verbs, `as` and `cast`, to let the user aware of `as_xx` method is light-weight, while `cast_to_xxx` methods are more expensive.\r\n\r\nThird, the macro's interface should be simplified because it tries to handle some impossible combinations. For example, `impl_arc_as!(node, branch, symlink)` does not make any sense. In fact, because a node is either a branch, a node, or a symlink. So there are only three valid input combinations for `impl_arc_as`, which are:\r\n1. `node, branch`\r\n2. `node`\r\n3. `symlink`\r\n\r\nSo basically, you should have three macros:\r\n1. `impl_cast_methods_for_branch`\r\n2. `impl_cast_methods_for_node`\r\n3. `impl_cast_methods_for_symlink`\r\n"
+        },
+        {
+          "path": "kernel/comps/systree/src/tree.rs",
+          "line": 35,
+          "diff_hunk": "@@ -32,11 +30,12 @@ impl SysTree {\n     /// and standard subdirectories like \"devices\", \"block\", \"kernel\".\n     /// This is intended to be called once for the singleton.\n     pub(crate) fn new() -> Self {\n+        let name = \"\"; // Only the root has an empty name\n+        let attr_set = SysAttrSet::new_empty(); // The root has no attributes\n+        let fields = SysBranchNodeFields::new(name.to_string().into(), attr_set);",
+          "body": "Do not call `to_string` when you can `Cow` from a static string."
+        },
+        {
+          "path": "kernel/comps/systree/src/tree.rs",
+          "line": 54,
+          "diff_hunk": "@@ -49,21 +48,21 @@ impl SysTree {\n     }\n }\n \n+/// The root node in the `SysTree`.\n+///\n+/// A `RootNode` can work like a branching node, allowing to add additional nodes\n+/// as its children. When a `RootNode` has no child nodes, it is treated as a leaf node.",
+          "body": "> When a `RootNode` has no child nodes, it is treated as a leaf node.\r\n\r\nWhy do you want to treat the root node as a leaf node? This is quite confusing to me. If this struct is intended to represent more than the root node of a systree, then we should stop calling it `RootNode`. Do you have any more use cases in mind? The `RootNode`'s constructor method is private. So I don't know how could there be any more users.\r\n\r\nTo be honest, I didn't notice the if-children-is-empty branch in the `type_` method in the PR review that included this code in the first place. What is the purpose?\r\n\r\n```rust\r\n    fn type_(&self) -> SysNodeType {\r\n        if self.fields.children.read().is_empty() {\r\n            return SysNodeType::Leaf;\r\n        }\r\n        SysNodeType::Branch\r\n    }\r\n```\r\n\r\nThis implementation is completely wrong. The type of a node is determined when the node is created and can't be changed afterwards. The node type tells whether a node can be down casted to the corresponding trait object. Even if a branch node does not have any children at the moment, it is still a branch node because it may add children in the future. And it still implements `SysBranchNode`."
+        },
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 36,
+          "diff_hunk": "@@ -31,8 +32,8 @@ impl SysObjFields {\n         &self.id\n     }\n \n-    pub fn name(&self) -> &str {\n-        self.name.deref()\n+    pub fn name(&self) -> SysStr {\n+        self.name.clone()",
+          "body": "We should not force the user to `clone` if it can be avoided. If a method does the `clone` internally, the user won't be able to avoid it.\r\n\r\n```rust\r\n    pub fn name(&self) -> &SysStr {\r\n        &self.name\r\n```\r\n\r\nOn the other hand, if the interface is defined as above, then the caller will have a choice on whether or not she wants to have a owned version."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T05:41:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 391,
+          "diff_hunk": "@@ -373,14 +376,21 @@ impl Inode for SysFsInode {\n         self.read_direct_at(offset, buf)\n     }\n \n-    fn read_direct_at(&self, _offset: usize, buf: &mut VmWriter) -> Result<usize> {\n-        // TODO: it is unclear whether we should simply ignore the offset\n-        // or report errors if it is non-zero.\n-\n+    fn read_direct_at(&self, offset: usize, buf: &mut VmWriter) -> Result<usize> {\n         let InnerNode::Attr(attr, leaf) = &self.inner_node else {\n             return Err(Error::new(Errno::EINVAL));\n         };\n \n+        // Return zero if the `offset` is non-zero.\n+        //\n+        // The offset will be non-zero when doing some read operations that will determine\n+        // whether to proceed with the next read operation based on whether the current length\n+        // of the reading result is zero. In this situation, after the first read operation,\n+        // there will be a second read operation with a non-zero offset.\n+        if offset != 0 {\n+            return Ok(0);",
+          "body": "I tested some Linux's behaviors and found that they are just the same as other `read()` call, which returns the content from the `offset` position. Now I think we should pass the `offset` to `read_attr`, in which users can generate the content to be read, and return the portion starting from the `offset`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T05:50:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/tree.rs",
+          "line": 54,
+          "diff_hunk": "@@ -49,21 +48,21 @@ impl SysTree {\n     }\n }\n \n+/// The root node in the `SysTree`.\n+///\n+/// A `RootNode` can work like a branching node, allowing to add additional nodes\n+/// as its children. When a `RootNode` has no child nodes, it is treated as a leaf node.",
+          "body": "I see, I had a misunderstanding about the node type here."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T06:23:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 509,
+          "diff_hunk": "@@ -496,7 +506,7 @@ impl Inode for SysFsInode {\n                 }\n             }\n             count += 1;\n-            last_ino = dentry.ino;\n+            last_ino = max(last_ino, dentry.ino);",
+          "body": "Indeed, I'm curious how can the `offset` parameter make sense if `dentry.ino`s are not properly ordered?\r\n\r\nUsing `max` here seems to indicate that the `dentry.ino`s are randomly ordered, or am I missing anything?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T06:23:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/tree.rs",
+          "line": 54,
+          "diff_hunk": "@@ -49,21 +48,21 @@ impl SysTree {\n     }\n }\n \n+/// The root node in the `SysTree`.\n+///\n+/// A `RootNode` can work like a branching node, allowing to add additional nodes\n+/// as its children. When a `RootNode` has no child nodes, it is treated as a leaf node.",
+          "body": "The original implementation of `type_` for `RootNode` has surprised me very much, too. That's quite strange."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T06:27:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 36,
+          "diff_hunk": "@@ -31,8 +32,8 @@ impl SysObjFields {\n         &self.id\n     }\n \n-    pub fn name(&self) -> &str {\n-        self.name.deref()\n+    pub fn name(&self) -> SysStr {\n+        self.name.clone()",
+          "body": "I would suggest to just return `&str` via [`Cow::as_ref`](https://doc.rust-lang.org/std/borrow/enum.Cow.html#method.as_ref).\r\n\r\nA `&Cow` is a pointer to another pointer, which (i) does not make much sense and (ii) does not help the caller anything.\r\n\r\nFor example, if the caller wants a `String`, it will still need to clone. `&Cow` cannot help at all."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T06:51:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 509,
+          "diff_hunk": "@@ -496,7 +506,7 @@ impl Inode for SysFsInode {\n                 }\n             }\n             count += 1;\n-            last_ino = dentry.ino;\n+            last_ino = max(last_ino, dentry.ino);",
+          "body": "From my observation, the iterator obtained from `new_dentry_iter` does not guarantee that the traversed `dentry.ino` values are in order. \r\n\r\n> how can the offset parameter make sense if dentry.inos are not properly ordered?\r\n\r\nCould you explain it in more detail? Based on the comments in `readdir_at`, the semantic meaning of `offset` is primarily to avoid getting duplicated entries. Combined with the filtering functionality in `new_dentry_iter`, I believe this property can still be achieved."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T07:12:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 509,
+          "diff_hunk": "@@ -496,7 +506,7 @@ impl Inode for SysFsInode {\n                 }\n             }\n             count += 1;\n-            last_ino = dentry.ino;\n+            last_ino = max(last_ino, dentry.ino);",
+          "body": "> Could you explain it in more detail? Based on the comments in `readdir_at`, the semantic meaning of `offset` is primarily to avoid getting duplicated entries. Combined with the filtering functionality in `new_dentry_iter`, I believe this property can still be achieved.\r\n\r\n```rust\r\n        while let Some(dentry) = iter.next() {\r\n```\r\n\r\nLet's assume that the iterator yields `Dentry(A, ino=1), Dentry(B, ino=5), Dentry(C, ino=3), Dentry(D, ino=10)`.\r\n\r\n - The first call `readdir_at(offset=0)` successfully writes the first two items, i.e., A and B.\r\n - `B.ino=5`, so the second call `readdir_at(offset=5+1)` will only write the last item, i.e., D.\r\n - So neither the first call nor the second call will write the third item, i.e., C.\r\n   - This is because `C.ino=3` which is smaller than `B.ino=5` but `C` is sorted after `B`. "
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T07:58:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 509,
+          "diff_hunk": "@@ -496,7 +506,7 @@ impl Inode for SysFsInode {\n                 }\n             }\n             count += 1;\n-            last_ino = dentry.ino;\n+            last_ino = max(last_ino, dentry.ino);",
+          "body": "I see, this is a problem. I think there may be two choices: one is to let `new_dentry_iter` guarantees the order, but I don't know how to do yet... the other is collect the iter into a vector or something and sort it. This is a little bit ugly but I think it will not take too much cost since a node should not have thousands of attributes."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T08:04:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 70,
+          "diff_hunk": "@@ -64,12 +65,12 @@ impl SysNormalNodeFields {\n }\n \n #[derive(Debug)]\n-pub struct SysBranchNodeFields<C: SysObj + ?Sized> {\n+pub struct SysBranchNodeFields {\n     base: SysNormalNodeFields,\n-    pub children: RwLock<BTreeMap<SysStr, Arc<C>>>,\n+    pub children: RwLock<BTreeMap<SysStr, Arc<dyn SysObj>>>,",
+          "body": "I previously removed this `C` because I wanted the implementation of this struct to be inheritable by the trait implementation in the systree trait. If `C` were retained, there would be an inconsistency between `Arc<C>` and `Arc<dyn SysObj>`. Additionally, since `C` is `?Sized`, it cannot be directly converted using `as` to convert `Arc<C>` to `Arc<dyn SysObj>`.  \r\n\r\nAnother reason is that most operations on `SysTree` are performed through traits like `SysNode` or `SysBranchNode`, and the methods of these traits inherently erase the type. For example, calling `child()` returns an `Arc<dyn SysObj>`. If we were to keep `C`, I think it might be better to make the `SysBranchNode` trait generic over `C` as well.  "
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T09:03:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 36,
+          "diff_hunk": "@@ -31,8 +32,8 @@ impl SysObjFields {\n         &self.id\n     }\n \n-    pub fn name(&self) -> &str {\n-        self.name.deref()\n+    pub fn name(&self) -> SysStr {\n+        self.name.clone()",
+          "body": "> I would suggest to just return &str via [Cow::as_ref](https://doc.rust-lang.org/std/borrow/enum.Cow.html#method.as_ref).\r\n\r\nI get your point. But the question is that once return `&str`, we cannot get `SysStr` unless we clone the string. Since the `SysStr` is widely used in `SysTree` implementation, return `&str` may be not so convenient. \r\n\r\n```rust\r\nimpl RootNode {\r\n    pub fn add_child(&self, new_child: Arc<dyn SysObj>) -> Result<()> {\r\n        let name = new_child.name(); // if returns `&str` here, \r\n        let mut children_guard = self.fields.children.write();\r\n        if children_guard.contains_key(&name) // we have to clone string here\r\n        ...\r\n    }\r\n}\r\n\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T09:08:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 391,
+          "diff_hunk": "@@ -373,14 +376,21 @@ impl Inode for SysFsInode {\n         self.read_direct_at(offset, buf)\n     }\n \n-    fn read_direct_at(&self, _offset: usize, buf: &mut VmWriter) -> Result<usize> {\n-        // TODO: it is unclear whether we should simply ignore the offset\n-        // or report errors if it is non-zero.\n-\n+    fn read_direct_at(&self, offset: usize, buf: &mut VmWriter) -> Result<usize> {\n         let InnerNode::Attr(attr, leaf) = &self.inner_node else {\n             return Err(Error::new(Errno::EINVAL));\n         };\n \n+        // Return zero if the `offset` is non-zero.\n+        //\n+        // The offset will be non-zero when doing some read operations that will determine\n+        // whether to proceed with the next read operation based on whether the current length\n+        // of the reading result is zero. In this situation, after the first read operation,\n+        // there will be a second read operation with a non-zero offset.\n+        if offset != 0 {\n+            return Ok(0);",
+          "body": "> I tested some Linux's behaviors and found that they are just the same as other read() call, which returns the content from the offset position.\r\n\r\nOk. So we should support reading/writing at non-zero offsets. \r\n\r\n> Now I think we should pass the offset to read_attr, in which users can generate the content to be read, and return the portion starting from the offset.\r\n\r\nBut this would be very unfriendly to the downstream developers who actually write concrete implementations for `SysTree` nodes because they will have to handle non-zero offsets. But attributes are almost always read or written as a whole. Handling such corner cases would be pain in the ass.\r\n\r\nI am thinking about adding `read_attr_at` and `write_attr_at`.\r\n\r\n```rust\r\npub trait SysNode: SysObj {\r\n    fn node_attrs(&self) -> &SysAttrSet;\r\n\r\n    fn read_attr(&self, name: &str, writer: &mut VmWriter) -> Result<usize>;\r\n\r\n    fn write_attr(&self, name: &str, reader: &mut VmReader) -> Result<usize>;\r\n\r\n    fn read_attr_at(&self, name: &str, offset: usize, writer: &mut VmWriter) -> Result<usize> {\r\n        // Implement the the at version using read_attr.\r\n        // This default implementation will be a little bit less efficient,\r\n        // but it frees downstream developers from handling offsets.\r\n    }\r\n\r\n    fn write_attr_at(&self, name: &str, offset: usize, reader: &mut VmReader) -> Result<usize> {\r\n        // Implement the the at version using write_attr.\r\n     }\r\n}\r\n```\r\n\r\nThe sysfs can then switch between the standard version and the \"at\" version.\r\n\r\n```rust\r\nimpl Inode for SysfsInode {\r\n    fn write_direct_at(&self, offset: usize, buf: &mut VmReader) -> Result<usize> {\r\n        let InnerNode::Attr(attr, leaf) = &self.inner_node else {\r\n            return Err(Error::new(Errno::EINVAL));\r\n        };\r\n\r\n        let len = if offset == 0 {\r\n            leaf.write_attr(attr.name(), buf)?\r\n        } else {\r\n            // The `write_attr_at` method is more general than `write_attr`, \r\n            // but it could be less efficient. So we only use the more general form when necessary.\r\n            leaf.write_attr_at(attr.name(), offset, buf)?\r\n        };\r\n        Ok(len)\r\n    }\r\n}\r\n```\r\n\r\nThe content of most sysfs attribute inodes is small. So a single read or write should do the job. Some binary attributes could be larger. In this case, it is responsibility of the underlying systree node to provide more efficient \"at\" versions for read and write data from an offset.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T09:34:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 509,
+          "diff_hunk": "@@ -496,7 +506,7 @@ impl Inode for SysFsInode {\n                 }\n             }\n             count += 1;\n-            last_ino = dentry.ino;\n+            last_ino = max(last_ino, dentry.ino);",
+          "body": "> the other is collect the iter into a vector or something and sort it. This is a little bit ugly but I think it will not take too much cost since a node should not have thousands of attributes.\r\n\r\nI guess this is the way to go. It is straightforward and should not be a performance bottleneck."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T10:31:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 70,
+          "diff_hunk": "@@ -64,12 +65,12 @@ impl SysNormalNodeFields {\n }\n \n #[derive(Debug)]\n-pub struct SysBranchNodeFields<C: SysObj + ?Sized> {\n+pub struct SysBranchNodeFields {\n     base: SysNormalNodeFields,\n-    pub children: RwLock<BTreeMap<SysStr, Arc<C>>>,\n+    pub children: RwLock<BTreeMap<SysStr, Arc<dyn SysObj>>>,",
+          "body": "> I previously removed this C because I wanted the implementation of this struct to be inheritable by the trait implementation in the systree trait.\r\n\r\nI don't know what you meant...\r\n\r\n> Additionally, since C is ?Sized, it cannot be directly converted using as to convert Arc<C> to Arc<dyn SysObj>.\r\n\r\nI still can't get it. In what circumstances should `Arc<C>`  be converted to `Arc<dyn SysObj>`?\r\n\r\n-----\r\n\r\nLet me provide a concrete example to demonstrate why `SysBranchNodeFields` should accept type parameters.\r\n\r\nImagine that you are the developer of the virtio component. So you implement a struct called `VirtioList` that maintains the list of all virtio devices. A natural implementation would look like below.\r\n\r\n```rust\r\npub struct VirtioList {\r\n    devices: Vec<Arc<dyn VirtioDevice>>,\r\n}\r\n```\r\n\r\nAs sysfs needs to display all virtio devices as files, you feel that this `VirtioList` should be implemented as a `SysBranchNode`. To reduce the boilerplate code, you want to reuse the helper structs from `systree::util`.\r\n\r\n```rust\r\npub struct VirtioList {\r\n    systree_node: SysBranchNodeFields<dyn VirtioDevice>,\r\n}\r\n```\r\n\r\nIn this example, reducing the type from `VirtioDevice` to `SysObj` is counter-productive because `VirtioList` wants to work on `VirtioDevice`, not `SysObj`.\r\n\r\nOf course. Working on `?Sized` types could be inconvenience. So I am thinking maybe `SysBranchNodeFields` should be refactored as follows.\r\n\r\n```rust\r\npub struct SysBranchNodeFields<C> {\r\n    base: SysNormalNodeFields,\r\n    pub children: RwLock<BTreeMap<SysStr, C>>,\r\n}\r\n\r\nimpl<C: Clone> SysBranchNodeFields<C> {\r\n    pub fn add_child(&self, new_child: C) -> Result<()> { ... }\r\n\r\n     pub fn remove_child(&self, child_name: &str) -> Option<C> { ... }\r\n}\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T10:39:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 36,
+          "diff_hunk": "@@ -31,8 +32,8 @@ impl SysObjFields {\n         &self.id\n     }\n \n-    pub fn name(&self) -> &str {\n-        self.name.deref()\n+    pub fn name(&self) -> SysStr {\n+        self.name.clone()",
+          "body": "> I would suggest to just return `&str` via [`Cow::as_ref`](https://doc.rust-lang.org/std/borrow/enum.Cow.html#method.as_ref).\r\n\r\nReturning `&str` also works for me. This is the original implementation.\r\n\r\n> (ii) does not help the caller anything.... For example, if the caller wants a String, it will still need to clone. &Cow cannot help at all.\r\n\r\nIt could be helpful if `SysStr` happens to be a `Cow::Borrowed(&'static str)`. In this case, the caller does not need to do a heap allocation in order to get an owned string.\r\n\r\n> A &Cow is a pointer to another pointer, which (i) does not make much sense \r\n\r\nI think it is ok. From the caller's perspective, all she needs to deal with is a `&SysStr`, not a reference to a reference.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T11:37:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 70,
+          "diff_hunk": "@@ -64,12 +65,12 @@ impl SysNormalNodeFields {\n }\n \n #[derive(Debug)]\n-pub struct SysBranchNodeFields<C: SysObj + ?Sized> {\n+pub struct SysBranchNodeFields {\n     base: SysNormalNodeFields,\n-    pub children: RwLock<BTreeMap<SysStr, Arc<C>>>,\n+    pub children: RwLock<BTreeMap<SysStr, Arc<dyn SysObj>>>,",
+          "body": "> I don't know what you meant...\r\n\r\nI mean that if I want to achieve the following:\r\n```rust\r\n#[inherit_methods(from = \"self.fields\")]\r\nimpl SysBranchNode for RootNode {\r\n    fn visit_child_with(&self, name: &str, f: &mut dyn FnMut(Option<&dyn SysNode>));\r\n    fn visit_children_with(&self, _min_id: u64, f: &mut dyn FnMut(&Arc<dyn SysObj>) -> Option<()>);\r\n    fn child(&self, name: &str) -> Option<Arc<dyn SysObj>>;\r\n}\r\n```\r\nI should implement the same methods as above for `SysBranchNodeFields`. If `SysBranchNodeFields` is with `C`, it may need to convert `Arc<C>` to `Arc<dyn SysObj>` to fit the interfaces.\r\n\r\n---\r\n\r\n> In this example, reducing the type from VirtioDevice to SysObj is counter-productive because VirtioList wants to work on VirtioDevice, not SysObj.\r\n\r\nThank you for your explanation. I now understand that preserving the type here is indeed necessary, and I will make the appropriate corrections."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T01:31:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 36,
+          "diff_hunk": "@@ -31,8 +32,8 @@ impl SysObjFields {\n         &self.id\n     }\n \n-    pub fn name(&self) -> &str {\n-        self.name.deref()\n+    pub fn name(&self) -> SysStr {\n+        self.name.clone()",
+          "body": "> I get your point. But the question is that once return `&str`, we cannot get `SysStr` unless we clone the string. Since the `SysStr` is widely used in `SysTree` implementation, return `&str` may be not so convenient.\r\n\r\n&\r\n\r\n> It could be helpful if `SysStr` happens to be a `Cow::Borrowed(&'static str)`. In this case, the caller does not need to do a heap allocation in order to get an owned string.\r\n\r\nThanks for the explanation! I now understand why using `&SysStr` here can be helpful."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T03:13:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/utils.rs",
+          "line": 70,
+          "diff_hunk": "@@ -64,12 +65,12 @@ impl SysNormalNodeFields {\n }\n \n #[derive(Debug)]\n-pub struct SysBranchNodeFields<C: SysObj + ?Sized> {\n+pub struct SysBranchNodeFields {\n     base: SysNormalNodeFields,\n-    pub children: RwLock<BTreeMap<SysStr, Arc<C>>>,\n+    pub children: RwLock<BTreeMap<SysStr, Arc<dyn SysObj>>>,",
+          "body": "I still keep `C: ?Sized` because I find that  everything including the `inherit_methods` can work with it. If we use `C: Clone`, I am concerned that users might misunderstand and use types other than `Arc<..>` as the generic parameter."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T04:10:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 489,
+          "diff_hunk": "@@ -481,9 +484,11 @@ impl Inode for SysFsInode {\n         let mut count = 0;\n         let mut last_ino = start_ino;\n \n-        let mut iter = self.new_dentry_iter(start_ino + 1);\n+        let iter = self.new_dentry_iter(start_ino);\n+        let mut dentries: Vec<_> = iter.collect();\n+        dentries.sort_by_key(|d| d.ino);",
+          "body": "Rewrite these lines in the following form for improved readability.\r\n\r\n```rust\r\n        // Collect all dentries in order of ino numbers.\r\n        let dentries = {\r\n            let mut dentries: Vec<_> = self.new_dentry_iter(start_ino).collect();\r\n            dentries.sort_by_key(|d| d.ino);        \r\n            dentries\r\n        };\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/sysfs/inode.rs",
+          "line": 493,
+          "diff_hunk": "@@ -481,9 +484,11 @@ impl Inode for SysFsInode {\n         let mut count = 0;\n         let mut last_ino = start_ino;\n \n-        let mut iter = self.new_dentry_iter(start_ino + 1);\n+        let iter = self.new_dentry_iter(start_ino);\n+        let mut dentries: Vec<_> = iter.collect();\n+        dentries.sort_by_key(|d| d.ino);\n \n-        while let Some(dentry) = iter.next() {\n+        for dentry in dentries {\n             // The offset reported back to the caller should be the absolute position\n             let next_offset = (dentry.ino + 1) as usize;",
+          "body": "> // The offset reported back to the caller should be the absolute position\r\n\r\nWhy?"
+        },
+        {
+          "path": "kernel/comps/systree/src/node.rs",
+          "line": 123,
+          "diff_hunk": "@@ -118,6 +118,35 @@ pub trait SysNode: SysObj {\n     /// Writes the value of an attribute.\n     fn write_attr(&self, name: &str, reader: &mut VmReader) -> Result<usize>;\n \n+    /// Reads the value of an attribute from the specified `offset`.\n+    fn read_attr_at(&self, name: &str, offset: usize, writer: &mut VmWriter) -> Result<usize> {",
+          "body": "Rewrite this function as follows to make it apparent that at the most high-level, the function has only two steps: (1) read the attribute as a whole and (2) dump it to the output buffer from the offset.\r\n\r\n```rust\r\nlet attr = {\r\n    ...\r\n};\r\n\r\nif attr.len() <= offset {\r\n    return Ok(0);\r\n}\r\nwriter\r\n    .write_fallible(VmReader::from(attr.as_slice()).skip(offset))\r\n    .map_err(|_| Error::AttributeError)\r\n```\r\n"
+        },
+        {
+          "path": "kernel/comps/systree/src/node.rs",
+          "line": 123,
+          "diff_hunk": "@@ -118,6 +118,35 @@ pub trait SysNode: SysObj {\n     /// Writes the value of an attribute.\n     fn write_attr(&self, name: &str, reader: &mut VmReader) -> Result<usize>;\n \n+    /// Reads the value of an attribute from the specified `offset`.\n+    fn read_attr_at(&self, name: &str, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let mut buffer = vec![0; writer.avail() + offset];",
+          "body": "Need to handle the possibility of integer overflows."
+        },
+        {
+          "path": "kernel/comps/systree/src/node.rs",
+          "line": 138,
+          "diff_hunk": "@@ -118,6 +118,35 @@ pub trait SysNode: SysObj {\n     /// Writes the value of an attribute.\n     fn write_attr(&self, name: &str, reader: &mut VmReader) -> Result<usize>;\n \n+    /// Reads the value of an attribute from the specified `offset`.\n+    fn read_attr_at(&self, name: &str, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let mut buffer = vec![0; writer.avail() + offset];\n+        let len = self.read_attr(\n+            name,\n+            &mut VmWriter::from(buffer.as_mut_slice()).to_fallible(),\n+        )?;\n+        if len <= offset {\n+            return Ok(0);\n+        }\n+\n+        writer\n+            .write_fallible(VmReader::from(buffer.as_slice()).skip(offset))\n+            .map_err(|_| Error::AttributeError)\n+    }\n+\n+    /// Writes the value of an attribute at the specified `offset`.\n+    fn write_attr_at(&self, name: &str, offset: usize, reader: &mut VmReader) -> Result<usize> {",
+          "body": "My comments for `read_attr_at` also apply to `write_attr_at`."
+        },
+        {
+          "path": "kernel/comps/systree/src/node.rs",
+          "line": 19,
+          "diff_hunk": "@@ -16,9 +16,9 @@ pub const MAX_ATTR_SIZE: usize = 4096;\n /// The three types of nodes in a `SysTree`.\n #[derive(Copy, Clone, Debug, PartialEq, Eq)]\n pub enum SysNodeType {\n-    /// A branching node is one that may contain child nodes.\n+    /// A branching node is one that are able to contain child nodes.",
+          "body": "Grammar: are --> is\r\n\r\n\"be able to\" is too verbose. I suggest rewriting the two sentences for branching nodes and leaf nodes with _can_.\r\n\r\n```\r\n/// A branching node is one that can have child nodes.\r\n\r\n/// A leaf node is one that cannot have child nodes.\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T07:35:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/systree/src/node.rs",
+          "line": 138,
+          "diff_hunk": "@@ -118,6 +118,35 @@ pub trait SysNode: SysObj {\n     /// Writes the value of an attribute.\n     fn write_attr(&self, name: &str, reader: &mut VmReader) -> Result<usize>;\n \n+    /// Reads the value of an attribute from the specified `offset`.\n+    fn read_attr_at(&self, name: &str, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let mut buffer = vec![0; writer.avail() + offset];\n+        let len = self.read_attr(\n+            name,\n+            &mut VmWriter::from(buffer.as_mut_slice()).to_fallible(),\n+        )?;\n+        if len <= offset {\n+            return Ok(0);\n+        }\n+\n+        writer\n+            .write_fallible(VmReader::from(buffer.as_slice()).skip(offset))\n+            .map_err(|_| Error::AttributeError)\n+    }\n+\n+    /// Writes the value of an attribute at the specified `offset`.\n+    fn write_attr_at(&self, name: &str, offset: usize, reader: &mut VmReader) -> Result<usize> {",
+          "body": "I used `strace` to verify write operations in Linux and found that the `offset` for attribute write operations is ignored. Therefore, I changed the default implementation to ignore the `offset` directly. In this way users can still have room to customize in case of special scenarios."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-09T03:13:35Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

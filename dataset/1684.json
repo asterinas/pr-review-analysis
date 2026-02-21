@@ -1,0 +1,207 @@
+{
+  "number": 1684,
+  "title": "Improve OSDK performance",
+  "url": "https://github.com/asterinas/asterinas/pull/1684",
+  "author": "tangruize",
+  "state": "MERGED",
+  "created_at": "2024-12-06T15:59:46Z",
+  "merged_at": "2024-12-15T08:42:57Z",
+  "reviews": [
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-09T04:41:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/bundle/file.rs",
+          "line": 58,
+          "diff_hunk": "@@ -1,66 +1,64 @@\n // SPDX-License-Identifier: MPL-2.0\n \n use std::{\n-    fs, io,\n+    fs,\n     path::{Path, PathBuf},\n+    time::SystemTime,\n };\n \n-use sha2::{Digest, Sha256};\n-\n-/// A trait for files in a bundle. The file in a bundle should have it's digest and be validatable.\n+/// A trait for files in a bundle. The file in a bundle should have its modified time and be validatable.\n pub trait BundleFile {\n     fn path(&self) -> &PathBuf;\n \n-    fn sha256sum(&self) -> &String;\n+    fn modified_time(&self) -> &SystemTime;\n \n-    fn calculate_sha256sum(&self) -> String {\n-        let mut file = fs::File::open(self.path()).unwrap();\n-        let mut hasher = Sha256::new();\n-        let _n = io::copy(&mut file, &mut hasher).unwrap();\n-        format!(\"{:x}\", hasher.finalize())\n+    fn get_modified_time(&self) -> SystemTime {\n+        self.path().metadata().unwrap().modified().unwrap()\n     }\n \n     fn validate(&self) -> bool {\n-        self.sha256sum() == &self.calculate_sha256sum()\n+        self.modified_time() >= &self.get_modified_time()\n     }\n }\n \n #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\n pub struct Initramfs {\n     path: PathBuf,\n-    sha256sum: String,\n+    modified_time: SystemTime,\n }\n \n impl BundleFile for Initramfs {\n     fn path(&self) -> &PathBuf {\n         &self.path\n     }\n \n-    fn sha256sum(&self) -> &String {\n-        &self.sha256sum\n+    fn modified_time(&self) -> &SystemTime {\n+        &self.modified_time\n     }\n }\n \n impl Initramfs {\n     pub fn new(path: impl AsRef<Path>) -> Self {\n         let created = Self {\n             path: path.as_ref().to_path_buf(),\n-            sha256sum: String::new(),\n+            modified_time: SystemTime::UNIX_EPOCH,\n         };\n         Self {\n-            sha256sum: created.calculate_sha256sum(),\n+            modified_time: created.get_modified_time(),\n             ..created\n         }\n     }\n \n-    /// Move the initramfs to the `base` directory and convert the path to a relative path.\n+    /// Copy the initramfs to the `base` directory and convert the path to a relative path.\n     pub fn copy_to(self, base: impl AsRef<Path>) -> Self {\n         let name = self.path.file_name().unwrap();\n         let dest = base.as_ref().join(name);\n-        fs::copy(&self.path, dest).unwrap();\n+        // Do not use hard_link/symlink here, otherwise `cargo build` will fail when initramfs is updated.\n+        info!(\"Copying {:?} -> {:?}\", &self.path, &dest);\n+        fs::copy(&self.path, &dest).unwrap();",
+          "body": "It seems to be caused by not restoring the directory if validation fails. It should be fixed:\r\n\r\nhttps://github.com/asterinas/asterinas/blob/00e3688aa8945e09a48e85013ab73900490db7ad/osdk/src/bundle/mod.rs#L87-L106"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T02:23:58Z",
+      "body": "I am a little bit skeptical about the first commit, as I may detail in subsequent discussions.\r\n\r\nAs for reviews of the following commits, they are good and there's just one suggestion.",
+      "comments": [
+        {
+          "path": "osdk/src/util.rs",
+          "line": 306,
+          "diff_hunk": "@@ -290,3 +290,24 @@ impl Drop for DirGuard {\n         std::env::set_current_dir(&self.0).unwrap();\n     }\n }\n+\n+/// Attempts to create a hard link from `from` to `to`.\n+/// If the hard link operation fails (e.g., due to crossing file systems),\n+/// it falls back to performing a file copy.\n+///\n+/// # Arguments\n+/// - `from`: The source file path.\n+/// - `to`: The destination file path.\n+///\n+/// # Returns\n+/// - `Ok(0)` if the hard link is successfully created (no data was copied).\n+/// - `Ok(size)` where `size` is the number of bytes copied if the hard link failed and a copy was performed.\n+/// - `Err(error)` if an error occurred during the copy operation.\n+pub fn fast_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Result<u64> {",
+          "body": "Might just rename it as `hard_link_or_copy` otherwise a user may assume that it is safe to modify the original file after copying."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T02:37:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 484,
+          "diff_hunk": "@@ -476,4 +476,10 @@ pub struct CommonArgs {\n         global = true\n     )]\n     pub encoding: Option<PayloadEncoding>,\n+    #[arg(\n+        long = \"source-unchanged\",\n+        help = \"Assume source code is unchanged and eagerly reuse a cached bundle if reusable\",\n+        global = true\n+    )]\n+    pub source_unchanged: bool,",
+          "body": "This looks like an unsafe workaround that would break OSDK assumptions about the source. As it may still read the configuration files.\r\n\r\nThere exist a better user interface that provides OSDK with a bundle to run `cargo osdk run /path/to/bundle`. Then the user clearly controls whether to build with the source. And it enables the user to modify non-source generated contents (such as qemu args or VM image) without rebuild.\r\n\r\nFor `cargo osdk run` that don't specify a bundle path, it should still invoke `cargo build` (and user can specify `--locked` or `offline`) and use cargo's build cache.\r\n\r\nThe Makefile can be modified that `make run` runs a built bundle instead of calling `cargo osdk run` directly."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T03:05:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/util.rs",
+          "line": 306,
+          "diff_hunk": "@@ -290,3 +290,24 @@ impl Drop for DirGuard {\n         std::env::set_current_dir(&self.0).unwrap();\n     }\n }\n+\n+/// Attempts to create a hard link from `from` to `to`.\n+/// If the hard link operation fails (e.g., due to crossing file systems),\n+/// it falls back to performing a file copy.\n+///\n+/// # Arguments\n+/// - `from`: The source file path.\n+/// - `to`: The destination file path.\n+///\n+/// # Returns\n+/// - `Ok(0)` if the hard link is successfully created (no data was copied).\n+/// - `Ok(size)` where `size` is the number of bytes copied if the hard link failed and a copy was performed.\n+/// - `Err(error)` if an error occurred during the copy operation.\n+pub fn fast_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Result<u64> {",
+          "body": "Sounds good! I will rename it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T03:17:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 484,
+          "diff_hunk": "@@ -476,4 +476,10 @@ pub struct CommonArgs {\n         global = true\n     )]\n     pub encoding: Option<PayloadEncoding>,\n+    #[arg(\n+        long = \"source-unchanged\",\n+        help = \"Assume source code is unchanged and eagerly reuse a cached bundle if reusable\",\n+        global = true\n+    )]\n+    pub source_unchanged: bool,",
+          "body": "Thanks for the suggestion!\r\n\r\nThis option is intended to work in conjunction with `Makefile`, and users generally don't want to use it manually:\r\n\r\nhttps://github.com/asterinas/asterinas/blob/0157d189ab9475ac2798ca4386d3db3c6afe0160/Makefile#L45-L48\r\n\r\nWe can remove this option, as `cargo build` already tracks dependencies and is fast enough. The option with `Makefile` saves only ~0.1s.\r\n\r\nI use it to keep consistency with the previous code, as it doesn't track source changes. The reason why previous code never reuses cached bundles is due to two bugs (see https://github.com/asterinas/asterinas/pull/1673#issuecomment-2517283662)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T03:26:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 484,
+          "diff_hunk": "@@ -476,4 +476,10 @@ pub struct CommonArgs {\n         global = true\n     )]\n     pub encoding: Option<PayloadEncoding>,\n+    #[arg(\n+        long = \"source-unchanged\",\n+        help = \"Assume source code is unchanged and eagerly reuse a cached bundle if reusable\",\n+        global = true\n+    )]\n+    pub source_unchanged: bool,",
+          "body": "> There exist a better user interface that provides OSDK with a bundle to run cargo osdk run /path/to/bundle.\r\n\r\nI checked the code, and if we want to run `cargo osdk run /path/to/bundle` without the `--source_unchanged` option, `cargo build` will always run and can lead to the bundle being regenerated. This is not desired and further proves that we need this option to support this feature.\r\n\r\nMaybe the option should be renamed to something better. Also, in the Makefile, it would be better to disable `TRACK_SRC_CHANGE` by default because `cargo build` is more professional for tracking Rust dependencies."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T05:40:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 484,
+          "diff_hunk": "@@ -476,4 +476,10 @@ pub struct CommonArgs {\n         global = true\n     )]\n     pub encoding: Option<PayloadEncoding>,\n+    #[arg(\n+        long = \"source-unchanged\",\n+        help = \"Assume source code is unchanged and eagerly reuse a cached bundle if reusable\",\n+        global = true\n+    )]\n+    pub source_unchanged: bool,",
+          "body": "I think we shouldn't let OSDK build the bundle if invoked with a path to a bundle. The concept of a bundle is created for a runnable artifact that don't rely on the source to run. So it fits the need of running the already-built kernel without inspecting the source change.\r\n\r\nThere was no one using this feature and the behavior was not tested. I think it is a good attempt to fix it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T05:54:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 484,
+          "diff_hunk": "@@ -476,4 +476,10 @@ pub struct CommonArgs {\n         global = true\n     )]\n     pub encoding: Option<PayloadEncoding>,\n+    #[arg(\n+        long = \"source-unchanged\",\n+        help = \"Assume source code is unchanged and eagerly reuse a cached bundle if reusable\",\n+        global = true\n+    )]\n+    pub source_unchanged: bool,",
+          "body": "Agreed not to build the bundle if a path is provided. But I checked the `RunArgs`, and it seems there isn't an optional positional argument? Running `cargo osdk run /path/to/bundle` simply prints the usage message."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T07:03:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 484,
+          "diff_hunk": "@@ -476,4 +476,10 @@ pub struct CommonArgs {\n         global = true\n     )]\n     pub encoding: Option<PayloadEncoding>,\n+    #[arg(\n+        long = \"source-unchanged\",\n+        help = \"Assume source code is unchanged and eagerly reuse a cached bundle if reusable\",\n+        global = true\n+    )]\n+    pub source_unchanged: bool,",
+          "body": "Yes so this is my suggested user interface. Not really asking to implement it right away. What do you think about the proposal `argo osdk run /path/to/bundle` rather than `--source-unchanged`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T07:46:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 484,
+          "diff_hunk": "@@ -476,4 +476,10 @@ pub struct CommonArgs {\n         global = true\n     )]\n     pub encoding: Option<PayloadEncoding>,\n+    #[arg(\n+        long = \"source-unchanged\",\n+        help = \"Assume source code is unchanged and eagerly reuse a cached bundle if reusable\",\n+        global = true\n+    )]\n+    pub source_unchanged: bool,",
+          "body": "I think we currently don't have a need for `cargo osdk run /path/to/bundle`. Regarding `--source-unchanged`, it is safe to remove it."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T07:48:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/cli.rs",
+          "line": 484,
+          "diff_hunk": "@@ -476,4 +476,10 @@ pub struct CommonArgs {\n         global = true\n     )]\n     pub encoding: Option<PayloadEncoding>,\n+    #[arg(\n+        long = \"source-unchanged\",\n+        help = \"Assume source code is unchanged and eagerly reuse a cached bundle if reusable\",\n+        global = true\n+    )]\n+    pub source_unchanged: bool,",
+          "body": "Ok then. Let's remove `--source-unchanged` from this PR and put it for further discussions."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-13T07:15:32Z",
+      "body": "Looks good to me except for a minor documentation request. Thanks for your effort optimizing our dev experience!",
+      "comments": [
+        {
+          "path": "Cargo.toml",
+          "line": 42,
+          "diff_hunk": "@@ -39,6 +39,7 @@ exclude = [\n     \"kernel/libs/comp-sys/controlled\",\n     \"osdk\",\n     \"target/osdk/base\",\n+    \"target/osdk/base-test\",",
+          "body": "Better rename it as `test-base`? Since it's a base crate for testing. And also you may add some comment here in `Cargo.toml` about what they are (base and test base) and why are they excluded (because they are OSDK-generated)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-13T12:27:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "Cargo.toml",
+          "line": 42,
+          "diff_hunk": "@@ -39,6 +39,7 @@ exclude = [\n     \"kernel/libs/comp-sys/controlled\",\n     \"osdk\",\n     \"target/osdk/base\",\n+    \"target/osdk/base-test\",",
+          "body": "Fixed. Pls review!"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-13T12:31:03Z",
+      "body": "Looks good to me! Thanks for contributions.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-15T08:42:45Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

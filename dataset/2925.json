@@ -1,0 +1,118 @@
+{
+  "number": 2925,
+  "title": "Add entries other than `[stack]` in `/proc/[pid]/maps`",
+  "url": "https://github.com/asterinas/asterinas/pull/2925",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2026-01-25T14:07:54Z",
+  "merged_at": "2026-01-28T07:01:18Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-25T14:11:39Z",
+      "body": "## Pull request overview\n\nThis PR enhances the `/proc/[pid]/maps` implementation to display entries for all memory mappings, not just the stack. The PR adds support for showing file paths, heap, vDSO, vvar, and shared anonymous mappings in the maps output.\n\n**Changes:**\n- Added `path` field to `VmMapping` to track the file backing each mapping\n- Modified `print_to_maps` to generate appropriate names for different mapping types (heap, vDSO, vvar, file-backed, shared anonymous)\n- Updated ELF loader and mmap syscall to populate the path field for file-backed mappings\n- Refactored `ProgramToLoad` to track file paths instead of just inodes\n\n### Reviewed changes\n\nCopilot reviewed 10 out of 10 changed files in this pull request and generated 3 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/initramfs/src/syscall/gvisor/blocklists/proc_test | Removed test blocklist entries for ProcSelfMaps tests that now pass |\r\n| kernel/src/vm/vmar/vmar_impls/map.rs | Added `path` field to `VmarMapOptions` and modified `mappable()` to extract path from file |\r\n| kernel/src/vm/vmar/vm_mapping.rs | Added `path` field to `VmMapping` and implemented logic to generate mapping names for /proc/[pid]/maps |\r\n| kernel/src/syscall/mmap.rs | Updated mmap to pass file reference to `mappable()` method |\r\n| kernel/src/process/program_loader/mod.rs | Changed from tracking inode to tracking file path in `ProgramToLoad` |\r\n| kernel/src/process/program_loader/elf/load_elf.rs | Updated ELF loader to work with file paths and populate path field in mappings |\r\n| kernel/src/process/process_vm/heap.rs | Added `heap_start()` getter method |\r\n| kernel/src/process/process/init_proc.rs | Updated to use `build_from_file` instead of `build_from_inode` |\r\n| kernel/src/process/execve.rs | Updated to use `build_from_file` instead of `build_from_inode` |\r\n| kernel/src/fs/procfs/pid/task/maps.rs | Simplified to call `print_to_maps()` for all mappings instead of filtering for stack only |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vmar_impls/map.rs",
+          "line": 138,
+          "diff_hunk": "@@ -124,6 +130,16 @@ impl<'a> VmarMapOptions<'a> {\n         self\n     }\n \n+    /// Sets the [`Path`] of the mapping.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This function panics if a [`Mappable`] is already provided.\n+    pub fn path(mut self, path: Path) -> Self {",
+          "body": "The documentation states that this function panics if a Mappable is already provided, but there is no corresponding check in the implementation. Consider adding a panic check similar to the `vmo` method, or updating the documentation if this panic is not actually needed.\n```suggestion\n    pub fn path(mut self, path: Path) -> Self {\n        if self.mappable.is_some() {\n            panic!(\"Cannot set `path` when `mappable` is already set\");\n        }\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 290,
+          "diff_hunk": "@@ -244,8 +251,61 @@ impl VmMapping {\n             dev_major,\n             dev_minor,\n             ino,\n-            name\n-        )?;\n+        );\n+\n+        let name = || {\n+            let process_vm = vmar.process_vm();\n+            let user_stack_top = process_vm.init_stack().user_stack_top();\n+\n+            if self.map_to_addr <= user_stack_top && self.map_end() > user_stack_top {\n+                return Some(\"[stack]\".to_string());\n+            }\n+\n+            if self.map_to_addr >= process_vm.heap().heap_start()\n+                && self.map_end() <= process_vm.heap().heap_end()\n+            {\n+                return Some(\"[heap]\".to_string());\n+            }\n+\n+            #[cfg(any(target_arch = \"x86_64\", target_arch = \"riscv64\"))]\n+            if let Some(vmo) = self.vmo() {\n+                use crate::vdso::{VDSO_VMO_LAYOUT, vdso_vmo};\n+\n+                if let Some(vdso_vmo) = vdso_vmo()\n+                    && Arc::ptr_eq(vmo.vmo(), &vdso_vmo)\n+                {\n+                    let offset = vmo.offset();\n+                    if offset == VDSO_VMO_LAYOUT.data_segment_offset {\n+                        return Some(\"[vvar]\".to_string());\n+                    } else if offset == VDSO_VMO_LAYOUT.text_segment_offset {\n+                        return Some(\"[vdso]\".to_string());\n+                    }\n+                }\n+            }\n+\n+            if let Some(path) = &self.path {\n+                let current = current_thread!();\n+                let fs_ref = current.as_posix_thread().unwrap().read_fs();\n+                let path_resolver = fs_ref.resolver().read();\n+                return Some(path_resolver.make_abs_path(path).into_string());",
+          "body": "Using `current_thread!()` here retrieves the path resolver from the thread reading the procfs file, not from the target process whose mappings are being displayed. This is incorrect when the reader and target are in different mount namespaces. The path should be resolved using the target process's path resolver. Consider passing a PathResolver as a parameter to this function (similar to how mountinfo.rs uses the target thread's path resolver at line 31-32).\n```suggestion\n                // NOTE: Do not use the current thread's path resolver here, as that\n                // would resolve the path in the reader's mount namespace instead of\n                // the target process's namespace. The stored path already reflects\n                // the target process's view, so use it directly.\n                return Some(path.to_string());\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 970,
+          "diff_hunk": "@@ -900,6 +961,7 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {\n         map_size,\n         mapped_mem,\n         inode: left.inode.clone(),\n+        path: left.path.clone(),\n         ..*left\n     })\n }",
+          "body": "The merge logic should check that the paths are equal before merging two mappings. Currently, two adjacent mappings with different paths could be incorrectly merged, resulting in both mappings showing the same path in /proc/[pid]/maps. Add a check to ensure paths match before merging."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-26T06:48:48Z",
+      "body": "Good job! This is a great addition to ProcFS",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 265,
+          "diff_hunk": "@@ -244,8 +251,61 @@ impl VmMapping {\n             dev_major,\n             dev_minor,\n             ino,\n-            name\n-        )?;\n+        );\n+\n+        let name = || {\n+            let process_vm = vmar.process_vm();\n+            let user_stack_top = process_vm.init_stack().user_stack_top();\n+\n+            if self.map_to_addr <= user_stack_top && self.map_end() > user_stack_top {\n+                return Some(\"[stack]\".to_string());\n+            }\n+\n+            if self.map_to_addr >= process_vm.heap().heap_start()\n+                && self.map_end() <= process_vm.heap().heap_end()",
+          "body": "Combine the two methods, `heap_start` and `heap_end`, into one method (say, `range`) returning a `Range<Vaddr>` so that the caller would not be forced to take the intern lock twice."
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 216,
+          "diff_hunk": "@@ -205,7 +213,7 @@ impl VmMapping {\n     /// Prints the mapping information in the format of `/proc/[pid]/maps`.\n     ///\n     /// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/task_mmu.c#L304-L359>\n-    pub fn print_to_maps(&self, printer: &mut VmPrinter, name: &str) -> Result<()> {\n+    pub fn print_to_maps(&self, printer: &mut VmPrinter, vmar: &Vmar) -> Result<()> {",
+          "body": "Naming `vmar` to `parent_vmar` would be good as it explains the relationship between `self` and the given `Vmar`.\r\n\r\n---\r\n\r\nI have a strong feeling that it was a bad idea to add `print_to_maps` to `VmMapping`. Every piece of information required to do `print_to_maps` can be retrieved via `VmMapping`'s public methods, right? The only user of `print_to_maps` is procfs. So why not let the corresponding procfs inode implements this display logic? Migrating the logic in `print_to_maps` to the procfs inode would make the code more maintainable and potentially more efficient (because one layer of an indirection (barrier) is removed)."
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 305,
+          "diff_hunk": "@@ -244,8 +251,61 @@ impl VmMapping {\n             dev_major,\n             dev_minor,\n             ino,\n-            name\n-        )?;\n+        );\n+\n+        let name = || {\n+            let process_vm = vmar.process_vm();\n+            let user_stack_top = process_vm.init_stack().user_stack_top();\n+\n+            if self.map_to_addr <= user_stack_top && self.map_end() > user_stack_top {\n+                return Some(\"[stack]\".to_string());\n+            }\n+\n+            if self.map_to_addr >= process_vm.heap().heap_start()\n+                && self.map_end() <= process_vm.heap().heap_end()\n+            {\n+                return Some(\"[heap]\".to_string());\n+            }\n+\n+            #[cfg(any(target_arch = \"x86_64\", target_arch = \"riscv64\"))]\n+            if let Some(vmo) = self.vmo() {\n+                use crate::vdso::{VDSO_VMO_LAYOUT, vdso_vmo};\n+\n+                if let Some(vdso_vmo) = vdso_vmo()\n+                    && Arc::ptr_eq(vmo.vmo(), &vdso_vmo)\n+                {\n+                    let offset = vmo.offset();\n+                    if offset == VDSO_VMO_LAYOUT.data_segment_offset {\n+                        return Some(\"[vvar]\".to_string());\n+                    } else if offset == VDSO_VMO_LAYOUT.text_segment_offset {\n+                        return Some(\"[vdso]\".to_string());\n+                    }\n+                }\n+            }\n+\n+            if let Some(path) = &self.path {\n+                let current = current_thread!();\n+                let fs_ref = current.as_posix_thread().unwrap().read_fs();\n+                let path_resolver = fs_ref.resolver().read();\n+                return Some(path_resolver.make_abs_path(path).into_string());\n+            }\n+\n+            // Reference: <https://github.com/google/gvisor/blob/38123b53da96ff6983fcc103dfe2a9cc4e0d80c8/test/syscalls/linux/proc.cc#L1158-L1172>\n+            if matches!(&self.mapped_mem, MappedMemory::Vmo(_)) && self.is_shared {\n+                return Some(\"/dev/zero (deleted)\".to_string());\n+            }\n+\n+            // Common anonymous mappings do not have names.\n+            None\n+        };\n+\n+        let name = name();",
+          "body": "It would be good to avoid serialize the name as a string first. The whole point of taking a printer is to avoid this, right?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 289,
+          "diff_hunk": "@@ -244,8 +251,61 @@ impl VmMapping {\n             dev_major,\n             dev_minor,\n             ino,\n-            name\n-        )?;\n+        );\n+\n+        let name = || {\n+            let process_vm = vmar.process_vm();\n+            let user_stack_top = process_vm.init_stack().user_stack_top();\n+\n+            if self.map_to_addr <= user_stack_top && self.map_end() > user_stack_top {\n+                return Some(\"[stack]\".to_string());\n+            }\n+\n+            if self.map_to_addr >= process_vm.heap().heap_start()\n+                && self.map_end() <= process_vm.heap().heap_end()\n+            {\n+                return Some(\"[heap]\".to_string());\n+            }\n+\n+            #[cfg(any(target_arch = \"x86_64\", target_arch = \"riscv64\"))]\n+            if let Some(vmo) = self.vmo() {\n+                use crate::vdso::{VDSO_VMO_LAYOUT, vdso_vmo};\n+\n+                if let Some(vdso_vmo) = vdso_vmo()\n+                    && Arc::ptr_eq(vmo.vmo(), &vdso_vmo)\n+                {\n+                    let offset = vmo.offset();\n+                    if offset == VDSO_VMO_LAYOUT.data_segment_offset {\n+                        return Some(\"[vvar]\".to_string());\n+                    } else if offset == VDSO_VMO_LAYOUT.text_segment_offset {\n+                        return Some(\"[vdso]\".to_string());\n+                    }\n+                }\n+            }\n+\n+            if let Some(path) = &self.path {\n+                let current = current_thread!();\n+                let fs_ref = current.as_posix_thread().unwrap().read_fs();\n+                let path_resolver = fs_ref.resolver().read();",
+          "body": "Let the method take `PathResolver` as an input. This way, you don't have to repeat the work done on the three lines above for _every_ individual mapping. In addition, making it an explicit argument makes it clear that the method has a non-trivial dependency on the current thread and its `PathResolver`."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T08:50:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 216,
+          "diff_hunk": "@@ -205,7 +213,7 @@ impl VmMapping {\n     /// Prints the mapping information in the format of `/proc/[pid]/maps`.\n     ///\n     /// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/task_mmu.c#L304-L359>\n-    pub fn print_to_maps(&self, printer: &mut VmPrinter, name: &str) -> Result<()> {\n+    pub fn print_to_maps(&self, printer: &mut VmPrinter, vmar: &Vmar) -> Result<()> {",
+          "body": "> Every piece of information required to do `print_to_maps` can be retrieved via `VmMapping`'s public methods, right?\r\n\r\nExcept that the fields `path: Path`, `is_shared: bool` are private, and `fn vmo()` is `pub(super)`. We can add pub methods to expose this information. Is that necessary?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T12:18:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 290,
+          "diff_hunk": "@@ -244,8 +251,61 @@ impl VmMapping {\n             dev_major,\n             dev_minor,\n             ino,\n-            name\n-        )?;\n+        );\n+\n+        let name = || {\n+            let process_vm = vmar.process_vm();\n+            let user_stack_top = process_vm.init_stack().user_stack_top();\n+\n+            if self.map_to_addr <= user_stack_top && self.map_end() > user_stack_top {\n+                return Some(\"[stack]\".to_string());\n+            }\n+\n+            if self.map_to_addr >= process_vm.heap().heap_start()\n+                && self.map_end() <= process_vm.heap().heap_end()\n+            {\n+                return Some(\"[heap]\".to_string());\n+            }\n+\n+            #[cfg(any(target_arch = \"x86_64\", target_arch = \"riscv64\"))]\n+            if let Some(vmo) = self.vmo() {\n+                use crate::vdso::{VDSO_VMO_LAYOUT, vdso_vmo};\n+\n+                if let Some(vdso_vmo) = vdso_vmo()\n+                    && Arc::ptr_eq(vmo.vmo(), &vdso_vmo)\n+                {\n+                    let offset = vmo.offset();\n+                    if offset == VDSO_VMO_LAYOUT.data_segment_offset {\n+                        return Some(\"[vvar]\".to_string());\n+                    } else if offset == VDSO_VMO_LAYOUT.text_segment_offset {\n+                        return Some(\"[vdso]\".to_string());\n+                    }\n+                }\n+            }\n+\n+            if let Some(path) = &self.path {\n+                let current = current_thread!();\n+                let fs_ref = current.as_posix_thread().unwrap().read_fs();\n+                let path_resolver = fs_ref.resolver().read();\n+                return Some(path_resolver.make_abs_path(path).into_string());",
+          "body": "The `make_abs_path` method (which builds a string by walking from a `Path` up to the root) is independent of mount namespace. What actually depends the result of `make_abs_path` is the root path, which is set by `chroot`. Linux behavior is to use the current thread’s root.\r\n\r\n<details>\r\n<summary>Test case and result</summary>\r\n\r\n```c\r\n#define _GNU_SOURCE\r\n#include <sched.h>\r\n#include <sys/mount.h>\r\n#include <sys/mman.h>\r\n#include <sys/stat.h>\r\n#include <fcntl.h>\r\n#include <unistd.h>\r\n#include <stdio.h>\r\n#include <stdlib.h>\r\n#include <string.h>\r\n#include <sys/wait.h>\r\n#include <signal.h>\r\n\r\nstatic void die(const char *msg)\r\n{\r\n    perror(msg);\r\n    exit(1);\r\n}\r\n\r\nint main()\r\n{\r\n    pid_t child = fork();\r\n    if (child == 0) {\r\n        /* ========== Child: new mount namespace ========== */\r\n        if (unshare(CLONE_NEWNS) < 0)\r\n            die(\"unshare\");\r\n\r\n        if (mount(NULL, \"/\", NULL,\r\n                  MS_REC | MS_PRIVATE, NULL) < 0)\r\n            die(\"mount private\");\r\n\r\n        mkdir(\"/mnt/nsroot\", 0755);\r\n\r\n        /* mount tmpfs inside child's namespace */\r\n        if (mount(\"tmpfs\", \"/mnt/nsroot\", \"tmpfs\", 0, \"\") < 0)\r\n            die(\"mount tmpfs\");\r\n\r\n        int fd = open(\"/mnt/nsroot/hello.txt\",\r\n                      O_CREAT | O_RDWR, 0644);\r\n        if (fd < 0)\r\n            die(\"open\");\r\n\r\n        write(fd, \"hello\\n\", 6);\r\n        lseek(fd, 0, SEEK_SET);\r\n\r\n        /* chroot for clearer path difference */\r\n        if (chroot(\"/mnt/nsroot\") < 0)\r\n            die(\"chroot\");\r\n        chdir(\"/\");\r\n\r\n        int cfd = open(\"/hello.txt\", O_RDONLY);\r\n        if (cfd < 0)\r\n            die(\"child open\");\r\n\r\n        void *p = mmap(NULL, 4096,\r\n                       PROT_READ,\r\n                       MAP_PRIVATE,\r\n                       cfd, 0);\r\n        if (p == MAP_FAILED)\r\n            die(\"mmap\");\r\n\r\n        printf(\"child mapped /hello.txt\\n\");\r\n        pause();\r\n        return 0;\r\n    }\r\n\r\n    /* ========== Parent: original namespace ========== */\r\n    sleep(1);\r\n\r\n    char path[128];\r\n    snprintf(path, sizeof(path),\r\n             \"/proc/%d/maps\", child);\r\n\r\n    int mfd = open(path, O_RDONLY);\r\n    if (mfd < 0)\r\n        die(\"open maps\");\r\n\r\n    char buf[4096];\r\n    ssize_t n;\r\n    while ((n = read(mfd, buf, sizeof(buf))) > 0) {\r\n        write(STDOUT_FILENO, buf, n);\r\n    }\r\n\r\n    kill(child, SIGKILL);\r\n    waitpid(child, NULL, 0);\r\n    return 0;\r\n}\r\n```\r\n\r\n```\r\nroot@docker-desktop:~/test# ./test\r\nchild mapped /hello.txt\r\n62e94439f000-62e9443a0000 r--p 00000000 08:40 1321791                    /root/test/test\r\n62e9443a0000-62e9443a1000 r-xp 00001000 08:40 1321791                    /root/test/test\r\n62e9443a1000-62e9443a2000 r--p 00002000 08:40 1321791                    /root/test/test\r\n62e9443a2000-62e9443a3000 r--p 00002000 08:40 1321791                    /root/test/test\r\n62e9443a3000-62e9443a4000 rw-p 00003000 08:40 1321791                    /root/test/test\r\n62e96370a000-62e96372b000 rw-p 00000000 00:00 0                          [heap]\r\n7f4a662f5000-7f4a662f8000 rw-p 00000000 00:00 0 \r\n7f4a662f8000-7f4a66320000 r--p 00000000 08:40 4558                       /usr/lib/x86_64-linux-gnu/libc.so.6\r\n7f4a66320000-7f4a664b5000 r-xp 00028000 08:40 4558                       /usr/lib/x86_64-linux-gnu/libc.so.6\r\n7f4a664b5000-7f4a6650d000 r--p 001bd000 08:40 4558                       /usr/lib/x86_64-linux-gnu/libc.so.6\r\n7f4a6650d000-7f4a6650e000 ---p 00215000 08:40 4558                       /usr/lib/x86_64-linux-gnu/libc.so.6\r\n7f4a6650e000-7f4a66512000 r--p 00215000 08:40 4558                       /usr/lib/x86_64-linux-gnu/libc.so.6\r\n7f4a66512000-7f4a66514000 rw-p 00219000 08:40 4558                       /usr/lib/x86_64-linux-gnu/libc.so.6\r\n7f4a66514000-7f4a66521000 rw-p 00000000 00:00 0 \r\n7f4a66525000-7f4a66527000 rw-p 00000000 00:00 0 \r\n7f4a66527000-7f4a66529000 r--p 00000000 08:40 4540                       /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\r\n7f4a66529000-7f4a66553000 r-xp 00002000 08:40 4540                       /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\r\n7f4a66553000-7f4a6655e000 r--p 0002c000 08:40 4540                       /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\r\n7f4a6655e000-7f4a6655f000 r--p 00000000 00:ae 2                          /mnt/nsroot/hello.txt\r\n7f4a6655f000-7f4a66561000 r--p 00037000 08:40 4540                       /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\r\n7f4a66561000-7f4a66563000 rw-p 00039000 08:40 4540                       /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\r\n7ffc0cc25000-7ffc0cc48000 rw-p 00000000 00:00 0                          [stack]\r\n7ffc0cdb8000-7ffc0cdbc000 r--p 00000000 00:00 0                          [vvar]\r\n7ffc0cdbc000-7ffc0cdbe000 r-xp 00000000 00:00 0                          [vdso]\r\n```\r\n\r\n</details>\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-28T07:00:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 216,
+          "diff_hunk": "@@ -205,7 +213,7 @@ impl VmMapping {\n     /// Prints the mapping information in the format of `/proc/[pid]/maps`.\n     ///\n     /// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/task_mmu.c#L304-L359>\n-    pub fn print_to_maps(&self, printer: &mut VmPrinter, name: &str) -> Result<()> {\n+    pub fn print_to_maps(&self, printer: &mut VmPrinter, vmar: &Vmar) -> Result<()> {",
+          "body": "Ok. Let's keep the code as it is now."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-28T07:01:10Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

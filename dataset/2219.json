@@ -1,0 +1,312 @@
+{
+  "number": 2219,
+  "title": "Refactor floating-point context management in context switching and signal handling",
+  "url": "https://github.com/asterinas/asterinas/pull/2219",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2025-06-27T08:41:24Z",
+  "merged_at": "2025-07-18T03:40:17Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-30T03:46:38Z",
+      "body": "Thanks for fixing the FPU behavior!",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 272,
+          "diff_hunk": "@@ -266,6 +266,12 @@ extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n             }\n             disable_local_if(was_irq_enabled);\n         }\n+        Some(CpuException::DEVICE_NOT_AVAILABLE) => {\n+            if let Some(task) = Task::current() {\n+                task.set_fpu_activated(true);\n+                // FIXME: Why #NM triggered in kernel?",
+          "body": "I guess this is a serious problem and we really want to fix it. Could you please investigate a bit more?"
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 252,
+          "diff_hunk": "@@ -237,15 +237,20 @@ fn clone_child_task(\n         ..\n     } = ctx;\n \n-    // clone system V semaphore\n+    // Clone system V semaphore\n     clone_sysvsem(clone_flags)?;\n \n-    // clone file table\n+    // Clone file table\n     let child_file_table = clone_files(thread_local.borrow_file_table().unwrap(), clone_flags);\n \n-    // clone fs\n+    // Clone fs\n     let child_fs = clone_fs(posix_thread.fs(), clone_flags);\n \n+    // Clone FPU state\n+    let mut fpu_state = thread_local.fpu_state().borrow_mut();\n+    fpu_state.save();\n+    let child_fpu_state = fpu_state.clone();",
+          "body": "We need to disable preemption when calling `fpu_state().borrow_mut()`. Otherwise, if preemption occurs, the kernel may panic because the pre- and post-scheduler handlers will not be able to borrow the FPU state again.\r\n```rust\r\nlet child_fpu_state = {\r\n    let _preempt_guard = disable_preempt();\r\n    let mut fpu_state = thread_local.fpu_state().borrow_mut();\r\n    // ...\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 74,
+          "diff_hunk": "@@ -69,6 +69,9 @@ pub struct Task {\n     switched_to_cpu: AtomicBool,\n \n     schedule_info: TaskScheduleInfo,\n+\n+    /// Indicates whether the task's FPU state is activated.\n+    fpu_activated: AtomicBool,",
+          "body": "It seems more natural to be part of the `RefCell<FpuState>` in `ThreadLocal`?\r\n\r\n```rust\r\nstruct ThreadFpu {\r\n    state: Option<FpuState>,\r\n}\r\n\r\n// or\r\n\r\nstruct ThreadFpu {\r\n    is_activated: bool,\r\n    state: FpuState,\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/execve.rs",
+          "line": 114,
+          "diff_hunk": "@@ -108,6 +108,11 @@ fn do_execve(\n     // FIXME: should we clear ctid when execve?\n     thread_local.clear_child_tid().set(0);\n \n+    // Reset FPU state\n+    let mut fpu_state = thread_local.fpu_state().borrow_mut();\n+    *fpu_state = FpuState::init();\n+    fpu_state.load();",
+          "body": "Better to do this after `program_to_load.load_to_vm(process.vm(), fs_resolver)?;`. So if it fails, we won't corrupt the userspace state."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-14T01:11:47Z",
+      "body": "We may want to give more thought to the API design. **This discusses how to implement the legacy FPU load, though the specific mechanism may not be necessary given https://github.com/asterinas/asterinas/pull/2219#issuecomment-3067474492. Neverthless, I hope the API design philosophy still makes sense.**\r\n\r\n<details>\r\n<summary> check the details </summary>\r\n\r\nThe current design enables OSTD to determine if a `FpuState` is activated by including an `is_activated` field and making `FpuState::{de,}activate` take `&mut self`.\r\n```rust\r\n// ostd:\r\n\r\nstruct FpuState {\r\n    // ...\r\n    is_activated: bool,\r\n}\r\n\r\nimpl FpuState {\r\n    pub fn load(&self);\r\n    pub fn save(&mut self);\r\n\r\n    pub fn activate(&mut self);\r\n    pub fn deactivate(&mut self);\r\n}\r\n```\r\n\r\nIn my opinion, this is not an ideal design choice. At the API level, there is no way for OSTD to guarantee that the activation state is correct.\r\n\r\nThat's fine because it's more of a correctness property. We can have the kernel ensure its correctness. However, it's better to make this explicit:\r\n```rust\r\nimpl FpuState {\r\n    pub fn load(&self);\r\n    pub fn save(&mut self);\r\n\r\n    pub fn activate();\r\n    pub fn deactivate();\r\n}\r\n\r\n// Use `FpuState::activate()` instead of `fpu_state.activate()`.\r\n```\r\n\r\nThen, we can track the activation state in the kernel. Adding a `ThreadFpu` structure to the kernel lets us eliminate ad hoc `activate`/`deactivate`/`load`/`store` when handling system calls such as `execve`/`fork`.\r\n```rust\r\n/// The FPU state for the _current_ thread.\r\npub struct ThreadFpu {\r\n    state: Option<FpuState>,\r\n    is_activated: bool,\r\n}\r\n\r\nimpl ThreadFpu {\r\n    /// Activates the FPU and loads the FPU state.\r\n    pub fn activate(&mut self) {\r\n        if self.is_activated {\r\n            return;\r\n        }\r\n\r\n        if self.state.is_none() {\r\n            self.state = Some(FpuState::new());\r\n        }\r\n\r\n        self.is_activated = true;\r\n        FpuState::activate();\r\n        self.state.unwrap().load();\r\n    }\r\n\r\n    /// Saves the FPU state and deactivates the FPU.\r\n    ///\r\n    /// This method must be called in the pre-scheduler handler to ensure the proper saving of the\r\n    /// FPU state of all non-running tasks.\r\n    pub fn deactivate(&mut self) {\r\n        if !self.is_activated {\r\n            return;\r\n        }\r\n\r\n        self.state.unwrap().save();\r\n        FpuState::deactivate();\r\n        self.is_activated = false;\r\n    }\r\n\r\n    pub fn clone_state(&mut self) -> Option<FpuState> {\r\n        if self.is_activated {\r\n            self.state.unwrap().save();\r\n        }\r\n        self.state.clone()\r\n    }\r\n\r\n    pub fn set_state(&mut self, state: Option<FpuState>) {\r\n        self.state = state;\r\n        FpuState::deactivate();\r\n        self.is_activated = false;\r\n    }\r\n}\r\n```\r\n\r\n</details>\r\n\r\n---\r\n\r\n**EDIT:** For an updated version, see https://github.com/asterinas/asterinas/pull/2219#discussion_r2208940757.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu/context/mod.rs",
+          "line": 608,
+          "diff_hunk": "@@ -648,17 +569,63 @@ impl Clone for FpuState {\n         Self {\n             state_area,\n             area_size: self.area_size,\n-            is_valid: AtomicBool::new(self.is_valid()),\n         }\n     }\n }\n \n-impl Default for FpuState {\n-    fn default() -> Self {\n-        Self::init()\n+/// The modern FPU state format (as saved by the `XSAVE`` and restored by the `XRSTOR` instructions).\n+#[repr(C)]\n+#[repr(align(64))]\n+#[derive(Clone, Copy, Debug, Pod)]\n+struct XSaveArea {\n+    fxsave_area: FxSaveArea,\n+    features: u64,\n+    compaction: u64,\n+    reserved: [u64; 6],\n+    extended_state_area: [u8; MAX_XSAVE_AREA_SIZE - size_of::<FxSaveArea>() - 64],\n+}\n+\n+impl XSaveArea {\n+    fn init() -> Self {\n+        let features = if CPU_FEATURES.get().unwrap().has_xsave() {\n+            XCr0::read().bits() & XSTATE_MAX_FEATURES.get().unwrap()\n+        } else {\n+            0\n+        };\n+\n+        let mut xsave_area = Self::new_zeroed();\n+        // Set the init values for the FPU state. Refer to Intel SDM, Table 11-1:\n+        // \"IA-32 and Intel® 64 Processor States Following Power-up, Reset, or INIT (Contd.)\".\n+        xsave_area.fxsave_area.control = 0x037F;\n+        xsave_area.fxsave_area.tag = 0xFFFF;\n+        xsave_area.fxsave_area.mxcsr = 0x1F80;\n+        xsave_area.features = features;\n+\n+        xsave_area\n     }\n }\n \n+// The legacy SSE/MMX FPU state format (as saved by `FXSAVE` and restored by the `FXRSTOR` instructions).",
+          "body": "```suggestion\r\n/// The legacy SSE/MMX FPU state format (as saved and restored by the `FXSAVE` and `FXRSTOR` instructions).\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/context/mod.rs",
+          "line": 576,
+          "diff_hunk": "@@ -648,17 +569,63 @@ impl Clone for FpuState {\n         Self {\n             state_area,\n             area_size: self.area_size,\n-            is_valid: AtomicBool::new(self.is_valid()),\n         }\n     }\n }\n \n-impl Default for FpuState {\n-    fn default() -> Self {\n-        Self::init()\n+/// The modern FPU state format (as saved by the `XSAVE`` and restored by the `XRSTOR` instructions).",
+          "body": "```suggestion\r\n/// The modern FPU state format (as saved and restored by the `XSAVE` and `XRSTOR` instructions).\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/context/mod.rs",
+          "line": 597,
+          "diff_hunk": "@@ -648,17 +569,63 @@ impl Clone for FpuState {\n         Self {\n             state_area,\n             area_size: self.area_size,\n-            is_valid: AtomicBool::new(self.is_valid()),\n         }\n     }\n }\n \n-impl Default for FpuState {\n-    fn default() -> Self {\n-        Self::init()\n+/// The modern FPU state format (as saved by the `XSAVE`` and restored by the `XRSTOR` instructions).\n+#[repr(C)]\n+#[repr(align(64))]\n+#[derive(Clone, Copy, Debug, Pod)]\n+struct XSaveArea {\n+    fxsave_area: FxSaveArea,\n+    features: u64,\n+    compaction: u64,\n+    reserved: [u64; 6],\n+    extended_state_area: [u8; MAX_XSAVE_AREA_SIZE - size_of::<FxSaveArea>() - 64],\n+}\n+\n+impl XSaveArea {\n+    fn init() -> Self {\n+        let features = if CPU_FEATURES.get().unwrap().has_xsave() {\n+            XCr0::read().bits() & XSTATE_MAX_FEATURES.get().unwrap()\n+        } else {\n+            0\n+        };\n+\n+        let mut xsave_area = Self::new_zeroed();\n+        // Set the init values for the FPU state. Refer to Intel SDM, Table 11-1:",
+          "body": "```suggestion\r\n        // Set the initial values for the FPU state. Refer to Intel SDM, Table 11-1:\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/riscv/cpu/context.rs",
+          "line": 287,
+          "diff_hunk": "@@ -283,19 +283,28 @@ pub type CpuException = Exception;\n pub struct FpuState;\n \n impl FpuState {\n+    /// Initializes a new instance.\n+    pub fn init() -> Self {",
+          "body": "Why do we prefer to use `init` as the names for the FPU-related structures (`FpuState`, `XSaveArea`, e.t.c.)? I think `new` should be good enough?"
+        },
+        {
+          "path": "ostd/src/arch/riscv/cpu/context.rs",
+          "line": 288,
+          "diff_hunk": "@@ -283,19 +283,28 @@ pub type CpuException = Exception;\n pub struct FpuState;\n \n impl FpuState {\n+    /// Initializes a new instance.\n+    pub fn init() -> Self {\n+        todo!()",
+          "body": "This will prevent the kernel from booting on RISC-V platforms.\r\n\r\nI think we can provide dummy implementations to indicate that we have no FPU support. The FPU hardware isn't required for RISC-V platforms anyway:\r\n```rust\r\nfn save(&mut self) {}\r\n// ...\r\n\r\nfn as_bytes(&self) -> &[u8] {\r\n    &[]\r\n}\r\n// ...\r\n```"
+        },
+        {
+          "path": "kernel/src/arch/riscv/cpu.rs",
+          "line": 141,
+          "diff_hunk": "@@ -131,6 +132,44 @@ impl GpRegs {\n     }\n }\n \n+/// Represents the context of a signal handler.\n+///\n+/// This contains the context saved before a signal handler is invoked and restored by sys_rt_sigreturn.\n+#[derive(Clone, Copy, Debug, Pod)]\n+#[repr(C)]\n+pub struct SigContext {\n+    gp_regs: GpRegs,",
+          "body": "If you intend to remove `GpRegs` from `x86/cpu.rs`, I think you should do the same for `riscv/cpu.rs`."
+        },
+        {
+          "path": "kernel/src/arch/x86/cpu.rs",
+          "line": 124,
+          "diff_hunk": "@@ -98,18 +108,28 @@ macro_rules! copy_gp_regs {\n         $dst.r15 = $src.r15;\n         $dst.rip = $src.rip;\n         $dst.rflags = $src.rflags;\n-        $dst.fsbase = $src.fsbase;\n-        $dst.gsbase = $src.gsbase;\n     };\n }\n \n-impl GpRegs {\n-    pub fn copy_to_raw(&self, dst: &mut GeneralRegs) {\n-        copy_gp_regs!(self, dst);\n+impl SigContext {\n+    pub fn copy_user_regs_to(&self, dst: &mut UserContext) {\n+        let gp_regs = dst.general_regs_mut();\n+        copy_gp_regs!(self, gp_regs);\n+    }\n+\n+    pub fn copy_user_regs_from(&mut self, src: &UserContext) {\n+        let gp_regs = src.general_regs();\n+        copy_gp_regs!(gp_regs, self);\n+\n+        // TODO: Add exception info to SigContext.",
+          "body": "```suggestion\r\n        // TODO: Fill exception information in `SigContext`.\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/context/mod.rs",
+          "line": 570,
+          "diff_hunk": "@@ -555,18 +561,16 @@ impl FpuState {\n \n     /// Returns the FPU state as a byte slice.\n     pub fn as_bytes(&self) -> &[u8] {\n-        self.state_area.as_bytes()\n+        &self.state_area.as_bytes()[..self.area_size]\n     }\n \n     /// Returns the FPU state as a mutable byte slice.\n     pub fn as_bytes_mut(&mut self) -> &mut [u8] {\n-        self.state_area.as_bytes_mut()\n+        &mut self.state_area.as_bytes_mut()[..self.area_size]\n     }",
+          "body": "Move the changes to the correct commit. They should belong to the first commit instead of the third commit."
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/context/mod.rs",
+          "line": 569,
+          "diff_hunk": "@@ -555,18 +561,16 @@ impl FpuState {\n \n     /// Returns the FPU state as a byte slice.\n     pub fn as_bytes(&self) -> &[u8] {\n-        self.state_area.as_bytes()\n+        &self.state_area.as_bytes()[..self.area_size]\n     }\n \n     /// Returns the FPU state as a mutable byte slice.\n     pub fn as_bytes_mut(&mut self) -> &mut [u8] {\n-        self.state_area.as_bytes_mut()\n+        &mut self.state_area.as_bytes_mut()[..self.area_size]\n     }\n \n     /// Activates and loads the FPU state.\n     pub fn activate(&mut self) {\n-        // SAFETY: Remove `Cr0Flags::TASK_SWITCHED` will not violate memory safety.\n-        unsafe { Cr0::update(|cr0| cr0.remove(Cr0Flags::TASK_SWITCHED)) };",
+          "body": "I'm confused by the changes about `cr0.remove(Cr0Flags::TASK_SWITCHED))` in the third commit. What's the purpose here?"
+        },
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -197,23 +201,35 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU state on stack\n+    let preempt_guard = disable_preempt();\n+    let mut fpu_state = ctx.thread_local.fpu_state().borrow_mut();\n+    fpu_state.save();\n+    let fpu_state_addr =\n+        alloc_aligned_in_user_stack(stack_pointer, fpu_state.as_bytes().len(), 64)?;\n+    let mut fpu_state_reader = VmReader::from(fpu_state.as_bytes());\n+    user_space.write_bytes(fpu_state_addr as _, &mut fpu_state_reader)?;",
+          "body": "We cannot read from or write to the user space while preemption is disabled. Page faults may occur, and disk I/O may be necessary when handling them."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-16T00:20:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu/context/mod.rs",
+          "line": 507,
+          "diff_hunk": "@@ -506,110 +492,94 @@ cpu_context_impl_getter_setter!(\n     [gsbase, set_gsbase]\n );\n \n-/// The FPU state of user task.\n+/// The FPU context of user task.\n ///\n /// This could be used for saving both legacy and modern state format.\n #[derive(Debug)]\n-pub struct FpuState {\n-    state_area: Box<XSaveArea>,\n+pub struct FpuContext {\n+    xsave_area: Box<XSaveArea>,\n     area_size: usize,\n-    is_valid: AtomicBool,\n-}\n-\n-// The legacy SSE/MMX FPU state format (as saved by `FXSAVE` and restored by the `FXRSTOR` instructions).\n-#[repr(C, align(16))]\n-#[derive(Clone, Copy, Debug)]\n-struct FxSaveArea {\n-    control: u16,         // x87 FPU Control Word\n-    status: u16,          // x87 FPU Status Word\n-    tag: u16,             // x87 FPU Tag Word\n-    op: u16,              // x87 FPU Last Instruction Opcode\n-    ip: u32,              // x87 FPU Instruction Pointer Offset\n-    cs: u32,              // x87 FPU Instruction Pointer Selector\n-    dp: u32,              // x87 FPU Instruction Operand (Data) Pointer Offset\n-    ds: u32,              // x87 FPU Instruction Operand (Data) Pointer Selector\n-    mxcsr: u32,           // MXCSR Register State\n-    mxcsr_mask: u32,      // MXCSR Mask\n-    st_space: [u32; 32], // x87 FPU or MMX technology registers (ST0-ST7 or MM0-MM7, 128 bits per field)\n-    xmm_space: [u32; 64], // XMM registers (XMM0-XMM15, 128 bits per field)\n-    padding: [u32; 12],  // Padding\n-    reserved: [u32; 12], // Software reserved\n-}\n-\n-/// The modern FPU state format (as saved by the `XSAVE`` and restored by the `XRSTOR` instructions).\n-#[repr(C, align(64))]\n-#[derive(Clone, Copy, Debug)]\n-struct XSaveArea {\n-    fxsave_area: FxSaveArea,\n-    features: u64,\n-    compaction: u64,\n-    reserved: [u64; 6],\n-    extended_state_area: [u8; MAX_XSAVE_AREA_SIZE - size_of::<FxSaveArea>() - 64],\n+    state: FpuState,\n }\n \n-impl XSaveArea {\n-    fn init() -> Box<Self> {\n-        let features = if CPU_FEATURES.get().unwrap().has_xsave() {\n-            XCr0::read().bits() & XSTATE_MAX_FEATURES.get().unwrap()\n-        } else {\n-            0\n-        };\n-\n-        let mut xsave_area = Box::<Self>::new_uninit();\n-        let ptr = xsave_area.as_mut_ptr();\n-        // SAFETY: it's safe to initialize the XSaveArea field then return the instance.\n-        unsafe {\n-            core::ptr::write_bytes(ptr, 0, 1);\n-            (*ptr).fxsave_area.control = 0x37F;\n-            (*ptr).fxsave_area.mxcsr = 0x1F80;\n-            (*ptr).features = features;\n-            xsave_area.assume_init()\n-        }\n-    }\n+/// The current state of `FpuContext`.\n+#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n+enum FpuState {",
+          "body": "Thanks for the revision!\r\n\r\nAs I said in https://github.com/asterinas/asterinas/pull/2219#pullrequestreview-3014342778, OSTD cannot guarantee the correctness whether the FPU state/context is activated or not. So my suggestion is to move the activation management to the kernel, as the kernel is the correct component that is responsible for its correctness. Do you agree with that, or do you have any other concerns?\r\n\r\nApart from the aforementioned point, I would like the FPU logic to be centralized rather than scattered among various system calls, such as execve, fork, and the ones related to signals.\r\n\r\n\r\nI believe doing so would be beneficial. For example, I recommended using the preemption guard to access the FPU state (https://github.com/asterinas/asterinas/pull/2219#discussion_r2174108719). Inserting `fpu_state.borrow_mut` in random places throughout the code base complicates auditing. Even in the same PR, you didn't add such guards for the new usages introduced by the latest force-push. I don't know if you're doing this intentionally or not. The alternative to disabling preemption is explained in the comments (see the example below), which is clear enough only if all the usages are grouped together.\r\n\r\n```rust\r\nstruct ThreadLocal {\r\n    // ...\r\n\r\n    fpu_state: Cell<FpuState>,\r\n    fpu_context: RefCell<FpuContext>,\r\n}\r\n\r\n/// The FPU information for the _current_ thread.\r\nstruct ThreadFpu<'a>(&'a ThreadLocal);\r\n\r\nimpl ThreadFpu {\r\n    // Notes about kernel preemption: All of the methods below assume that\r\n    // preemption will not occur. This means that the FPU state will not change\r\n    // unexpectedly (e.g., changing from `Loaded` to `Unloaded`).\r\n    //\r\n    // In the current architecture, this is always true because kernel\r\n    // preemption was never implemented. More importantly, we cannot implement\r\n    // kernel preemption without refactoring the `ThreadLocal` mechanism\r\n    // because it cannot be accessed in interrupt handlers for soundness\r\n    // reasons. But it is necessary for the preempted schedule.\r\n    //\r\n    // Therefore, we omit the preemption guards for better performance and\r\n    // defer preemption considerations to future work.\r\n\r\n    // ^^^^ include the above explanation. Otherwise, add preemption guards to\r\n    // all the methods listed below. Both options are acceptable. However, note\r\n    // that the preemption guard on `activate`/`deactivate` is on the `getpid`\r\n    // path, which will slightly impact performance.\r\n\r\n    fn activate(&self) {\r\n        match self.0.fpu_state.get() {\r\n            FpuState::Activated => return,\r\n            FpuState::Loaded => (),\r\n            FpuState::Unloaded => self.fpu_context.borrow_mut().load(),\r\n        }\r\n        self.0.fpu_state.set(FpuState::Activated);\r\n    }\r\n\r\n    fn deactivate(&self) {\r\n        if self.0.fpu_state.get() == FpuState::Activated {\r\n            self.0.fpu_state.set(FpuState::Loaded);\r\n        }\r\n    }\r\n\r\n    fn clone_context(&self) -> FpuContext { todo!() }\r\n    fn set_context(&self, context: FpuContext) { todo!() }\r\n\r\n    fn before_schedule(&self) { todo!() }\r\n    fn after_schedule(&self) { todo!() }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-16T08:37:28Z",
+      "body": "Thanks for your efforts in addressing the comments. The changes look very nice now.\r\n\r\nI have a few more comments but they should be easy to address, hopefully.",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/thread_local.rs",
+          "line": 107,
+          "diff_hunk": "@@ -83,6 +90,88 @@ impl ThreadLocal {\n     pub fn sig_stack(&self) -> &RefCell<Option<SigStack>> {\n         &self.sig_stack\n     }\n+\n+    pub fn fpu(&self) -> ThreadFpu<'_> {\n+        ThreadFpu(self)\n+    }\n+}\n+\n+/// The current state of `ThreadFpu`.\n+#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+          "body": "The doc comments should be expanded. A high-level overview of these states is lacking here."
+        },
+        {
+          "path": "kernel/src/thread/task.rs",
+          "line": 80,
+          "diff_hunk": "@@ -74,8 +74,10 @@ pub fn create_new_user_task(\n         };\n \n         while !current_thread.is_exited() {\n+            ctx.thread_local.fpu().activate();\n             // Execute the user code\n             let return_reason = user_mode.execute(has_kernel_event_fn);\n+            ctx.thread_local.fpu().deactivate();",
+          "body": "How about making the comment describe the whole code block?\r\n```rust\r\n            // Execute the user code\r\n            ctx.thread_local.fpu().activate();\r\n            let return_reason = user_mode.execute(has_kernel_event_fn);\r\n            ctx.thread_local.fpu().deactivate();\r\n```\r\n\r\nDescribing just the second statement is also correct, however, it's a bit ugly and inconsistent with the comments below."
+        },
+        {
+          "path": "kernel/src/arch/x86/cpu.rs",
+          "line": 56,
+          "diff_hunk": "@@ -52,30 +51,41 @@ impl LinuxAbi for UserContext {\n     }\n }\n \n-/// General-purpose registers.\n-#[derive(Debug, Clone, Copy, Pod, Default)]\n+/// Represents the context of a signal handler.\n+///\n+/// This contains the context saved before a signal handler is invoked and restored by sys_rt_sigreturn.",
+          "body": "```suggestion\r\n/// This contains the context saved before a signal handler is invoked and restored by `sys_rt_sigreturn`.\r\n```"
+        },
+        {
+          "path": "kernel/src/arch/riscv/cpu.rs",
+          "line": 88,
+          "diff_hunk": "@@ -121,13 +83,112 @@ macro_rules! copy_gp_regs {\n     };\n }\n \n-impl GpRegs {\n-    pub fn copy_to_raw(&self, dst: &mut GeneralRegs) {\n-        copy_gp_regs!(self, dst);\n+/// Represents the context of a signal handler.\n+///\n+/// This contains the context saved before a signal handler is invoked and restored by sys_rt_sigreturn.",
+          "body": "Same as above."
+        },
+        {
+          "path": "kernel/src/arch/riscv/cpu.rs",
+          "line": 176,
+          "diff_hunk": "@@ -121,13 +83,112 @@ macro_rules! copy_gp_regs {\n     };\n }\n \n-impl GpRegs {\n-    pub fn copy_to_raw(&self, dst: &mut GeneralRegs) {\n-        copy_gp_regs!(self, dst);\n+/// Represents the context of a signal handler.\n+///\n+/// This contains the context saved before a signal handler is invoked and restored by sys_rt_sigreturn.\n+#[derive(Clone, Copy, Debug, Default, Pod)]\n+#[repr(C)]\n+pub struct SigContext {\n+    pc: usize,\n+    ra: usize,\n+    sp: usize,\n+    gp: usize,\n+    tp: usize,\n+    t0: usize,\n+    t1: usize,\n+    t2: usize,\n+    s0: usize,\n+    s1: usize,\n+    a0: usize,\n+    a1: usize,\n+    a2: usize,\n+    a3: usize,\n+    a4: usize,\n+    a5: usize,\n+    a6: usize,\n+    a7: usize,\n+    s2: usize,\n+    s3: usize,\n+    s4: usize,\n+    s5: usize,\n+    s6: usize,\n+    s7: usize,\n+    s8: usize,\n+    s9: usize,\n+    s10: usize,\n+    s11: usize,\n+    t3: usize,\n+    t4: usize,\n+    t5: usize,\n+    t6: usize,\n+    fpu_context: fpu_context_t,\n+}\n+\n+#[repr(C)]\n+#[repr(align(16))]\n+#[derive(Clone, Copy, Pod)]\n+union fpu_context_t {\n+    f: f_ext_state,\n+    d: d_ext_state,\n+    q: q_ext_state,\n+}\n+\n+impl core::fmt::Debug for fpu_context_t {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        f.debug_struct(\"fpu_context_t\").finish_non_exhaustive()\n+    }\n+}\n+\n+impl Default for fpu_context_t {\n+    fn default() -> Self {\n+        Self {\n+            q: q_ext_state::new_zeroed(),\n+        }\n+    }\n+}\n+\n+#[repr(C)]\n+#[derive(Clone, Copy, Debug, Pod)]\n+struct f_ext_state {\n+    f: [u32; 32],\n+    fcsr: u32,\n+}\n+\n+#[repr(C)]\n+#[derive(Clone, Copy, Debug, Pod)]\n+struct d_ext_state {\n+    f: [u64; 32],\n+    fcsr: u32,\n+}\n+\n+#[repr(C)]\n+#[repr(align(16))]\n+#[derive(Clone, Copy, Debug, Pod)]\n+struct q_ext_state {\n+    f: [u64; 64],\n+    fcsr: u32,\n+    reserved: [u32; 3],\n+}\n+\n+impl SigContext {\n+    pub fn copy_user_regs_to(&self, dst: &mut UserContext) {\n+        let gp_regs = dst.general_regs_mut();\n+        // FIXME: pc register is not copied.",
+          "body": "So I think you can just use `dst.set_instruction_pointer(gp_regs.pc)` to copy it, or am I missed something?"
+        },
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 238,
+          "diff_hunk": "@@ -197,23 +200,39 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr =\n+        alloc_aligned_in_user_stack(stack_pointer, fpu_context.as_bytes().len(), 64)?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;\n+    // Reset FPU context\n+    ctx.thread_local.fpu().set_context(FpuContext::new());\n+\n+    stack_pointer =\n+        alloc_aligned_in_user_stack(fpu_context_addr, mem::size_of::<ucontext_t>(), 16)?;\n     let mut ucontext = ucontext_t {\n         uc_sigmask: mask.into(),\n         ..Default::default()\n     };\n-    ucontext\n-        .uc_mcontext\n-        .inner\n-        .gp_regs\n-        .copy_from_raw(user_ctx.general_regs());\n+    ucontext.uc_mcontext.copy_user_regs_from(user_ctx);\n     let sig_context = ctx.thread_local.sig_context().get();\n     if let Some(sig_context_addr) = sig_context {\n         ucontext.uc_link = sig_context_addr;\n     } else {\n         ucontext.uc_link = 0;\n     }\n-    // TODO: store fp regs in ucontext\n+    ucontext\n+        .uc_mcontext\n+        .set_fpu_context_addr(fpu_context_addr as _);\n+    cfg_if::cfg_if! {\n+        if #[cfg(target_arch = \"x86_64\")] {\n+            // Indicates the presence of FPU context.\n+            const UC_FP_XSTATE: u64 = 1 << 0;\n+            ucontext.uc_flags = UC_FP_XSTATE;",
+          "body": "Given the `SigContext` layout in RISC-V, I tend to assume that the stack allocation for the FPU context as well as the `set_fpu_context_addr` method is architecture-specific, too. If it's the case, we need to properly reflect this by re-organizing the code. How about:\r\n```rust\r\n    let fpu_context = ctx.thread_local.fpu().clone_context();\r\n    ctx.thread_local.fpu().set_context(FpuContext::new());\r\n\r\n    cfg_if::cfg_if! {\r\n        if #[cfg(target_arch = \"x86_64\")] {\r\n            let fpu_context_addr =\r\n                alloc_aligned_in_user_stack(stack_pointer, fpu_context.as_bytes().len(), 64)?;\r\n            let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\r\n            user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;\r\n\r\n            ucontext\r\n                .uc_mcontext\r\n                .set_fpu_context_addr(fpu_context_addr as _);\r\n\r\n            const UC_FP_XSTATE: u64 = 1 << 0;\r\n            ucontext.uc_flags = UC_FP_XSTATE;\r\n        } else if #[cfg(target_arch = \"riscv64\")] {\r\n            // No FPU support in RISC-V, so we do nothing here. However, an\r\n            // assertion is added to ensure that we'll be notified when we add\r\n            // the FPU support someday.\r\n            assert!(fpu_context.as_bytes().len(), 0);\r\n        } else {\r\n             compile_error!(\"unsupported target\");\r\n        }\r\n    }"
+        },
+        {
+          "path": "kernel/src/syscall/rt_sigreturn.rs",
+          "line": 53,
+          "diff_hunk": "@@ -41,11 +44,16 @@ pub fn sys_rt_sigreturn(ctx: &Context, user_ctx: &mut UserContext) -> Result<Sys\n     } else {\n         thread_local.sig_context().set(Some(ucontext.uc_link));\n     };\n-    ucontext\n-        .uc_mcontext\n-        .inner\n-        .gp_regs\n-        .copy_to_raw(user_ctx.general_regs_mut());\n+    ucontext.uc_mcontext.copy_user_regs_to(user_ctx);\n+\n+    // Restore FPU context on stack\n+    let mut fpu_context = FpuContext::new();\n+    let mut fpu_context_writer = VmWriter::from(fpu_context.as_bytes_mut());\n+    ctx.user_space().read_bytes(\n+        ucontext.uc_mcontext.fpu_context_addr(),",
+          "body": "In RISC-V, I'm afraid that `fpu_context_addr` returns a kernel address, which does not work well with `read_bytes`.\r\n```rust\r\n    pub fn fpu_context_addr(&self) -> Vaddr {\r\n        &self.fpu_context as *const _ as Vaddr\r\n    }\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-17T03:05:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/thread_local.rs",
+          "line": 119,
+          "diff_hunk": "@@ -83,6 +90,88 @@ impl ThreadLocal {\n     pub fn sig_stack(&self) -> &RefCell<Option<SigStack>> {\n         &self.sig_stack\n     }\n+\n+    pub fn fpu(&self) -> ThreadFpu<'_> {\n+        ThreadFpu(self)\n+    }\n+}\n+\n+/// The current state of `ThreadFpu`.\n+#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n+enum FpuState {\n+    Activated,\n+    Loaded,\n+    Unloaded,\n+}\n+\n+/// The FPU information for the _current_ thread.\n+///\n+/// # Notes about kernel preemption\n+///\n+/// All the methods of `ThreadFpu` assume that preemption will not occur.\n+/// This means that the FPU state will not change unexpectedly\n+/// (e.g., changing from `Loaded` to `Unloaded`).\n+///\n+/// In the current architecture, this is always true because kernel\n+/// preemption was never implemented. More importantly, we cannot implement\n+/// kernel preemption without refactoring the `ThreadLocal` mechanism\n+/// because it cannot be accessed in interrupt handlers for soundness\n+/// reasons. But it is necessary for the preempted schedule.",
+          "body": "Reiterate my previous wording to make it slightly clearer:\r\n```suggestion\r\n/// because `ThreadLocal` cannot be accessed in interrupt handlers for\r\n/// soundness reasons. But such access is necessary for the preempted\r\n/// schedule.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-17T05:14:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -197,23 +200,49 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr = alloc_aligned_in_user_stack(\n+        stack_pointer,\n+        fpu_context.as_bytes().len(),\n+        align_of::<FpuContext>(),\n+    )?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;",
+          "body": "So will this code make sense if `` // In RISC-V, FPU context is placed directly after `ucontext_t` on signal stack. ``?\r\n\r\nI assume that it does not make sense, so I move them to the architecture-specific block in https://github.com/asterinas/asterinas/pull/2219#discussion_r2209670904. Do I understand this correctly?"
+        },
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 243,
+          "diff_hunk": "@@ -197,23 +200,49 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr = alloc_aligned_in_user_stack(\n+        stack_pointer,\n+        fpu_context.as_bytes().len(),\n+        align_of::<FpuContext>(),\n+    )?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;\n+    // Reset FPU context\n+    ctx.thread_local.fpu().set_context(FpuContext::new());\n+\n+    stack_pointer =\n+        alloc_aligned_in_user_stack(fpu_context_addr, mem::size_of::<ucontext_t>(), 16)?;\n     let mut ucontext = ucontext_t {\n         uc_sigmask: mask.into(),\n         ..Default::default()\n     };\n-    ucontext\n-        .uc_mcontext\n-        .inner\n-        .gp_regs\n-        .copy_from_raw(user_ctx.general_regs());\n+    ucontext.uc_mcontext.copy_user_regs_from(user_ctx);\n     let sig_context = ctx.thread_local.sig_context().get();\n     if let Some(sig_context_addr) = sig_context {\n         ucontext.uc_link = sig_context_addr;\n     } else {\n         ucontext.uc_link = 0;\n     }\n-    // TODO: store fp regs in ucontext\n+    cfg_if::cfg_if! {\n+        if #[cfg(target_arch = \"x86_64\")] {\n+            ucontext\n+                .uc_mcontext\n+                .set_fpu_context_addr(fpu_context_addr as _);\n+\n+            const UC_FP_XSTATE: u64 = 1 << 0;\n+            ucontext.uc_flags = UC_FP_XSTATE;\n+        } else if #[cfg(target_arch = \"riscv64\")] {\n+            // No FPU support in RISC-V, so we do nothing here. However, an\n+            // assertion is added to ensure that we'll be notified when we add\n+            // the FPU support someday.\n+            assert_eq!(fpu_context.as_bytes().len(), 0);\n+        } else {\n+             compile_error!(\"unsupported target\");",
+          "body": "Rust format does not seem to work here?\r\n```suggestion\r\n            compile_error!(\"unsupported target\");\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/rt_sigreturn.rs",
+          "line": 57,
+          "diff_hunk": "@@ -41,11 +44,24 @@ pub fn sys_rt_sigreturn(ctx: &Context, user_ctx: &mut UserContext) -> Result<Sys\n     } else {\n         thread_local.sig_context().set(Some(ucontext.uc_link));\n     };\n-    ucontext\n-        .uc_mcontext\n-        .inner\n-        .gp_regs\n-        .copy_to_raw(user_ctx.general_regs_mut());\n+    ucontext.uc_mcontext.copy_user_regs_to(user_ctx);\n+\n+    // Restore FPU context on stack\n+    cfg_if::cfg_if! {\n+        if #[cfg(target_arch = \"x86_64\")] {\n+            let fpu_context_addr = ucontext.uc_mcontext.fpu_context_addr().unwrap();\n+        } else if #[cfg(target_arch = \"riscv64\")] {\n+            // In RISC-V, FPU context is placed directly after `ucontext_t` on signal stack.\n+            let fpu_context_addr = sig_context_addr + size_of::<ucontext_t>();\n+        } else {\n+             compile_error!(\"unsupported target\");",
+          "body": "```suggestion\r\n            compile_error!(\"unsupported target\");\r\n```"
+        },
+        {
+          "path": "kernel/src/arch/riscv/cpu.rs",
+          "line": 147,
+          "diff_hunk": "@@ -121,14 +84,67 @@ macro_rules! copy_gp_regs {\n     };\n }\n \n-impl GpRegs {\n-    pub fn copy_to_raw(&self, dst: &mut GeneralRegs) {\n-        copy_gp_regs!(self, dst);\n+/// Represents the context of a signal handler.\n+///\n+/// This contains the context saved before a signal handler is invoked and restored by `sys_rt_sigreturn`.\n+#[repr(C)]\n+#[repr(align(16))]\n+#[derive(Clone, Copy, Debug, Default, Pod)]\n+pub struct SigContext {\n+    pc: usize,\n+    ra: usize,\n+    sp: usize,\n+    gp: usize,\n+    tp: usize,\n+    t0: usize,\n+    t1: usize,\n+    t2: usize,\n+    s0: usize,\n+    s1: usize,\n+    a0: usize,\n+    a1: usize,\n+    a2: usize,\n+    a3: usize,\n+    a4: usize,\n+    a5: usize,\n+    a6: usize,\n+    a7: usize,\n+    s2: usize,\n+    s3: usize,\n+    s4: usize,\n+    s5: usize,\n+    s6: usize,\n+    s7: usize,\n+    s8: usize,\n+    s9: usize,\n+    s10: usize,\n+    s11: usize,\n+    t3: usize,\n+    t4: usize,\n+    t5: usize,\n+    t6: usize,\n+    // In RISC-V, the signal stack layout places the FPU context directly\n+    // after the general-purpose registers.\n+}\n+\n+impl SigContext {\n+    pub fn copy_user_regs_to(&self, dst: &mut UserContext) {\n+        let gp_regs = dst.general_regs_mut();\n+        copy_gp_regs!(self, gp_regs);\n+        dst.set_instruction_pointer(self.pc);\n+    }\n+\n+    pub fn copy_user_regs_from(&mut self, src: &UserContext) {\n+        let gp_regs = src.general_regs();\n+        copy_gp_regs!(gp_regs, self);\n+        self.pc = src.instruction_pointer();\n     }\n \n-    pub fn copy_from_raw(&mut self, src: &GeneralRegs) {\n-        copy_gp_regs!(src, self);\n+    pub fn fpu_context_addr(&self) -> Option<Vaddr> {\n+        None\n     }\n+\n+    pub fn set_fpu_context_addr(&mut self, _addr: Vaddr) {}",
+          "body": "All uses of `fpu_context_addr`/`set_fpu_context_addr` are under `#[cfg(arch = \"x86_64\")]`, so I don't think they need to appear for the RISC-V architecture."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-17T05:45:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -197,23 +200,49 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr = alloc_aligned_in_user_stack(\n+        stack_pointer,\n+        fpu_context.as_bytes().len(),\n+        align_of::<FpuContext>(),\n+    )?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;",
+          "body": "We need to store the `FpuContext` on the signal stack for both `x86_64` and `riscv64` architectures. The difference lies in how the `fpu_context_addr` is obtained. On `x86_64`, it can be directly read from `SigContext.fpu_context_addr`. However, on `riscv64`, it is determined by adding an offset of `size_of::<ucontext_t>()` to the `sig_context_addr`.\r\n\r\nThe `SigContext` structure for `riscv64` currently only includes general-purpose registers, so storage space for the `FpuContext` must be manually allocated on the signal stack, for both `x86_64` and `riscv64`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-17T06:05:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -197,23 +200,49 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr = alloc_aligned_in_user_stack(\n+        stack_pointer,\n+        fpu_context.as_bytes().len(),\n+        align_of::<FpuContext>(),\n+    )?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;",
+          "body": "> // In RISC-V, FPU context is placed directly after `ucontext_t` on signal stack.\r\n\r\nThe `ucontext_t` for `riscv64` is as follows:\r\n```\r\n#[cfg(target_arch = \"riscv64\")]\r\n#[derive(Clone, Copy, Debug, Pod)]\r\n#[repr(C)]\r\npub struct ucontext_t {\r\n    pub uc_flags: u64,\r\n    pub uc_link: Vaddr, // *mut ucontext_t\r\n    pub uc_stack: stack_t,\r\n    pub uc_sigmask: sigset_t,\r\n    pub __unused: [u8; 120],\r\n    pub uc_mcontext: mcontext_t,\r\n}\r\n```\r\nWe first allocate `FpuContext` on the signal stack, and then allocate `ucontext_t`. This way, `FpuContext` will be placed immediately after the general-purpose registers in `mcontext_t/SigContext`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-17T06:21:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -197,23 +200,49 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr = alloc_aligned_in_user_stack(\n+        stack_pointer,\n+        fpu_context.as_bytes().len(),\n+        align_of::<FpuContext>(),\n+    )?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;",
+          "body": "Thanks for your explanation!\r\n\r\n```rust\r\n    let fpu_context_addr = alloc_aligned_in_user_stack(\r\n        stack_pointer,\r\n        fpu_context.as_bytes().len(),\r\n        align_of::<FpuContext>(),\r\n    )?\r\n\r\n    stack_pointer =\r\n        alloc_aligned_in_user_stack(fpu_context_addr, mem::size_of::<ucontext_t>(), 16)?;\r\n```\r\n\r\nIf `align_of::<FpuContext>() < 16`, the code cannot guarantee that the FPU context is placed directly after `ucontext_t`. There could be a gap due to the alignment difference.\r\n\r\nEven without the above concern, I don't like the code here because it is somehow hard to understand. We have to be careful to notice if the FPU context is placed directly after `ucontext_t`.\r\n\r\nFor the RISC-V case, it is much clearer to write:\r\n```rust\r\nlet ucontext_addr = alloc_aligned_in_user_stack(\r\n    stack_pointer,\r\n    size_of::<ucontext_t>() + fpu_context_size,\r\n    align_of::<ucontext_t>()\r\n);\r\nlet fpu_context_addr = ucontext_addr + size_of::<ucontext_t>();\r\n```\r\nBut it may or may not work for the x86-64 case (due to alignment issues?). I'm not sure."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-17T06:51:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -197,23 +200,49 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr = alloc_aligned_in_user_stack(\n+        stack_pointer,\n+        fpu_context.as_bytes().len(),\n+        align_of::<FpuContext>(),\n+    )?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;",
+          "body": "> If align_of::<FpuContext>() < 16, the code cannot guarantee that the FPU context is placed directly after ucontext_t.\r\n\r\nWe may add `#[repr(align(16))]` for `FpuContext`, or add a const `FpuContext::ALIGNMENT`.\r\n\r\n> But it may or may not work for the x86-64 case.\r\n\r\nIf `xsave` uses a destination operand not aligned to 64-byte boundary, it will result in a general-protection (#GP) exception. How about aligning `ucontext_addr` to match the alignment requirements of `FpuContext`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-17T07:24:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -197,23 +200,49 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr = alloc_aligned_in_user_stack(\n+        stack_pointer,\n+        fpu_context.as_bytes().len(),\n+        align_of::<FpuContext>(),\n+    )?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;",
+          "body": "> We may add `#[repr(align(16))]` for `FpuContext`.\r\n\r\nIt does not make the code easier to understand, though. It's indeed more confusing.\r\n\r\n> `align_of::<FpuContext>()`\r\n\r\nAnother problem is that it's just wrong. I think you mean something like `align_of::<XSaveArea>` instead of the alignment of the Rust `FpuContext` structure. However, we cannot access `XSaveArea` directly here.\r\n\r\n> How about aligning `ucontext_addr` to match the alignment requirements of `FpuContext`?\r\n\r\nEven if `ucontext_addr` is aligned to 64 bytes, `fpu_context_addr = ucontext_addr + size_of::<ucontext_t>()` may not be aligned to 64 bytes because there is no guarantee that `size_of::<ucontext_t>()` is a multiple of 64.\r\n\r\n---\r\n\r\nI think architecture-specific things should be explicit. Can we have something like this?\r\n```rust\r\n    // Clone and reset the FPU context.\r\n    let fpu_context = ctx.thread_local.fpu().clone_context();\r\n    let fpu_context_bytes = fpu_context.as_bytes();\r\n    ctx.thread_local.fpu().set_context(FpuContext::new());\r\n\r\n    cfg_if::cfg_if! {\r\n        if #[cfg(target_arch = \"x86_64\")] {\r\n            // Align the FPU context address to the 64-byte boundary so that the\r\n            // user program can use the XSAVE/XRSTOR instructions at that address,\r\n            // if necessary.\r\n            let fpu_context_addr =\r\n                alloc_aligned_in_user_stack(stack_pointer, fpu_context_bytes.len(), 64)?;\r\n            let ucontext_addr = alloc_aligned_in_user_stack(\r\n                fpu_context_addr,\r\n                size_of::<ucontext_t>(),\r\n                align_of::<ucontext_t>(),\r\n            )?;\r\n            ucontext\r\n                .uc_mcontext\r\n                .set_fpu_context_addr(fpu_context_addr as _);\r\n        } else if #[cfg(target_arch = \"riscv64\")] {\r\n            let ucontext_addr = alloc_aligned_in_user_stack(\r\n                stack_pointer,\r\n                size_of::<ucontext_t>() + fpu_context_bytes.len(),\r\n                align_of::<ucontext_t>(),\r\n            );\r\n            let fpu_context_addr = ucontext_addr + size_of::<ucontext_t>();\r\n        } else {\r\n            compile_error!(\"unsupported target\");\r\n        }\r\n    }\r\n\r\n    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\r\n    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;\r\n```\r\n\r\nIt's verbose, so it might not be ideal, but I think the intention is clearer than in its current form. It also won't be easily get messed up in the future."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-17T07:30:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -197,23 +200,49 @@ pub fn handle_user_signal(\n     let siginfo_addr = stack_pointer;\n \n     // 2. Write ucontext_t.\n-    stack_pointer = alloc_aligned_in_user_stack(stack_pointer, mem::size_of::<ucontext_t>(), 16)?;\n+\n+    // Store FPU context on stack\n+    let fpu_context = ctx.thread_local.fpu().clone_context();\n+    let fpu_context_addr = alloc_aligned_in_user_stack(\n+        stack_pointer,\n+        fpu_context.as_bytes().len(),\n+        align_of::<FpuContext>(),\n+    )?;\n+    let mut fpu_context_reader = VmReader::from(fpu_context.as_bytes());\n+    user_space.write_bytes(fpu_context_addr as _, &mut fpu_context_reader)?;",
+          "body": "> I think you mean something like `align_of::<XSaveArea>` instead of the alignment of the Rust `FpuContext` structure.\r\n\r\nYes, you're right. This looks good to me. Thanks for your advice!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-07-18T03:39:41Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

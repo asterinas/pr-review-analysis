@@ -1,0 +1,129 @@
+{
+  "number": 2680,
+  "title": "pci: Improve PCI device enumeration and add detection of different PCI device",
+  "url": "https://github.com/asterinas/asterinas/pull/2680",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2025-12-05T05:12:58Z",
+  "merged_at": "2026-01-06T03:08:34Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-05T05:17:43Z",
+      "body": "## Pull request overview\n\nThis PR optimizes PCI device enumeration to improve system boot time by adding multi-function device detection. Instead of blindly scanning all 8 functions (0-7) for every device, it now checks if a device is multi-function before scanning additional functions, reducing boot time from 459ms to 133ms on Firecracker.\n\nKey changes:\n- Replaced exhaustive PCI location enumeration with selective function scanning based on multi-function capability\n- Split configuration space offsets into generic (`PciCommonCfgOffset`) and device-type-specific enums (`PciGeneralDeviceCfgOffset`, `PciBridgeCfgOffset`, `PciCardbusBridgeCfgOffset`)\n- Added `DeviceType` enum to distinguish between general devices, PCI-to-PCI bridges, and PCI-to-Cardbus bridges\n\n### Reviewed changes\n\nCopilot reviewed 5 out of 5 changed files in this pull request and generated 7 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| kernel/comps/pci/src/lib.rs | Implements optimized PCI enumeration that checks function 0 first and only scans functions 1-7 for multi-function devices |\r\n| kernel/comps/pci/src/device_info.rs | Removes the `all()` iterator, makes constants public, removes subsystem IDs from `PciDeviceId`, and updates offset references |\r\n| kernel/comps/pci/src/common_device.rs | Adds `DeviceType` enum and `has_multi_function()` method; refactors `BarManager` to handle device-type-specific BAR counts |\r\n| kernel/comps/pci/src/cfg_space.rs | Reorganizes configuration space offsets into separate enums for common, general device, bridge, and Cardbus bridge offsets |\r\n| kernel/comps/pci/src/capability/mod.rs | Updates to use renamed `PciGeneralDeviceCfgOffset` enum for capability pointer access |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/lib.rs",
+          "line": 126,
+          "diff_hunk": "@@ -96,10 +97,33 @@ fn init() {\n     }\n \n     let mut lock = PCI_BUS.lock();\n-    for location in PciDeviceLocation::all() {\n-        let Some(device) = PciCommonDevice::new(location) else {\n-            continue;\n-        };\n-        lock.register_common_device(device);\n+\n+    let all_bus = PciDeviceLocation::MIN_BUS..=PciDeviceLocation::MAX_BUS;\n+    let all_dev = PciDeviceLocation::MIN_DEVICE..=PciDeviceLocation::MAX_DEVICE;\n+    let all_func = PciDeviceLocation::MIN_FUNCTION..=PciDeviceLocation::MAX_FUNCTION;\n+\n+    for bus in all_bus {\n+        for device in all_dev.clone() {\n+            let mut device_location = PciDeviceLocation {\n+                bus,\n+                device,\n+                function: PciDeviceLocation::MIN_FUNCTION,\n+            };\n+\n+            let Some(device) = PciCommonDevice::new(device_location) else {\n+                continue;\n+            };\n+\n+            if device.has_multi_function() {\n+                for function in all_func.clone().skip(1) {\n+                    device_location.function = function;\n+                    if let Some(common_device) = PciCommonDevice::new(device_location) {\n+                        lock.register_common_device(common_device);\n+                    }\n+                }\n+            }\n+\n+            lock.register_common_device(device);",
+          "body": "The device at function 0 is registered after all other functions (1-7) in multi-function devices. This results in incorrect registration order - function 0 should be registered first. Move line 126 before the multi-function check (before line 117) to maintain the correct enumeration order where function 0 is registered before functions 1-7."
+        },
+        {
+          "path": "kernel/comps/pci/src/common_device.rs",
+          "line": 21,
+          "diff_hunk": "@@ -8,16 +8,52 @@ use alloc::vec::Vec;\n \n use super::{\n     capability::Capability,\n-    cfg_space::{AddrLen, Bar, Command, PciDeviceCommonCfgOffset, Status},\n+    cfg_space::{AddrLen, Bar, Command, Status},\n     device_info::PciDeviceId,\n };\n-use crate::device_info::PciDeviceLocation;\n+use crate::{\n+    cfg_space::{PciBridgeCfgOffset, PciCommonCfgOffset},\n+    device_info::PciDeviceLocation,\n+};\n+\n+#[derive(Debug, Clone, Copy)]\n+#[repr(u8)]\n+pub enum DeviceType {",
+          "body": "[nitpick] The enum `DeviceType` has a generic name that could be ambiguous in broader contexts. Consider renaming it to `PciDeviceType` to make it clear this is specific to PCI devices and avoid potential naming conflicts with other device type enums in the codebase."
+        },
+        {
+          "path": "kernel/comps/pci/src/common_device.rs",
+          "line": 29,
+          "diff_hunk": "@@ -8,16 +8,52 @@ use alloc::vec::Vec;\n \n use super::{\n     capability::Capability,\n-    cfg_space::{AddrLen, Bar, Command, PciDeviceCommonCfgOffset, Status},\n+    cfg_space::{AddrLen, Bar, Command, Status},\n     device_info::PciDeviceId,\n };\n-use crate::device_info::PciDeviceLocation;\n+use crate::{\n+    cfg_space::{PciBridgeCfgOffset, PciCommonCfgOffset},\n+    device_info::PciDeviceLocation,\n+};\n+\n+#[derive(Debug, Clone, Copy)]\n+#[repr(u8)]\n+pub enum DeviceType {\n+    GeneralDevice,\n+    /// PCI-to-PCI bridge(primary_bus, secondary_bus, subordinate_bus)\n+    PciToPciBridge(u8, u8, u8),\n+    PciToCardbusBridge,\n+}\n+\n+impl DeviceType {\n+    const HEADER_TYPE_MASK: u8 = 0x7F;",
+          "body": "The public enum `DeviceType` and its public method `new()` lack documentation. Add doc comments to explain:\n- What the enum represents (the type of PCI device based on header type)\n- The meaning of each variant\n- What `new()` does and when it returns `None` (e.g., when header type is invalid)\n```suggestion\n/// Represents the type of PCI device, determined by the device's header type.\n/// Used to distinguish between general devices, PCI-to-PCI bridges, and PCI-to-Cardbus bridges.\npub enum DeviceType {\n    /// A general PCI device (header type 0x00).\n    GeneralDevice,\n    /// A PCI-to-PCI bridge device (header type 0x01).\n    /// Contains the primary, secondary, and subordinate bus numbers.\n    PciToPciBridge(u8, u8, u8),\n    /// A PCI-to-Cardbus bridge device (header type 0x02).\n    PciToCardbusBridge,\n}\n\nimpl DeviceType {\n    const HEADER_TYPE_MASK: u8 = 0x7F;\n    /// Creates a new [`DeviceType`] for the given PCI device location by reading its header type.\n    ///\n    /// # Arguments\n    ///\n    /// * `location` - The location of the PCI device to inspect.\n    ///\n    /// # Returns\n    ///\n    /// Returns `Some(DeviceType)` if the header type is valid (0x00, 0x01, or 0x02).\n    /// Returns `None` if the header type is invalid or unrecognized.\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/common_device.rs",
+          "line": 23,
+          "diff_hunk": "@@ -8,16 +8,52 @@ use alloc::vec::Vec;\n \n use super::{\n     capability::Capability,\n-    cfg_space::{AddrLen, Bar, Command, PciDeviceCommonCfgOffset, Status},\n+    cfg_space::{AddrLen, Bar, Command, Status},\n     device_info::PciDeviceId,\n };\n-use crate::device_info::PciDeviceLocation;\n+use crate::{\n+    cfg_space::{PciBridgeCfgOffset, PciCommonCfgOffset},\n+    device_info::PciDeviceLocation,\n+};\n+\n+#[derive(Debug, Clone, Copy)]\n+#[repr(u8)]\n+pub enum DeviceType {\n+    GeneralDevice,\n+    /// PCI-to-PCI bridge(primary_bus, secondary_bus, subordinate_bus)",
+          "body": "Missing space after \"bridge\" in the comment. Should be \"PCI-to-PCI bridge (primary_bus, secondary_bus, subordinate_bus)\" with a space before the opening parenthesis.\n```suggestion\n    /// PCI-to-PCI bridge (primary_bus, secondary_bus, subordinate_bus)\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 53,
+          "diff_hunk": "@@ -40,6 +44,15 @@ pub enum PciDeviceCommonCfgOffset {\n     HeaderType = 0x0E,\n     /// BIST: Represents the status and allows control of a devices BIST(built-in self test).\n     Bist = 0x0F,\n+    /// Interrupt Line\n+    InterruptLine = 0x3C,\n+    /// Interrupt PIN\n+    InterruptPin = 0x3D,\n+}\n+\n+/// Offset in PCI general device's configuration space(Not the PCI bridge or Cardbus bridge).",
+          "body": "Missing space before the opening parenthesis in the comment. Should be \"Offset in PCI general device's configuration space (Not the PCI bridge or Cardbus bridge).\"\n```suggestion\n/// Offset in PCI general device's configuration space (Not the PCI bridge or Cardbus bridge).\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 49,
+          "diff_hunk": "@@ -40,6 +44,15 @@ pub enum PciDeviceCommonCfgOffset {\n     HeaderType = 0x0E,\n     /// BIST: Represents the status and allows control of a devices BIST(built-in self test).\n     Bist = 0x0F,\n+    /// Interrupt Line\n+    InterruptLine = 0x3C,\n+    /// Interrupt PIN",
+          "body": "\"PIN\" should be \"Pin\" to follow standard capitalization conventions for abbreviations used as words. The correct form is \"Interrupt Pin\" not \"Interrupt PIN\".\n```suggestion\n    /// Interrupt Pin\n```"
+        },
+        {
+          "path": "kernel/comps/pci/src/lib.rs",
+          "line": 113,
+          "diff_hunk": "@@ -96,10 +97,33 @@ fn init() {\n     }\n \n     let mut lock = PCI_BUS.lock();\n-    for location in PciDeviceLocation::all() {\n-        let Some(device) = PciCommonDevice::new(location) else {\n-            continue;\n-        };\n-        lock.register_common_device(device);\n+\n+    let all_bus = PciDeviceLocation::MIN_BUS..=PciDeviceLocation::MAX_BUS;\n+    let all_dev = PciDeviceLocation::MIN_DEVICE..=PciDeviceLocation::MAX_DEVICE;\n+    let all_func = PciDeviceLocation::MIN_FUNCTION..=PciDeviceLocation::MAX_FUNCTION;\n+\n+    for bus in all_bus {\n+        for device in all_dev.clone() {\n+            let mut device_location = PciDeviceLocation {\n+                bus,\n+                device,\n+                function: PciDeviceLocation::MIN_FUNCTION,\n+            };\n+\n+            let Some(device) = PciCommonDevice::new(device_location) else {",
+          "body": "The variable name `device` is used for both the loop variable (line 106, a u8 device number) and the PciCommonDevice (line 113). This shadowing makes the code confusing. Consider renaming the PciCommonDevice to `common_device` or `pci_device` to match line 120 and improve clarity."
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-05T06:01:49Z",
+      "body": "## Pull request overview\n\nCopilot reviewed 5 out of 5 changed files in this pull request and generated no new comments.\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-08T03:53:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 38,
+          "diff_hunk": "@@ -30,8 +30,12 @@ pub enum PciDeviceCommonCfgOffset {\n     Status = 0x06,\n     /// Revision ID\n     RevisionId = 0x08,\n+    /// Prog IF\n+    ProgIf = 0x09,\n+    /// Subclass\n+    Subclass = 0x0A,\n     /// Class code\n-    ClassCode = 0x09,\n+    ClassCode = 0x0B,",
+          "body": "https://en.wikipedia.org/wiki/PCI_configuration_space#/media/File:Pci-config-space.svg\n\nThe class code should be 0x9 0xA 0xB, 3 bytes. We are using 0xA as a subclass and 0xB as a class code. Could you please elaborate on why we do so?"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-09T04:14:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 38,
+          "diff_hunk": "@@ -30,8 +30,12 @@ pub enum PciDeviceCommonCfgOffset {\n     Status = 0x06,\n     /// Revision ID\n     RevisionId = 0x08,\n+    /// Prog IF\n+    ProgIf = 0x09,\n+    /// Subclass\n+    Subclass = 0x0A,\n     /// Class code\n-    ClassCode = 0x09,\n+    ClassCode = 0x0B,",
+          "body": "[The oswiki](https://wiki.osdev.org/PCI#Common_Header_Fields) further splits the class code into three types: `class`, `subclass`, and `prog_if`. \r\n\r\nI further checked the introduction of this field in the PCI specification:\r\n\r\n<img width=\"993\" height=\"704\" alt=\"image\" src=\"https://github.com/user-attachments/assets/b59c2016-91dc-43fd-a315-f39533b7295b\" />\r\n\r\nUpdate: I think we can change the `ClassCode` to `BaseClassCode` to distinguish them."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-04T05:08:19Z",
+      "body": "This is a great improvement. I raised some minor issues.",
+      "comments": [
+        {
+          "path": "kernel/comps/pci/src/common_device.rs",
+          "line": 35,
+          "diff_hunk": "@@ -8,61 +8,107 @@ use alloc::vec::Vec;\n \n use super::{\n     capability::Capability,\n-    cfg_space::{AddrLen, Bar, Command, PciDeviceCommonCfgOffset, Status},\n+    cfg_space::{AddrLen, Bar, Command, Status},\n     device_info::PciDeviceId,\n };\n-use crate::device_info::PciDeviceLocation;\n+use crate::{\n+    cfg_space::{PciBridgeCfgOffset, PciCommonCfgOffset},\n+    device_info::PciDeviceLocation,\n+};\n+\n+/// Represents the type of PCI device, determined by the device's header type.\n+/// Used to distinguish between general devices, PCI-to-PCI bridges, and PCI-to-Cardbus bridges.\n+#[derive(Debug, Clone, Copy)]\n+#[repr(u8)]\n+pub enum PciDeviceType {\n+    /// General PCI device (header type 0x00).\n+    GeneralDevice,\n+    /// PCI-to-PCI bridge (header type 0x01).\n+    /// Contains the primary, secondary, and subordinate bus numbers.\n+    PciToPciBridge(u8, u8, u8),\n+    /// PCI-to-Cardbus bridge (header type 0x02).\n+    PciToCardbusBridge,\n+}\n+\n+impl PciDeviceType {\n+    /// Creates a new `PciDeviceType` based on the header type read from the PCI device's configuration space.\n+    pub fn new(location: &PciDeviceLocation) -> Option<Self> {",
+          "body": "It does not make sense to expose this method as a public constructor. Refactor the signature as follows:\r\n\r\n```rust\r\nimpl PciDeviceType {\r\n    pub fn try_from_raw(raw: u8) -> Option<Self> { .. }\r\n}\r\n```\r\n\r\nMove the register read operation from `PciDeviceType::new` to `PciCommonDevice::new`."
+        },
+        {
+          "path": "kernel/comps/pci/src/common_device.rs",
+          "line": 94,
+          "diff_hunk": "@@ -8,61 +8,107 @@ use alloc::vec::Vec;\n \n use super::{\n     capability::Capability,\n-    cfg_space::{AddrLen, Bar, Command, PciDeviceCommonCfgOffset, Status},\n+    cfg_space::{AddrLen, Bar, Command, Status},\n     device_info::PciDeviceId,\n };\n-use crate::device_info::PciDeviceLocation;\n+use crate::{\n+    cfg_space::{PciBridgeCfgOffset, PciCommonCfgOffset},\n+    device_info::PciDeviceLocation,\n+};\n+\n+/// Represents the type of PCI device, determined by the device's header type.\n+/// Used to distinguish between general devices, PCI-to-PCI bridges, and PCI-to-Cardbus bridges.\n+#[derive(Debug, Clone, Copy)]\n+#[repr(u8)]\n+pub enum PciDeviceType {\n+    /// General PCI device (header type 0x00).\n+    GeneralDevice,\n+    /// PCI-to-PCI bridge (header type 0x01).\n+    /// Contains the primary, secondary, and subordinate bus numbers.\n+    PciToPciBridge(u8, u8, u8),\n+    /// PCI-to-Cardbus bridge (header type 0x02).\n+    PciToCardbusBridge,\n+}\n+\n+impl PciDeviceType {\n+    /// Creates a new `PciDeviceType` based on the header type read from the PCI device's configuration space.\n+    pub fn new(location: &PciDeviceLocation) -> Option<Self> {\n+        const HEADER_TYPE_MASK: u8 = 0x7F;\n+\n+        let header_type = location.read8(PciCommonCfgOffset::HeaderType as u16) & HEADER_TYPE_MASK;\n+\n+        let device_type = match header_type {\n+            0x00 => PciDeviceType::GeneralDevice,\n+            0x01 => {\n+                let primary_bus = location.read8(PciBridgeCfgOffset::PrimaryBusNumber as u16);\n+                let secondary_bus = location.read8(PciBridgeCfgOffset::SecondaryBusNumber as u16);\n+                let subordinate_bus =\n+                    location.read8(PciBridgeCfgOffset::SubordinateBusNumber as u16);\n+                PciDeviceType::PciToPciBridge(primary_bus, secondary_bus, subordinate_bus)\n+            }\n+            0x02 => PciDeviceType::PciToCardbusBridge,\n+            _ => return None,\n+        };\n+\n+        Some(device_type)\n+    }\n+}\n \n /// PCI common device, Contains a range of information and functions common to PCI devices.\n #[derive(Debug)]\n pub struct PciCommonDevice {\n     device_id: PciDeviceId,\n     location: PciDeviceLocation,\n+    device_type: PciDeviceType,\n     bar_manager: BarManager,\n     capabilities: Vec<Capability>,\n }\n \n impl PciCommonDevice {\n-    /// PCI device ID\n+    /// Gets the PCI device ID\n     pub fn device_id(&self) -> &PciDeviceId {\n         &self.device_id\n     }\n \n-    /// PCI device location\n+    /// Gets the PCI device location\n     pub fn location(&self) -> &PciDeviceLocation {\n         &self.location\n     }\n \n-    /// PCI Base Address Register (BAR) manager\n+    /// Gets the PCI Base Address Register (BAR) manager\n     pub fn bar_manager(&self) -> &BarManager {\n         &self.bar_manager\n     }\n \n-    /// PCI capabilities\n+    /// Gets the PCI capabilities\n     pub fn capabilities(&self) -> &Vec<Capability> {\n         &self.capabilities\n     }\n \n+    /// Gets the PCI device type\n+    pub fn device_type(&self) -> PciDeviceType {\n+        self.device_type\n+    }\n+\n+    /// Checks whether the device is a multi-function device\n+    pub fn has_multi_function(&self) -> bool {",
+          "body": "Simplify the name to `has_multi_funcs`."
+        },
+        {
+          "path": "kernel/comps/pci/src/common_device.rs",
+          "line": 95,
+          "diff_hunk": "@@ -8,61 +8,107 @@ use alloc::vec::Vec;\n \n use super::{\n     capability::Capability,\n-    cfg_space::{AddrLen, Bar, Command, PciDeviceCommonCfgOffset, Status},\n+    cfg_space::{AddrLen, Bar, Command, Status},\n     device_info::PciDeviceId,\n };\n-use crate::device_info::PciDeviceLocation;\n+use crate::{\n+    cfg_space::{PciBridgeCfgOffset, PciCommonCfgOffset},\n+    device_info::PciDeviceLocation,\n+};\n+\n+/// Represents the type of PCI device, determined by the device's header type.\n+/// Used to distinguish between general devices, PCI-to-PCI bridges, and PCI-to-Cardbus bridges.\n+#[derive(Debug, Clone, Copy)]\n+#[repr(u8)]\n+pub enum PciDeviceType {\n+    /// General PCI device (header type 0x00).\n+    GeneralDevice,\n+    /// PCI-to-PCI bridge (header type 0x01).\n+    /// Contains the primary, secondary, and subordinate bus numbers.\n+    PciToPciBridge(u8, u8, u8),\n+    /// PCI-to-Cardbus bridge (header type 0x02).\n+    PciToCardbusBridge,\n+}\n+\n+impl PciDeviceType {\n+    /// Creates a new `PciDeviceType` based on the header type read from the PCI device's configuration space.\n+    pub fn new(location: &PciDeviceLocation) -> Option<Self> {\n+        const HEADER_TYPE_MASK: u8 = 0x7F;\n+\n+        let header_type = location.read8(PciCommonCfgOffset::HeaderType as u16) & HEADER_TYPE_MASK;\n+\n+        let device_type = match header_type {\n+            0x00 => PciDeviceType::GeneralDevice,\n+            0x01 => {\n+                let primary_bus = location.read8(PciBridgeCfgOffset::PrimaryBusNumber as u16);\n+                let secondary_bus = location.read8(PciBridgeCfgOffset::SecondaryBusNumber as u16);\n+                let subordinate_bus =\n+                    location.read8(PciBridgeCfgOffset::SubordinateBusNumber as u16);\n+                PciDeviceType::PciToPciBridge(primary_bus, secondary_bus, subordinate_bus)\n+            }\n+            0x02 => PciDeviceType::PciToCardbusBridge,\n+            _ => return None,\n+        };\n+\n+        Some(device_type)\n+    }\n+}\n \n /// PCI common device, Contains a range of information and functions common to PCI devices.\n #[derive(Debug)]\n pub struct PciCommonDevice {\n     device_id: PciDeviceId,\n     location: PciDeviceLocation,\n+    device_type: PciDeviceType,\n     bar_manager: BarManager,\n     capabilities: Vec<Capability>,\n }\n \n impl PciCommonDevice {\n-    /// PCI device ID\n+    /// Gets the PCI device ID\n     pub fn device_id(&self) -> &PciDeviceId {\n         &self.device_id\n     }\n \n-    /// PCI device location\n+    /// Gets the PCI device location\n     pub fn location(&self) -> &PciDeviceLocation {\n         &self.location\n     }\n \n-    /// PCI Base Address Register (BAR) manager\n+    /// Gets the PCI Base Address Register (BAR) manager\n     pub fn bar_manager(&self) -> &BarManager {\n         &self.bar_manager\n     }\n \n-    /// PCI capabilities\n+    /// Gets the PCI capabilities\n     pub fn capabilities(&self) -> &Vec<Capability> {\n         &self.capabilities\n     }\n \n+    /// Gets the PCI device type\n+    pub fn device_type(&self) -> PciDeviceType {\n+        self.device_type\n+    }\n+\n+    /// Checks whether the device is a multi-function device\n+    pub fn has_multi_function(&self) -> bool {\n+        (self.location.read8(PciCommonCfgOffset::HeaderType as u16) & 0x80) != 0",
+          "body": "We have read the header type before to determine the device type. It does not make sense to read the information again. To do so, we can replace the `device_type` field of `PciCommonDevice` with the header type:\r\n\r\n```rust\r\npub struct PciCommonDevice {\r\n    device_id: PciDeviceId,\r\n    location: PciDeviceLocation,\r\n    header_type: PciHeaderType,\r\n    bar_manager: BarManager,\r\n    capabilities: Vec<Capability>,\r\n}\r\n\r\nimpl PciCommonDevice {\r\n\tpub fn device_type(&self) -> PciDeviceType {\r\n        self.header_type.device_type\r\n    }\r\n\r\n\tpub fn has_multi_funcs(&self) -> bool {\r\n        self.header_type.has_multi_funcs\r\n    }\r\n}\r\n\r\n/// The header type field of a PCI device struct in the PCI configuration space.\r\n///\r\n/// A header type is comprised of two pieces of information:\r\n/// 1. The device type ([`PciDeviceType`]);\r\n/// 2. Whether the device has multiple functions (`bool`).\r\n#[derive(Copy, Clone, Eq, PartialEq)]\r\nstruct PciHeaderType {\r\n\tpub device_type: PciDeviceType,\r\n\tpub has_multi_funcs: bool,\r\n}\r\n\r\nimpl PciHeaderType {\r\n    /// Converts a byte into a header type.\r\n    ///\r\n    /// According to the PCI spec, the encoding of a header type is as follows:\r\n    /// * Bit 0-6 encodes the raw value of `PciDeviceType`;\r\n    /// * Bit 7 indicates whether the PCI device has multiple functions.\r\n\tpub fn try_from_raw(raw: u8) -> Option<Self> {\r\n\t\ttodo!()\r\n\t}\r\n\r\n\tpub fn device_type(self) -> PciDeviceType { todo!() }\r\n\r\n\tpub fn has_multi_funcs(self) -> bool { todo!() }\r\n}\r\n\r\npub enum PciDeviceType {\r\n\t// As you implemented\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-06T03:08:27Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+{
+  "number": 1784,
+  "title": "Cache negative dentries for faster negative lookups",
+  "url": "https://github.com/asterinas/asterinas/pull/1784",
+  "author": "lucassong-mh",
+  "state": "MERGED",
+  "created_at": "2025-01-09T09:12:04Z",
+  "merged_at": "2025-01-24T03:48:15Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-10T06:07:21Z",
+      "body": "Good job. ",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/dentry.rs",
+          "line": 389,
+          "diff_hunk": "@@ -375,27 +381,37 @@ enum DentryOptions {\n     Leaf((String, Arc<Dentry_>)),\n }\n \n-struct Children {\n-    dentries: HashMap<String, Arc<Dentry_>>,\n+/// Represents the children of a directory entry.\n+struct DentryChildren {\n+    /// Cache the valid children dentries.\n+    valid_map: HashMap<String, Arc<Dentry_>>,\n+    /// Cache the negative entries that are being deleted.\n+    negative_set: HashSet<String>,",
+          "body": "The size of `negative_set` should be bounded. Otherwise, it will exhaust the kernel heap if user programs keep looking up non-existing files."
+        },
+        {
+          "path": "kernel/src/fs/path/dentry.rs",
+          "line": 430,
+          "diff_hunk": "@@ -405,15 +421,21 @@ impl Children {\n             return;\n         }\n \n-        let _ = self.dentries.insert(name, dentry);\n+        let _ = self.negative_set.remove(&name);\n+        let _ = self.valid_map.insert(name, dentry);\n     }\n \n     pub fn delete(&mut self, name: &str) -> Option<Arc<Dentry_>> {\n-        self.dentries.remove(name)\n+        if let Some((deleted_name, deleted_dentry)) = self.valid_map.remove_entry(name) {\n+            self.negative_set.insert(deleted_name);",
+          "body": "I am surprised that the timing you chose to insert entries into `negative_set` is on `delete`. I thought the right timing is when a lookup fails."
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-14T09:48:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/dentry.rs",
+          "line": 389,
+          "diff_hunk": "@@ -375,27 +381,37 @@ enum DentryOptions {\n     Leaf((String, Arc<Dentry_>)),\n }\n \n-struct Children {\n-    dentries: HashMap<String, Arc<Dentry_>>,\n+/// Represents the children of a directory entry.\n+struct DentryChildren {\n+    /// Cache the valid children dentries.\n+    valid_map: HashMap<String, Arc<Dentry_>>,\n+    /// Cache the negative entries that are being deleted.\n+    negative_set: HashSet<String>,",
+          "body": "In Linux, the issue of \"negative dentry bloating memory\" is still under discussion. See [ref](https://lwn.net/Articles/894098/). Currently, it's still handled by the legacy \"shrinkers\" mechanism in the memory-management subsystem as a fallback solution. And the number of negative dentries is exposed for \"sysctl\" to track. No additional measures have been upstreamed yet. So I need to think of a more refined approach in our system. Simply setting a \"magic threshold\" is not preferred."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-23T03:17:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/dentry.rs",
+          "line": 408,
+          "diff_hunk": "@@ -375,71 +389,94 @@ enum DentryOptions {\n     Leaf((String, Arc<Dentry_>)),\n }\n \n-struct Children {\n-    dentries: HashMap<String, Arc<Dentry_>>,\n+/// Manages child dentries, including both valid and negative entries.\n+///\n+/// A _negative_ dentry reflects a failed filename lookup, saving potential\n+/// repeated and costly lookups in the future.",
+          "body": "Good comment writing 👍 "
+        },
+        {
+          "path": "kernel/src/fs/path/dentry.rs",
+          "line": 433,
+          "diff_hunk": "@@ -375,71 +389,94 @@ enum DentryOptions {\n     Leaf((String, Arc<Dentry_>)),\n }\n \n-struct Children {\n-    dentries: HashMap<String, Arc<Dentry_>>,\n+/// Manages child dentries, including both valid and negative entries.\n+///\n+/// A _negative_ dentry reflects a failed filename lookup, saving potential\n+/// repeated and costly lookups in the future.\n+// TODO: Address the issue of negative dentry bloating.\n+struct DentryChildren {\n+    dentries: HashMap<String, Option<Arc<Dentry_>>>,\n }\n \n-impl Children {\n+impl DentryChildren {\n+    /// Creates an empty dentry cache.\n     pub fn new() -> Self {\n         Self {\n             dentries: HashMap::new(),\n         }\n     }\n \n-    pub fn len(&self) -> usize {\n-        self.dentries.len()\n+    /// Checks if a valid dentry with the given name exists.\n+    pub fn contains_valid(&self, name: &str) -> bool {\n+        self.dentries.get(name).is_some_and(|child| child.is_some())\n     }\n \n-    pub fn contains(&self, name: &str) -> bool {\n-        self.dentries.contains_key(name)\n+    /// Checks if a negative dentry with the given name exists.\n+    pub fn contains_negative(&self, name: &str) -> bool {\n+        self.dentries.get(name).is_some_and(|child| child.is_none())\n     }\n \n-    pub fn find(&self, name: &str) -> Option<Arc<Dentry_>> {\n-        self.dentries.get(name).cloned()\n+    /// Finds a dentry by name. Returns error for negative entries.\n+    pub fn find(&self, name: &str) -> Result<Option<Arc<Dentry_>>> {\n+        match self.dentries.get(name) {\n+            Some(Some(child)) => Ok(Some(child.clone())),\n+            Some(None) => return_errno_with_message!(Errno::ENOENT, \"found a negative dentry\"),\n+            None => Ok(None),\n+        }\n     }\n \n+    /// Inserts a valid dentry if it's cacheable.\n     pub fn insert(&mut self, name: String, dentry: Arc<Dentry_>) {\n         // Do not cache it in the children if is not cacheable.\n         // When we lookup it from the parent, it will always be newly created.\n         if !dentry.inode.is_dentry_cacheable() {\n             return;",
+          "body": "This check should be done by the caller. If the dentry is uncachable, then the caller would clone a string and/or a dentry for nothing. For example, the current usage pattern \r\n\r\n```rust\r\nchildren.insert(String::from(new_name), dentry.clone());\r\n```\r\n\r\nshould be deprecated in favor of the new one:\r\n\r\n```rust\r\nif dentry.inode.is_dentry_cacheable() {\r\n    children.insert(String::from(new_name), dentry.clone());\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-23T03:19:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/dentry.rs",
+          "line": 389,
+          "diff_hunk": "@@ -375,27 +381,37 @@ enum DentryOptions {\n     Leaf((String, Arc<Dentry_>)),\n }\n \n-struct Children {\n-    dentries: HashMap<String, Arc<Dentry_>>,\n+/// Represents the children of a directory entry.\n+struct DentryChildren {\n+    /// Cache the valid children dentries.\n+    valid_map: HashMap<String, Arc<Dentry_>>,\n+    /// Cache the negative entries that are being deleted.\n+    negative_set: HashSet<String>,",
+          "body": "But at least, Linux has a working solution (\"shrinkers\"), yet we don't. So we should at least add a TODO. If you want to raise the awareness of this problem to a wide audience, then submit an issue."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-01-24T03:48:09Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

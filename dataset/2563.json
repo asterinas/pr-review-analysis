@@ -1,0 +1,232 @@
+{
+  "number": 2563,
+  "title": "Refine some access mode checks",
+  "url": "https://github.com/asterinas/asterinas/pull/2563",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-11-07T03:58:24Z",
+  "merged_at": "2025-11-12T10:19:08Z",
+  "reviews": [
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T04:55:00Z",
+      "body": "Thanks for refining the memfd and access mode implementation!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/memfd.rs",
+          "line": 209,
+          "diff_hunk": "@@ -210,7 +206,7 @@ impl Inode for MemfdInode {\n }\n \n pub struct MemfdFile {\n-    memfd_inode: Arc<dyn Inode>,\n+    memfd_inode: Arc<MemfdInode>,",
+          "body": "As discussed in https://github.com/asterinas/asterinas/pull/2521#issuecomment-3458168421, we may need to add a method `inode` in `FileLike`:\r\n\r\n```rust\r\ntrait FileLike {\r\n    fn inode(&self) -> &Arc<dyn Inode>;\r\n}\r\n```\r\n\r\nTherefore, this `memfd_inode` field in `MemfdFile` needs to be an `Arc<dyn Inode>`, I think.\r\n\r\nIf we still want this field to be an `Arc<MemfdInode>`, we can modify this method's signature to:\r\n\r\n```rust\r\ntrait FileLike {\r\n    fn inode(&self) -> Arc<dyn Inode>;\r\n}\r\n```\r\n\r\nand then\r\n\r\n```rust\r\nimpl FileLike for MemfdFile {\r\n    fn inode(&self) -> Arc<dyn Inode> {\r\n        self.memfd_inode.clone()\r\n    }\r\n}\r\n```\r\n\r\nbut this will introduce some redundant ref count cloning."
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 81,
+          "diff_hunk": "@@ -74,8 +74,7 @@ pub struct Vmo {\n     /// `pages` will be the latest size.\n     size: AtomicUsize,\n     /// The status of writable mappings of the VMO.\n-    /// This field is `None` if the VMO is not backed by a pager.\n-    writable_mapping_status: Option<WritableMappingStatus>,\n+    writable_mapping_status: WritableMappingStatus,",
+          "body": "> writable_mapping_status does not need to be an Option in Vmo\r\n\r\nThis was discussed in https://github.com/asterinas/asterinas/pull/2408#issuecomment-3269836352.\r\n\r\nTo summarize, a `Vmo` can serve as a pagecache or a backend of shared anonymous mappings, and the latter case never needs to count writable mappings. In the former case, besides the page cache of memfd, we currently don’t count writable mappings, but we will need to so in the future.\r\n\r\nThe advantage of using `Option<WritableMappingStatus>` instead of `WritableMappingStatus` is that if a careless user tries to access the `writable_mapping_status().as_ref().unwrap()` of a shared anonymous mapping backend, the `unwrap` will panic."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T05:32:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/memfd.rs",
+          "line": 209,
+          "diff_hunk": "@@ -210,7 +206,7 @@ impl Inode for MemfdInode {\n }\n \n pub struct MemfdFile {\n-    memfd_inode: Arc<dyn Inode>,\n+    memfd_inode: Arc<MemfdInode>,",
+          "body": ">     fn inode(&self) -> &Arc<dyn Inode>;\r\n\r\nSorry, I totally forgot about this, I thought all the existing `do_xxx_util` functions could easily be fixed.\r\n\r\n`do_xxx_util` should be fixed anyway as they shouldn't take an `&Arc<dyn Inode>` for no reason, it's a reference of another reference.\r\n\r\nWell. So I will consider to keep the `Arc<dyn Inode>`. It's not ideal, but it's acceptable if there's a good reason for it."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T05:32:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 81,
+          "diff_hunk": "@@ -74,8 +74,7 @@ pub struct Vmo {\n     /// `pages` will be the latest size.\n     size: AtomicUsize,\n     /// The status of writable mappings of the VMO.\n-    /// This field is `None` if the VMO is not backed by a pager.\n-    writable_mapping_status: Option<WritableMappingStatus>,\n+    writable_mapping_status: WritableMappingStatus,",
+          "body": "> This was discussed in https://github.com/asterinas/asterinas/pull/2408#issuecomment-3269836352.\r\n\r\nAt that time, I believe we had an `Arc<WritableMappingStatus>`. If so, then we can avoid an `Arc` if it's a `None`. But now, we don't have an `Arc` anyway.\r\n\r\nI found it odd to have an `Option` here. Exactly as you said, I agree that the writable mapping status should be a property of the VMO. Then, *this field should only be set to `Some()` if and only if the VMO is a memfd's VMO*. However, setting this field to `Some()` for all VMOs with a page cache backend does not make sense.\r\n\r\nIn other words, the following two conditions should be equivalent. Otherwise, I think we should just remove this `Option` because it will cause confusion:\r\n - A VMO has a `WritableMappingStatus`.\r\n - The writable VM mapping of that VMO needs to be tracked.\r\n\r\nIn https://github.com/asterinas/asterinas/pull/2408#discussion_r2480011862, I suggest to make an VMO to have the `WritableMappingStatus` if and only if the writable mappings need to be tracked, but I don't think we really do so now. So I'll prefer to remove this `Option`.\r\n\r\n> The advantage of using `Option<WritableMappingStatus>` instead of `WritableMappingStatus` is that if a careless user tries to access the `writable_mapping_status().as_ref().unwrap()` of a shared anonymous mapping backend, the `unwrap` will panic.\r\n\r\nThis check is incomplete because it cannot prevent non-memfd VMOs with page cache backend to be tracked, which should not happen, either.\r\n\r\n> In the former case, besides the page cache of memfd, we currently don’t count writable mappings, but we will need to so in the future.\r\n\r\nWe can discuss this in the future. But I don't think it's necessary to consider this now. Also note that Linux is retiring the related mechanism, e.g., https://lwn.net/Articles/866493/."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T05:33:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/memfd.rs",
+          "line": 209,
+          "diff_hunk": "@@ -210,7 +206,7 @@ impl Inode for MemfdInode {\n }\n \n pub struct MemfdFile {\n-    memfd_inode: Arc<dyn Inode>,\n+    memfd_inode: Arc<MemfdInode>,",
+          "body": "> `do_xxx_util` should be fixed anyway as they shouldn't take an `&Arc<dyn Inode>` for no reason, it's a reference of another reference.\r\n\r\nAgree!"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T05:42:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 81,
+          "diff_hunk": "@@ -74,8 +74,7 @@ pub struct Vmo {\n     /// `pages` will be the latest size.\n     size: AtomicUsize,\n     /// The status of writable mappings of the VMO.\n-    /// This field is `None` if the VMO is not backed by a pager.\n-    writable_mapping_status: Option<WritableMappingStatus>,\n+    writable_mapping_status: WritableMappingStatus,",
+          "body": "Thanks for your explanation! Since we already have a field `is_writable_tracked` in `MappedVmo`, this change sounds reasonable to me.\r\n\r\n> Also note that Linux is retiring the related mechanism\r\n\r\nThe related mechanism is also used in archs like ARM. This was discussed in https://github.com/asterinas/asterinas/pull/2408#issuecomment-3269173064:\r\n\r\n>   ```c\r\n>   if (mapping_writably_mapped(mapping)) {\r\n>       flush_dcache_folio(folio);\r\n>   }\r\n>   ```\r\n>     \r\n>   The function `flush_dcache_folio` flushes the data cache and ensures that any changes in the CPU’s data cache are written back to main memory. On x86, `flush_dcache_folio` is a no-op. However, on architectures that do not guarantee cache and memory coherence (like ARM), `flush_dcache_folio` needs to be performed.\r\n\r\nI think this usage can not be retired in the future.\r\n\r\nReference: https://elixir.bootlin.com/linux/v6.14.7/A/ident/mapping_writably_mapped"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T07:23:24Z",
+      "body": "Good job on adding more security checks!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file_handle.rs",
+          "line": 54,
+          "diff_hunk": "@@ -48,15 +48,15 @@ pub trait FileLike: Pollable + Send + Sync + Any {\n     }\n \n     fn ioctl(&self, cmd: IoctlCmd, arg: usize) -> Result<i32> {\n-        return_errno_with_message!(Errno::EINVAL, \"ioctl is not supported\");\n+        return_errno_with_message!(Errno::ENOTTY, \"ioctl is not supported\");",
+          "body": "Taken at the surface value, this default error code looks quite surprising. But from the man page, this seems to be a more sensible choice. Could you add a comment that quotes the following description from the man page?\r\n\r\n```\r\n       ENOTTY The specified operation does not apply to the kind of\r\n              object that the file descriptor fd references.\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/file_handle.rs",
+          "line": 65,
+          "diff_hunk": "@@ -48,15 +48,15 @@ pub trait FileLike: Pollable + Send + Sync + Any {\n     }\n \n     fn ioctl(&self, cmd: IoctlCmd, arg: usize) -> Result<i32> {\n-        return_errno_with_message!(Errno::EINVAL, \"ioctl is not supported\");\n+        return_errno_with_message!(Errno::ENOTTY, \"ioctl is not supported\");\n     }\n \n     /// Obtains the mappable object to map this file into the user address space.\n     ///\n     /// If this file has a corresponding mappable object of [`Mappable`],\n     /// then it can be either an inode or an MMIO region.\n     fn mappable(&self) -> Result<Mappable> {\n-        return_errno_with_message!(Errno::EINVAL, \"the file is not mappable\");\n+        return_errno_with_message!(Errno::ENODEV, \"the file is not mappable\");",
+          "body": "Same request as the comment for `ioctl`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T07:41:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/memfd.rs",
+          "line": 209,
+          "diff_hunk": "@@ -210,7 +206,7 @@ impl Inode for MemfdInode {\n }\n \n pub struct MemfdFile {\n-    memfd_inode: Arc<dyn Inode>,\n+    memfd_inode: Arc<MemfdInode>,",
+          "body": "This change is reverted. Thanks for catching it!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T07:42:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 81,
+          "diff_hunk": "@@ -74,8 +74,7 @@ pub struct Vmo {\n     /// `pages` will be the latest size.\n     size: AtomicUsize,\n     /// The status of writable mappings of the VMO.\n-    /// This field is `None` if the VMO is not backed by a pager.\n-    writable_mapping_status: Option<WritableMappingStatus>,\n+    writable_mapping_status: WritableMappingStatus,",
+          "body": "Thanks for your additional information.\r\n\r\nI ended up with this. I think it is (slightly) more accurate:\r\n```patch\r\ndiff --git a/kernel/src/vm/vmo/mod.rs b/kernel/src/vm/vmo/mod.rs\r\nindex 4d3a5f15f..50bb6d414 100644\r\n--- a/kernel/src/vm/vmo/mod.rs\r\n+++ b/kernel/src/vm/vmo/mod.rs\r\n@@ -74,6 +74,10 @@ pub struct Vmo {\r\n     /// `pages` will be the latest size.\r\n     size: AtomicUsize,\r\n     /// The status of writable mappings of the VMO.\r\n+    //\r\n+    // TODO: This field is used only by VMOs belonging to memfd (i.e., `MemfdInode`). But VMOs do\r\n+    // not have the knowledge to determine if they belong to memfd. We may want to enhance\r\n+    // `VmoOptions` to make VMOs aware of whether its writable mappings should be tracked.\r\n     writable_mapping_status: WritableMappingStatus,\r\n }\r\n \r\n@@ -453,6 +457,8 @@ impl Vmo {\r\n \r\n     /// Returns the status of writable mappings of the VMO.\r\n     pub fn writable_mapping_status(&self) -> &WritableMappingStatus {\r\n+        // Only writable file-backed mappings may need to be tracked.\r\n+        debug_assert!(self.pager.is_some());\r\n         &self.writable_mapping_status\r\n     }\r\n }\r\n \r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T08:00:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file_handle.rs",
+          "line": 54,
+          "diff_hunk": "@@ -48,15 +48,15 @@ pub trait FileLike: Pollable + Send + Sync + Any {\n     }\n \n     fn ioctl(&self, cmd: IoctlCmd, arg: usize) -> Result<i32> {\n-        return_errno_with_message!(Errno::EINVAL, \"ioctl is not supported\");\n+        return_errno_with_message!(Errno::ENOTTY, \"ioctl is not supported\");",
+          "body": "> But from the man page, this seems to be a more sensible choice.\r\n\r\nIn fact, I'm changing the code to make my regression tests pass (the tests were included in the same commit).\r\nSo regardless of what the man pages say, we'll have to fix the code because the man pages can sometimes be outdated and inaccurate. \r\n\r\n> Could you add a comment that quotes the following description from the man page?\r\n\r\nOf course. I've added the man pages as a reference."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-12T07:29:50Z",
+      "body": "Thanks for your contribution! Mostly looks good to me!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/dyn_cap.rs",
+          "line": 54,
+          "diff_hunk": "@@ -9,26 +9,32 @@ use crate::{fs::file_handle::Mappable, prelude::*, process::signal::Pollable};\n impl InodeHandle<Rights> {\n     pub fn new(path: Path, access_mode: AccessMode, status_flags: StatusFlags) -> Result<Self> {\n         let inode = path.inode();\n-        inode.check_permission(access_mode.into())?;\n+        if !status_flags.contains(StatusFlags::O_PATH) {\n+            // \"Opening a file or directory with the O_PATH flag requires no permissions on the\n+            // object itself\".\n+            // Reference: <https://man7.org/linux/man-pages/man2/openat.2.html>\n+            inode.check_permission(access_mode.into())?;\n+        }\n+\n         Self::new_unchecked_access(path, access_mode, status_flags)\n     }\n \n     pub fn new_unchecked_access(\n         path: Path,\n-        access_mode: AccessMode,\n+        mut access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Result<Self> {\n         let inode = path.inode();\n-        if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n-            return_errno_with_message!(Errno::EISDIR, \"directory cannot open to write\");\n-        }\n-\n-        // TODO: Add more checks to ensure that certain behaviors\n-        // of files opened with `O_PATH` are prohibited.\n-        let file_io = if status_flags.contains(StatusFlags::O_PATH) {\n-            None\n+        let (file_io, rights) = if status_flags.contains(StatusFlags::O_PATH) {\n+            // We follow Linux to report O_RDONLY later (e.g., in `/proc/[pid]/fdinfo/[n]`).\n+            access_mode = AccessMode::O_RDONLY;\n+            (None, Rights::empty())\n+        } else if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n+            return_errno_with_message!(Errno::EISDIR, \"a directory cannot be opened writable\");\n         } else {\n-            inode.open(access_mode, status_flags).transpose()?\n+            let file_io = inode.open(access_mode, status_flags).transpose()?;\n+            let rights = Rights::from(access_mode);\n+            (file_io, rights)",
+          "body": "This PR encodes the access mode in the `rights` field, this makes great sense to me. There are two minor issues:\r\n\r\n1. Can we remove the `access_mode` field from `InodeHandle_`? It looks like maintain both `access_mode` and `rights` is redudant?\r\n2. The changes only affect the dynamic-capability version of InodeHandle. In principle the static-capability implementation should be updated too, but the `static_cap` module appears to be unused since it was introduced and currently only contains dead code. My suggestion is to remove the `static_cap` module in this PR.\r\n\r\n\r\nIn the long term, however, using the static capability mechanism for InodeHandle might be the better design: permission bits are immutable after a file is opened, which is exactly what static capabilities are intended to model. That said, switching to static capabilities raises unresolved questions (for example, we currently downcast `Arc<dyn FileLike>` to `Arc<InodeHandle>`, and supporting an equivalent downcast for the static-capability variant may not be straightforward). So I propose leaving that as future work."
+        },
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 117,
+          "diff_hunk": "@@ -114,7 +114,7 @@ impl InodeHandle_ {\n     }\n \n     pub fn seek(&self, pos: SeekFrom) -> Result<usize> {\n-        do_seek_util(self.path.inode(), &self.offset, pos)",
+          "body": "All methods on `InodeHandle_` should not have the `pub` visibility. Could you also cleanup the `pub` keyword in this PR?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-12T07:40:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/dyn_cap.rs",
+          "line": 54,
+          "diff_hunk": "@@ -9,26 +9,32 @@ use crate::{fs::file_handle::Mappable, prelude::*, process::signal::Pollable};\n impl InodeHandle<Rights> {\n     pub fn new(path: Path, access_mode: AccessMode, status_flags: StatusFlags) -> Result<Self> {\n         let inode = path.inode();\n-        inode.check_permission(access_mode.into())?;\n+        if !status_flags.contains(StatusFlags::O_PATH) {\n+            // \"Opening a file or directory with the O_PATH flag requires no permissions on the\n+            // object itself\".\n+            // Reference: <https://man7.org/linux/man-pages/man2/openat.2.html>\n+            inode.check_permission(access_mode.into())?;\n+        }\n+\n         Self::new_unchecked_access(path, access_mode, status_flags)\n     }\n \n     pub fn new_unchecked_access(\n         path: Path,\n-        access_mode: AccessMode,\n+        mut access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Result<Self> {\n         let inode = path.inode();\n-        if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n-            return_errno_with_message!(Errno::EISDIR, \"directory cannot open to write\");\n-        }\n-\n-        // TODO: Add more checks to ensure that certain behaviors\n-        // of files opened with `O_PATH` are prohibited.\n-        let file_io = if status_flags.contains(StatusFlags::O_PATH) {\n-            None\n+        let (file_io, rights) = if status_flags.contains(StatusFlags::O_PATH) {\n+            // We follow Linux to report O_RDONLY later (e.g., in `/proc/[pid]/fdinfo/[n]`).\n+            access_mode = AccessMode::O_RDONLY;\n+            (None, Rights::empty())\n+        } else if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n+            return_errno_with_message!(Errno::EISDIR, \"a directory cannot be opened writable\");\n         } else {\n-            inode.open(access_mode, status_flags).transpose()?\n+            let file_io = inode.open(access_mode, status_flags).transpose()?;\n+            let rights = Rights::from(access_mode);\n+            (file_io, rights)",
+          "body": "> In the long term, however, using the static capability mechanism for InodeHandle might be the better design: permission bits are immutable after a file is opened, which is exactly what static capabilities are intended to model.\r\n\r\nThe meaning of \"static\" here refers to permissions that can be checked at compile time, rather than that the permission bits are immutable. I think having a field `rights: Rights` without interior mutability in `InodeHandle` is already sufficient to express that the permission bits are immutable.\r\n\r\n\r\n> Can we remove the `access_mode` field from `InodeHandle_`?\r\n> My suggestion is to remove the `static_cap` module in this PR.\r\n\r\nI vote on this. Please take a look at the third paragraph of https://github.com/asterinas/asterinas/pull/2555#issuecomment-3516482891. Removing `InodeHandle<TRights>` also brings some other benefits."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-12T08:12:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/dyn_cap.rs",
+          "line": 54,
+          "diff_hunk": "@@ -9,26 +9,32 @@ use crate::{fs::file_handle::Mappable, prelude::*, process::signal::Pollable};\n impl InodeHandle<Rights> {\n     pub fn new(path: Path, access_mode: AccessMode, status_flags: StatusFlags) -> Result<Self> {\n         let inode = path.inode();\n-        inode.check_permission(access_mode.into())?;\n+        if !status_flags.contains(StatusFlags::O_PATH) {\n+            // \"Opening a file or directory with the O_PATH flag requires no permissions on the\n+            // object itself\".\n+            // Reference: <https://man7.org/linux/man-pages/man2/openat.2.html>\n+            inode.check_permission(access_mode.into())?;\n+        }\n+\n         Self::new_unchecked_access(path, access_mode, status_flags)\n     }\n \n     pub fn new_unchecked_access(\n         path: Path,\n-        access_mode: AccessMode,\n+        mut access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Result<Self> {\n         let inode = path.inode();\n-        if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n-            return_errno_with_message!(Errno::EISDIR, \"directory cannot open to write\");\n-        }\n-\n-        // TODO: Add more checks to ensure that certain behaviors\n-        // of files opened with `O_PATH` are prohibited.\n-        let file_io = if status_flags.contains(StatusFlags::O_PATH) {\n-            None\n+        let (file_io, rights) = if status_flags.contains(StatusFlags::O_PATH) {\n+            // We follow Linux to report O_RDONLY later (e.g., in `/proc/[pid]/fdinfo/[n]`).\n+            access_mode = AccessMode::O_RDONLY;\n+            (None, Rights::empty())\n+        } else if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n+            return_errno_with_message!(Errno::EISDIR, \"a directory cannot be opened writable\");\n         } else {\n-            inode.open(access_mode, status_flags).transpose()?\n+            let file_io = inode.open(access_mode, status_flags).transpose()?;\n+            let rights = Rights::from(access_mode);\n+            (file_io, rights)",
+          "body": "> The meaning of \"static\" here refers to permissions that can be checked at compile time.\r\n\r\nExactly. \r\n\r\n> I think having a field rights: Rights without interior mutability in InodeHandle is already sufficient to express that the permission bits are immutable.\r\n\r\nStatic capabilities are not primarily intended to represent immutability. However, when a property is immutable it can be expressed naturally with a static capability. By definition, capabilities are monotonic and cannot be expanded, so immutability is a sufficient, though not necessary, condition for representing a property as a capability.\r\n\r\nThe main advantage, as you noted, is moving access mode checks to compile time: access mode can be validated without runtime overhead. This is the motivation behind introducing the static-capability machinery. If we can use a static capability in this case, we should prefer it.\r\n\r\nHowever, there are unresolved issues if we switch to static capabilities now — for example, the downcast problem and how to convert an `access_mode` into a static capability during open. If we can design clean APIs to address those problems, we should migrate to static capabilities. For the moment, though, I suggest leaving this as future work.\r\n\r\n> Please take a look at the third paragraph of https://github.com/asterinas/asterinas/pull/2555#issuecomment-3516482891\r\n\r\nI'm glad to see this direction — I think it’s the right one. Then It’s up to you and @lrh2000 to decide who will take on the implementation.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-12T09:53:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/dyn_cap.rs",
+          "line": 54,
+          "diff_hunk": "@@ -9,26 +9,32 @@ use crate::{fs::file_handle::Mappable, prelude::*, process::signal::Pollable};\n impl InodeHandle<Rights> {\n     pub fn new(path: Path, access_mode: AccessMode, status_flags: StatusFlags) -> Result<Self> {\n         let inode = path.inode();\n-        inode.check_permission(access_mode.into())?;\n+        if !status_flags.contains(StatusFlags::O_PATH) {\n+            // \"Opening a file or directory with the O_PATH flag requires no permissions on the\n+            // object itself\".\n+            // Reference: <https://man7.org/linux/man-pages/man2/openat.2.html>\n+            inode.check_permission(access_mode.into())?;\n+        }\n+\n         Self::new_unchecked_access(path, access_mode, status_flags)\n     }\n \n     pub fn new_unchecked_access(\n         path: Path,\n-        access_mode: AccessMode,\n+        mut access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Result<Self> {\n         let inode = path.inode();\n-        if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n-            return_errno_with_message!(Errno::EISDIR, \"directory cannot open to write\");\n-        }\n-\n-        // TODO: Add more checks to ensure that certain behaviors\n-        // of files opened with `O_PATH` are prohibited.\n-        let file_io = if status_flags.contains(StatusFlags::O_PATH) {\n-            None\n+        let (file_io, rights) = if status_flags.contains(StatusFlags::O_PATH) {\n+            // We follow Linux to report O_RDONLY later (e.g., in `/proc/[pid]/fdinfo/[n]`).\n+            access_mode = AccessMode::O_RDONLY;\n+            (None, Rights::empty())\n+        } else if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n+            return_errno_with_message!(Errno::EISDIR, \"a directory cannot be opened writable\");\n         } else {\n-            inode.open(access_mode, status_flags).transpose()?\n+            let file_io = inode.open(access_mode, status_flags).transpose()?;\n+            let rights = Rights::from(access_mode);\n+            (file_io, rights)",
+          "body": "> 1. Can we remove the `access_mode` field from `InodeHandle_`? It looks like maintain both `access_mode` and `rights` is redudant?\r\n> 2. The changes only affect the dynamic-capability version of InodeHandle. In principle the static-capability implementation should be updated too, but the `static_cap` module appears to be unused since it was introduced and currently only contains dead code. My suggestion is to remove the `static_cap` module in this PR.\r\n\r\nI wanted to do this as well. But I was afraid that it will cause some merge conflicts. But now I have a try.\r\n\r\nI tried to avoid moving type definitions, so `InodeHandle` still locates at `inode_handle/dyn_cap.rs` and `HandleInner` (previously `InodeHandle_`) locates at `inode_handle/mod.rs`. It is a bit odd, but I want to stop here because fixing the files that define these types may cause a lot of conflicts to other PRs."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-12T10:17:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/dyn_cap.rs",
+          "line": 54,
+          "diff_hunk": "@@ -9,26 +9,32 @@ use crate::{fs::file_handle::Mappable, prelude::*, process::signal::Pollable};\n impl InodeHandle<Rights> {\n     pub fn new(path: Path, access_mode: AccessMode, status_flags: StatusFlags) -> Result<Self> {\n         let inode = path.inode();\n-        inode.check_permission(access_mode.into())?;\n+        if !status_flags.contains(StatusFlags::O_PATH) {\n+            // \"Opening a file or directory with the O_PATH flag requires no permissions on the\n+            // object itself\".\n+            // Reference: <https://man7.org/linux/man-pages/man2/openat.2.html>\n+            inode.check_permission(access_mode.into())?;\n+        }\n+\n         Self::new_unchecked_access(path, access_mode, status_flags)\n     }\n \n     pub fn new_unchecked_access(\n         path: Path,\n-        access_mode: AccessMode,\n+        mut access_mode: AccessMode,\n         status_flags: StatusFlags,\n     ) -> Result<Self> {\n         let inode = path.inode();\n-        if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n-            return_errno_with_message!(Errno::EISDIR, \"directory cannot open to write\");\n-        }\n-\n-        // TODO: Add more checks to ensure that certain behaviors\n-        // of files opened with `O_PATH` are prohibited.\n-        let file_io = if status_flags.contains(StatusFlags::O_PATH) {\n-            None\n+        let (file_io, rights) = if status_flags.contains(StatusFlags::O_PATH) {\n+            // We follow Linux to report O_RDONLY later (e.g., in `/proc/[pid]/fdinfo/[n]`).\n+            access_mode = AccessMode::O_RDONLY;\n+            (None, Rights::empty())\n+        } else if inode.type_() == InodeType::Dir && access_mode.is_writable() {\n+            return_errno_with_message!(Errno::EISDIR, \"a directory cannot be opened writable\");\n         } else {\n-            inode.open(access_mode, status_flags).transpose()?\n+            let file_io = inode.open(access_mode, status_flags).transpose()?;\n+            let rights = Rights::from(access_mode);\n+            (file_io, rights)",
+          "body": "This arrangement is ok. I am counting on you to refactor the code organization of `inode_handle/` in the near future."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-12T10:18:41Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "number": 306,
+  "title": "Support IOMMU page fault reporting",
+  "url": "https://github.com/asterinas/asterinas/pull/306",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2023-07-16T10:44:22Z",
+  "merged_at": "2023-08-01T12:49:04Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-23T14:42:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/iommu/fault.rs",
+          "line": 38,
+          "diff_hunk": "@@ -0,0 +1,196 @@\n+use core::fmt::Debug;\n+\n+use alloc::vec::Vec;\n+use bitflags::bitflags;\n+use log::info;\n+use trapframe::TrapFrame;\n+use volatile::{access::ReadWrite, Volatile};\n+\n+use crate::{trap::IrqAllocateHandle, vm::Vaddr};\n+\n+use super::remapping::Capability;\n+\n+#[derive(Debug)]\n+pub struct FaultEventRegisters {\n+    status: Volatile<&'static mut u32, ReadWrite>,\n+    /// bit31: Interrupt Mask; bit30: Interrupt Pending.\n+    control: Volatile<&'static mut u32, ReadWrite>,\n+    data: Volatile<&'static mut u32, ReadWrite>,\n+    address: Volatile<&'static mut u32, ReadWrite>,\n+    upper_address: Volatile<&'static mut u32, ReadWrite>,\n+    recordings: Vec<Volatile<&'static mut u128, ReadWrite>>,\n+\n+    fault_irq: IrqAllocateHandle,\n+}\n+\n+impl FaultEventRegisters {\n+    pub fn status(&self) -> FaultStatus {\n+        FaultStatus::from_bits_truncate(self.status.read())\n+    }\n+\n+    /// # Safety\n+    ///\n+    /// User must ensure the base_register_vaddr is read from DRHD\n+    pub(crate) unsafe fn new(base_register_vaddr: Vaddr) -> Self {\n+        let capability = Volatile::new_read_only(&*((base_register_vaddr + 0x08) as *const u64));\n+        let length = ((capability.read() & Capability::NFR.bits()) >> 40) + 1;\n+        let mut recordings = Vec::with_capacity(length as usize);\n+        let offset = ((*((base_register_vaddr + 0x08) as *const u64)) & 0x3_ff00_0000) >> 24;",
+          "body": "For simplicity, `*((base_register_vaddr + 0x08) as *const u64)` should be replaced with `capability.read()`"
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/iommu/remapping.rs",
+          "line": 30,
+          "diff_hunk": "@@ -0,0 +1,182 @@\n+use bitflags::bitflags;\n+use log::debug;\n+use volatile::{\n+    access::{ReadOnly, ReadWrite, WriteOnly},\n+    Volatile,\n+};\n+\n+use crate::{\n+    arch::{\n+        iommu::fault::FaultEventRegisters,\n+        x86::kernel::acpi::{\n+            dmar::{Dmar, Remapping},\n+            ACPI_TABLES,\n+        },\n+    },\n+    vm::paddr_to_vaddr,\n+};\n+\n+use super::context_table::RootTable;\n+\n+#[derive(Debug)]\n+pub struct RemappingRegisters {\n+    version: Volatile<&'static u32, ReadOnly>,\n+    capability: Volatile<&'static u64, ReadOnly>,\n+    extended_capability: Volatile<&'static u64, ReadOnly>,\n+    global_command: Volatile<&'static mut u32, WriteOnly>,\n+    global_status: Volatile<&'static u32, ReadOnly>,\n+    root_table_address: Volatile<&'static mut u64, ReadWrite>,\n+    context_command: Volatile<&'static mut u64, ReadWrite>,\n+",
+          "body": "Remove the blank line"
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/iommu/fault.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,196 @@\n+use core::fmt::Debug;\n+\n+use alloc::vec::Vec;\n+use bitflags::bitflags;\n+use log::info;\n+use trapframe::TrapFrame;\n+use volatile::{access::ReadWrite, Volatile};\n+\n+use crate::{trap::IrqAllocateHandle, vm::Vaddr};\n+\n+use super::remapping::Capability;\n+\n+#[derive(Debug)]\n+pub struct FaultEventRegisters {\n+    status: Volatile<&'static mut u32, ReadWrite>,\n+    /// bit31: Interrupt Mask; bit30: Interrupt Pending.\n+    control: Volatile<&'static mut u32, ReadWrite>,\n+    data: Volatile<&'static mut u32, ReadWrite>,\n+    address: Volatile<&'static mut u32, ReadWrite>,\n+    upper_address: Volatile<&'static mut u32, ReadWrite>,\n+    recordings: Vec<Volatile<&'static mut u128, ReadWrite>>,\n+\n+    fault_irq: IrqAllocateHandle,\n+}\n+\n+impl FaultEventRegisters {\n+    pub fn status(&self) -> FaultStatus {\n+        FaultStatus::from_bits_truncate(self.status.read())\n+    }\n+\n+    /// # Safety\n+    ///\n+    /// User must ensure the base_register_vaddr is read from DRHD\n+    pub(crate) unsafe fn new(base_register_vaddr: Vaddr) -> Self {",
+          "body": "`FaultEventRegisters` must be a singleton. This is because instances of `Volatile` are created on the assumption of mutable and exclusive access to the underlying memory. Creating a second `FaultEventRegisters` would break the assumption.\r\n\r\nThere are two ways to achieve singleton. One way is to rely on the mercy of the `super` module to call `FaultEventRegisters::new` only once. The other is to rely nothing but the module itself. Apparently, the latter one is more preferable because it is more clear. To do so, keep the constructor private and create an init function.\r\n\r\n```rust\r\npub static FAULT_EVENT_REGS: Once<FaultEventRegisters> = Once::new();\r\n\r\npub unsafe fn init(base_register_vaddr: Vaddr) {\r\n    ...\r\n}\r\n```"
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/iommu/mod.rs",
+          "line": 95,
+          "diff_hunk": "@@ -95,79 +84,12 @@ pub fn init() -> Result<(), IommuError> {\n     for table in PciDeviceLocation::all() {\n         root_table.specify_device_page_table(table, page_table.clone())\n     }\n-\n-    let paddr = root_table.paddr();\n-\n-    // write remapping register\n-    remapping_reg.root_table_address.write(paddr as u64);\n-    // start writing\n-    remapping_reg.global_command.write(0x4000_0000);\n-    // wait until complete\n-    while remapping_reg.global_status.read() & 0x4000_0000 == 0 {}\n-\n-    // enable iommu\n-    remapping_reg.global_command.write(0x8000_0000);\n-\n-    debug!(\"IOMMU registers:{:#x?}\", remapping_reg);\n+    let remapping_reg = RemappingRegisters::new(&root_table).ok_or(IommuError::NoIommu)?;\n \n     PAGE_TABLE.call_once(|| Mutex::new(root_table));\n+    REMAPPING_REGISTERS.call_once(|| Mutex::new(remapping_reg));\n     Ok(())\n }\n \n-#[derive(Debug)]\n-#[repr(C)]\n-struct RemappingRegisters {\n-    version: Volatile<&'static u32, ReadOnly>,\n-    capability: Volatile<&'static u64, ReadOnly>,\n-    extended_capability: Volatile<&'static u64, ReadOnly>,\n-    global_command: Volatile<&'static mut u32, WriteOnly>,\n-    global_status: Volatile<&'static u32, ReadOnly>,\n-    root_table_address: Volatile<&'static mut u64, ReadWrite>,\n-    context_command: Volatile<&'static mut u64, ReadWrite>,\n-}\n-\n-impl RemappingRegisters {\n-    /// Create a instance from base address\n-    fn new() -> Option<Self> {\n-        let dmar = Dmar::new()?;\n-        let acpi_table_lock = ACPI_TABLES.get().unwrap().lock();\n-\n-        debug!(\"DMAR:{:#x?}\", dmar);\n-        let base_address = {\n-            let mut addr = 0;\n-            for remapping in dmar.remapping_iter() {\n-                match remapping {\n-                    Remapping::Drhd(drhd) => addr = drhd.register_base_addr(),\n-                    _ => {}\n-                }\n-            }\n-            if addr == 0 {\n-                panic!(\"There should be a DRHD structure in the DMAR table\");\n-            }\n-            addr\n-        };\n-\n-        let vaddr = paddr_to_vaddr(base_address as usize);\n-        // Safety: All offsets and sizes are strictly adhered to in the manual, and the base address is obtained from Drhd.\n-        unsafe {\n-            let version = Volatile::new_read_only(&*(vaddr as *const u32));\n-            let capability = Volatile::new_read_only(&*((vaddr + 0x08) as *const u64));\n-            let extended_capability = Volatile::new_read_only(&*((vaddr + 0x10) as *const u64));\n-            let global_command = Volatile::new_write_only(&mut *((vaddr + 0x18) as *mut u32));\n-            let global_status = Volatile::new_read_only(&*((vaddr + 0x1C) as *const u32));\n-            let root_table_address = Volatile::new(&mut *((vaddr + 0x20) as *mut u64));\n-            let context_command = Volatile::new(&mut *((vaddr + 0x28) as *mut u64));\n-            Some(Self {\n-                version,\n-                capability,\n-                extended_capability,\n-                global_command,\n-                global_status,\n-                root_table_address,\n-                context_command,\n-            })\n-        }\n-    }\n-}\n-\n static PAGE_TABLE: Once<Mutex<RootTable>> = Once::new();\n+static REMAPPING_REGISTERS: Once<Mutex<RemappingRegisters>> = Once::new();",
+          "body": "Move the singleton logic into the `remapping` module so that this singleton property is enforced by the `remapping` module alone, but together with its parent module. The rationale and the recommended way to do it is similar to `FaultEventRegisters`. See my comments for `FaultEventRegisters`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-08-01T12:48:57Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

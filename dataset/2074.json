@@ -1,0 +1,64 @@
+{
+  "number": 2074,
+  "title": "Add `RcuDrop`",
+  "url": "https://github.com/asterinas/asterinas/pull/2074",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2025-05-11T14:01:32Z",
+  "merged_at": "2025-05-12T08:12:02Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-12T02:10:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/sync/rcu/mod.rs",
+          "line": 435,
+          "diff_hunk": "@@ -394,32 +398,51 @@ impl<P: NonNullPtr + Send> RcuOptionReadGuard<'_, P> {\n     }\n }\n \n-/// # Safety\n+/// A wrapper to delay calling destructor of `T` after the RCU grace period.\n+///\n+/// Upon dropping this structure, a callback will be registered to the global\n+/// RCU monitor. And the destructor of `T` will not be immediately called.\n ///\n-/// The pointer must be previously returned by `into_raw` and the pointer\n-/// must be only be dropped once.\n-unsafe fn delay_drop<P: NonNullPtr + Send>(pointer: NonNull<<P as NonNullPtr>::Target>) {\n-    struct ForceSend<P: NonNullPtr + Send>(NonNull<<P as NonNullPtr>::Target>);\n-    // SAFETY: Sending a raw pointer to another task is safe as long as\n-    // the pointer access in another task is safe (guaranteed by the trait\n-    // bound `P: Send`).\n-    unsafe impl<P: NonNullPtr + Send> Send for ForceSend<P> {}\n+/// `RcuDrop<T>` is guaranteed to have the same layout as `T`. You can also\n+/// access the inner value safely via `RcuDrop<T>`.\n+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]\n+#[repr(transparent)]\n+pub struct RcuDrop<T: Send + 'static> {\n+    value: ManuallyDrop<T>,\n+}\n \n-    let pointer: ForceSend<P> = ForceSend(pointer);\n+impl<T: Send + 'static> RcuDrop<T> {\n+    /// Creates a new [`RcuDrop`] instance that delays the dropping of `value`.\n+    pub fn new(value: T) -> Self {\n+        Self {\n+            value: ManuallyDrop::new(value),\n+        }\n+    }\n+}\n \n-    let rcu_monitor = RCU_MONITOR.get().unwrap();\n-    rcu_monitor.after_grace_period(move || {\n-        // This is necessary to make the Rust compiler to move the entire\n-        // `ForceSend` structure into the closure.\n-        let pointer = pointer;\n+impl<T: Send + 'static> Deref for RcuDrop<T> {\n+    type Target = T;\n \n-        // SAFETY:\n-        // 1. The pointer was previously returned by `into_raw`.\n-        // 2. The pointer won't be used anymore since the grace period has\n-        //    finished and this is the only time the pointer gets dropped.\n-        let p = unsafe { <P as NonNullPtr>::from_raw(pointer.0) };\n-        drop(p);\n-    });\n+    fn deref(&self) -> &Self::Target {\n+        &self.value\n+    }\n+}\n+\n+impl<T: Send + 'static> DerefMut for RcuDrop<T> {\n+    fn deref_mut(&mut self) -> &mut Self::Target {\n+        &mut self.value\n+    }\n+}",
+          "body": "`DerefMut` is not sound. It's possible to drop the inner value with `core::mem::swap`. Don't add this. Fortunately, I don't think we really need this, right?"
+        },
+        {
+          "path": "ostd/src/sync/rcu/mod.rs",
+          "line": 419,
+          "diff_hunk": "@@ -394,32 +398,51 @@ impl<P: NonNullPtr + Send> RcuOptionReadGuard<'_, P> {\n     }\n }\n \n-/// # Safety\n+/// A wrapper to delay calling destructor of `T` after the RCU grace period.\n+///\n+/// Upon dropping this structure, a callback will be registered to the global\n+/// RCU monitor. And the destructor of `T` will not be immediately called.\n ///\n-/// The pointer must be previously returned by `into_raw` and the pointer\n-/// must be only be dropped once.\n-unsafe fn delay_drop<P: NonNullPtr + Send>(pointer: NonNull<<P as NonNullPtr>::Target>) {\n-    struct ForceSend<P: NonNullPtr + Send>(NonNull<<P as NonNullPtr>::Target>);\n-    // SAFETY: Sending a raw pointer to another task is safe as long as\n-    // the pointer access in another task is safe (guaranteed by the trait\n-    // bound `P: Send`).\n-    unsafe impl<P: NonNullPtr + Send> Send for ForceSend<P> {}\n+/// `RcuDrop<T>` is guaranteed to have the same layout as `T`. You can also\n+/// access the inner value safely via `RcuDrop<T>`.\n+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]\n+#[repr(transparent)]\n+pub struct RcuDrop<T: Send + 'static> {\n+    value: ManuallyDrop<T>,\n+}\n \n-    let pointer: ForceSend<P> = ForceSend(pointer);\n+impl<T: Send + 'static> RcuDrop<T> {\n+    /// Creates a new [`RcuDrop`] instance that delays the dropping of `value`.\n+    pub fn new(value: T) -> Self {\n+        Self {\n+            value: ManuallyDrop::new(value),\n+        }\n+    }\n+}\n \n-    let rcu_monitor = RCU_MONITOR.get().unwrap();\n-    rcu_monitor.after_grace_period(move || {\n-        // This is necessary to make the Rust compiler to move the entire\n-        // `ForceSend` structure into the closure.\n-        let pointer = pointer;\n+impl<T: Send + 'static> Deref for RcuDrop<T> {\n+    type Target = T;\n \n-        // SAFETY:\n-        // 1. The pointer was previously returned by `into_raw`.\n-        // 2. The pointer won't be used anymore since the grace period has\n-        //    finished and this is the only time the pointer gets dropped.",
+          "body": "It is clever to implement `delay_drop` with `RcuDrop`. But the current implementation is not sound. This is a `frow_raw` safety requirement that exists for a reason, because Rust enforces `noalias` on the magic `Box` type. Now that requirement has been deleted, and in fact it is not met. So the code won't be sound as well.\r\n\r\nSo even if you want to use `RcuDrop` in `delay_drop`, you have to keep the wrapper type (i.e., the previous `ForceSend` type) and do `from_raw` in the `drop` method, which is fine because by the time the `drop` method is called, the RCU grace periods have passed, so there is no other use for the pointer.\r\n\r\nIn fact, reusing `RcuDrop` here seems to complicate the safety argument. Another option is to simply not modify the existing `delay_drop`, which is sad because there is less code to reuse, but perhaps not very avoidable."
+        },
+        {
+          "path": "ostd/src/sync/rcu/mod.rs",
+          "line": 404,
+          "diff_hunk": "@@ -394,32 +398,51 @@ impl<P: NonNullPtr + Send> RcuOptionReadGuard<'_, P> {\n     }\n }\n \n-/// # Safety\n+/// A wrapper to delay calling destructor of `T` after the RCU grace period.\n+///\n+/// Upon dropping this structure, a callback will be registered to the global\n+/// RCU monitor. And the destructor of `T` will not be immediately called.",
+          "body": "```suggestion\r\n/// RCU monitor and the destructor of `T` is delayed until the callback.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-12T07:23:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/sync/rcu/mod.rs",
+          "line": 237,
+          "diff_hunk": "@@ -232,7 +234,7 @@ impl<P: NonNullPtr + Send> RcuReadGuardInner<'_, P> {\n         }\n \n         if let Some(p) = NonNull::new(self.obj_ptr) {\n-            // SAFETY: It was previously returned by `into_raw`.\n+            // SAFETY: The pointer was previously returned by `into_raw`.",
+          "body": "I originally noticed that the safety comments here were very imprecise, so I intended to submit another PR to revise them.\r\n\r\nBut it seems that you're interested in touching those lines as well. If so, I think we'd better just improve them: https://github.com/lrh2000/asterinas/commit/a0e0b96e5a6d604d2f9a2ae5fe4ad2933491c07d"
+        },
+        {
+          "path": "ostd/src/sync/rcu/mod.rs",
+          "line": 439,
+          "diff_hunk": "@@ -422,6 +433,47 @@ unsafe fn delay_drop<P: NonNullPtr + Send>(pointer: NonNull<<P as NonNullPtr>::T\n     });\n }\n \n+/// A wrapper to delay calling destructor of `T` after the RCU grace period.\n+///\n+/// Upon dropping this structure, a callback will be registered to the global\n+/// RCU monitor and the destructor of `T` is delayed until the callback.  ",
+          "body": "Sorry I failed to catch the tense here... \"will be registered\" is used before, so: \"is delayed\" -> \"will be delayed\""
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-05-12T08:11:54Z",
+      "body": "Thanks, LGTM!",
+      "comments": []
+    }
+  ]
+}

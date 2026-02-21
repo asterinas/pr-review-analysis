@@ -1,0 +1,135 @@
+{
+  "number": 1499,
+  "title": " Remove `{,un}register_observer` from `FileLike`",
+  "url": "https://github.com/asterinas/asterinas/pull/1499",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-10-24T16:52:11Z",
+  "merged_at": "2024-11-13T06:15:44Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-08T08:24:29Z",
+      "body": "Good job! Apologies for the late response.",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 55,
+          "diff_hunk": "@@ -37,34 +37,29 @@ impl Pollee {\n         }\n     }\n \n-    /// Returns the current events of the pollee given an event mask.\n+    /// Returns the current events of the pollee filtered by the given event mask.\n     ///\n-    /// If no interesting events are polled and a poller is provided, then\n-    /// the poller will start monitoring the pollee and receive event\n-    /// notification once the pollee gets any interesting events.\n+    /// If a poller is provided, the poller will start monitoring the pollee and receive event\n+    /// notification when the pollee receives interesting events.\n     ///\n-    /// This operation is _atomic_ in the sense that either some interesting\n-    /// events are returned or the poller is registered (if a poller is provided).\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents {\n+    /// This operation is _atomic_ in the sense that if there are interesting events, either the\n+    /// events are returned or the poller is notified.\n+    pub fn poll(&self, mask: IoEvents, poller: Option<&mut AnyPoller>) -> IoEvents {\n         let mask = mask | IoEvents::ALWAYS_POLL;\n \n-        // Fast path: return events immediately\n-        let revents = self.events() & mask;\n-        if !revents.is_empty() || poller.is_none() {\n-            return revents;\n-        }",
+          "body": "Why the fast path is removed? It seems the fast path makes sense?"
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 141,
+          "diff_hunk": "@@ -131,75 +126,138 @@ impl Pollee {\n     }\n }\n \n-/// A poller gets notified when its associated pollees have interesting events.\n-pub struct Poller {\n-    // Use event counter to wait or wake up a poller\n-    event_counter: Arc<EventCounter>,\n-    // All pollees that are interesting to this poller\n-    pollees: Vec<Weak<PolleeInner>>,\n-    // A waiter used to pause the current thread.\n-    waiter: Waiter,\n+/// A poller that is notified when its associated pollees have interesting events.\n+///\n+/// The observer type, `T`, should be a type that implements the [`Observer`] trait.\n+pub struct Poller<T> {\n+    // The event observer.\n+    observer: Arc<T>,\n+    // The inner with observer type erased.\n+    inner: AnyPoller,\n }\n \n-impl Default for Poller {\n-    fn default() -> Self {\n-        Self::new()\n+impl<T: Observer<IoEvents> + 'static> Poller<T> {\n+    /// Constructs a new poller with the specified observer.\n+    pub fn with_observer(observer: T) -> Self {",
+          "body": "I have some skepticism about whether users would want to construct a `Poller` instead of a `WaitablePoller`. After searching this PR, I found that `Poller::with_observer` is called only once (and not within `WaitablePoller`) in the `set_owner` method. Additionally, if we use `WaitablePoller`, it seems that there would be no drawbacks. What if we simply expose `WaitablePoller` to users and keep `Poller` as an internal API? In that case, it might make more sense to rename `WaitablePoller` to just `Poller` for the sake of user simplicity."
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 158,
+          "diff_hunk": "@@ -131,75 +126,138 @@ impl Pollee {\n     }\n }\n \n-/// A poller gets notified when its associated pollees have interesting events.\n-pub struct Poller {\n-    // Use event counter to wait or wake up a poller\n-    event_counter: Arc<EventCounter>,\n-    // All pollees that are interesting to this poller\n-    pollees: Vec<Weak<PolleeInner>>,\n-    // A waiter used to pause the current thread.\n-    waiter: Waiter,\n+/// A poller that is notified when its associated pollees have interesting events.\n+///\n+/// The observer type, `T`, should be a type that implements the [`Observer`] trait.\n+pub struct Poller<T> {\n+    // The event observer.\n+    observer: Arc<T>,\n+    // The inner with observer type erased.\n+    inner: AnyPoller,\n }\n \n-impl Default for Poller {\n-    fn default() -> Self {\n-        Self::new()\n+impl<T: Observer<IoEvents> + 'static> Poller<T> {\n+    /// Constructs a new poller with the specified observer.\n+    pub fn with_observer(observer: T) -> Self {\n+        let observer = Arc::new(observer);\n+        let inner = AnyPoller::new(Arc::downgrade(&observer) as _);\n+\n+        Self { observer, inner }\n     }\n }\n \n-impl Poller {\n-    /// Constructs a new `Poller`.\n-    pub fn new() -> Self {\n-        let (waiter, waker) = Waiter::new_pair();\n-        Self {\n-            event_counter: Arc::new(EventCounter::new(waker)),\n-            pollees: Vec::new(),\n-            waiter,\n-        }\n+impl<T> Poller<T> {\n+    /// Gets a reference to the observer.\n+    pub fn observer(&self) -> &Arc<T> {\n+        &self.observer\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Gets a mutable reference to the type-erased poller.\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.event_counter.read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// See [`AnyPoller`] for more details.\n+    pub fn as_any(&mut self) -> &mut AnyPoller {",
+          "body": "Naming as `as_any_mut` may be better. And the same as `WaitablePoller::as_any`"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-10T04:10:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 55,
+          "diff_hunk": "@@ -37,34 +37,29 @@ impl Pollee {\n         }\n     }\n \n-    /// Returns the current events of the pollee given an event mask.\n+    /// Returns the current events of the pollee filtered by the given event mask.\n     ///\n-    /// If no interesting events are polled and a poller is provided, then\n-    /// the poller will start monitoring the pollee and receive event\n-    /// notification once the pollee gets any interesting events.\n+    /// If a poller is provided, the poller will start monitoring the pollee and receive event\n+    /// notification when the pollee receives interesting events.\n     ///\n-    /// This operation is _atomic_ in the sense that either some interesting\n-    /// events are returned or the poller is registered (if a poller is provided).\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents {\n+    /// This operation is _atomic_ in the sense that if there are interesting events, either the\n+    /// events are returned or the poller is notified.\n+    pub fn poll(&self, mask: IoEvents, poller: Option<&mut AnyPoller>) -> IoEvents {\n         let mask = mask | IoEvents::ALWAYS_POLL;\n \n-        // Fast path: return events immediately\n-        let revents = self.events() & mask;\n-        if !revents.is_empty() || poller.is_none() {\n-            return revents;\n-        }",
+          "body": "There are several reasons why I remove this fast path. I'll list its pros and cons here, and we'll have to decide between the tradeoffs.\r\n\r\n### Pros\r\n 1. The semantics of the `poll` method is unclear if we keep this fast path.\r\n    - As a concrete example, it is not possible for the caller to know if the poller is registered by checking the return value of the `poll` method.\r\n       - If the return value contains the events of interest, (i) the poller may not be registered when the fast path is used, meanwhile, (ii) the poller may be registered when the fast path is not used and a race condition occurs later.\r\n 2. Because of the first point, it will not be possible for us to remove the `register_observer` and `unregister_observer` methods directly.\r\n     - This is because we need a method to unconditionally register the observer (i.e. `register_observer`), but the specific semantics cannot be expressed by the `poll` method with its fast path.\r\n 3. Because of the first point, we need to call the `poll` method in the loop of the `wait_events` method. (Otherwise the poller cannot be guaranteed to be registered). This introduces some strangeness in two ways:\r\n    - This leads to redundant registrations. We call the `poll` methods repeatedly, so the poller can be registered multiple times.\r\n    - After implementing https://github.com/asterinas/asterinas/issues/1356, a call to the `poll` method becomes slightly more expensive (as it may involve calculating I/O events). Repeatedly calling the `poll` method in the `wait_events` loop is simply not necessary and should be avoided.\r\n 4. If we're going to make the pollee completely stateless (https://github.com/asterinas/asterinas/issues/1356#issue-2537879395), this fast path will simply become impossible. We will no longer maintain the I/O events in the pollee, so the fast path has to be removed.\r\n    - If we make the pollee conditionally stateless (https://github.com/asterinas/asterinas/issues/1356#issuecomment-2436849331), the fast path can be preserved. But the fast path can only take effect if there are cached I/O events, which seems to make the semantics of the `poll` method even more obscure.\r\n\r\n### Cons\r\n\r\nRemoving a fast path can hurt performance. However, for the specific fast path, I think the damage is minimal.\r\n - For the epoll file, the poller must be registered regardless of whether the I/O events of interest are present or not. So the original fast path makes no sense.\r\n - For the `wait_events` method, before we call the `poll` method, we already had another fast path that called the operation (`try_op`) directly. So the original fast path makes no sense if there are no race conditions (but race conditions are rare, so they can be ignored).\r\nhttps://github.com/asterinas/asterinas/blob/1f612e45f7fccb4caa3901ee26605f828ec64a06/kernel/src/process/signal/poll.rs#L266-L270\r\n - The original fast path only makes sense for the `poll`/`select` system call and the `do_poll` method. In this scenario, if we see some I/O events of interest, we don't want to keep registering the poller, instead we will return the I/O events directly to the user. However, this scenario occurs at most once during a `do_poll` method, because after that we'll provide `None` as the `poller`.\r\nhttps://github.com/asterinas/asterinas/blob/1f612e45f7fccb4caa3901ee26605f828ec64a06/kernel/src/syscall/poll.rs#L69-L73\r\n\r\n### Conclusion\r\n\r\nSo in conclusion, I think removing the fast path brings several pros and only one con. For the only con, the damage should also be minimal. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-10T04:19:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 141,
+          "diff_hunk": "@@ -131,75 +126,138 @@ impl Pollee {\n     }\n }\n \n-/// A poller gets notified when its associated pollees have interesting events.\n-pub struct Poller {\n-    // Use event counter to wait or wake up a poller\n-    event_counter: Arc<EventCounter>,\n-    // All pollees that are interesting to this poller\n-    pollees: Vec<Weak<PolleeInner>>,\n-    // A waiter used to pause the current thread.\n-    waiter: Waiter,\n+/// A poller that is notified when its associated pollees have interesting events.\n+///\n+/// The observer type, `T`, should be a type that implements the [`Observer`] trait.\n+pub struct Poller<T> {\n+    // The event observer.\n+    observer: Arc<T>,\n+    // The inner with observer type erased.\n+    inner: AnyPoller,\n }\n \n-impl Default for Poller {\n-    fn default() -> Self {\n-        Self::new()\n+impl<T: Observer<IoEvents> + 'static> Poller<T> {\n+    /// Constructs a new poller with the specified observer.\n+    pub fn with_observer(observer: T) -> Self {",
+          "body": "> I found that `Poller::with_observer` is called only once\r\n\r\n`Poller` are designed to be used in the epoll file and in the `SIGIO` delivery. However, in this PR, the epoll file uses `AnyPoller` directly. In principle, it should use `Poller` instead (we may want to discuss this in https://github.com/asterinas/asterinas/pull/1500).\r\n\r\n> Additionally, if we use `WaitablePoller`, it seems that there would be no drawbacks.\r\n\r\nI do not see how this is possible. A `Poller` can be with any observer, and the observer may not support waiting for events. This is the case for the epoll file and the `SIGIO` delivery.\r\n\r\n> In that case, it might make more sense to rename `WaitablePoller` to just `Poller` for the sake of user simplicity.\r\n\r\nSince `WaitablePoller` is used more often, I agree that it deserves a short name. A possible way is to rename:\r\n - `WaitablePoller` -> `Poller`\r\n - `Poller` -> `RawPoller`"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T03:52:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 55,
+          "diff_hunk": "@@ -37,34 +37,29 @@ impl Pollee {\n         }\n     }\n \n-    /// Returns the current events of the pollee given an event mask.\n+    /// Returns the current events of the pollee filtered by the given event mask.\n     ///\n-    /// If no interesting events are polled and a poller is provided, then\n-    /// the poller will start monitoring the pollee and receive event\n-    /// notification once the pollee gets any interesting events.\n+    /// If a poller is provided, the poller will start monitoring the pollee and receive event\n+    /// notification when the pollee receives interesting events.\n     ///\n-    /// This operation is _atomic_ in the sense that either some interesting\n-    /// events are returned or the poller is registered (if a poller is provided).\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents {\n+    /// This operation is _atomic_ in the sense that if there are interesting events, either the\n+    /// events are returned or the poller is notified.\n+    pub fn poll(&self, mask: IoEvents, poller: Option<&mut AnyPoller>) -> IoEvents {\n         let mask = mask | IoEvents::ALWAYS_POLL;\n \n-        // Fast path: return events immediately\n-        let revents = self.events() & mask;\n-        if !revents.is_empty() || poller.is_none() {\n-            return revents;\n-        }",
+          "body": "Thank you for your explanation!\r\n\r\nI understand that you are trying to implement the `poll` method to ensure that the `Poller` is registered, which essentially serves as a superset of the original `register_observer`. The potential performance benefits of the fast path also make sense to me. Therefore, we can remove the fast path in this case.\r\n\r\nHowever, I’m unclear about the points concerning the stateless pollee. We can revisit this topic later, once the design is finalized."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T03:56:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 141,
+          "diff_hunk": "@@ -131,75 +126,138 @@ impl Pollee {\n     }\n }\n \n-/// A poller gets notified when its associated pollees have interesting events.\n-pub struct Poller {\n-    // Use event counter to wait or wake up a poller\n-    event_counter: Arc<EventCounter>,\n-    // All pollees that are interesting to this poller\n-    pollees: Vec<Weak<PolleeInner>>,\n-    // A waiter used to pause the current thread.\n-    waiter: Waiter,\n+/// A poller that is notified when its associated pollees have interesting events.\n+///\n+/// The observer type, `T`, should be a type that implements the [`Observer`] trait.\n+pub struct Poller<T> {\n+    // The event observer.\n+    observer: Arc<T>,\n+    // The inner with observer type erased.\n+    inner: AnyPoller,\n }\n \n-impl Default for Poller {\n-    fn default() -> Self {\n-        Self::new()\n+impl<T: Observer<IoEvents> + 'static> Poller<T> {\n+    /// Constructs a new poller with the specified observer.\n+    pub fn with_observer(observer: T) -> Self {",
+          "body": "> I do not see how this is possible. A Poller can be with any observer, and the observer may not support waiting for events. This is the case for the epoll file and the SIGIO delivery.\r\n\r\nI misunderstand the meaning of `Poller`. Then your use should be correct.\r\n\r\n> Since WaitablePoller is used more often, I agree that it deserves a short name. A possible > > way is to rename:\r\n\r\n> - WaitablePoller -> Poller\r\n> - Poller -> RawPoller\r\n\r\nYes, the renaming will be better."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T05:17:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 55,
+          "diff_hunk": "@@ -37,34 +37,29 @@ impl Pollee {\n         }\n     }\n \n-    /// Returns the current events of the pollee given an event mask.\n+    /// Returns the current events of the pollee filtered by the given event mask.\n     ///\n-    /// If no interesting events are polled and a poller is provided, then\n-    /// the poller will start monitoring the pollee and receive event\n-    /// notification once the pollee gets any interesting events.\n+    /// If a poller is provided, the poller will start monitoring the pollee and receive event\n+    /// notification when the pollee receives interesting events.\n     ///\n-    /// This operation is _atomic_ in the sense that either some interesting\n-    /// events are returned or the poller is registered (if a poller is provided).\n-    pub fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents {\n+    /// This operation is _atomic_ in the sense that if there are interesting events, either the\n+    /// events are returned or the poller is notified.\n+    pub fn poll(&self, mask: IoEvents, poller: Option<&mut AnyPoller>) -> IoEvents {\n         let mask = mask | IoEvents::ALWAYS_POLL;\n \n-        // Fast path: return events immediately\n-        let revents = self.events() & mask;\n-        if !revents.is_empty() || poller.is_none() {\n-            return revents;\n-        }",
+          "body": "Also note that we're doing exactly the same thing as Linux (Linux does not have a fast path for its poll implementation, see [`tcp_poll`](https://elixir.bootlin.com/linux/v6.11/source/net/ipv4/tcp.c#L507) for example). So performance shouldn't be an issue as long as we are comparing to Linux)."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T05:22:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 141,
+          "diff_hunk": "@@ -131,75 +126,138 @@ impl Pollee {\n     }\n }\n \n-/// A poller gets notified when its associated pollees have interesting events.\n-pub struct Poller {\n-    // Use event counter to wait or wake up a poller\n-    event_counter: Arc<EventCounter>,\n-    // All pollees that are interesting to this poller\n-    pollees: Vec<Weak<PolleeInner>>,\n-    // A waiter used to pause the current thread.\n-    waiter: Waiter,\n+/// A poller that is notified when its associated pollees have interesting events.\n+///\n+/// The observer type, `T`, should be a type that implements the [`Observer`] trait.\n+pub struct Poller<T> {\n+    // The event observer.\n+    observer: Arc<T>,\n+    // The inner with observer type erased.\n+    inner: AnyPoller,\n }\n \n-impl Default for Poller {\n-    fn default() -> Self {\n-        Self::new()\n+impl<T: Observer<IoEvents> + 'static> Poller<T> {\n+    /// Constructs a new poller with the specified observer.\n+    pub fn with_observer(observer: T) -> Self {",
+          "body": "Renamed and also updated the PR description."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-11T06:16:29Z",
+      "body": "",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-11T12:49:56Z",
+      "body": "The PR looks good me for the most part. Merging observers into pollers does simplify the code when it is possible to do so.\r\n\r\nI am a little bit unsatisfied with the names of `Poller`, `RawPoller<T>`, and `AnyPoller`. To me, a poller must be able to be used with `Pollee` to do poll. This requires it to have a `wait` method. So in my opinion, only `Poller` can be called a poller. `RawPoller<T>` and `AnyPoller` are not qualified.\r\n\r\nI suggest renaming `RawPoller<T>` to `ObserverPollAdaptor<O>` and `AnyPoller` to `PollHandle`.\r\n\r\n```rust\r\n/// An adaptor to make an observer acceptable as the argument for the `Pollee::poll` method.\r\npub struct ObserverPollAdaptor<O> { ... }\r\n\r\n/// An opaque object used as the argument of the `Pollee::poll` method.\r\n///\r\n/// This \"opaque\" type unifies two classes of entities that may be interested\r\n/// in the `IoEvents` on a `Pollee` object:\r\n/// 1. `Poller`, and\r\n/// 2. `ObserverPollAdaptor<O: Observer<IoEvents>>`.\r\n/// Both of them provide a method to present themselves as a `PollHandle`.\r\n///\r\n/// When this object is dropped, the entity will no longer be notified of the events from the `Pollee`.\r\npub struct PollHandle { ... }\r\n```\r\n\r\nSince the type names have been changed, the name of `as_any_mut` is no longer appropriate. \r\n\r\n```rust\r\nself.poll(mask, Some(poller.as_any_mut()))\r\n```\r\n\r\nI suggest renaming `as_any_mut` to `as_mut_handle`.\r\n\r\n```rust\r\nself.poll(mask, Some(poller.as_mut_handle()))\r\n```\r\n\r\n(Or `as_handle_mut`. I am not sure)",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+{
+  "number": 2128,
+  "title": "Add the `close_range` system call",
+  "url": "https://github.com/asterinas/asterinas/pull/2128",
+  "author": "Cautreoxit",
+  "state": "MERGED",
+  "created_at": "2025-06-06T03:19:15Z",
+  "merged_at": "2025-06-11T11:56:12Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T06:26:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/close.rs",
+          "line": 40,
+          "diff_hunk": "@@ -29,3 +34,69 @@ pub fn sys_close(fd: FileDesc, ctx: &Context) -> Result<SyscallReturn> {\n     // <https://man7.org/linux/man-pages/man2/close.2.html>.\n     Ok(SyscallReturn::Return(0))\n }\n+\n+pub fn sys_close_range(first: u32, last: u32, flags: u32, ctx: &Context) -> Result<SyscallReturn> {\n+    const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;\n+    const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;",
+          "body": "Define a Rust bitflags type so that you don't have to define separate const values and manually check the validity of flags (`if flags & !(CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE) != 0 {`)."
+        },
+        {
+          "path": "kernel/src/syscall/close.rs",
+          "line": 68,
+          "diff_hunk": "@@ -29,3 +34,69 @@ pub fn sys_close(fd: FileDesc, ctx: &Context) -> Result<SyscallReturn> {\n     // <https://man7.org/linux/man-pages/man2/close.2.html>.\n     Ok(SyscallReturn::Return(0))\n }\n+\n+pub fn sys_close_range(first: u32, last: u32, flags: u32, ctx: &Context) -> Result<SyscallReturn> {\n+    const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;\n+    const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;\n+\n+    debug!(\"first = {}, last = {}, flags = {}\", first, last, flags);\n+\n+    if last < first {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    if flags & !(CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE) != 0 {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    let original_table = ctx.thread_local.borrow_file_table().unwrap().clone();\n+\n+    let file_table = if flags & CLOSE_RANGE_UNSHARE != 0 {\n+        let new_table = deep_clone_file_table(&original_table);\n+        ctx.thread_local.set_file_table(Some(new_table.clone()));\n+        new_table\n+    } else {\n+        original_table\n+    };\n+\n+    let mut files_to_drop = Vec::new();\n+\n+    {\n+        let mut file_table_locked = file_table.write();\n+\n+        let table_len = file_table_locked.len() as u32;\n+        if table_len == 0 || first >= table_len {",
+          "body": "If the first condition `table_len == 0` holds, then the latter condition `first >= table_len` must also hold. So the first condition can be removed."
+        },
+        {
+          "path": "kernel/src/syscall/close.rs",
+          "line": 93,
+          "diff_hunk": "@@ -29,3 +34,69 @@ pub fn sys_close(fd: FileDesc, ctx: &Context) -> Result<SyscallReturn> {\n     // <https://man7.org/linux/man-pages/man2/close.2.html>.\n     Ok(SyscallReturn::Return(0))\n }\n+\n+pub fn sys_close_range(first: u32, last: u32, flags: u32, ctx: &Context) -> Result<SyscallReturn> {\n+    const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;\n+    const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;\n+\n+    debug!(\"first = {}, last = {}, flags = {}\", first, last, flags);\n+\n+    if last < first {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    if flags & !(CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE) != 0 {\n+        return_errno!(Errno::EINVAL);\n+    }\n+\n+    let original_table = ctx.thread_local.borrow_file_table().unwrap().clone();\n+\n+    let file_table = if flags & CLOSE_RANGE_UNSHARE != 0 {\n+        let new_table = deep_clone_file_table(&original_table);\n+        ctx.thread_local.set_file_table(Some(new_table.clone()));\n+        new_table\n+    } else {\n+        original_table\n+    };\n+\n+    let mut files_to_drop = Vec::new();\n+\n+    {\n+        let mut file_table_locked = file_table.write();\n+\n+        let table_len = file_table_locked.len() as u32;\n+        if table_len == 0 || first >= table_len {\n+            return Ok(SyscallReturn::Return(0));\n+        }\n+        let actual_last = last.min(table_len - 1);\n+\n+        for fd in first..=actual_last {\n+            let fd = fd as FileDesc;\n+\n+            if flags & CLOSE_RANGE_CLOEXEC != 0 {\n+                if let Ok(entry) = file_table_locked.get_entry_mut(fd) {\n+                    entry.set_flags(entry.flags() | FdFlags::CLOEXEC);\n+                }\n+            } else {\n+                if let Some(file) = file_table_locked.close_file(fd) {\n+                    files_to_drop.push(file);\n+                }\n+            }\n+        }\n+    }\n+\n+    drop(files_to_drop);\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn deep_clone_file_table(original: &RwArc<FileTable>) -> RwArc<FileTable> {",
+          "body": "This deep clone function looks cumbersome. Assuming that the file table is not `RwArc<FileTable>` but `Arc<Mutex<FileTable>>` (`Mutex` is from Rust std), we can simply do `Arc::new((*original).get_cloned())`. So similarly, we should add a `get_cloned` method to `RwArc`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-09T02:04:09Z",
+      "body": "The code looks mostly great. Just a few minor issues.",
+      "comments": [
+        {
+          "path": "ostd/src/sync/rwarc.rs",
+          "line": 103,
+          "diff_hunk": "@@ -98,6 +98,17 @@ impl<T> Drop for RwArc<T> {\n     }\n }\n \n+impl<T: Clone> RwArc<T> {\n+    /// Returns a new independent `RwArc` whose inner data is a deep clone of the original.\n+    pub fn get_cloned(&self) -> Self {",
+          "body": "This function should return `T`, rather than `RwArc<T>`. This way, the caller can have the _flexibility_ of whether wrapping the value of `T` inside `RwArc`."
+        },
+        {
+          "path": "ostd/src/sync/rwarc.rs",
+          "line": 102,
+          "diff_hunk": "@@ -98,6 +98,17 @@ impl<T> Drop for RwArc<T> {\n     }\n }\n \n+impl<T: Clone> RwArc<T> {\n+    /// Returns a new independent `RwArc` whose inner data is a deep clone of the original.",
+          "body": "Follow Rust std's [Rust doc](https://doc.rust-lang.org/std/sync/struct.Mutex.html#method.get_cloned) for `get_cloned`.\r\n\r\n```\r\n/// Returns the contained value by cloning it.\r\n```"
+        },
+        {
+          "path": "kernel/src/process/posix_thread/thread_local.rs",
+          "line": 88,
+          "diff_hunk": "@@ -83,6 +83,10 @@ impl ThreadLocal {\n     pub fn sig_stack(&self) -> &RefCell<Option<SigStack>> {\n         &self.sig_stack\n     }\n+\n+    pub fn set_file_table(&self, new_table: Option<RwArc<FileTable>>) {\n+        *self.file_table.borrow_mut() = new_table;",
+          "body": "The new `set_file_table` method does not match well with the existing  `borrow_file_table` and `borrow_file_table_mut` methods (they are not `get_file_table`, `remove_file_table`, etc.`). A more consistent approach is to add a `replace` method to `FileTableRefMut`.\r\n\r\n```rust\r\nimpl FileTableRefMut<'_> {\r\n    pub fn replace(&mut self, new_table: Option<RwArc<FileTable>>) -> Option<RwArc<FileTable>> { ... }\r\n}\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-10T04:51:50Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-11T11:56:02Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

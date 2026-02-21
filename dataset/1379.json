@@ -1,0 +1,212 @@
+{
+  "number": 1379,
+  "title": "Catch kernel panics",
+  "url": "https://github.com/asterinas/asterinas/pull/1379",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-09-25T10:06:28Z",
+  "merged_at": "2024-10-20T05:24:58Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-26T03:27:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/irq.rs",
+          "line": 72,
+          "diff_hunk": "@@ -68,7 +69,7 @@ pub struct CallbackElement {\n \n impl CallbackElement {\n     pub fn call(&self, element: &TrapFrame) {\n-        self.function.call((element,));\n+        let _ = catch_unwind_injected(|| (self.function)(element));",
+          "body": "Does `catch_unwind_injected` incur noticeable overheads to IRQ handling?"
+        },
+        {
+          "path": "ostd/src/lib.rs",
+          "line": 134,
+          "diff_hunk": "@@ -122,7 +130,8 @@ fn invoke_ffi_init_funcs() {\n     for i in 0..call_len {\n         unsafe {\n             let function = (__sinit_array as usize + 8 * i) as *const fn();\n-            (*function)();\n+            // If the function panics, we catch it and ignore it.\n+            let _ = catch_unwind_injected(*function);",
+          "body": "This is the initialization stage. If a panic occurs during this stage, there is not so much value to keep running despite of unrecoverable errors. So a better strategy is to terminate the kernel."
+        },
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 174,
+          "diff_hunk": "@@ -189,7 +189,7 @@ impl TaskOptions {\n         extern \"C\" fn kernel_task_entry() {\n             let current_task = current_task()\n                 .expect(\"no current task, it should have current task in kernel task entry\");\n-            current_task.func.call(());\n+            let _ = catch_unwind_injected(&current_task.func);\n             current_task.exit();",
+          "body": "We should expose `catch_unwind_injected` to allow OSTD users to use it directly. This is particularly useful when a POSIX thread panics in the kernel space. In this case, it is insufficient to only exit the panicking POSIX thread; the entire process should be killed."
+        },
+        {
+          "path": "ostd/src/panicking.rs",
+          "line": 68,
+          "diff_hunk": "@@ -36,30 +38,54 @@ pub fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n         abort();\n     }\n \n-    // If in ktest, we would like to catch the panics and resume the test.\n+    use alloc::{boxed::Box, string::ToString};\n+\n+    use unwinding::panic::begin_panic;\n+\n     #[cfg(ktest)]\n-    {\n-        use alloc::{boxed::Box, string::ToString};\n-\n-        use unwinding::panic::begin_panic;\n-\n-        let throw_info = ostd_test::PanicInfo {\n-            message: info.message().to_string(),\n-            file: info.location().unwrap().file().to_string(),\n-            line: info.location().unwrap().line() as usize,\n-            col: info.location().unwrap().column() as usize,\n-            resolve_panic: || {\n-                IN_PANIC.store(false);\n-            },\n-        };\n-        // Throw an exception and expecting it to be caught.\n-        begin_panic(Box::new(throw_info.clone()));\n-    }\n-    early_println!(\"{}\", info);\n+    let throw_info = ostd_test::PanicInfo {\n+        message: info.message().to_string(),\n+        file: info.location().unwrap().file().to_string(),\n+        line: info.location().unwrap().line() as usize,\n+        col: info.location().unwrap().column() as usize,\n+        resolve_panic: || {\n+            IN_PANIC.store(false);\n+        },\n+    };\n+    #[cfg(not(ktest))]\n+    let throw_info = info.to_string();\n+\n+    // Throw an exception and expecting it to be caught.\n+    begin_panic(Box::new(throw_info.clone()));\n+\n+    early_println!(\"Non-resettable panic! {}\", info);\n+\n     print_stack_trace();\n     abort();\n }\n \n+/// Run user-injected code in a panic-safe way.\n+pub(crate) fn catch_unwind_injected<F, R>(f: F) -> Option<R>",
+          "body": "This should be simply called `catch_unwind`. It has nothing to do with injected code. It could also be used to catch the panics in OSTD internal code."
+        },
+        {
+          "path": "ostd/src/panicking.rs",
+          "line": 85,
+          "diff_hunk": "@@ -36,30 +38,54 @@ pub fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n         abort();\n     }\n \n-    // If in ktest, we would like to catch the panics and resume the test.\n+    use alloc::{boxed::Box, string::ToString};\n+\n+    use unwinding::panic::begin_panic;\n+\n     #[cfg(ktest)]\n-    {\n-        use alloc::{boxed::Box, string::ToString};\n-\n-        use unwinding::panic::begin_panic;\n-\n-        let throw_info = ostd_test::PanicInfo {\n-            message: info.message().to_string(),\n-            file: info.location().unwrap().file().to_string(),\n-            line: info.location().unwrap().line() as usize,\n-            col: info.location().unwrap().column() as usize,\n-            resolve_panic: || {\n-                IN_PANIC.store(false);\n-            },\n-        };\n-        // Throw an exception and expecting it to be caught.\n-        begin_panic(Box::new(throw_info.clone()));\n-    }\n-    early_println!(\"{}\", info);\n+    let throw_info = ostd_test::PanicInfo {\n+        message: info.message().to_string(),\n+        file: info.location().unwrap().file().to_string(),\n+        line: info.location().unwrap().line() as usize,\n+        col: info.location().unwrap().column() as usize,\n+        resolve_panic: || {\n+            IN_PANIC.store(false);\n+        },\n+    };\n+    #[cfg(not(ktest))]\n+    let throw_info = info.to_string();\n+\n+    // Throw an exception and expecting it to be caught.\n+    begin_panic(Box::new(throw_info.clone()));\n+\n+    early_println!(\"Non-resettable panic! {}\", info);\n+\n     print_stack_trace();\n     abort();\n }\n \n+/// Run user-injected code in a panic-safe way.\n+pub(crate) fn catch_unwind_injected<F, R>(f: F) -> Option<R>\n+where\n+    F: FnOnce() -> R,\n+{\n+    let ret = unwinding::panic::catch_unwind(f);\n+\n+    match ret {\n+        Ok(ret) => Some(ret),\n+        Err(err) => {\n+            log::error!(\n+                \"Kernel task panicked: {:?}\\n\\\n+                The kernel may be compromised, further execution would be \\\n+                unreliable.\",",
+          "body": "This is all about the bad news. How about the bright side? Can we reassure the user that the kernel memory safety is intact?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-27T13:08:11Z",
+      "body": "I guess this needs a feature, a command line option, or something similar?\r\n\r\nFor example, if we encounter a panic in CI, we definitely do not want the CI to pass, even though the kernel may run normally afterwards.\r\n\r\nFor Linux, see `panic_on_oops`.",
+      "comments": [
+        {
+          "path": "ostd/src/panicking.rs",
+          "line": 67,
+          "diff_hunk": "@@ -36,30 +38,54 @@ pub fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n         abort();\n     }\n \n-    // If in ktest, we would like to catch the panics and resume the test.\n+    use alloc::{boxed::Box, string::ToString};\n+\n+    use unwinding::panic::begin_panic;\n+\n     #[cfg(ktest)]\n-    {\n-        use alloc::{boxed::Box, string::ToString};\n-\n-        use unwinding::panic::begin_panic;\n-\n-        let throw_info = ostd_test::PanicInfo {\n-            message: info.message().to_string(),\n-            file: info.location().unwrap().file().to_string(),\n-            line: info.location().unwrap().line() as usize,\n-            col: info.location().unwrap().column() as usize,\n-            resolve_panic: || {\n-                IN_PANIC.store(false);\n-            },\n-        };\n-        // Throw an exception and expecting it to be caught.\n-        begin_panic(Box::new(throw_info.clone()));\n-    }\n-    early_println!(\"{}\", info);\n+    let throw_info = ostd_test::PanicInfo {\n+        message: info.message().to_string(),\n+        file: info.location().unwrap().file().to_string(),\n+        line: info.location().unwrap().line() as usize,\n+        col: info.location().unwrap().column() as usize,\n+        resolve_panic: || {\n+            IN_PANIC.store(false);\n+        },\n+    };\n+    #[cfg(not(ktest))]\n+    let throw_info = info.to_string();\n+\n+    // Throw an exception and expecting it to be caught.\n+    begin_panic(Box::new(throw_info.clone()));\n+\n+    early_println!(\"Non-resettable panic! {}\", info);\n+\n     print_stack_trace();\n     abort();\n }\n \n+/// Run user-injected code in a panic-safe way.",
+          "body": "`Run` -> `Runs`"
+        },
+        {
+          "path": "ostd/src/arch/x86/irq.rs",
+          "line": 72,
+          "diff_hunk": "@@ -68,7 +69,7 @@ pub struct CallbackElement {\n \n impl CallbackElement {\n     pub fn call(&self, element: &TrapFrame) {\n-        self.function.call((element,));\n+        let _ = catch_unwind_injected(|| (self.function)(element));",
+          "body": "Note: The Linux behavior is always to abort the kernel when oops occur in the interrupt handler. But of course, we may not follow Linux's specific behavior."
+        },
+        {
+          "path": "ostd/src/panicking.rs",
+          "line": 85,
+          "diff_hunk": "@@ -36,30 +38,54 @@ pub fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n         abort();\n     }\n \n-    // If in ktest, we would like to catch the panics and resume the test.\n+    use alloc::{boxed::Box, string::ToString};\n+\n+    use unwinding::panic::begin_panic;\n+\n     #[cfg(ktest)]\n-    {\n-        use alloc::{boxed::Box, string::ToString};\n-\n-        use unwinding::panic::begin_panic;\n-\n-        let throw_info = ostd_test::PanicInfo {\n-            message: info.message().to_string(),\n-            file: info.location().unwrap().file().to_string(),\n-            line: info.location().unwrap().line() as usize,\n-            col: info.location().unwrap().column() as usize,\n-            resolve_panic: || {\n-                IN_PANIC.store(false);\n-            },\n-        };\n-        // Throw an exception and expecting it to be caught.\n-        begin_panic(Box::new(throw_info.clone()));\n-    }\n-    early_println!(\"{}\", info);\n+    let throw_info = ostd_test::PanicInfo {\n+        message: info.message().to_string(),\n+        file: info.location().unwrap().file().to_string(),\n+        line: info.location().unwrap().line() as usize,\n+        col: info.location().unwrap().column() as usize,\n+        resolve_panic: || {\n+            IN_PANIC.store(false);\n+        },\n+    };\n+    #[cfg(not(ktest))]\n+    let throw_info = info.to_string();\n+\n+    // Throw an exception and expecting it to be caught.\n+    begin_panic(Box::new(throw_info.clone()));\n+\n+    early_println!(\"Non-resettable panic! {}\", info);\n+\n     print_stack_trace();\n     abort();\n }\n \n+/// Run user-injected code in a panic-safe way.\n+pub(crate) fn catch_unwind_injected<F, R>(f: F) -> Option<R>\n+where\n+    F: FnOnce() -> R,\n+{\n+    let ret = unwinding::panic::catch_unwind(f);\n+\n+    match ret {\n+        Ok(ret) => Some(ret),\n+        Err(err) => {\n+            log::error!(\n+                \"Kernel task panicked: {:?}\\n\\\n+                The kernel may be compromised, further execution would be \\\n+                unreliable.\",",
+          "body": "> Can we reassure the user that the kernel memory safety is intact?\r\n\r\nIf our unsafe code in OSTD is panic-safe.\r\n\r\nThis requires much more care, as even the Rust standard library had some memory safety CVEs, because their unsafe code will misbehave if the panic occurs in the middle."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-29T03:56:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/panicking.rs",
+          "line": 82,
+          "diff_hunk": "@@ -36,30 +38,54 @@ pub fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n         abort();\n     }\n \n-    // If in ktest, we would like to catch the panics and resume the test.\n+    use alloc::{boxed::Box, string::ToString};\n+\n+    use unwinding::panic::begin_panic;\n+\n     #[cfg(ktest)]\n-    {\n-        use alloc::{boxed::Box, string::ToString};\n-\n-        use unwinding::panic::begin_panic;\n-\n-        let throw_info = ostd_test::PanicInfo {\n-            message: info.message().to_string(),\n-            file: info.location().unwrap().file().to_string(),\n-            line: info.location().unwrap().line() as usize,\n-            col: info.location().unwrap().column() as usize,\n-            resolve_panic: || {\n-                IN_PANIC.store(false);\n-            },\n-        };\n-        // Throw an exception and expecting it to be caught.\n-        begin_panic(Box::new(throw_info.clone()));\n-    }\n-    early_println!(\"{}\", info);\n+    let throw_info = ostd_test::PanicInfo {\n+        message: info.message().to_string(),\n+        file: info.location().unwrap().file().to_string(),\n+        line: info.location().unwrap().line() as usize,\n+        col: info.location().unwrap().column() as usize,\n+        resolve_panic: || {\n+            IN_PANIC.store(false);\n+        },\n+    };\n+    #[cfg(not(ktest))]\n+    let throw_info = info.to_string();\n+\n+    // Throw an exception and expecting it to be caught.\n+    begin_panic(Box::new(throw_info.clone()));\n+\n+    early_println!(\"Non-resettable panic! {}\", info);\n+\n     print_stack_trace();\n     abort();\n }\n \n+/// Run user-injected code in a panic-safe way.\n+pub(crate) fn catch_unwind_injected<F, R>(f: F) -> Option<R>\n+where\n+    F: FnOnce() -> R,\n+{\n+    let ret = unwinding::panic::catch_unwind(f);\n+\n+    match ret {\n+        Ok(ret) => Some(ret),\n+        Err(err) => {\n+            log::error!(",
+          "body": "What a pitty that there is no such a log level called oops or fatal!"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T09:46:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 49,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave\n+//! as resettable exceptional control flows. If the kernel oops happens too\n+//! frequently, the kernel will panic and halt the system.\n+//!\n+//! Though we can recover from the Rust panics. It is generally not recommended\n+//! to make oops as a general exception handling mechanism. Handle [`Result`]\n+//! instead.\n+\n+use alloc::{\n+    boxed::Box,\n+    string::{String, ToString},\n+};\n+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};\n+\n+use ostd::panic;\n+\n+static PANIC_ON_OOPS: AtomicBool = AtomicBool::new(true);\n+\n+/// Initializes the default panic-on-oops setting from the kernel command line.\n+pub fn init_panic_on_oops() {\n+    // TODO: Control the kernel commandline parsing from the kernel crate.\n+    PANIC_ON_OOPS.store(true, Ordering::Relaxed);\n+}\n+\n+/// Executes the given function and catches any panics that occur.\n+///\n+/// All the panics in the given function will be regarded as oops. If a oops\n+/// happens, this function returns `None`. Otherwise, it returns the return\n+/// value of the given function.\n+pub fn catch_panics_as_oops<F, R>(f: F) -> Option<R>\n+where\n+    F: FnOnce() -> R,\n+{\n+    if PANIC_ON_OOPS.load(Ordering::Relaxed) {\n+        return Some(f());\n+    }\n+\n+    let result = panic::catch_unwind(f);\n+\n+    match result {\n+        Ok(result) => Some(result),\n+        Err(err) => {\n+            let count = OOPS_COUNT.fetch_add(1, Ordering::Relaxed);\n+\n+            log::error!(\"Oops! {}\", err.downcast::<String>().unwrap());",
+          "body": "I think it is the log message should be generated by the caller who has more information (e.g., the TID of a victim POSIX thread) as to where the oops happen, making the log message more informative. Of course. This means `catch_panics_as_oops` should return an error so that the caller can use the information."
+        },
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 78,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave\n+//! as resettable exceptional control flows. If the kernel oops happens too\n+//! frequently, the kernel will panic and halt the system.\n+//!\n+//! Though we can recover from the Rust panics. It is generally not recommended\n+//! to make oops as a general exception handling mechanism. Handle [`Result`]\n+//! instead.\n+\n+use alloc::{\n+    boxed::Box,\n+    string::{String, ToString},\n+};\n+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};\n+\n+use ostd::panic;\n+\n+static PANIC_ON_OOPS: AtomicBool = AtomicBool::new(true);\n+\n+/// Initializes the default panic-on-oops setting from the kernel command line.\n+pub fn init_panic_on_oops() {\n+    // TODO: Control the kernel commandline parsing from the kernel crate.\n+    PANIC_ON_OOPS.store(true, Ordering::Relaxed);\n+}\n+\n+/// Executes the given function and catches any panics that occur.\n+///\n+/// All the panics in the given function will be regarded as oops. If a oops\n+/// happens, this function returns `None`. Otherwise, it returns the return\n+/// value of the given function.\n+pub fn catch_panics_as_oops<F, R>(f: F) -> Option<R>\n+where\n+    F: FnOnce() -> R,\n+{\n+    if PANIC_ON_OOPS.load(Ordering::Relaxed) {\n+        return Some(f());\n+    }\n+\n+    let result = panic::catch_unwind(f);\n+\n+    match result {\n+        Ok(result) => Some(result),\n+        Err(err) => {\n+            let count = OOPS_COUNT.fetch_add(1, Ordering::Relaxed);\n+\n+            log::error!(\"Oops! {}\", err.downcast::<String>().unwrap());\n+\n+            if count >= MAX_OOPS_COUNT {\n+                // Too many oops. Panic the kernel.\n+                //\n+                // Note that for nested `catch_panics_as_oops` it still works as\n+                // expected. The outer `catch_panics_as_oops` will catch the panic\n+                // and found that the oops count is too high, then panic the kernel.\n+                panic!(\"Too many oops. The kernel panics.\");\n+            }\n+\n+            None\n+        }\n+    }\n+}\n+\n+/// The maximum number of oops allowed before the kernel panics.\n+///\n+/// It is the same as Linux's default value.\n+const MAX_OOPS_COUNT: usize = 10_000;\n+\n+static OOPS_COUNT: AtomicUsize = AtomicUsize::new(0);\n+\n+#[ostd::panic_handler]\n+fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n+    let message = info.message().to_string();\n+\n+    // Raise the panic and expect it to be caught.\n+    panic::begin_panic(Box::new(message.clone()));",
+          "body": "Heap allocation inside the panic handler should be avoided to make the panic handler more robust. Even in face of Rust panics due to out-of-memory errors."
+        },
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave\n+//! as resettable exceptional control flows. If the kernel oops happens too\n+//! frequently, the kernel will panic and halt the system.\n+//!\n+//! Though we can recover from the Rust panics. It is generally not recommended\n+//! to make oops as a general exception handling mechanism. Handle [`Result`]\n+//! instead.\n+\n+use alloc::{\n+    boxed::Box,\n+    string::{String, ToString},\n+};\n+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};\n+\n+use ostd::panic;\n+\n+static PANIC_ON_OOPS: AtomicBool = AtomicBool::new(true);\n+\n+/// Initializes the default panic-on-oops setting from the kernel command line.\n+pub fn init_panic_on_oops() {\n+    // TODO: Control the kernel commandline parsing from the kernel crate.\n+    PANIC_ON_OOPS.store(true, Ordering::Relaxed);\n+}\n+\n+/// Executes the given function and catches any panics that occur.\n+///\n+/// All the panics in the given function will be regarded as oops. If a oops\n+/// happens, this function returns `None`. Otherwise, it returns the return\n+/// value of the given function.\n+pub fn catch_panics_as_oops<F, R>(f: F) -> Option<R>\n+where\n+    F: FnOnce() -> R,\n+{\n+    if PANIC_ON_OOPS.load(Ordering::Relaxed) {\n+        return Some(f());\n+    }\n+\n+    let result = panic::catch_unwind(f);\n+\n+    match result {\n+        Ok(result) => Some(result),\n+        Err(err) => {\n+            let count = OOPS_COUNT.fetch_add(1, Ordering::Relaxed);\n+\n+            log::error!(\"Oops! {}\", err.downcast::<String>().unwrap());\n+\n+            if count >= MAX_OOPS_COUNT {\n+                // Too many oops. Panic the kernel.\n+                //\n+                // Note that for nested `catch_panics_as_oops` it still works as\n+                // expected. The outer `catch_panics_as_oops` will catch the panic\n+                // and found that the oops count is too high, then panic the kernel.\n+                panic!(\"Too many oops. The kernel panics.\");\n+            }\n+\n+            None\n+        }\n+    }\n+}\n+\n+/// The maximum number of oops allowed before the kernel panics.\n+///\n+/// It is the same as Linux's default value.\n+const MAX_OOPS_COUNT: usize = 10_000;\n+\n+static OOPS_COUNT: AtomicUsize = AtomicUsize::new(0);\n+\n+#[ostd::panic_handler]\n+fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n+    let message = info.message().to_string();\n+\n+    // Raise the panic and expect it to be caught.\n+    panic::begin_panic(Box::new(message.clone()));\n+\n+    // Halt the system if the panic is not caught.\n+    log::error!(\"Non-resettable panic! {:#?}\", message);",
+          "body": "I am confused as to what \"reset` means here. Isn't this just stack unwinding? If yes, please use the term unwinding, which is more precise. If not, explain the differences. Thanks."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T09:51:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave",
+          "body": "\"a Rust panic leads to a kernel oops\".\r\n\r\nBy the way, what is the plural form of oops?"
+        },
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 7,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave\n+//! as resettable exceptional control flows. If the kernel oops happens too\n+//! frequently, the kernel will panic and halt the system.",
+          "body": "It is based on an ever-increasing counter. So it is \"not too frequently\", but \"too many times\"."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T09:52:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/thread/task.rs",
+          "line": 95,
+          "diff_hunk": "@@ -89,9 +89,11 @@ pub fn create_new_user_task(user_space: Arc<UserSpace>, thread_ref: Arc<Thread>)\n         debug!(\"exit user loop\");\n     }\n \n-    TaskOptions::new(user_task_entry)\n-        .data(thread_ref)\n-        .user_space(Some(user_space))\n-        .build()\n-        .expect(\"spawn task failed\")\n+    TaskOptions::new(|| {\n+        let _ = crate::oops::catch_panics_as_oops(user_task_entry);",
+          "body": "Add a TODO here about killing the entire process."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T13:32:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave",
+          "body": "It's an informal exclamation word. I bet there's no plural form for it since it's not a noun."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T13:33:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave",
+          "body": "Better to quote it as \"oops\" I think."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T14:07:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 78,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave\n+//! as resettable exceptional control flows. If the kernel oops happens too\n+//! frequently, the kernel will panic and halt the system.\n+//!\n+//! Though we can recover from the Rust panics. It is generally not recommended\n+//! to make oops as a general exception handling mechanism. Handle [`Result`]\n+//! instead.\n+\n+use alloc::{\n+    boxed::Box,\n+    string::{String, ToString},\n+};\n+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};\n+\n+use ostd::panic;\n+\n+static PANIC_ON_OOPS: AtomicBool = AtomicBool::new(true);\n+\n+/// Initializes the default panic-on-oops setting from the kernel command line.\n+pub fn init_panic_on_oops() {\n+    // TODO: Control the kernel commandline parsing from the kernel crate.\n+    PANIC_ON_OOPS.store(true, Ordering::Relaxed);\n+}\n+\n+/// Executes the given function and catches any panics that occur.\n+///\n+/// All the panics in the given function will be regarded as oops. If a oops\n+/// happens, this function returns `None`. Otherwise, it returns the return\n+/// value of the given function.\n+pub fn catch_panics_as_oops<F, R>(f: F) -> Option<R>\n+where\n+    F: FnOnce() -> R,\n+{\n+    if PANIC_ON_OOPS.load(Ordering::Relaxed) {\n+        return Some(f());\n+    }\n+\n+    let result = panic::catch_unwind(f);\n+\n+    match result {\n+        Ok(result) => Some(result),\n+        Err(err) => {\n+            let count = OOPS_COUNT.fetch_add(1, Ordering::Relaxed);\n+\n+            log::error!(\"Oops! {}\", err.downcast::<String>().unwrap());\n+\n+            if count >= MAX_OOPS_COUNT {\n+                // Too many oops. Panic the kernel.\n+                //\n+                // Note that for nested `catch_panics_as_oops` it still works as\n+                // expected. The outer `catch_panics_as_oops` will catch the panic\n+                // and found that the oops count is too high, then panic the kernel.\n+                panic!(\"Too many oops. The kernel panics.\");\n+            }\n+\n+            None\n+        }\n+    }\n+}\n+\n+/// The maximum number of oops allowed before the kernel panics.\n+///\n+/// It is the same as Linux's default value.\n+const MAX_OOPS_COUNT: usize = 10_000;\n+\n+static OOPS_COUNT: AtomicUsize = AtomicUsize::new(0);\n+\n+#[ostd::panic_handler]\n+fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n+    let message = info.message().to_string();\n+\n+    // Raise the panic and expect it to be caught.\n+    panic::begin_panic(Box::new(message.clone()));",
+          "body": "It is a little bit hard to eliminate heap allocation for it. We would unwind the stack so nothing can be preserved on the stack. There must be some global storage for such panic information. Both the `unwinding` crate and the standard library uses `Box` so we need some extra efforts to put it somewhere else. I want to postpone it and have added a \"TODO\" for it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-08T03:18:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/oops.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,84 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel oops handling.\n+//!\n+//! In Asterinas, the Rust panic leads to a kernel oops. The kernel oops behave",
+          "body": "The plural form is \"oopses\", [according to the Linux documentation](https://docs.kernel.org/search.html?q=oopses)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-20T05:24:38Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

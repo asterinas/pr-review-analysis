@@ -1,0 +1,60 @@
+{
+  "number": 1496,
+  "title": "Beautify the `poll()` system call",
+  "url": "https://github.com/asterinas/asterinas/pull/1496",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-10-24T16:30:18Z",
+  "merged_at": "2024-10-28T06:33:32Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-25T04:25:26Z",
+      "body": "Good job!",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 104,
+          "diff_hunk": "@@ -97,7 +81,77 @@ pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) ->\n         } else {\n             poller.wait()?;\n         }\n+\n+        let num_events = count_all_events(poll_fds, &files);\n+        if num_events > 0 {\n+            return Ok(num_events);\n+        }\n+    }\n+}\n+\n+/// Holds all the files we're going to poll.\n+fn hold_files(poll_fds: &[PollFd], ctx: &Context) -> Result<Vec<Option<Arc<dyn FileLike>>>> {\n+    let file_table = ctx.process.file_table().lock();\n+\n+    let mut files = Vec::with_capacity(poll_fds.len());\n+\n+    for poll_fd in poll_fds.iter() {\n+        let Some(fd) = poll_fd.fd() else {\n+            files.push(None);\n+            continue;\n+        };\n+\n+        files.push(Some(file_table.get_file(fd)?.clone()));",
+          "body": "According to [poll manual](https://man7.org/linux/man-pages/man2/poll.2.html), if `fd` does not exist, poll won't return an error but will set `POLLINVAL` in `revents`. \r\n\r\nThis issue originally existed and wasn't introduced by this PR. Would you like to address it here? If so, the `hold_files` method wouldn’t need to return a `Result`.\r\n\r\n<details><summary>Below is a piece of code to demonstrate the behavior</summary>\r\n<p>\r\n\r\n```c\r\n#include <stdio.h>\r\n#include <unistd.h>\r\n#include <sys/socket.h>\r\n#include <sys/poll.h>\r\n#include <netinet/in.h>\r\n#include <arpa/inet.h>\r\n#include <pthread.h>\r\nint main()\r\n{\r\n\tstruct sockaddr_in sk_addr;\r\n\tinet_aton(\"127.0.0.1\", &sk_addr.sin_addr);\r\n\tsk_addr.sin_family = AF_INET;\r\n\tsk_addr.sin_port = htons(9999);\r\n\t\r\n\tint sk_listen = socket(PF_INET, SOCK_STREAM, 0);\r\n\tbind(sk_listen, (struct sockaddr *)&sk_addr, sizeof(sk_addr));\r\n\tlisten(sk_listen, 3);\r\n\r\n\tint sk_unconnected = socket(PF_INET, SOCK_STREAM, 0);\r\n\t\r\n\tstruct pollfd fds[3];\r\n\r\n        fds[0].fd = 100; // Invalid fd\r\n        fds[0].events = POLLIN; \r\n\r\n\tfds[1].fd = sk_listen; // Expect no evenets\r\n        fds[1].events = POLLIN | POLLOUT; \r\n\r\n\tfds[2].fd = sk_unconnected; // Expect HUP and OUT\r\n        fds[2].events = POLLIN | POLLOUT; \r\n\r\n\tpoll(fds, 3, 1000);\r\n\treturn 0;\r\n}\r\n```\r\n\r\nAnd the strace results is\r\n```plain\r\npoll([{fd=100, events=POLLIN}, {fd=3, events=POLLIN|POLLOUT}, {fd=4, events=POLLIN|POLLOUT}], 3, 1000) = 2 ([{fd=100, revents=POLLNVAL}, {fd=4, revents=POLLOUT|POLLHUP}])\r\n```\r\n\r\n</p>\r\n</details>"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-25T09:37:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 104,
+          "diff_hunk": "@@ -97,7 +81,77 @@ pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) ->\n         } else {\n             poller.wait()?;\n         }\n+\n+        let num_events = count_all_events(poll_fds, &files);\n+        if num_events > 0 {\n+            return Ok(num_events);\n+        }\n+    }\n+}\n+\n+/// Holds all the files we're going to poll.\n+fn hold_files(poll_fds: &[PollFd], ctx: &Context) -> Result<Vec<Option<Arc<dyn FileLike>>>> {\n+    let file_table = ctx.process.file_table().lock();\n+\n+    let mut files = Vec::with_capacity(poll_fds.len());\n+\n+    for poll_fd in poll_fds.iter() {\n+        let Some(fd) = poll_fd.fd() else {\n+            files.push(None);\n+            continue;\n+        };\n+\n+        files.push(Some(file_table.get_file(fd)?.clone()));",
+          "body": "Ah, interesting. I think I checked the behavior for epoll some time ago, and I _didn't_ get `POLLINVAL` for epoll (if I did the right experiments and remembered the results correctly). So I _assume_ that `poll()` would do the same thing.\r\n\r\nI'll take a look at the scenario. Thanks for the information!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-25T10:13:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 104,
+          "diff_hunk": "@@ -97,7 +81,77 @@ pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) ->\n         } else {\n             poller.wait()?;\n         }\n+\n+        let num_events = count_all_events(poll_fds, &files);\n+        if num_events > 0 {\n+            return Ok(num_events);\n+        }\n+    }\n+}\n+\n+/// Holds all the files we're going to poll.\n+fn hold_files(poll_fds: &[PollFd], ctx: &Context) -> Result<Vec<Option<Arc<dyn FileLike>>>> {\n+    let file_table = ctx.process.file_table().lock();\n+\n+    let mut files = Vec::with_capacity(poll_fds.len());\n+\n+    for poll_fd in poll_fds.iter() {\n+        let Some(fd) = poll_fd.fd() else {\n+            files.push(None);\n+            continue;\n+        };\n+\n+        files.push(Some(file_table.get_file(fd)?.clone()));",
+          "body": "> If so, the `hold_files` method wouldn’t need to return a `Result`.\r\n\r\nActually it needs to return something to indicate whether or not it found an invalid file descriptor. See the new commit for details."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-28T02:22:41Z",
+      "body": "LGTM!",
+      "comments": []
+    }
+  ]
+}

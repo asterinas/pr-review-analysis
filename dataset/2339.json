@@ -1,0 +1,80 @@
+{
+  "number": 2339,
+  "title": "Optimize `FutexKey` usage",
+  "url": "https://github.com/asterinas/asterinas/pull/2339",
+  "author": "arthurpaulino",
+  "state": "MERGED",
+  "created_at": "2025-08-15T07:55:53Z",
+  "merged_at": "2025-08-16T01:16:50Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-15T09:05:08Z",
+      "body": "I appreciate the attempt to optimize the futex implementation. The changes that remove memory copies look fine with me, but not with the hash part. See below for detail.",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 518,
+          "diff_hunk": "@@ -518,17 +520,18 @@ impl FutexItem {\n     }\n }\n \n-// The addr of a futex, it should be used to mark different futex word\n-#[derive(Debug, Clone, Copy)]\n+/// The addr of a futex used to mark a futex word.\n+#[derive(Debug, Clone)]",
+          "body": "Removing `Copy` makes sense as the `FutexKey` struct has been getting bigger 👍 "
+        },
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 565,
+          "diff_hunk": "@@ -540,16 +543,26 @@ impl FutexKey {\n             );\n         }\n \n-        Ok(Self { addr, bitset, pid })\n+        let addr_pid_hash = {\n+            let mut hasher = DefaultHashBuilder::new().build_hasher();\n+            addr.hash(&mut hasher);\n+            pid.hash(&mut hasher);\n+            hasher.finish()\n+        };\n+\n+        Ok(Self {\n+            addr,\n+            bitset,\n+            addr_pid_hash,\n+        })\n     }\n \n     pub fn addr(&self) -> Vaddr {\n         self.addr\n     }\n \n     pub fn match_up(&self, another: &Self) -> bool {\n-        // TODO: Use hash value to do match_up\n-        self.addr == another.addr && (self.bitset & another.bitset) != 0 && self.pid == another.pid\n+        self.addr_pid_hash == another.addr_pid_hash && (self.bitset & another.bitset) != 0",
+          "body": "I am not really sure that this is a good idea. First of all, the new `match_up` function now produces false positive results. This is not going to break the correctness of futex, but it does cause more unnecessary wakeup, which is bad for performance. Second, the new `match_up` saves a few CPU cycles, but the new `FutexKey::new` becomes much more expensive. In summary, more evidence is needed to demonstrate that changes made by this PR do improve--rather than harm--the performance."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-15T10:38:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 565,
+          "diff_hunk": "@@ -540,16 +543,26 @@ impl FutexKey {\n             );\n         }\n \n-        Ok(Self { addr, bitset, pid })\n+        let addr_pid_hash = {\n+            let mut hasher = DefaultHashBuilder::new().build_hasher();\n+            addr.hash(&mut hasher);\n+            pid.hash(&mut hasher);\n+            hasher.finish()\n+        };\n+\n+        Ok(Self {\n+            addr,\n+            bitset,\n+            addr_pid_hash,\n+        })\n     }\n \n     pub fn addr(&self) -> Vaddr {\n         self.addr\n     }\n \n     pub fn match_up(&self, another: &Self) -> bool {\n-        // TODO: Use hash value to do match_up\n-        self.addr == another.addr && (self.bitset & another.bitset) != 0 && self.pid == another.pid\n+        self.addr_pid_hash == another.addr_pid_hash && (self.bitset & another.bitset) != 0",
+          "body": "Well, given the `TODO` description, I thought it was expected.\r\nIn any case, there's another important change to make so I'm going to change the scope of the PR a bit."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-15T11:01:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 565,
+          "diff_hunk": "@@ -540,16 +543,26 @@ impl FutexKey {\n             );\n         }\n \n-        Ok(Self { addr, bitset, pid })\n+        let addr_pid_hash = {\n+            let mut hasher = DefaultHashBuilder::new().build_hasher();\n+            addr.hash(&mut hasher);\n+            pid.hash(&mut hasher);\n+            hasher.finish()\n+        };\n+\n+        Ok(Self {\n+            addr,\n+            bitset,\n+            addr_pid_hash,\n+        })\n     }\n \n     pub fn addr(&self) -> Vaddr {\n         self.addr\n     }\n \n     pub fn match_up(&self, another: &Self) -> bool {\n-        // TODO: Use hash value to do match_up\n-        self.addr == another.addr && (self.bitset & another.bitset) != 0 && self.pid == another.pid\n+        self.addr_pid_hash == another.addr_pid_hash && (self.bitset & another.bitset) != 0",
+          "body": "But for completion of discussion, my version of `match_up` had the exact semantics of the current version that's on `main` (if you ignore the rare hash collisions) because of the following:\r\n```rust\r\nassert_eq!(\r\n    self.addr == another.addr && self.pid == another.pid,\r\n    self.addr_pid_hash == another.addr_pid_hash\r\n);\r\n```\r\nThat's true because the `addr_pid_hash` attribute was deterministically derived from `addr` and `pid` (and nothing else)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-15T14:54:59Z",
+      "body": "Look perfect. Just one minor comment.",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 543,
+          "diff_hunk": "@@ -540,16 +535,19 @@ impl FutexKey {\n             );\n         }\n \n-        Ok(Self { addr, bitset, pid })\n-    }\n+        // Use `jhash` to hash `addr` and `pid`.\n+        let hash = {\n+            let addr_low = addr as u32;\n+            let addr_high = (addr >> 32) as u32;\n+            let pid_adjusted = pid.unwrap_or(u32::MAX);\n+            jhash::jhash_2vals(addr_low, addr_high, pid_adjusted) as usize",
+          "body": "I suggest adding the following comment to explain the significance of setting the right _seed_ for jhash.\r\n\r\n```rust\r\n        let hash = {\r\n            let addr_low = addr as u32;\r\n            let addr_high = (addr >> 32) as u32;\r\n            // Choose a different jhash seed (or salt) for each process (unless the futex is shared)\r\n            // to prevent common key patterns from causing excessive collisions in the table.\r\n            let seed = pid.unwrap_or(u32::MAX);\r\n            jhash::jhash_2vals(addr_low, addr_high, seed) as usize\r\n        }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-08-16T01:16:42Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

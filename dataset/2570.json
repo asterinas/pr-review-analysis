@@ -1,0 +1,438 @@
+{
+  "number": 2570,
+  "title": "Extend Cache Policies for the x86 Architecture",
+  "url": "https://github.com/asterinas/asterinas/pull/2570",
+  "author": "Tangzh33",
+  "state": "MERGED",
+  "created_at": "2025-11-11T06:56:50Z",
+  "merged_at": "2025-11-25T02:24:54Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-11T08:15:24Z",
+      "body": "I see no problem in the approach of using another unused bit instead of PAT to test validity. This PR should work but I expect a refactor due to some code quality issues.\n\n> How should we incorporate the customized cache policy in our device memory framework?\n\nThis is a good question but I don't think it will prevent us from merging this PR. We need a way to relate `IoMem` to devices.\n\n> How should we test the new cache policy with CI?\n\nNo problem if you cannot test this in CI. It is simple enough.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 75,
+          "diff_hunk": "@@ -69,6 +68,12 @@ bitflags::bitflags! {\n         /// Ignored by the hardware. Free to use.\n         const HIGH_IGN2 =       1 << 53;\n \n+\n+        /// Valid page marker. It indicates a valid leaf page entry at level 1.\n+        /// For levels 2 and 3, the `HUGE` bit indicates a valid leaf entry. For\n+        /// levels above 3, `PRESENT` is used for \"valid\".\n+        const VALID_PAGE =      1 << 55;",
+          "body": "The comments could have mentioned that it is ignored by the hardware. We use it for validity tracking."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 193,
+          "diff_hunk": "@@ -174,13 +182,21 @@ impl PodOnce for PageTableEntry {}\n impl PageTableEntryTrait for PageTableEntry {\n     fn is_present(&self) -> bool {\n         // For PT child, `PRESENT` should be set; for huge page, `HUGE` should\n-        // be set; for the leaf child page, `PAT`, which is the same bit as\n-        // the `HUGE` bit in upper levels, should be set.\n-        self.0 & PageTableFlags::PRESENT.bits() != 0 || self.0 & PageTableFlags::HUGE.bits() != 0\n+        // be set; for the leaf child page, `VALID_PAGE` bit should be set.\n+        self.0 & PageTableFlags::PRESENT.bits() != 0\n+            || self.0 & PageTableFlags::HUGE.bits() != 0\n+            || self.0 & PageTableFlags::VALID_PAGE.bits() != 0\n     }\n \n-    fn new_page(paddr: Paddr, _level: PagingLevel, prop: PageProperty) -> Self {\n-        let flags = PageTableFlags::HUGE.bits();\n+    fn new_page(paddr: Paddr, level: PagingLevel, prop: PageProperty) -> Self {\n+        // For x86_64:\n+        // - Level 1 (4KB pages): set VALID_PAGE bit (bit 55), bit 7 can be PAT",
+          "body": "```suggestion\n        // - Level 1 (4KB pages): set VALID_PAGE bit (bit 55), bit 7 is PAT\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 252,
+          "diff_hunk": "@@ -214,13 +230,35 @@ impl PageTableEntryTrait for PageTableEntry {\n         #[cfg(feature = \"cvm_guest\")]\n         let priv_flags =\n             priv_flags | (parse_flags!(self.0, PageTableFlags::SHARED, PrivFlags::SHARED));\n-        let cache = if self.0 & PageTableFlags::NO_CACHE.bits() != 0 {\n-            CachePolicy::Uncacheable\n-        } else if self.0 & PageTableFlags::WRITE_THROUGH.bits() != 0 {\n-            CachePolicy::Writethrough\n-        } else {\n-            CachePolicy::Writeback\n+\n+        // Determine cache policy from PAT, PCD, PWT bits\n+        // Note: For level 1 (4KB pages), bit 7 is PAT bit, but we don't have level info here.\n+        // We check VALID_PAGE bit to distinguish: if VALID_PAGE is set, it's a leaf page\n+        // and bit 7 should be treated as PAT. If `HUGE` is set without VALID_PAGE, it's a huge page.\n+        let is_leaf_page = (self.0 & PageTableFlags::VALID_PAGE.bits()) != 0;\n+        let pat = is_leaf_page && (self.0 & PageTableFlags::HUGE.bits()) != 0;\n+        let pcd = (self.0 & PageTableFlags::NO_CACHE.bits()) != 0;\n+        let pwt = (self.0 & PageTableFlags::WRITE_THROUGH.bits()) != 0;\n+\n+        // PAT index encoding programmed by `configure_pat`:\n+        // PAT PCD PWT -> Memory Type\n+        //  0   0   0  -> WB (Writeback)\n+        //  0   0   1  -> WT (Writethrough)\n+        //  0   1   0  -> UC- (Uncacheable minus)\n+        //  0   1   1  -> UC (Uncacheable)\n+        //  1   0   0  -> WC (Write Combining)\n+        //  1   0   1  -> WP (Write Protected)\n+        //  1   1   0  -> UC (Uncacheable)\n+        //  1   1   1  -> UC (Uncacheable)",
+          "body": "This looks ugly and prone to error if we will change the table later. And, the programmer's guide suggests clearly that you should combine the `PAT PCD PWT` bits as an 3-bit integer index to the array. So we should do so.\n\nFirstly, map cache policies to PAT entry values instead of using your `const PAT_ENTRIES: [u64; 8]` array.\n\n```rust\nimpl CachePolicy {\n    /// Reference: Table 11-10 in Intel SDM Vol. 3A.\n    fn to_ia32_pat_memory_type_entry(&self) -> u8 { match self { /* ... */ } }\n}\n```\n\nThen, define our software-defined policy mappings.\n\n```\nconst IA32_PAT_MAPPINGS: [CachePolicy; 8] = [/*...*/];\n```\n\nTo query the policy, this array could be indexed by the 3-bit integer here.\n\nFinally, when doing `configure_pat`, map each values in this array."
+        },
+        {
+          "path": "ostd/src/arch/x86/mod.rs",
+          "line": 197,
+          "diff_hunk": "@@ -186,6 +188,14 @@ pub(crate) fn enable_cpu_features() {\n \n     cpu::context::enable_essential_features();\n \n+    let features = CpuId::new()\n+        .get_feature_info()\n+        .expect(\"failed to query CPUID feature information\");\n+    debug_assert!(features.has_pat(), \"CPU must support PAT\");\n+    if features.has_pat() {\n+        mm::configure_pat();\n+    }",
+          "body": "We can proceed if there's no PAT instead of panicking. Like, maybe it should work on processors older than Pentium-III or some weird home-brew licensed x86 chips.\n\nRead SDM 11.12.5 to see how the rest of the code should handle this.\n\n> To allow compatibility for code written to run on earlier IA-32 processor that do not support the PAT, the PAT mechanism has been designed to allow backward compatibility to earlier processors. This compatibility is provided through the ordering of the PAT, PCD, and PWT bits in the 3-bit PAT entry index. For processors that do not implement the PAT, the PAT index bit (bit 7 in the page-table entries and bit 12 in the page-directory entries) is reserved and set to 0. With the PAT bit reserved, only the first four entries of the PAT can be selected with the PCD and PWT bits. At power-up or reset (see Table 11-12), these first four entries are encoded to select the same memory types as the PCD and PWT bits would normally select directly in an IA-32 processor that does not implement the PAT. So, if encodings of the first four entries in the PAT are left unchanged following a power-up or reset, code written to run on earlier IA-32 processors that do not implement the PAT will run correctly on IA-32 processors that do implement the PAT."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 313,
+          "diff_hunk": "@@ -302,3 +379,33 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+const PAT_ENTRIES: [u64; 8] = [0x06, 0x04, 0x07, 0x00, 0x01, 0x05, 0x00, 0x00];\n+const PROGRAMMED_PAT: u64 = PAT_ENTRIES[0]\n+    | (PAT_ENTRIES[1] << 8)\n+    | (PAT_ENTRIES[2] << 16)\n+    | (PAT_ENTRIES[3] << 24)\n+    | (PAT_ENTRIES[4] << 32)\n+    | (PAT_ENTRIES[5] << 40)\n+    | (PAT_ENTRIES[6] << 48)\n+    | (PAT_ENTRIES[7] << 56);\n+\n+/// Programs the PAT MSR so that write-combining mappings use the correct memory type.\n+pub(crate) fn configure_pat() {\n+    // Desired PAT entries (index 0..7):\n+    //   0: Write-back (WB)\n+    //   1: Write-through (WT)\n+    //   2: Uncacheable minus (UC-)\n+    //   3: Uncacheable (UC)\n+    //   4: Write-combining (WC)\n+    //   5: Write-protected (WP)\n+    //   6: Uncacheable (UC)\n+    //   7: Uncacheable (UC)\n+\n+    unsafe {",
+          "body": "Always write safety reasoning. Just explain what it means to read/write these MSRs."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-11T09:11:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mod.rs",
+          "line": 197,
+          "diff_hunk": "@@ -186,6 +188,14 @@ pub(crate) fn enable_cpu_features() {\n \n     cpu::context::enable_essential_features();\n \n+    let features = CpuId::new()\n+        .get_feature_info()\n+        .expect(\"failed to query CPUID feature information\");\n+    debug_assert!(features.has_pat(), \"CPU must support PAT\");\n+    if features.has_pat() {\n+        mm::configure_pat();\n+    }",
+          "body": "> Pentium-III \r\n\r\nIt does not even have x86-64 support. We sometimes assume a feature exists because we're running in 64-bit mode, e.g., all 64-bit CPUs should have FPU.\r\nhttps://github.com/asterinas/asterinas/blob/0615e6f6424ead8e12d73670428149fa7270571f/ostd/src/arch/x86/cpu/context/mod.rs#L662-L663\r\n\r\nIf we want to check it, we should use `arch::cpu::extensions` to check it. We should avoid using the external `x86::cpuid::CpuId` code in all of our code.\r\n\r\nGiven that I cannot find a 64-bit CPU that does not support PAT, I think it's reasonable to leave a comment and assume that it exists (following the FPU case: should we waste an extension bit for an extension that must exist?). But I'm not sure how to formally determine whether a feature must exist on all 64-bit CPUs..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-11T09:40:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 406,
+          "diff_hunk": "@@ -302,3 +379,33 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+const PAT_ENTRIES: [u64; 8] = [0x06, 0x04, 0x07, 0x00, 0x01, 0x05, 0x00, 0x00];\n+const PROGRAMMED_PAT: u64 = PAT_ENTRIES[0]\n+    | (PAT_ENTRIES[1] << 8)\n+    | (PAT_ENTRIES[2] << 16)\n+    | (PAT_ENTRIES[3] << 24)\n+    | (PAT_ENTRIES[4] << 32)\n+    | (PAT_ENTRIES[5] << 40)\n+    | (PAT_ENTRIES[6] << 48)\n+    | (PAT_ENTRIES[7] << 56);\n+\n+/// Programs the PAT MSR so that write-combining mappings use the correct memory type.\n+pub(crate) fn configure_pat() {\n+    // Desired PAT entries (index 0..7):\n+    //   0: Write-back (WB)\n+    //   1: Write-through (WT)\n+    //   2: Uncacheable minus (UC-)\n+    //   3: Uncacheable (UC)\n+    //   4: Write-combining (WC)\n+    //   5: Write-protected (WP)\n+    //   6: Uncacheable (UC)\n+    //   7: Uncacheable (UC)\n+\n+    unsafe {\n+        let current = rdmsr(IA32_PAT);",
+          "body": "No need to read and compare. Just use `wrmsr` is okay?"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 399,
+          "diff_hunk": "@@ -302,3 +379,33 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+const PAT_ENTRIES: [u64; 8] = [0x06, 0x04, 0x07, 0x00, 0x01, 0x05, 0x00, 0x00];\n+const PROGRAMMED_PAT: u64 = PAT_ENTRIES[0]\n+    | (PAT_ENTRIES[1] << 8)\n+    | (PAT_ENTRIES[2] << 16)\n+    | (PAT_ENTRIES[3] << 24)\n+    | (PAT_ENTRIES[4] << 32)\n+    | (PAT_ENTRIES[5] << 40)\n+    | (PAT_ENTRIES[6] << 48)\n+    | (PAT_ENTRIES[7] << 56);\n+\n+/// Programs the PAT MSR so that write-combining mappings use the correct memory type.\n+pub(crate) fn configure_pat() {\n+    // Desired PAT entries (index 0..7):\n+    //   0: Write-back (WB)\n+    //   1: Write-through (WT)\n+    //   2: Uncacheable minus (UC-)\n+    //   3: Uncacheable (UC)",
+          "body": "Actually a simpler alternative is to use replace `Uncacheable minus` with `Write Combine`.\r\n\r\nYes, it may not a long-term solution, but given that we do not have `UncacheableMinus` variant in `CachePolicy`, it's just simpler. So what's the reason for not choosing a simpler solution?\r\n\r\n---\r\n\r\nIf we really want to use the complex solution (i.e., the solution proposed in this PR), I think it's better to correct the method signatures instead of playing some even more complex bit tricks, e.g.,\r\n```patch\r\ndiff --git a/ostd/src/mm/page_table/node/entry.rs b/ostd/src/mm/page_table/node/entry.rs\r\nindex 0d0aef6f4..b9af1513f 100644\r\n--- a/ostd/src/mm/page_table/node/entry.rs\r\n+++ b/ostd/src/mm/page_table/node/entry.rs\r\n@@ -72,7 +72,8 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {\r\n             return;\r\n         }\r\n \r\n-        self.pte.set_prop(new_prop);\r\n+        let level = self.node.meta().level;\r\n+        self.pte.set_prop(new_prop, level);\r\n \r\n         // SAFETY:\r\n         //  1. The index is within the bounds.\r\n```\r\n\r\nMeanwhile, `is_last` already accepts a `level` parameter. The current implementation is very odd (see the comment below)."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 364,
+          "diff_hunk": "@@ -270,21 +308,60 @@ impl PageTableEntryTrait for PageTableEntry {\n                 PageTableFlags::SHARED\n             );\n         }\n+\n+        // Set cache policy using PAT, PCD, PWT bits\n+        // For 4KB pages (`VALID_PAGE` set), bit 7 is PAT\n+        // For huge pages (`HUGE` set), bit 7 is `HUGE` flag, cannot use PAT\n+        // Preserve the `HUGE` and `VALID_PAGE` bits to determine page type\n+        let is_4kb_page = (self.0 & PageTableFlags::VALID_PAGE.bits()) != 0;\n+        let is_huge_page = (self.0 & PageTableFlags::HUGE.bits()) != 0;\n+\n+        // Preserve `HUGE` or `VALID_PAGE` bit in flags\n+        if is_4kb_page {\n+            flags |= PageTableFlags::VALID_PAGE.bits();\n+        } else if is_huge_page {\n+            flags |= PageTableFlags::HUGE.bits();\n+        }\n+\n         match prop.cache {\n-            CachePolicy::Writeback => {}\n+            CachePolicy::Writeback => {\n+                // PAT=0, PCD=0, PWT=0 (default, no bits set)\n+            }\n             CachePolicy::Writethrough => {\n+                // PAT=0, PCD=0, PWT=1\n                 flags |= PageTableFlags::WRITE_THROUGH.bits();\n             }\n             CachePolicy::Uncacheable => {\n+                // PAT=0, PCD=1, PWT=0\n                 flags |= PageTableFlags::NO_CACHE.bits();\n             }\n-            _ => panic!(\"unsupported cache policy\"),\n+            CachePolicy::WriteCombining => {\n+                // PAT=1, PCD=0, PWT=0\n+                // Only valid for 4KB pages; for 4KB pages, set bit 7 as PAT\n+                if is_4kb_page {\n+                    flags |= PageTableFlags::HUGE.bits(); // This is PAT bit for level 1\n+                } else {\n+                    panic!(\"WriteCombining only supported for 4KB pages, not huge pages\");\n+                }\n+            }\n+            CachePolicy::WriteProtected => {\n+                // PAT=1, PCD=0, PWT=1\n+                // Only valid for 4KB pages\n+                if is_4kb_page {\n+                    flags |= PageTableFlags::HUGE.bits() | PageTableFlags::WRITE_THROUGH.bits();\n+                } else {\n+                    panic!(\"WriteProtected only supported for 4KB pages, not huge pages\");\n+                }\n+            }\n         }\n         self.0 = self.0 & !Self::PROP_MASK | flags;\n     }\n \n     fn is_last(&self, _level: PagingLevel) -> bool {\n-        self.0 & PageTableFlags::HUGE.bits() != 0\n+        // A PTE is \"last\" (leaf mapping) if:\n+        // 1. It has HUGE bit set (huge page at level 2/3), OR\n+        // 2. It has VALID_PAGE bit set (4KB page at level 1)\n+        self.0 & PageTableFlags::HUGE.bits() != 0 || self.0 & PageTableFlags::VALID_PAGE.bits() != 0",
+          "body": "Why do we want to do this instead of checking `level == 1 || self.0.contains(PageTableFlags::HUGE)`?\r\n\r\nhttps://github.com/asterinas/asterinas/blob/0615e6f6424ead8e12d73670428149fa7270571f/ostd/src/arch/loongarch/mm/mod.rs#L289-L291\r\n\r\nThis can simplify the related logics a lot."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 353,
+          "diff_hunk": "@@ -270,21 +308,60 @@ impl PageTableEntryTrait for PageTableEntry {\n                 PageTableFlags::SHARED\n             );\n         }\n+\n+        // Set cache policy using PAT, PCD, PWT bits\n+        // For 4KB pages (`VALID_PAGE` set), bit 7 is PAT\n+        // For huge pages (`HUGE` set), bit 7 is `HUGE` flag, cannot use PAT\n+        // Preserve the `HUGE` and `VALID_PAGE` bits to determine page type\n+        let is_4kb_page = (self.0 & PageTableFlags::VALID_PAGE.bits()) != 0;\n+        let is_huge_page = (self.0 & PageTableFlags::HUGE.bits()) != 0;\n+\n+        // Preserve `HUGE` or `VALID_PAGE` bit in flags\n+        if is_4kb_page {\n+            flags |= PageTableFlags::VALID_PAGE.bits();\n+        } else if is_huge_page {\n+            flags |= PageTableFlags::HUGE.bits();\n+        }\n+\n         match prop.cache {\n-            CachePolicy::Writeback => {}\n+            CachePolicy::Writeback => {\n+                // PAT=0, PCD=0, PWT=0 (default, no bits set)\n+            }\n             CachePolicy::Writethrough => {\n+                // PAT=0, PCD=0, PWT=1\n                 flags |= PageTableFlags::WRITE_THROUGH.bits();\n             }\n             CachePolicy::Uncacheable => {\n+                // PAT=0, PCD=1, PWT=0\n                 flags |= PageTableFlags::NO_CACHE.bits();\n             }\n-            _ => panic!(\"unsupported cache policy\"),\n+            CachePolicy::WriteCombining => {\n+                // PAT=1, PCD=0, PWT=0\n+                // Only valid for 4KB pages; for 4KB pages, set bit 7 as PAT\n+                if is_4kb_page {\n+                    flags |= PageTableFlags::HUGE.bits(); // This is PAT bit for level 1\n+                } else {\n+                    panic!(\"WriteCombining only supported for 4KB pages, not huge pages\");\n+                }\n+            }\n+            CachePolicy::WriteProtected => {\n+                // PAT=1, PCD=0, PWT=1\n+                // Only valid for 4KB pages\n+                if is_4kb_page {\n+                    flags |= PageTableFlags::HUGE.bits() | PageTableFlags::WRITE_THROUGH.bits();\n+                } else {\n+                    panic!(\"WriteProtected only supported for 4KB pages, not huge pages\");",
+          "body": "```suggestion\r\n                    assert!(is_4kb_page, \"`CachePolicy::WriteProtected` is not supported for huge pages\");\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T03:59:37Z",
+      "body": "## Pull Request Overview\n\nThis PR extends cache policy support for the x86 architecture by adding WriteCombining and WriteProtected policies to improve framebuffer display efficiency. The implementation configures the Page Attribute Table (PAT) MSR and updates the IoMem API to accept cache policies, enabling devices like framebuffers to use WriteCombining for better performance while maintaining Uncacheable for MMIO devices.\n\nKey changes:\n- Adds WriteCombining and WriteProtected cache policy variants with x86-specific PAT encodings\n- Updates IoMem API to require cache_policy parameter for all acquisitions and reservations\n- Configures PAT MSR on CPU initialization to support the new cache policies\n- Applies WriteCombining to framebuffer, Uncacheable to all other MMIO devices\n\n### Reviewed Changes\n\nCopilot reviewed 18 out of 18 changed files in this pull request and generated 3 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| ostd/src/mm/page_prop.rs | Adds x86_64-specific PAT memory type encoding method for cache policies |\r\n| ostd/src/arch/x86/mm/mod.rs | Implements PAT configuration, updates page table entry handling for new cache policies |\r\n| ostd/src/arch/x86/mod.rs | Adds PAT configuration call during CPU feature initialization |\r\n| ostd/src/io/io_mem/mod.rs | Adds cache_policy field to IoMem and updates API to require cache policy parameter |\r\n| ostd/src/io/io_mem/allocator.rs | Updates allocator methods to accept and use cache_policy parameter |\r\n| ostd/src/arch/x86/kernel/apic/mod.rs | Updates xAPIC reservation to use Uncacheable cache policy |\r\n| ostd/src/arch/x86/irq/chip/ioapic.rs | Updates IO APIC reservation to use Uncacheable cache policy |\r\n| ostd/src/arch/riscv/irq/chip/plic.rs | Updates PLIC reservation to use Uncacheable cache policy |\r\n| kernel/src/vm/vmar/vm_mapping.rs | Updates device mapping to use IoMem's cache policy instead of hardcoded Uncacheable |\r\n| kernel/src/vm/vmar/mod.rs | Updates test to provide cache policy when acquiring IoMem |\r\n| kernel/comps/virtio/src/transport/mmio/bus/mod.rs | Updates VirtIO MMIO to use Uncacheable with explanatory comment |\r\n| kernel/comps/time/src/rtc/loongson.rs | Updates Loongson RTC to use Uncacheable cache policy |\r\n| kernel/comps/time/src/rtc/goldfish.rs | Updates Goldfish RTC to use Uncacheable cache policy |\r\n| kernel/comps/pci/src/cfg_space.rs | Updates PCI BAR mapping to use Uncacheable with explanatory comment |\r\n| kernel/comps/pci/src/arch/riscv/mod.rs | Updates RISC-V PCI ECAM to use Uncacheable cache policy |\r\n| kernel/comps/pci/src/arch/loongarch/mod.rs | Updates LoongArch PCI ECAM to use Uncacheable cache policy |\r\n| kernel/comps/framebuffer/src/framebuffer.rs | Updates framebuffer to use WriteCombining for improved performance |\r\n| ostd/src/mm/test.rs | Updates IoMem test cases to provide Uncacheable cache policy |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 311,
+          "diff_hunk": "@@ -275,16 +303,19 @@ impl PageTableEntryTrait for PageTableEntry {\n             CachePolicy::Writethrough => {\n                 flags |= PageTableFlags::WRITE_THROUGH.bits();\n             }\n-            CachePolicy::Uncacheable => {\n+            CachePolicy::WriteCombining => {\n                 flags |= PageTableFlags::NO_CACHE.bits();\n             }\n+            CachePolicy::Uncacheable => {\n+                flags |= PageTableFlags::NO_CACHE.bits() | PageTableFlags::WRITE_THROUGH.bits();\n+            }",
+          "body": "The `CachePolicy::WriteProtected` variant is defined in the enum and has a PAT memory type encoding (0x05), but it's not included in `IA32_PAT_MAPPINGS` and will panic here if used. Either add WriteProtected support by updating `IA32_PAT_MAPPINGS` to include it, or explicitly handle it in this match statement to provide a clearer error message indicating it's intentionally unsupported.\n```suggestion\n            }\n            CachePolicy::WriteProtected => {\n                panic!(\"CachePolicy::WriteProtected is intentionally unsupported in set_prop\");\n            }\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 351,
+          "diff_hunk": "@@ -302,3 +333,20 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+/// Programs the PAT MSR so that write-combining mappings use the correct memory type.\n+pub(crate) fn configure_pat() {\n+    let mut programmed_pat = 0u64;\n+    for (idx, policy) in IA32_PAT_MAPPINGS.iter().copied().enumerate() {\n+        programmed_pat |= (policy.to_ia32_pat_memory_type_entry() as u64) << (idx * 8);\n+    }\n+\n+    // SAFETY: Writing `IA32_PAT` merely programs the page attribute table MSR.\n+    // This code runs on the bootstrap processor before other CPUs depend on\n+    // the PAT contents, so updating it cannot violate Rust's memory model; it\n+    // only changes the cache policy encodings that hardware consults while\n+    // translating future memory accesses.\n+    unsafe {\n+        wrmsr(IA32_PAT, programmed_pat);\n+    }",
+          "body": "The safety comment states \"This code runs on the bootstrap processor before other CPUs depend on the PAT contents,\" but this function is actually called on every CPU (both BSP and APs) via `enable_cpu_features()`. This is correct behavior since the IA32_PAT MSR is per-CPU and needs to be configured on each processor. Consider updating the comment to reflect that this function configures PAT on each CPU during its initialization, which is safe because it happens before the CPU performs any memory accesses that would use these PAT entries."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 337,
+          "diff_hunk": "@@ -302,3 +333,20 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+/// Programs the PAT MSR so that write-combining mappings use the correct memory type.",
+          "body": "The function documentation states it \"programs the PAT MSR so that write-combining mappings use the correct memory type,\" but it actually configures all cache policy mappings (Writeback, Writethrough, WriteCombining, and Uncacheable), not just write-combining. Consider updating the documentation to reflect that it configures the complete PAT mapping table.\n```suggestion\n/// Programs the PAT MSR to configure all cache policy mappings (Writeback, Writethrough, WriteCombining, and Uncacheable),\n/// ensuring that each mapping uses the correct memory type as specified in the PAT mapping table.\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T06:53:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 187,
+          "diff_hunk": "@@ -160,6 +181,10 @@ impl PageTableEntry {\n         }\n     }\n     const PROP_MASK: usize = !Self::PHYS_ADDR_MASK & !PageTableFlags::HUGE.bits();\n+\n+    fn is_huge(&self) -> bool {\n+        self.0 & PageTableFlags::HUGE.bits() != 0\n+    }",
+          "body": "No I don't think it can exist because it is way too ambiguous. We encode entries in different levels with the same struct, and in different levels the huge bit doesn't always mean the huge bit."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 246,
+          "diff_hunk": "@@ -214,13 +239,16 @@ impl PageTableEntryTrait for PageTableEntry {\n         #[cfg(feature = \"cvm_guest\")]\n         let priv_flags =\n             priv_flags | (parse_flags!(self.0, PageTableFlags::SHARED, PrivFlags::SHARED));\n-        let cache = if self.0 & PageTableFlags::NO_CACHE.bits() != 0 {\n-            CachePolicy::Uncacheable\n-        } else if self.0 & PageTableFlags::WRITE_THROUGH.bits() != 0 {\n-            CachePolicy::Writethrough\n-        } else {\n-            CachePolicy::Writeback\n-        };\n+\n+        // Determine cache policy from PAT, PCD, PWT bits.\n+        // For leaf pages (level 1 4KB pages and level 2/3 huge pages), bit 7 (HUGE) is always 1,\n+        // so they all use PAT indices 4-7, which mirror indices 0-3 in our configuration.\n+        let pat_bit = self.is_huge();",
+          "body": "This is simply wrong. On level-2/level-3 huge page mappings, the PAT bit is the 12th bit, not the huge bit. You can add a `PAT_FOR_HUGR` bit, and use the `level` parameter to tell which to use (`PAT_FOR_HUGE` or `HUGE`)."
+        },
+        {
+          "path": "ostd/src/mm/page_prop.rs",
+          "line": 101,
+          "diff_hunk": "@@ -96,6 +96,22 @@ pub enum CachePolicy {\n     Writeback,\n }\n \n+#[cfg(target_arch = \"x86_64\")]\n+impl CachePolicy {\n+    /// Returns the IA32_PAT memory type encoding for this cache policy.",
+          "body": "Be consistent on formatting. Since you wrap `IA32_PAT` with backticks erlier, do it here as well."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 157,
+          "diff_hunk": "@@ -137,7 +154,11 @@ pub(crate) unsafe fn activate_page_table(root_paddr: Paddr, root_pt_cache: Cache\n         CachePolicy::Writeback => x86_64::registers::control::Cr3Flags::empty(),\n         CachePolicy::Writethrough => x86_64::registers::control::Cr3Flags::PAGE_LEVEL_WRITETHROUGH,\n         CachePolicy::Uncacheable => x86_64::registers::control::Cr3Flags::PAGE_LEVEL_CACHE_DISABLE,\n-        _ => panic!(\"unsupported cache policy for the root page table\"),\n+        // WriteCombining and WriteProtected are not supported for root page table (CR3)",
+          "body": "Use plain English in comments. Wrap them with backticks or do\r\n\r\n```suggestion\r\n        // Write-combining and write-protected are not supported for root page table (CR3)\r\n```\r\n\r\ninstead."
+        },
+        {
+          "path": "kernel/comps/framebuffer/src/framebuffer.rs",
+          "line": 71,
+          "diff_hunk": "@@ -68,7 +68,14 @@ pub(crate) fn init() {\n         let fb_size = framebuffer_arg.height.checked_mul(line_size).unwrap();\n \n         let fb_base = framebuffer_arg.address;\n-        let io_mem = IoMem::acquire(fb_base..fb_base.checked_add(fb_size).unwrap()).unwrap();\n+        // Use WriteCombining for framebuffer to enable faster write operations.",
+          "body": "Use plain English here."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T00:44:23Z",
+      "body": "Great work. The changes look mostly good.",
+      "comments": [
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 184,
+          "diff_hunk": "@@ -172,12 +180,12 @@ impl IoMem<Sensitive> {\n }\n \n impl IoMem<Insensitive> {\n-    /// Acquires an `IoMem` instance for the given range.\n-    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\n+    /// Acquires an `IoMem` instance for the given range with the specified cache policy.\n+    pub fn acquire(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {",
+          "body": "`IoMem` is mainly introduced to represent MMIO, which normally use `Uncacheable`. Only graphics display buffers use `WriteCombining`. So I would say that in 90% situations, the users of `IoMem` choose `Uncacheable`. So a more user-friendly design is to have two separate APIs:\r\n\r\n```rust\r\nimpl IoMem {\r\n    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\r\n        Self::acquire_with_policy(range, CachePolicy::Uncachable)\r\n    }\r\n\r\n    pub fn acquire_with_policy(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> { ... }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T06:22:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_prop.rs",
+          "line": 104,
+          "diff_hunk": "@@ -96,6 +96,22 @@ pub enum CachePolicy {\n     Writeback,\n }\n \n+#[cfg(target_arch = \"x86_64\")]\n+impl CachePolicy {\n+    /// Returns the `IA32_PAT` memory type encoding for this cache policy.\n+    ///\n+    /// Reference: Intel 64 and IA-32 Architectures SDM Vol. 3A, Table 11-10.\n+    pub(crate) const fn to_ia32_pat_memory_type_entry(self) -> u8 {",
+          "body": "This should be moved to the x86 module? I suspect it should live inside `configure_pat`...\r\n```rust\r\npub(crate) fn configure_pat() {\r\n    fn cache_policy_to_pat_entry(cache_policy: CachePolicy) -> u8 { ... }\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 335,
+          "diff_hunk": "@@ -302,3 +330,20 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+/// Programs the PAT MSR so that write-combining mappings use the correct memory type.\n+pub(crate) fn configure_pat() {",
+          "body": "This is `pub(super)`.\r\n\r\nGiven that we have `cpu::context::enable_essential_features();`, can we have `mm::enable_essential_features()` which include both this and\r\nhttps://github.com/asterinas/asterinas/blob/ee3488cbc586be775612400a3f7ee5611cdc04cb/ostd/src/arch/x86/mod.rs#L190-L195\r\n?"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 342,
+          "diff_hunk": "@@ -302,3 +330,20 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+/// Programs the PAT MSR so that write-combining mappings use the correct memory type.\n+pub(crate) fn configure_pat() {\n+    let mut programmed_pat = 0u64;\n+    for (idx, policy) in IA32_PAT_MAPPINGS.iter().copied().enumerate() {\n+        programmed_pat |= (policy.to_ia32_pat_memory_type_entry() as u64) << (idx * 8);\n+    }\n+\n+    // SAFETY: Writing `IA32_PAT` merely programs the page attribute table MSR.\n+    // This code runs on the bootstrap processor before other CPUs depend on",
+          "body": "This is not true. The code will also run in APs.\r\n\r\n---\r\n\r\nTo make things simpler, I think most operations in `enable_cpu_features` is safe just because it builds up our global invariant of the CPU state. We'd better figure out a better way to write safety comments."
+        },
+        {
+          "path": "ostd/src/arch/x86/mod.rs",
+          "line": 192,
+          "diff_hunk": "@@ -186,6 +186,12 @@ pub(crate) fn enable_cpu_features() {\n \n     cpu::context::enable_essential_features();\n \n+    // PAT has been available since Pentium III (1999) and is ubiquitous in\n+    // modern 64-bit CPUs. Therefore, we assume that all x86-64 CPUs should\n+    // have Page Attribute Table (PAT) support. Otherwise, we should check\n+    // `x86::cpuid::FeatureInfo::has_pat()` here.",
+          "body": "Again, please do not mention `x86::cpuid` in our code. We should never use it. Mention the `cpu::extension` module instead. See the FPU example I've presented earlier."
+        },
+        {
+          "path": "ostd/src/arch/x86/mod.rs",
+          "line": 191,
+          "diff_hunk": "@@ -186,6 +186,12 @@ pub(crate) fn enable_cpu_features() {\n \n     cpu::context::enable_essential_features();\n \n+    // PAT has been available since Pentium III (1999) and is ubiquitous in\n+    // modern 64-bit CPUs. Therefore, we assume that all x86-64 CPUs should\n+    // have Page Attribute Table (PAT) support. Otherwise, we should check",
+          "body": "We should mention the full name \"Page Attribute Table\" when the name appears in its first time, i.e., line 189 instead of line 191."
+        },
+        {
+          "path": "kernel/comps/pci/src/cfg_space.rs",
+          "line": 232,
+          "diff_hunk": "@@ -229,6 +229,8 @@ impl MemoryBar {\n     /// Grants I/O memory access\n     pub fn io_mem(&self) -> &IoMem {\n         self.io_memory.call_once(|| {\n+            // Use Uncacheable for PCI device BARs by default.",
+          "body": "```suggestion\r\n            // Use the `Uncacheable` cache policy for PCI device BARs by default.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T07:29:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 315,
+          "diff_hunk": "@@ -275,16 +300,19 @@ impl PageTableEntryTrait for PageTableEntry {\n             CachePolicy::Writethrough => {\n                 flags |= PageTableFlags::WRITE_THROUGH.bits();\n             }\n-            CachePolicy::Uncacheable => {\n+            CachePolicy::WriteCombining => {\n                 flags |= PageTableFlags::NO_CACHE.bits();\n             }\n+            CachePolicy::Uncacheable => {\n+                flags |= PageTableFlags::NO_CACHE.bits() | PageTableFlags::WRITE_THROUGH.bits();\n+            }\n             _ => panic!(\"unsupported cache policy\"),\n         }\n         self.0 = self.0 & !Self::PROP_MASK | flags;\n     }\n \n-    fn is_last(&self, _level: PagingLevel) -> bool {\n-        self.0 & PageTableFlags::HUGE.bits() != 0\n+    fn is_last(&self, level: PagingLevel) -> bool {\n+        level == 1 || self.0 & PageTableFlags::HUGE.bits() != 0",
+          "body": "Let's not change this in this PR. I think we should address this issue, but it is not related to this PR. Also, I don't think we've decided on everything here. For example, see https://github.com/asterinas/asterinas/pull/2570#issuecomment-3530728083. Maybe we should create a separate PR to address these questions, but it should happen after some consensus..."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 26,
+          "diff_hunk": "@@ -20,6 +21,22 @@ use crate::{\n \n mod util;\n \n+/// Software-defined mapping from PAT bit combinations to cache policies.\n+///\n+/// Index encoding: `(PAT << 2) | (PCD << 1) | PWT`.",
+          "body": "Insert a blank line below this line."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 38,
+          "diff_hunk": "@@ -20,6 +21,22 @@ use crate::{\n \n mod util;\n \n+/// Software-defined mapping from PAT bit combinations to cache policies.\n+///\n+/// Index encoding: `(PAT << 2) | (PCD << 1) | PWT`.\n+/// Indices 4-7 are set to match 0-3, so level 1 pages can have PAT bit (bit 7) fixed to 1\n+/// (using it as a validity marker) while still accessing all cache policies through indices 4-7.\n+const IA32_PAT_MAPPINGS: [CachePolicy; 8] = [\n+    CachePolicy::Writeback,      // Index 0: PAT=0, PCD=0, PWT=0\n+    CachePolicy::Writethrough,   // Index 1: PAT=0, PCD=0, PWT=1\n+    CachePolicy::WriteCombining, // Index 2: PAT=0, PCD=1, PWT=0 (replaces UC-)\n+    CachePolicy::Uncacheable,    // Index 3: PAT=0, PCD=1, PWT=1\n+    CachePolicy::Writeback,      // Index 4: PAT=1, PCD=0, PWT=0 (same as 0)\n+    CachePolicy::Writethrough,   // Index 5: PAT=1, PCD=0, PWT=1 (same as 1)\n+    CachePolicy::WriteCombining, // Index 6: PAT=1, PCD=1, PWT=0 (same as 2)\n+    CachePolicy::Uncacheable,    // Index 7: PAT=1, PCD=1, PWT=1 (same as 3)\n+];",
+          "body": "```rust\r\nconst IA32_PAT_MAPPINGS: [CachePolicy; 8] = [\r\n    CachePolicy::Writeback,      // Index 0: PAT=0, PCD=0, PWT=0\r\n    CachePolicy::Writethrough,   // Index 1: PAT=0, PCD=0, PWT=1\r\n    CachePolicy::WriteCombining, // Index 2: PAT=0, PCD=1, PWT=0 (replaces UC-)\r\n    CachePolicy::Uncacheable,    // Index 3: PAT=0, PCD=1, PWT=1\r\n    CachePolicy::Writeback,      // Index 4: PAT=1, PCD=0, PWT=0 (same as 0)\r\n    CachePolicy::Writethrough,   // Index 5: PAT=1, PCD=0, PWT=1 (same as 1)\r\n    CachePolicy::WriteCombining, // Index 6: PAT=1, PCD=1, PWT=0 (same as 2)\r\n    CachePolicy::Uncacheable,    // Index 7: PAT=1, PCD=1, PWT=1 (same as 3)\r\n];\r\n\r\nconst fn pat_to_cache_policy(page_flags: PageTableFlags) -> CachePolicy {\r\n    let mut index = 0usize;\r\n    if page_flags.contains(PageTableFlags::NO_CACHE) {\r\n        index |= 2;\r\n    }\r\n    if page_flags.contains(PageTableFlags::WRITE_THROUGH) {\r\n        index |= 1;\r\n    }\r\n    IA32_PAT_MAPPINGS[index]\r\n}\r\n\r\nconst fn cache_policy_to_pat(cache_policy: CachePolicy) -> PageTableFlags {\r\n    match cache_policy {\r\n        CachePolicy::Writeback => PageTableFlags::empty(),\r\n        CachePolicy::Writethrough => PageTableFlags::WRITE_THROUGH,\r\n        CachePolicy::Uncacheable => PageTableFlags::NO_CACHE.union(PageTableFlags::WRITE_THROUGH),\r\n        CachePolicy::WriteCombining => PageTableFlags::NO_CACHE,\r\n        _ => panic!(\"unsupported cache policy\"),\r\n    }\r\n}\r\n\r\nconst_assert!(matches!(\r\n    pat_to_cache_policy(cache_policy_to_pat(CachePolicy::Writeback)),\r\n    CachePolicy::Writeback\r\n));\r\nconst_assert!(matches!(\r\n    pat_to_cache_policy(cache_policy_to_pat(CachePolicy::Writethrough)),\r\n    CachePolicy::Writethrough\r\n));\r\nconst_assert!(matches!(\r\n    pat_to_cache_policy(cache_policy_to_pat(CachePolicy::Uncacheable)),\r\n    CachePolicy::Uncacheable\r\n));\r\nconst_assert!(matches!(\r\n    pat_to_cache_policy(cache_policy_to_pat(CachePolicy::WriteCombining)),\r\n    CachePolicy::WriteCombining\r\n));\r\n```\r\n\r\n 1. Define methods that perform the translation work, and make the methods live near to `IA32_PAT_MAPPINGS`.\r\n 2. Use constant assertions to ensure the correctness.\r\n 3. These methods appear too early in this file. Try to find a better position. Well, I think creating a new `pat.rs` may be a better idea. So they can live near to `configure_pat`."
+        },
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 184,
+          "diff_hunk": "@@ -172,12 +180,12 @@ impl IoMem<Sensitive> {\n }\n \n impl IoMem<Insensitive> {\n-    /// Acquires an `IoMem` instance for the given range.\n-    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\n+    /// Acquires an `IoMem` instance for the given range with the specified cache policy.\n+    pub fn acquire(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {",
+          "body": "I was thinking that making `uncacheable` explicit, like with `acquire_uncachable`, might help (to clarify the caller's intent). Perhaps the name is considered too long? I don't have a strong opinion either way, but I'd like to know if it's been considered.\r\n\r\n\r\nAnother problem is that it's unclear what kind of policy `acquire_with_policy` wants to mean. So I considered:\r\n```rust\r\nimpl IoMem {\r\n    pub fn acquire_uncached(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\r\n        Self::acquire_cached(range, CachePolicy::Uncachable)\r\n    }\r\n\r\n    pub fn acquire_cached(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {\r\n       // ..\r\n    }\r\n}\r\n```\r\n\r\nBut will `acquire_cached(range, CachePolicy::Uncacheable)` be considered too unusual to exist, i.e., the method name says it will be cached but the policy is uncacheable? So I'm also not sure whether these APIs are better..."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T07:52:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 184,
+          "diff_hunk": "@@ -172,12 +180,12 @@ impl IoMem<Sensitive> {\n }\n \n impl IoMem<Insensitive> {\n-    /// Acquires an `IoMem` instance for the given range.\n-    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\n+    /// Acquires an `IoMem` instance for the given range with the specified cache policy.\n+    pub fn acquire(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {",
+          "body": "IMHO `pub fn acquire(range: Range<Paddr>, cache: CachePolicy)` is fine."
+        }
+      ]
+    },
+    {
+      "reviewer": "Tangzh33",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T11:50:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 184,
+          "diff_hunk": "@@ -172,12 +180,12 @@ impl IoMem<Sensitive> {\n }\n \n impl IoMem<Insensitive> {\n-    /// Acquires an `IoMem` instance for the given range.\n-    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\n+    /// Acquires an `IoMem` instance for the given range with the specified cache policy.\n+    pub fn acquire(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {",
+          "body": "It seems we haven't reached a consensus yet, and I'm still uncertain about the final decision. From a functional perspective, the current implementation works well. I will refactor the interface once we finalize the decision :-)"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-18T02:31:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 184,
+          "diff_hunk": "@@ -172,12 +180,12 @@ impl IoMem<Sensitive> {\n }\n \n impl IoMem<Insensitive> {\n-    /// Acquires an `IoMem` instance for the given range.\n-    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\n+    /// Acquires an `IoMem` instance for the given range with the specified cache policy.\n+    pub fn acquire(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {",
+          "body": "**A user-friendly API design makes the common cases easy, the rare cases possible.** So I stand with my current position that there should be two constructor methods: one with a short name for the common case where the cache policy is `CachePolicy::Uncacheable`, the other with a longer name for the rare case where the cache policy needs to be given.\r\n\r\n> Another problem is that it's unclear what kind of policy `acquire_with_policy` wants to mean.\r\n\r\nTo enhance clarity (on the price of a longer name), we can rename it to `acquire_with_cache_policy`. Since it is rarely used, the longer name is still acceptable.\r\n\r\nSo how about this one?\r\n\r\n```rust\r\nimpl IoMem {\r\n    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\r\n        Self::acquire_with_cache_policy(range, CachePolicy::Uncachable)\r\n    }\r\n\r\n    pub fn acquire_with_cache_policy(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {\r\n       // ..\r\n    }\r\n}\r\n```\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-18T03:39:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 184,
+          "diff_hunk": "@@ -172,12 +180,12 @@ impl IoMem<Sensitive> {\n }\n \n impl IoMem<Insensitive> {\n-    /// Acquires an `IoMem` instance for the given range.\n-    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\n+    /// Acquires an `IoMem` instance for the given range with the specified cache policy.\n+    pub fn acquire(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {",
+          "body": "I don't have a problem with having two constructors. What I mean is that `uncacheable` seems to be an important property, which is the basis for the correctness of operating the hardware registers. So including it in the function name makes the code easier for the caller to understand, showing that it's the intended method to use without worrying about the implementation. So that's why I feel a bit better when seeing `acquire_uncached`/`acquire_cached` (`acquire_cached` accepts another parameter so it's already a bit awkward to use, or maybe we can choose a longer name for it so it will become even more awkward to use).\r\n\r\nOf course, if you feel that it's I/O memory, then it's uncacheable by default. In that case, it's obvious that the default constructor should behave this way. I think it's also okay. I have no problem with it as long as you say it explicitly."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-18T03:49:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 184,
+          "diff_hunk": "@@ -172,12 +180,12 @@ impl IoMem<Sensitive> {\n }\n \n impl IoMem<Insensitive> {\n-    /// Acquires an `IoMem` instance for the given range.\n-    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\n+    /// Acquires an `IoMem` instance for the given range with the specified cache policy.\n+    pub fn acquire(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {",
+          "body": "> Of course, if you feel that it's I/O memory, then it's uncacheable by default.\r\n\r\nYes, this is my understanding. I think it is sufficient to point this out in the documentation, rather than in the function name."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-18T07:31:24Z",
+      "body": "LGTM anyway. It would be nicer if the `IoMem::acquire` method were documented to use the uncacheable policy.",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-20T02:48:43Z",
+      "body": "Thanks! Just some minor comments.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 326,
+          "diff_hunk": "@@ -303,3 +304,46 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+/// Enables memory-management essential features for the x86 MMU.\n+pub(super) fn enable_essential_features() {\n+    // PAT has been available since Pentium III (1999) and is ubiquitous in\n+    // modern 64-bit CPUs. Therefore, we assume that all x86-64 CPUs should\n+    // have Page Attribute Table (PAT) support. Otherwise, we should check\n+    // `cpu::extension::has_extensions(IsaExtensions::PAT)` before programming it.\n+    configure_pat();\n+\n+    unsafe {\n+        // Enable non-executable page protection.\n+        Efer::update(|efer| {\n+            *efer |= EferFlags::NO_EXECUTE_ENABLE;\n+        });\n+    }\n+}\n+\n+/// Programs the PAT MSR so that write-combining mappings use the\n+/// correct memory type.\n+fn configure_pat() {",
+          "body": " 1. Move this to `pat.rs`.\r\n 2. Remove `pub(super)` from `IA32_PAT_MAPPINGS`."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 234,
+          "diff_hunk": "@@ -215,13 +228,10 @@ impl PageTableEntryTrait for PageTableEntry {\n         #[cfg(feature = \"cvm_guest\")]\n         let priv_flags =\n             priv_flags | (parse_flags!(self.0, PageTableFlags::SHARED, PrivFlags::SHARED));\n-        let cache = if self.0 & PageTableFlags::NO_CACHE.bits() != 0 {\n-            CachePolicy::Uncacheable\n-        } else if self.0 & PageTableFlags::WRITE_THROUGH.bits() != 0 {\n-            CachePolicy::Writethrough\n-        } else {\n-            CachePolicy::Writeback\n-        };\n+\n+        // Determine cache policy from PCD, PWT bits.\n+        let cache = flags_to_cache_policy(PageTableFlags::from_bits_truncate(self.0));\n+",
+          "body": "Remove blank line 231 and 234 to be consistent to the `set_prop` function."
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/extension.rs",
+          "line": 115,
+          "diff_hunk": "@@ -112,6 +112,7 @@ define_isa_extensions! {\n         RDRAND,       Ecx(30), \"The processor supports RDRAND instruction.\";\n \n         XAPIC,        Edx( 9), \"APIC On-Chip.\";\n+        PAT,          Edx(16), \"Supports the Page Attribute Table (PAT).\";",
+          "body": "There is no need to define this, nor do I intend to.\r\n\r\nAt least, we don't define \"FPU\" because it's available on all x86-64 CPUs."
+        },
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 185,
+          "diff_hunk": "@@ -177,7 +185,19 @@ impl IoMem<Insensitive> {\n         allocator::IO_MEM_ALLOCATOR",
+          "body": "This should call `acquire_with_policy`."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 345,
+          "diff_hunk": "@@ -303,3 +304,46 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+/// Enables memory-management essential features for the x86 MMU.\n+pub(super) fn enable_essential_features() {\n+    // PAT has been available since Pentium III (1999) and is ubiquitous in\n+    // modern 64-bit CPUs. Therefore, we assume that all x86-64 CPUs should\n+    // have Page Attribute Table (PAT) support. Otherwise, we should check\n+    // `cpu::extension::has_extensions(IsaExtensions::PAT)` before programming it.\n+    configure_pat();\n+\n+    unsafe {\n+        // Enable non-executable page protection.\n+        Efer::update(|efer| {\n+            *efer |= EferFlags::NO_EXECUTE_ENABLE;\n+        });\n+    }\n+}\n+\n+/// Programs the PAT MSR so that write-combining mappings use the\n+/// correct memory type.\n+fn configure_pat() {\n+    fn cache_policy_to_pat_entry(cache_policy: CachePolicy) -> u8 {\n+        match cache_policy {\n+            CachePolicy::Uncacheable => 0x00,\n+            CachePolicy::WriteCombining => 0x01,\n+            CachePolicy::WriteProtected => 0x05,\n+            CachePolicy::Writethrough => 0x04,\n+            CachePolicy::Writeback => 0x06,\n+        }\n+    }\n+\n+    let mut programmed_pat = 0u64;\n+    for (idx, policy) in IA32_PAT_MAPPINGS.iter().copied().enumerate() {\n+        programmed_pat |= (cache_policy_to_pat_entry(policy) as u64) << (idx * 8);\n+    }\n+\n+    // SAFETY: Writing `IA32_PAT` only programs the PAT MSR of the current CPU.\n+    // Updating PAT merely redefines how hardware interprets future cache\n+    // policy encodings. No system components rely on the contents of the PAT\n+    // being modified before this point.",
+          "body": "```rust\r\n    // policy encodings. The programmed value is the global invariant, which\r\n    // is set up before the kernel page table is activated.\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 312,
+          "diff_hunk": "@@ -303,3 +304,46 @@ impl fmt::Debug for PageTableEntry {\n             .finish()\n     }\n }\n+\n+/// Enables memory-management essential features for the x86 MMU.\n+pub(super) fn enable_essential_features() {\n+    // PAT has been available since Pentium III (1999) and is ubiquitous in\n+    // modern 64-bit CPUs. Therefore, we assume that all x86-64 CPUs should\n+    // have Page Attribute Table (PAT) support. Otherwise, we should check",
+          "body": "https://github.com/asterinas/asterinas/pull/2570#discussion_r2525915985 means:\r\n```rust\r\n    // Page Attribute Table (PAT) has been available since Pentium III (1999)\r\n    // and is ubiquitous in modern 64-bit CPUs. Therefore, we assume that all\r\n    // x86-64 CPUs should have PAT support. Otherwise, we should check\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/pat.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::PageTableFlags;\n+use crate::{const_assert, mm::page_prop::CachePolicy};\n+\n+/// Software-defined mapping from PAT (page attribute table) bit combinations\n+/// to cache policies.\n+///\n+/// Index encoding: `(PAT << 2) | (PCD << 1) | PWT`.\n+///\n+/// Indices 4-7 are set to match 0-3, so level 1 pages can have PAT bit (bit 7) fixed to 1\n+/// (using it as a validity marker) while still accessing all cache policies through indices 4-7.\n+pub(super) const IA32_PAT_MAPPINGS: [CachePolicy; 8] = [\n+    CachePolicy::Writeback,      // Index 0: PAT=0, PCD=0, PWT=0\n+    CachePolicy::Writethrough,   // Index 1: PAT=0, PCD=0, PWT=1\n+    CachePolicy::WriteCombining, // Index 2: PAT=0, PCD=1, PWT=0 (replaces UC-)\n+    CachePolicy::Uncacheable,    // Index 3: PAT=0, PCD=1, PWT=1\n+    CachePolicy::Writeback,      // Index 4: PAT=1, PCD=0, PWT=0 (same as 0)\n+    CachePolicy::Writethrough,   // Index 5: PAT=1, PCD=0, PWT=1 (same as 1)\n+    CachePolicy::WriteCombining, // Index 6: PAT=1, PCD=1, PWT=0 (same as 2)\n+    CachePolicy::Uncacheable,    // Index 7: PAT=1, PCD=1, PWT=1 (same as 3)\n+];\n+\n+pub(super) const fn flags_to_cache_policy(flags: PageTableFlags) -> CachePolicy {\n+    let bits = flags.bits();\n+    let mut index = 0usize;\n+    if bits & PageTableFlags::NO_CACHE.bits() != 0 {\n+        index |= 2;\n+    }\n+    if bits & PageTableFlags::WRITE_THROUGH.bits() != 0 {\n+        index |= 1;\n+    }\n+    IA32_PAT_MAPPINGS[index]\n+}\n+\n+pub(super) const fn cache_policy_to_flags(cache_policy: CachePolicy) -> PageTableFlags {\n+    let bits = match cache_policy {\n+        CachePolicy::Writeback => 0,",
+          "body": "Keep the reference in the previous version."
+        },
+        {
+          "path": "ostd/src/io/io_mem/mod.rs",
+          "line": 184,
+          "diff_hunk": "@@ -172,12 +180,12 @@ impl IoMem<Sensitive> {\n }\n \n impl IoMem<Insensitive> {\n-    /// Acquires an `IoMem` instance for the given range.\n-    pub fn acquire(range: Range<Paddr>) -> Result<IoMem<Insensitive>> {\n+    /// Acquires an `IoMem` instance for the given range with the specified cache policy.\n+    pub fn acquire(range: Range<Paddr>, cache_policy: CachePolicy) -> Result<IoMem<Insensitive>> {",
+          "body": "Okay. I still think `acquire_uncached` could be clearer for the aforementioned reason, but I'm also fine with the current version."
+        }
+      ]
+    },
+    {
+      "reviewer": "Tangzh33",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-20T16:27:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/pat.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::PageTableFlags;\n+use crate::{const_assert, mm::page_prop::CachePolicy};\n+\n+/// Software-defined mapping from PAT (page attribute table) bit combinations\n+/// to cache policies.\n+///\n+/// Index encoding: `(PAT << 2) | (PCD << 1) | PWT`.\n+///\n+/// Indices 4-7 are set to match 0-3, so level 1 pages can have PAT bit (bit 7) fixed to 1\n+/// (using it as a validity marker) while still accessing all cache policies through indices 4-7.\n+pub(super) const IA32_PAT_MAPPINGS: [CachePolicy; 8] = [\n+    CachePolicy::Writeback,      // Index 0: PAT=0, PCD=0, PWT=0\n+    CachePolicy::Writethrough,   // Index 1: PAT=0, PCD=0, PWT=1\n+    CachePolicy::WriteCombining, // Index 2: PAT=0, PCD=1, PWT=0 (replaces UC-)\n+    CachePolicy::Uncacheable,    // Index 3: PAT=0, PCD=1, PWT=1\n+    CachePolicy::Writeback,      // Index 4: PAT=1, PCD=0, PWT=0 (same as 0)\n+    CachePolicy::Writethrough,   // Index 5: PAT=1, PCD=0, PWT=1 (same as 1)\n+    CachePolicy::WriteCombining, // Index 6: PAT=1, PCD=1, PWT=0 (same as 2)\n+    CachePolicy::Uncacheable,    // Index 7: PAT=1, PCD=1, PWT=1 (same as 3)\n+];\n+\n+pub(super) const fn flags_to_cache_policy(flags: PageTableFlags) -> CachePolicy {\n+    let bits = flags.bits();\n+    let mut index = 0usize;\n+    if bits & PageTableFlags::NO_CACHE.bits() != 0 {\n+        index |= 2;\n+    }\n+    if bits & PageTableFlags::WRITE_THROUGH.bits() != 0 {\n+        index |= 1;\n+    }\n+    IA32_PAT_MAPPINGS[index]\n+}\n+\n+pub(super) const fn cache_policy_to_flags(cache_policy: CachePolicy) -> PageTableFlags {\n+    let bits = match cache_policy {\n+        CachePolicy::Writeback => 0,",
+          "body": "I probably miss some context and do not understand your meaning. Can you be more specific about what the \"reference\" is here?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-23T08:32:38Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-23T13:52:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/pat.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::PageTableFlags;\n+use crate::{const_assert, mm::page_prop::CachePolicy};\n+\n+/// Software-defined mapping from PAT (page attribute table) bit combinations\n+/// to cache policies.\n+///\n+/// Index encoding: `(PAT << 2) | (PCD << 1) | PWT`.\n+///\n+/// Indices 4-7 are set to match 0-3, so level 1 pages can have PAT bit (bit 7) fixed to 1\n+/// (using it as a validity marker) while still accessing all cache policies through indices 4-7.\n+pub(super) const IA32_PAT_MAPPINGS: [CachePolicy; 8] = [\n+    CachePolicy::Writeback,      // Index 0: PAT=0, PCD=0, PWT=0\n+    CachePolicy::Writethrough,   // Index 1: PAT=0, PCD=0, PWT=1\n+    CachePolicy::WriteCombining, // Index 2: PAT=0, PCD=1, PWT=0 (replaces UC-)\n+    CachePolicy::Uncacheable,    // Index 3: PAT=0, PCD=1, PWT=1\n+    CachePolicy::Writeback,      // Index 4: PAT=1, PCD=0, PWT=0 (same as 0)\n+    CachePolicy::Writethrough,   // Index 5: PAT=1, PCD=0, PWT=1 (same as 1)\n+    CachePolicy::WriteCombining, // Index 6: PAT=1, PCD=1, PWT=0 (same as 2)\n+    CachePolicy::Uncacheable,    // Index 7: PAT=1, PCD=1, PWT=1 (same as 3)\n+];\n+\n+pub(super) const fn flags_to_cache_policy(flags: PageTableFlags) -> CachePolicy {\n+    let bits = flags.bits();\n+    let mut index = 0usize;\n+    if bits & PageTableFlags::NO_CACHE.bits() != 0 {\n+        index |= 2;\n+    }\n+    if bits & PageTableFlags::WRITE_THROUGH.bits() != 0 {\n+        index |= 1;\n+    }\n+    IA32_PAT_MAPPINGS[index]\n+}\n+\n+pub(super) const fn cache_policy_to_flags(cache_policy: CachePolicy) -> PageTableFlags {\n+    let bits = match cache_policy {\n+        CachePolicy::Writeback => 0,",
+          "body": "Oh I'm sorry. I posted the comment on the wrong line, so it's confusing.\r\n\r\nI mean the comment should be added back in line 71:\r\n```rust\r\n    // Reference: Intel(R) 64 and IA-32 Architectures Software Developer's Manual, Table 12-10,\r\n    // \"Memory Types That Can Be Encoded With PAT\".\r\n    fn cache_policy_to_pat_entry(cache_policy: CachePolicy) -> u8 {\r\n        match cache_policy {\r\n            CachePolicy::Uncacheable => 0x00,\r\n            CachePolicy::WriteCombining => 0x01,\r\n            CachePolicy::WriteProtected => 0x05,\r\n            CachePolicy::Writethrough => 0x04,\r\n            CachePolicy::Writeback => 0x06,\r\n        }\r\n    }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "Tangzh33",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-24T06:56:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/pat.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::PageTableFlags;\n+use crate::{const_assert, mm::page_prop::CachePolicy};\n+\n+/// Software-defined mapping from PAT (page attribute table) bit combinations\n+/// to cache policies.\n+///\n+/// Index encoding: `(PAT << 2) | (PCD << 1) | PWT`.\n+///\n+/// Indices 4-7 are set to match 0-3, so level 1 pages can have PAT bit (bit 7) fixed to 1\n+/// (using it as a validity marker) while still accessing all cache policies through indices 4-7.\n+pub(super) const IA32_PAT_MAPPINGS: [CachePolicy; 8] = [\n+    CachePolicy::Writeback,      // Index 0: PAT=0, PCD=0, PWT=0\n+    CachePolicy::Writethrough,   // Index 1: PAT=0, PCD=0, PWT=1\n+    CachePolicy::WriteCombining, // Index 2: PAT=0, PCD=1, PWT=0 (replaces UC-)\n+    CachePolicy::Uncacheable,    // Index 3: PAT=0, PCD=1, PWT=1\n+    CachePolicy::Writeback,      // Index 4: PAT=1, PCD=0, PWT=0 (same as 0)\n+    CachePolicy::Writethrough,   // Index 5: PAT=1, PCD=0, PWT=1 (same as 1)\n+    CachePolicy::WriteCombining, // Index 6: PAT=1, PCD=1, PWT=0 (same as 2)\n+    CachePolicy::Uncacheable,    // Index 7: PAT=1, PCD=1, PWT=1 (same as 3)\n+];\n+\n+pub(super) const fn flags_to_cache_policy(flags: PageTableFlags) -> CachePolicy {\n+    let bits = flags.bits();\n+    let mut index = 0usize;\n+    if bits & PageTableFlags::NO_CACHE.bits() != 0 {\n+        index |= 2;\n+    }\n+    if bits & PageTableFlags::WRITE_THROUGH.bits() != 0 {\n+        index |= 1;\n+    }\n+    IA32_PAT_MAPPINGS[index]\n+}\n+\n+pub(super) const fn cache_policy_to_flags(cache_policy: CachePolicy) -> PageTableFlags {\n+    let bits = match cache_policy {\n+        CachePolicy::Writeback => 0,",
+          "body": "Thanks for your reply. I have added the requested comments. This PR is now ready for review again. Please leave your comments at your convenience~"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-24T07:17:17Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+{
+  "number": 2568,
+  "title": "Refix idle tasks",
+  "url": "https://github.com/asterinas/asterinas/pull/2568",
+  "author": "wyt8",
+  "state": "MERGED",
+  "created_at": "2025-11-08T16:27:43Z",
+  "merged_at": "2025-11-10T02:53:08Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-09T01:24:01Z",
+      "body": "Thanks for picking up from where I left in #2494. The essential changes made in this PR has already been reviewed in #2494.",
+      "comments": [
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 64,
+          "diff_hunk": "@@ -77,164 +60,12 @@ mod util;\n mod vdso;\n mod vm;\n \n+use crate::{\n+    init::init_in_first_process, prelude::*, process::Process, thread::kernel_thread::ThreadOptions,",
+          "body": "Removes these imports from `lib.rs` and fix compiler errors by adding a third commit.\r\n\r\nCurrently, some modules (accidentally) use these imports in `lib.rs`, but these imports are only meant to be used by the code in `lib.rs` itself. For example, a module should explicitly import from `thread::kernel_thread::ThreadOptions` rather from `crate::ThreadOptions`."
+        },
+        {
+          "path": "kernel/src/init.rs",
+          "line": 177,
+          "diff_hunk": "@@ -0,0 +1,182 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Kernel initialization.\n+\n+use component::InitStage;\n+use ostd::{\n+    arch::qemu::{exit_qemu, QemuExitCode},\n+    boot::boot_info,\n+    cpu::CpuId,\n+    util::id_set::Id,\n+};\n+use spin::once::Once;\n+\n+use crate::{\n+    fs::{fs_resolver::FsResolver, path::MountNamespace},\n+    kcmdline::KCmdlineArg,\n+    prelude::*,\n+    process::{spawn_init_process, Process},\n+    sched::SchedPolicy,\n+    thread::kernel_thread::ThreadOptions,\n+};\n+\n+pub(super) fn main() {\n+    // Initialize the global states for all CPUs.\n+    ostd::early_println!(\"[kernel] OSTD initialized. Preparing components.\");\n+    component::init_all(InitStage::Bootstrap, component::parse_metadata!()).unwrap();\n+    init();\n+\n+    // Initialize the per-CPU states for BSP.\n+    init_on_each_cpu();\n+\n+    // Enable APs.\n+    ostd::boot::smp::register_ap_entry(ap_init);\n+\n+    // Give the control of the BSP to the idle thread.\n+    ThreadOptions::new(bsp_idle_loop)\n+        .cpu_affinity(CpuId::bsp().into())\n+        .sched_policy(SchedPolicy::Idle)\n+        .spawn();\n+}\n+\n+fn init() {\n+    crate::thread::init();\n+    crate::util::random::init();\n+    crate::driver::init();\n+    crate::time::init();\n+    crate::net::init();\n+    crate::sched::init();\n+    crate::process::init();\n+    crate::fs::init();\n+    crate::security::init();\n+}\n+\n+fn init_on_each_cpu() {\n+    crate::sched::init_on_each_cpu();\n+    crate::process::init_on_each_cpu();\n+    crate::fs::init_on_each_cpu();\n+    crate::time::init_on_each_cpu();\n+}\n+\n+fn ap_init() {\n+    // Initialize the per-CPU states for AP.\n+    init_on_each_cpu();\n+\n+    ThreadOptions::new(ap_idle_loop)\n+        // No races because `ap_init` runs on a certain AP.\n+        .cpu_affinity(CpuId::current_racy().into())\n+        .sched_policy(SchedPolicy::Idle)\n+        .spawn();\n+}\n+\n+//--------------------------------------------------------------------------\n+// Per-CPU idle threads\n+//--------------------------------------------------------------------------\n+\n+// Note: Keep the code in the idle loop to the bare minimum.\n+//\n+// We do not want the idle loop to\n+// rely on the APIs of other kernel subsystems for two reasons.\n+// First, the idle task must never sleep or block.\n+// This property is relied upon by the scheduler.\n+// Second, the idle task is spawned before the kernel is fully initialized.\n+// So other subsystems may not be ready, yet.\n+//\n+// In addition,\n+// doing more work in the idle task may have negative impact on\n+// the latency to switching from the idle task to a useful, runnable one.\n+\n+fn bsp_idle_loop() {\n+    log::info!(\"[kernel] Idle thread for CPU #0 started\");\n+\n+    // Spawn the first non-idle kernel thread on BSP.\n+    ThreadOptions::new(first_kthread)\n+        .cpu_affinity(CpuId::bsp().into())\n+        .sched_policy(SchedPolicy::default())\n+        .spawn();\n+\n+    // Wait till the init process is spawned.\n+    let init_process = loop {\n+        if let Some(init_process) = INIT_PROCESS.get() {\n+            break init_process;\n+        };\n+\n+        ostd::task::halt_cpu();\n+    };\n+\n+    // Wait till the init process becomes zombie.\n+    while !init_process.status().is_zombie() {\n+        ostd::task::halt_cpu();\n+    }\n+\n+    // TODO: exit via qemu isa debug device should not be the only way.\n+    let exit_code = if init_process.status().exit_code() == 0 {\n+        QemuExitCode::Success\n+    } else {\n+        QemuExitCode::Failed\n+    };\n+    exit_qemu(exit_code);\n+}\n+\n+fn ap_idle_loop() {\n+    log::info!(\n+        \"[kernel] Idle thread for CPU #{} started\",\n+        // No races because this function runs on a certain AP.\n+        CpuId::current_racy().as_usize(),\n+    );\n+\n+    loop {\n+        ostd::task::halt_cpu();\n+    }\n+}\n+\n+//--------------------------------------------------------------------------\n+// The first kernel thread\n+//--------------------------------------------------------------------------\n+\n+// The main function of the first (non-idle) kernel thread\n+fn first_kthread() {\n+    println!(\"[kernel] Spawn the first kernel thread\");\n+\n+    let init_mnt_ns = MountNamespace::get_init_singleton();\n+    let fs_resolver = init_mnt_ns.new_fs_resolver();\n+    init_in_first_kthread(&fs_resolver);\n+\n+    print_banner();\n+\n+    INIT_PROCESS.call_once(|| {\n+        let karg: KCmdlineArg = boot_info().kernel_cmdline.as_str().into();\n+        spawn_init_process(\n+            karg.get_initproc_path().unwrap(),\n+            karg.get_initproc_argv().to_vec(),\n+            karg.get_initproc_envp().to_vec(),\n+        )\n+        .expect(\"Run init process failed.\")\n+    });\n+}\n+\n+static INIT_PROCESS: Once<Arc<Process>> = Once::new();\n+\n+fn init_in_first_kthread(fs_resolver: &FsResolver) {\n+    component::init_all(InitStage::Kthread, component::parse_metadata!()).unwrap();\n+    // Work queue should be initialized before interrupt is enabled,\n+    // in case any irq handler uses work queue as bottom half\n+    crate::thread::work_queue::init_in_first_kthread();\n+    crate::net::init_in_first_kthread();\n+    crate::fs::init_in_first_kthread(fs_resolver);\n+    crate::ipc::init_in_first_kthread();\n+    #[cfg(any(target_arch = \"x86_64\", target_arch = \"riscv64\"))]\n+    crate::vdso::init_in_first_kthread();\n+}\n+\n+fn print_banner() {\n+    println!(\"\");\n+    println!(\"{}\", logo_ascii_art::get_gradient_color_version());\n+}\n+\n+pub(super) fn init_in_first_process(ctx: &Context) {",
+          "body": "Rename this method to `on_first_process_startup` to convey the intention that this function is a callback.\r\n\r\nThe visibility needs to be changed to `pub(crate)` as `lib.rs` won't import this symbol."
+        }
+      ]
+    },
+    {
+      "reviewer": "wyt8",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-09T01:41:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 64,
+          "diff_hunk": "@@ -77,164 +60,12 @@ mod util;\n mod vdso;\n mod vm;\n \n+use crate::{\n+    init::init_in_first_process, prelude::*, process::Process, thread::kernel_thread::ThreadOptions,",
+          "body": "Should this import `use crate::prelude::*;` be kept? "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-09T07:05:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 64,
+          "diff_hunk": "@@ -77,164 +60,12 @@ mod util;\n mod vdso;\n mod vm;\n \n+use crate::{\n+    init::init_in_first_process, prelude::*, process::Process, thread::kernel_thread::ThreadOptions,",
+          "body": "No."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-10T01:31:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/time/mod.rs",
+          "line": 66,
+          "diff_hunk": "@@ -63,7 +63,7 @@ impl From<timeval_t> for timespec_t {\n }\n \n impl TryFrom<timespec_t> for Duration {\n-    type Error = crate::Error;\n+    type Error = crate::prelude::Error;",
+          "body": "Everything exported by the `prelude` module is supposed to be widely used. So widely that each and every module should simply do `use crate::prelude::*` so that these common types are available by default. For example, this `time` module already does `use crate::prelude::*`. So we can use the `Error` type directly.\r\n\r\nSo use `Xxx` directly for every type `Xxx` implicitly imported from `use crate::prelude::*` (unless using `Xxx` directly causes ambiguity).\r\n\r\nOther locations that refer to `crate::prelude::Xxx` explicitly should also be simplified to `Xxx`."
+        },
+        {
+          "path": "kernel/src/net/socket/util/datagram_common.rs",
+          "line": 8,
+          "diff_hunk": "@@ -5,10 +5,10 @@ use ostd::sync::RwMutex;\n use super::SendRecvFlags;\n use crate::{\n     events::IoEvents,\n+    prelude::{Errno, Error, Result},",
+          "body": "Change this line to `prelude::*`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-10T02:52:59Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

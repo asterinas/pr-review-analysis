@@ -1,0 +1,213 @@
+{
+  "number": 1823,
+  "title": "Enable gVisor tcp_socket_test",
+  "url": "https://github.com/asterinas/asterinas/pull/1823",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2025-02-07T06:49:23Z",
+  "merged_at": "2025-02-11T02:50:20Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T02:29:46Z",
+      "body": "Nice to see more TCP testing!\r\n\r\nI feel like you're \"overfitting\" the Linux behavior in some places, though. When possible, we should probably refer more to the Linux source code instead of guessing from the experiment results.",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/connected.rs",
+          "line": 72,
+          "diff_hunk": "@@ -69,6 +69,10 @@ impl ConnectedStream {\n         }\n \n         if cmd.shut_write() {\n+            if self.tcp_conn.raw_with(|socket| socket.is_closed()) {",
+          "body": "Could you please try to include this logic in `tcp_conn.close()`? I think it's better in two ways:\r\n 1. We will only lock `tcp_conn` once. The current implementation locks `tcp_conn` twice.\r\n 2. By locking `tcp_conn` only once, we can avoid potential race conditions. If multiple threads call `shutdown(SHUT_WR)` at the same time, we can guarantee that exactly one of them will succeed."
+        },
+        {
+          "path": "kernel/src/util/net/options/utils.rs",
+          "line": 68,
+          "diff_hunk": "@@ -66,31 +59,39 @@ macro_rules! impl_read_write_for_pod_type {\n     };\n }\n \n-impl_read_write_for_pod_type!(u32);\n+impl_read_write_for_32bit_type!(i32);\n+impl_read_write_for_32bit_type!(u32);\n \n impl ReadFromUser for bool {\n     fn read_from_user(addr: Vaddr, max_len: u32) -> Result<Self> {\n-        if (max_len as usize) < core::mem::size_of::<i32>() {\n-            return_errno_with_message!(Errno::EINVAL, \"max_len is too short\");\n-        }\n-\n-        let val = current_userspace!().read_val::<i32>(addr)?;\n+        let val = i32::read_from_user(addr, max_len)?;\n ",
+          "body": "Remove this blank line to be a bit more consistent with `bool::write_to_user`."
+        },
+        {
+          "path": "kernel/src/util/net/options/utils.rs",
+          "line": 147,
+          "diff_hunk": "@@ -138,8 +139,11 @@ impl WriteToUser for LingerOption {\n     }\n }\n \n+const TCP_CONGESTION_NAME_MAX: u32 = 16;\n+\n impl ReadFromUser for CongestionControl {\n-    fn read_from_user(addr: Vaddr, max_len: u32) -> Result<Self> {\n+    fn read_from_user(addr: Vaddr, mut max_len: u32) -> Result<Self> {\n+        max_len = (TCP_CONGESTION_NAME_MAX - 1).min(max_len);\n         let mut bytes = vec![0; max_len as usize];",
+          "body": "`TCP_CONGESTION_NAME_MAX` is very small. So I think we can just put `[0; TCP_CONGESTION_NAME_MAX]` on the stack, so this heap allocation can be avoided."
+        },
+        {
+          "path": "kernel/src/util/net/options/utils.rs",
+          "line": 177,
+          "diff_hunk": "@@ -149,16 +153,29 @@ impl ReadFromUser for CongestionControl {\n \n impl WriteToUser for CongestionControl {\n     fn write_to_user(&self, addr: Vaddr, max_len: u32) -> Result<usize> {\n-        let name = self.name().as_bytes();\n+        let name = CString::new(self.name()).unwrap();\n+        let bytes = name.as_bytes_with_nul();\n+        let name_len = bytes.len();\n \n-        let write_len = name.len();\n-        if write_len > max_len as usize {\n+        if name_len > max_len as usize {\n             return_errno_with_message!(Errno::EINVAL, \"max_len is too short\");\n         }\n \n-        current_userspace!().write_bytes(addr, &mut VmReader::from(name))?;\n-\n-        Ok(write_len)\n+        current_userspace!().write_bytes(addr, &mut VmReader::from(bytes))?;\n+\n+        // Linux actually copies the minimum bytes of `TCP_CONGESTION_NAME_MAX`\n+        // and the passed `max_len`.\n+        let min_write_len = TCP_CONGESTION_NAME_MAX.min(max_len);\n+        if name_len < min_write_len as usize {\n+            let zero_padding = vec![0u8; min_write_len as usize - name_len];\n+            current_userspace!().write_bytes(\n+                addr + name_len,\n+                &mut VmReader::from(zero_padding.as_slice()),\n+            )?;\n+            Ok(min_write_len as usize)\n+        } else {\n+            Ok(name_len)\n+        }\n     }",
+          "body": "This function is overly complex. The unnecessary complexity gives me the feeling that it's probably not the right Linux behavior.\r\n\r\n So let's look at the Linux implementation. It's only 8 lines. The Linux behavior is much more natural and easier to understand. More importantly, it's also different from the current implementation in a number of ways, so we should follow that instead.\r\n\r\nhttps://elixir.bootlin.com/linux/v6.12/source/net/ipv4/tcp.c#L4394"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/util.rs",
+          "line": 55,
+          "diff_hunk": "@@ -35,6 +44,64 @@ impl Default for TcpOptionSet {\n     }\n }\n \n+const HZ: u32 = 100;\n+/// Initial RTO value\n+const TCP_TIMEOUT_INIT: u32 = HZ;\n+const TCP_RTO_MAX: u32 = 120 * HZ;\n+\n+/// The number of retransmits\n+#[derive(Debug, Clone, Copy)]\n+pub struct Retrans(u8);",
+          "body": "How is this type useful? It seems to mock some Linux behavior, right? But in fact, the calculated value has no actual users, which makes me hesitant to include the calculation logic, at least for now.\r\n\r\nAlso, I don't know where the magic values (e.g., `TCP_TIMEOUT_INIT`) come from. It seems to come from Linux, but the Linux values do not make sense in this specific context, we should use true values from smoltcp instead."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/util.rs",
+          "line": 47,
+          "diff_hunk": "@@ -35,6 +44,64 @@ impl Default for TcpOptionSet {\n     }\n }\n \n+const HZ: u32 = 100;",
+          "body": "`HZ` should not appear here. In fact, if you always write something like `TCP_TIMEOUT_INIT / HZ`, you should be able to remove the `HZ` constant.\r\n\r\nMeanwhile, `TCP_TIMEOUT_INIT` might be better to be a `Duration` (instead of a `u32`)."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/util.rs",
+          "line": 57,
+          "diff_hunk": "@@ -35,6 +44,64 @@ impl Default for TcpOptionSet {\n     }\n }\n \n+const HZ: u32 = 100;\n+/// Initial RTO value\n+const TCP_TIMEOUT_INIT: u32 = HZ;\n+const TCP_RTO_MAX: u32 = 120 * HZ;\n+\n+/// The number of retransmits\n+#[derive(Debug, Clone, Copy)]\n+pub struct Retrans(u8);\n+\n+impl Retrans {\n+    /// Converts seconds to retransmits",
+          "body": "The doc comments of `Retrans` and its methods may miss a trailing period (`.`)."
+        },
+        {
+          "path": "kernel/src/util/net/options/utils.rs",
+          "line": 149,
+          "diff_hunk": "@@ -138,8 +139,11 @@ impl WriteToUser for LingerOption {\n     }\n }\n \n+const TCP_CONGESTION_NAME_MAX: u32 = 16;\n+\n impl ReadFromUser for CongestionControl {\n-    fn read_from_user(addr: Vaddr, max_len: u32) -> Result<Self> {\n+    fn read_from_user(addr: Vaddr, mut max_len: u32) -> Result<Self> {\n+        max_len = (TCP_CONGESTION_NAME_MAX - 1).min(max_len);\n         let mut bytes = vec![0; max_len as usize];\n         current_userspace!().read_bytes(addr, &mut VmWriter::from(bytes.as_mut_slice()))?;\n         let name = String::from_utf8(bytes).unwrap();",
+          "body": "This `unwrap` is reachable if the user program does not pass a valid UTF-8 string. This is not a problem introduced by this PR, though."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 786,
+          "diff_hunk": "@@ -749,6 +778,23 @@ fn do_tcp_setsockopt(\n \n             // TODO: Track when the socket becomes idle to actually support keep idle.\n         },\n+        tcp_syn_cnt: SynCnt => {\n+            const MAX_TCP_SYN_CNT: u8 = 127;\n+\n+            let syncnt = tcp_syn_cnt.get().unwrap();\n+            if *syncnt < 1 || *syncnt > MAX_TCP_SYN_CNT {\n+                return_errno_with_message!(Errno::EINVAL, \"the syn cnt is out of bounds\");",
+          "body": "Prefer `the SYN count is out of bounds`?"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 814,
+          "diff_hunk": "@@ -762,6 +808,17 @@ fn do_tcp_setsockopt(\n             let congestion = tcp_congestion.get().unwrap();\n             options.tcp.set_congestion(*congestion);\n         },\n+        tcp_user_timeout: UserTimeout => {\n+            let user_timeout = tcp_user_timeout.get().unwrap();\n+            if (*user_timeout as i32) < 0 {\n+                return_errno_with_message!(Errno::EINVAL, \"user timeout cannot be negative\");",
+          "body": "```suggestion\r\n                return_errno_with_message!(Errno::EINVAL, \"the user timeout cannot be negative\");\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 615,
+          "diff_hunk": "@@ -671,13 +680,25 @@ impl Socket for StreamSocket {\n                 tcp_no_delay.set(no_delay);\n             },\n             tcp_maxseg: MaxSegment => {\n-                let maxseg = options.tcp.maxseg();\n-                tcp_maxseg.set(maxseg);\n+                const DEFAULT_MAX_SEGMEMT: u32 = 536;\n+                // Linux returns the default MSS value defined above for an unconnected socket\n+                // and always return the actual current MSS for a connected one.",
+          "body": "Can you respond to https://github.com/asterinas/asterinas/pull/1415#discussion_r1793271672 before you bring back this code snippet? I'm still not convinced that this comment describes correct Linux behavior."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T07:55:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/util.rs",
+          "line": 55,
+          "diff_hunk": "@@ -35,6 +44,64 @@ impl Default for TcpOptionSet {\n     }\n }\n \n+const HZ: u32 = 100;\n+/// Initial RTO value\n+const TCP_TIMEOUT_INIT: u32 = HZ;\n+const TCP_RTO_MAX: u32 = 120 * HZ;\n+\n+/// The number of retransmits\n+#[derive(Debug, Clone, Copy)]\n+pub struct Retrans(u8);",
+          "body": "Most of our current socket options are primarily intended to allow user-space code to set and retrieve these values, rather than to actually modify the underlying socket's attributes. This is often because smoltcp does not currently support these interfaces. \r\n\r\nThe reason we need these two calculation functions is that the process is not always reversible(i.e., the value to get and set does not match). For example, when a user sets `TCP_DEFER_ACCEPT` to 501 seconds using `setsockopt`, but retrieves the value as 607 seconds using `getsockopt`, the values do not match. Therefore, we need these calculation functions to ensure that users get the expected values. \r\n\r\n> Also, I don't know where the magic values (e.g., TCP_TIMEOUT_INIT) come from. It seems to come from Linux, but the Linux values do not make sense in this specific context, we should use true values from smoltcp instead.\r\n\r\nYes, these values are [sourced from Linux](https://elixir.bootlin.com/linux/v6.0.19/source/include/net/tcp.h#L144), but they should be considered standard values(From the comments of Linux, `TCP_TIMEOUT_INIT` is documented in RFC, `TCP_RTO_MAX` is not clear), and theoretically, smoltcp should use the same values (although it's unclear if smoltcp adheres to this standard). So, I think using these values directly is reasonable, because we need to ensure that the values returned to users meet their expectations."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T08:38:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 615,
+          "diff_hunk": "@@ -671,13 +680,25 @@ impl Socket for StreamSocket {\n                 tcp_no_delay.set(no_delay);\n             },\n             tcp_maxseg: MaxSegment => {\n-                let maxseg = options.tcp.maxseg();\n-                tcp_maxseg.set(maxseg);\n+                const DEFAULT_MAX_SEGMEMT: u32 = 536;\n+                // Linux returns the default MSS value defined above for an unconnected socket\n+                // and always return the actual current MSS for a connected one.",
+          "body": "> Can you respond to https://github.com/asterinas/asterinas/pull/1415#discussion_r1793271672 before you bring back this code snippet?\r\n\r\nThis comment comes from [gVisor](https://github.com/asterinas/gvisor/blob/43cd1e3f8f7c5c9faddc00669571d785fb15a242/test/syscalls/linux/tcp_socket.cc#L1276). It appears to be a historical error in Linux that has been corrected in the `6.X` versions.\r\n\r\nFor getsockopt `TCP_MAXSEG` in Linux, it initially always [retrieves the mss_cache value from the current socket](https://elixir.bootlin.com/linux/v6.0.9/source/net/ipv4/tcp.c#L4073). For a socket that has not established a connection, the `mss_cache` value is [set during initialization](https://elixir.bootlin.com/linux/v6.0.9/source/net/ipv4/tcp.c#L444), which corresponds to our `DEFAULT_MAX_SEGMENT`.  For a socket that has established a connection, it seems to be [updated in real-time based on the connection state](https://elixir.bootlin.com/linux/v6.0.9/source/net/ipv4/tcp_output.c#L1811). \r\n\r\nThe issue lies in the subsequent condition check. Note that in version **6.0.9**, [this condition](https://elixir.bootlin.com/linux/v6.0.9/source/net/ipv4/tcp.c#L4074) is written as if `(!val && ((1 << sk->sk_state) & (TCPF_CLOSE | TCPF_LISTEN)))`. However, in version **6.11.2**, as mentioned in your comment, [the `!val` part of the condition has been changed to `tp->rx_opt.user_mss`](https://elixir.bootlin.com/linux/v6.11.2/source/net/ipv4/tcp.c#L4055). This makes the branch reachable when the user has set the `user_mss` value, whereas it was previously unreachable(because default `mss_cache` is not zero). \r\n\r\nI have fixed this issue following the latest Linux implementation and disabled the corresponding test case."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T09:02:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 615,
+          "diff_hunk": "@@ -671,13 +680,25 @@ impl Socket for StreamSocket {\n                 tcp_no_delay.set(no_delay);\n             },\n             tcp_maxseg: MaxSegment => {\n-                let maxseg = options.tcp.maxseg();\n-                tcp_maxseg.set(maxseg);\n+                const DEFAULT_MAX_SEGMEMT: u32 = 536;\n+                // Linux returns the default MSS value defined above for an unconnected socket\n+                // and always return the actual current MSS for a connected one.",
+          "body": "Thanks for looking into this!\r\n\r\nI did a git blame and found [the upstream patch](https://github.com/torvalds/linux/commit/34dfde4ad87b84d21278a7e19d92b5b2c68e6c4d) which states:\r\n> Since\r\n> tp->mss_cache is initialized with TCP_MSS_DEFAULT, checking if\r\n> it's zero is probably a bug.\r\n> [..]\r\n> Fixes: 1da177e4c3f4 (\"Linux-2.6.12-rc2\")\r\n\r\nSo yes, the Linux networking community considers this a bug. Fixed in v6.4-rc5."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T09:14:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/util.rs",
+          "line": 55,
+          "diff_hunk": "@@ -35,6 +44,64 @@ impl Default for TcpOptionSet {\n     }\n }\n \n+const HZ: u32 = 100;\n+/// Initial RTO value\n+const TCP_TIMEOUT_INIT: u32 = HZ;\n+const TCP_RTO_MAX: u32 = 120 * HZ;\n+\n+/// The number of retransmits\n+#[derive(Debug, Clone, Copy)]\n+pub struct Retrans(u8);",
+          "body": "> The reason we need these two calculation functions is that the process is not always reversible(i.e., the value to get and set does not match). For example, when a user sets `TCP_DEFER_ACCEPT` to 501 seconds using `setsockopt`, but retrieves the value as 607 seconds using `getsockopt`, the values do not match. Therefore, we need these calculation functions to ensure that users get the expected values.\r\n\r\nOK. Thanks for the explanation.\r\n\r\n> Yes, these values are [sourced from Linux](https://elixir.bootlin.com/linux/v6.0.19/source/include/net/tcp.h#L144), but they should be considered standard values(From the comments of Linux, `TCP_TIMEOUT_INIT` is documented in RFC, `TCP_RTO_MAX` is not clear), and theoretically, smoltcp should use the same values (although it's unclear if smoltcp adheres to this standard). So, I think using these values directly is reasonable, because we need to ensure that the values returned to users meet their expectations.\r\n\r\nRFC may not specify everything in detail. For example, RFC recommends `TCP_TIMEOUT_INIT` as 1 second, but says 3 seconds is fine. For `TCP_RTO_MAX`, I believe it only says it should be greater than 60 seconds, but does not require it to be 120 seconds.\r\n\r\n>>    (2.5) A maximum value MAY be placed on RTO provided it is at least 60 seconds.\r\n\r\nMy initial point is: If we import these Linux constants, but the underlying TCP stack doesn't behave the same way (e.g. the constants are different). This can also mislead applications.\r\n\r\nHowever, I understand that this seems to be required to pass the gVisor tests. I'm fine with that for now. Maybe we can adjust the constants or fix smoltcp later if necessary."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T09:41:43Z",
+      "body": "Mostly minor comments.",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 459,
+          "diff_hunk": "@@ -453,13 +453,21 @@ impl<E: Ext> TcpConnection<E> {\n \n     /// Closes the connection.\n     ///\n+    /// This method returns whether the socket is closed _before_ calling this method.\n     /// Polling the iface is _always_ required after this method succeeds.\n-    pub fn close(&self) {\n+    pub fn close(&self) -> bool {",
+          "body": "I think the method should return `true` when it succeeds. How about:\r\n```rust\r\n    /// Closes the connection.\r\n    ///\r\n    /// This method returns false if the socket is closed _before_ calling this method.\r\n    ///\r\n    /// Polling the iface is _always_ required after this method succeeds.\r\n    pub fn close(&self) -> bool {\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 620,
+          "diff_hunk": "@@ -601,13 +610,34 @@ impl Socket for StreamSocket {\n                 tcp_no_delay.set(no_delay);\n             },\n             tcp_maxseg: MaxSegment => {\n+                const DEFAULT_MAX_SEGMEMT: u32 = 536;\n+                // For an unconnected socket,\n+                // older Linux versions (e.g., v6.0) return\n+                // the default MSS value defined above.\n+                // However, newer Linux versions (e.g., v6.11)\n+                // return the user-set MSS value if it is set.\n+                // Here, we adopt the behavior of the latest Linux versions.\n+                // TODO: Deal with connected ones",
+          "body": "Now this TODO seems unnecessary?"
+        },
+        {
+          "path": "kernel/src/util/net/options/utils.rs",
+          "line": 186,
+          "diff_hunk": "@@ -138,27 +138,52 @@ impl WriteToUser for LingerOption {\n     }\n }\n \n+const TCP_CONGESTION_NAME_MAX: u32 = 16;\n+\n impl ReadFromUser for CongestionControl {\n     fn read_from_user(addr: Vaddr, max_len: u32) -> Result<Self> {\n-        let mut bytes = vec![0; max_len as usize];\n-        current_userspace!().read_bytes(addr, &mut VmWriter::from(bytes.as_mut_slice()))?;\n-        let name = String::from_utf8(bytes).unwrap();\n-        CongestionControl::new(&name)\n+        let mut bytes = [0; TCP_CONGESTION_NAME_MAX as usize];\n+\n+        let dst = {\n+            let read_len = (TCP_CONGESTION_NAME_MAX - 1).min(max_len) as usize;\n+            &mut bytes[..read_len]\n+        };\n+\n+        // Clippy warns that `dst.as_mut` is redundant. However, using `dst` directly\n+        // instead of `dst.as_mut` would take the ownership of `dst`. Consequently,\n+        // the subsequent code that constructs `name` from `dst` would fail to compile.\n+        #[expect(clippy::useless_asref)]\n+        current_userspace!().read_bytes(addr, &mut VmWriter::from(dst.as_mut()))?;\n+\n+        let name = core::str::from_utf8(dst).map_err(|_| Errno::ENOENT)?;\n+        CongestionControl::new(name)\n     }\n }\n \n impl WriteToUser for CongestionControl {\n     fn write_to_user(&self, addr: Vaddr, max_len: u32) -> Result<usize> {\n-        let name = self.name().as_bytes();\n+        let mut bytes = [0u8; TCP_CONGESTION_NAME_MAX as usize];\n \n-        let write_len = name.len();\n-        if write_len > max_len as usize {\n-            return_errno_with_message!(Errno::EINVAL, \"max_len is too short\");\n-        }\n+        let name_bytes = self.name().as_bytes();\n+        let name_len = name_bytes.len();\n+        bytes[..name_len].copy_from_slice(name_bytes);\n+\n+        let write_len = TCP_CONGESTION_NAME_MAX.min(max_len) as usize;\n \n-        current_userspace!().write_bytes(addr, &mut VmReader::from(name))?;\n+        current_userspace!().write_bytes(addr, &mut VmReader::from(&bytes[..write_len]))?;\n \n         Ok(write_len)\n+\n+        // if name_len < min_write_len as usize {\n+        //     let zero_padding = vec![0u8; min_write_len as usize - name_len];\n+        //     current_userspace!().write_bytes(\n+        //         addr + name_len,\n+        //         &mut VmReader::from(zero_padding.as_slice()),\n+        //     )?;\n+        //     Ok(min_write_len as usize)\n+        // } else {\n+        //     Ok(name_len)\n+        // }",
+          "body": "Remove commented code."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/util.rs",
+          "line": 51,
+          "diff_hunk": "@@ -35,6 +46,63 @@ impl Default for TcpOptionSet {\n     }\n }\n \n+/// Initial RTO value\n+const TCP_TIMEOUT_INIT: Duration = Duration::from_secs(1);\n+const TCP_RTO_MAX: u32 = 120;",
+          "body": "This should also be a `Duration`?"
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/mod.rs",
+          "line": 13,
+          "diff_hunk": "@@ -10,7 +10,7 @@ pub use bound::{ConnectState, NeedIfacePoll, TcpConnection, TcpListener, UdpSock\n pub(crate) use bound::{TcpConnectionBg, TcpListenerBg, TcpProcessResult, UdpSocketBg};\n pub use event::{SocketEventObserver, SocketEvents};\n pub use option::{RawTcpOption, RawTcpSetOption};\n-pub use state::TcpStateCheck;\n+pub use state::{TcpState, TcpStateCheck};",
+          "body": "This PR does not add any users for this `pub use` of `TcpState`?"
+        },
+        {
+          "path": "kernel/src/util/net/options/utils.rs",
+          "line": 158,
+          "diff_hunk": "@@ -138,27 +138,52 @@ impl WriteToUser for LingerOption {\n     }\n }\n \n+const TCP_CONGESTION_NAME_MAX: u32 = 16;\n+\n impl ReadFromUser for CongestionControl {\n     fn read_from_user(addr: Vaddr, max_len: u32) -> Result<Self> {\n-        let mut bytes = vec![0; max_len as usize];\n-        current_userspace!().read_bytes(addr, &mut VmWriter::from(bytes.as_mut_slice()))?;\n-        let name = String::from_utf8(bytes).unwrap();\n-        CongestionControl::new(&name)\n+        let mut bytes = [0; TCP_CONGESTION_NAME_MAX as usize];\n+\n+        let dst = {\n+            let read_len = (TCP_CONGESTION_NAME_MAX - 1).min(max_len) as usize;\n+            &mut bytes[..read_len]\n+        };\n+\n+        // Clippy warns that `dst.as_mut` is redundant. However, using `dst` directly\n+        // instead of `dst.as_mut` would take the ownership of `dst`. Consequently,\n+        // the subsequent code that constructs `name` from `dst` would fail to compile.\n+        #[expect(clippy::useless_asref)]\n+        current_userspace!().read_bytes(addr, &mut VmWriter::from(dst.as_mut()))?;\n+\n+        let name = core::str::from_utf8(dst).map_err(|_| Errno::ENOENT)?;",
+          "body": "` Error::with_message(Errno::ENOENT, \"non-UTF8 congestion name\") `?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T10:52:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/util.rs",
+          "line": 55,
+          "diff_hunk": "@@ -35,6 +44,64 @@ impl Default for TcpOptionSet {\n     }\n }\n \n+const HZ: u32 = 100;\n+/// Initial RTO value\n+const TCP_TIMEOUT_INIT: u32 = HZ;\n+const TCP_RTO_MAX: u32 = 120 * HZ;\n+\n+/// The number of retransmits\n+#[derive(Debug, Clone, Copy)]\n+pub struct Retrans(u8);",
+          "body": "> My initial point is: If we import these Linux constants, but the underlying TCP stack doesn't behave the same way (e.g. the constants are different). This can also mislead applications.\r\n\r\nYes, this issue has existed for a long time. Since we separate socket options from the socket itself, they are not kept consistent. We can address this problem in future PRs.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-10T11:15:06Z",
+      "body": "Thanks, LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-11T02:49:54Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

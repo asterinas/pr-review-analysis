@@ -1,0 +1,164 @@
+{
+  "number": 251,
+  "title": "Implement missing syscalls for dropbear",
+  "url": "https://github.com/asterinas/asterinas/pull/251",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2023-06-12T09:15:25Z",
+  "merged_at": "2023-07-10T03:53:46Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-06-28T10:22:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/device/urandom.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,26 @@\n+use crate::fs::device::{Device, DeviceId, DeviceType};\n+use crate::prelude::*;\n+\n+pub struct Urandom;\n+\n+impl Device for Urandom {\n+    fn type_(&self) -> DeviceType {\n+        DeviceType::CharDevice\n+    }\n+\n+    fn id(&self) -> DeviceId {\n+        // The same value as Linux\n+        DeviceId::new(1, 9)\n+    }\n+\n+    fn read(&self, buf: &mut [u8]) -> Result<usize> {\n+        match getrandom::getrandom(buf) {\n+            Ok(_) => return Ok(buf.len()),\n+            Err(_) => return_errno_with_message!(Errno::EINVAL, \"cannot generate random bytes\"),\n+        }",
+          "body": "A slightly more readable version is as follows.\r\n\r\n```rust\r\nimpl Device for Urandom {\r\n    fn read(&self, buf: &mut [u8]) -> Result<usize> {\r\n        getrandom::getrandom(buf)?;\r\n        Ok(buf.len())\r\n    }\r\n}\r\n\r\nimpl From<Urandom::Error> for Error {\r\n    fn from(_error: Urandom::Error) {\r\n        Error::with_message(EINVAL, \"cannot generate random bytes\")\r\n    }\r\n}\r\n```\r\n\r\n... Although I don't think `EINVAL` is the right error code."
+        },
+        {
+          "path": "services/libs/jinux-std/src/syscall/getrandom.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,54 @@\n+use crate::{\n+    fs::{\n+        file_handle::FileLike,\n+        fs_resolver::{FsPath, FsResolver, AT_FDCWD},\n+        utils::{AccessMode, InodeMode},\n+    },\n+    log_syscall_entry,\n+    prelude::*,\n+    syscall::SYS_GETRANDOM,\n+    util::write_bytes_to_user,\n+};\n+\n+use super::SyscallReturn;\n+\n+pub fn sys_getrandom(buf: Vaddr, count: usize, flags: u32) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_GETRANDOM);\n+    let flags = GetRandomFlags::from_bits_truncate(flags);\n+    debug!(\n+        \"buf = 0x{:x}, count = 0x{:x}, flags = {:?}\",\n+        buf, count, flags\n+    );\n+    // TODO: support nonblock flag.\n+    // Currently our getrandom implementation relies on `rdrand` instructions, so it will never block.\n+    let mut buffer = vec![0u8; count];\n+    let fs_resolver = FsResolver::new();\n+    let file = if flags.contains(GetRandomFlags::GRND_RANDOM) {\n+        let fs_path = FsPath::new(AT_FDCWD, \"/dev/random\")?;",
+          "body": "> By default, getrandom() draws entropy from the urandom source\r\n       (i.e., the same source as the /dev/urandom device).  This\r\n       behavior can be changed via the flags argument.\r\n\r\nThe MAN page requires this system call to draw random bytes from the _same source_ as `/dev/random` or `/dev/urandom`, not to draw bytes from the devices themselves. Opening these devices is unnecessary and less efficient than it should be. For example, a method `device::Random::getrandom` can be implemented so that this system call can use the same random source directly as `/dev/random` but without opening a file."
+        },
+        {
+          "path": "services/libs/jinux-std/src/net/socket/ip/stream/mod.rs",
+          "line": 41,
+          "diff_hunk": "@@ -37,6 +37,22 @@ impl StreamSocket {\n             state: RwLock::new(state),\n         }\n     }\n+\n+    fn nonblocking(&self) -> bool {",
+          "body": "`is_nonblocking` is better than `nonblocking` as it implies that the return value is a boolean."
+        },
+        {
+          "path": "services/libs/jinux-std/src/net/socket/ip/stream/init.rs",
+          "line": 14,
+          "diff_hunk": "@@ -9,6 +11,8 @@ use crate::prelude::*;\n \n pub struct InitStream {\n     inner: RwLock<Inner>,\n+    // TODO: deal with nonblocking",
+          "body": "Add an issue?"
+        },
+        {
+          "path": "services/libs/jinux-std/src/net/socket/ip/stream/listen.rs",
+          "line": 55,
+          "diff_hunk": "@@ -43,7 +51,8 @@ impl ListenStream {\n                 let BacklogSocket {\n                     bound_socket: backlog_socket,\n                 } = accepted_socket;\n-                ConnectedStream::new(backlog_socket, remote_endpoint)\n+                let nonblocking = self.nonblocking();\n+                ConnectedStream::new(nonblocking, backlog_socket, remote_endpoint)",
+          "body": "Is the nonblockness of an accepted socket inherited from the listening socket? I am not sure whether it is the expected behavior."
+        },
+        {
+          "path": "services/libs/jinux-std/src/net/socket/ip/stream/listen.rs",
+          "line": 114,
+          "diff_hunk": "@@ -100,6 +109,14 @@ impl ListenStream {\n     fn bound_socket(&self) -> Arc<AnyBoundSocket> {\n         self.backlog_sockets.read()[0].bound_socket.clone()\n     }\n+\n+    pub fn nonblocking(&self) -> bool {\n+        self.nonblocking.load(Ordering::SeqCst)",
+          "body": "The `SeqCst` ordering would be too strong. I think using `Relaxed` is acceptable because this flag is not expected to be written and read concurrently."
+        },
+        {
+          "path": "services/libs/jinux-std/src/net/socket/mod.rs",
+          "line": 58,
+          "diff_hunk": "@@ -51,7 +51,12 @@ pub trait Socket: FileLike + Send + Sync {\n     }\n \n     /// Set options on the socket\n-    fn set_sock_option(&self, optname: SockOptionName, option_val: &[u8]) -> Result<()> {\n+    fn set_sock_option(\n+        &self,\n+        opt_level: SockOptionLevel,\n+        optname: SockOptionName,\n+        option_val: &[u8],",
+          "body": "I don't think this API is going to be a long-term solution, although I am ok with it as a temp solution.\r\n\r\nThis API is too low-level (a C API in nature, not a Rust-native API), unscalable (`SockOptionLevel` and `SockOptionName` are known by all classes of sockets; but actually, each types of socket should only care about the socket options that it support), and cumbersome to use (the `option_val` is of type `[u8]`; the user has to manually convert it to the proper type according to the socket level and name pair)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-06-29T09:26:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/device/urandom.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,26 @@\n+use crate::fs::device::{Device, DeviceId, DeviceType};\n+use crate::prelude::*;\n+\n+pub struct Urandom;\n+\n+impl Device for Urandom {\n+    fn type_(&self) -> DeviceType {\n+        DeviceType::CharDevice\n+    }\n+\n+    fn id(&self) -> DeviceId {\n+        // The same value as Linux\n+        DeviceId::new(1, 9)\n+    }\n+\n+    fn read(&self, buf: &mut [u8]) -> Result<usize> {\n+        match getrandom::getrandom(buf) {\n+            Ok(_) => return Ok(buf.len()),\n+            Err(_) => return_errno_with_message!(Errno::EINVAL, \"cannot generate random bytes\"),\n+        }",
+          "body": "Fixed. Now use ENOSYS."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-06-29T09:26:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/syscall/getrandom.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,54 @@\n+use crate::{\n+    fs::{\n+        file_handle::FileLike,\n+        fs_resolver::{FsPath, FsResolver, AT_FDCWD},\n+        utils::{AccessMode, InodeMode},\n+    },\n+    log_syscall_entry,\n+    prelude::*,\n+    syscall::SYS_GETRANDOM,\n+    util::write_bytes_to_user,\n+};\n+\n+use super::SyscallReturn;\n+\n+pub fn sys_getrandom(buf: Vaddr, count: usize, flags: u32) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_GETRANDOM);\n+    let flags = GetRandomFlags::from_bits_truncate(flags);\n+    debug!(\n+        \"buf = 0x{:x}, count = 0x{:x}, flags = {:?}\",\n+        buf, count, flags\n+    );\n+    // TODO: support nonblock flag.\n+    // Currently our getrandom implementation relies on `rdrand` instructions, so it will never block.\n+    let mut buffer = vec![0u8; count];\n+    let fs_resolver = FsResolver::new();\n+    let file = if flags.contains(GetRandomFlags::GRND_RANDOM) {\n+        let fs_path = FsPath::new(AT_FDCWD, \"/dev/random\")?;",
+          "body": "FIxed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-06-29T09:27:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/net/socket/ip/stream/listen.rs",
+          "line": 55,
+          "diff_hunk": "@@ -43,7 +51,8 @@ impl ListenStream {\n                 let BacklogSocket {\n                     bound_socket: backlog_socket,\n                 } = accepted_socket;\n-                ConnectedStream::new(backlog_socket, remote_endpoint)\n+                let nonblocking = self.nonblocking();\n+                ConnectedStream::new(nonblocking, backlog_socket, remote_endpoint)",
+          "body": "The accepted socket should always be blocking. Fixed now."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-06-29T09:27:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/net/socket/mod.rs",
+          "line": 58,
+          "diff_hunk": "@@ -51,7 +51,12 @@ pub trait Socket: FileLike + Send + Sync {\n     }\n \n     /// Set options on the socket\n-    fn set_sock_option(&self, optname: SockOptionName, option_val: &[u8]) -> Result<()> {\n+    fn set_sock_option(\n+        &self,\n+        opt_level: SockOptionLevel,\n+        optname: SockOptionName,\n+        option_val: &[u8],",
+          "body": "Yes, it needs to be re-designed. I open an issue for it now."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-07T09:33:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/device/mod.rs",
+          "line": 9,
+          "diff_hunk": "@@ -1,9 +1,13 @@\n mod null;\n+mod random;\n pub mod tty;\n+mod urandom;\n mod zero;\n \n use crate::fs::device::{add_node, Device, DeviceId, DeviceType};\n use crate::prelude::*;\n+pub use random::Random;",
+          "body": "Insert a blank line before this line to separate code blocks of internal imports and public re-exports."
+        },
+        {
+          "path": "services/libs/jinux-std/src/syscall/execve.rs",
+          "line": 6,
+          "diff_hunk": "@@ -1,12 +1,18 @@\n use jinux_frame::cpu::UserContext;\n \n use super::{constants::*, SyscallReturn};\n+use crate::fs::file_table::FileDescripter;\n+use crate::fs::fs_resolver::FsPath;\n+use crate::fs::fs_resolver::AT_FDCWD;",
+          "body": "Combine imports from the same module into one line."
+        },
+        {
+          "path": "services/libs/jinux-std/src/syscall/execve.rs",
+          "line": 54,
+          "diff_hunk": "@@ -15,9 +21,63 @@ pub fn sys_execve(\n     context: &mut UserContext,\n ) -> Result<SyscallReturn> {\n     log_syscall_entry!(SYS_EXECVE);\n-    let executable_path = read_cstring_from_user(filename_ptr, MAX_FILENAME_LEN)?;\n-    let executable_path = executable_path.into_string().unwrap();\n+    let executable_path = read_filename(filename_ptr)?;\n+    let elf_file = {\n+        let current = current!();\n+        let fs_resolver = current.fs().read();\n+        let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n+        fs_resolver.lookup(&fs_path)?\n+    };\n+    do_execve(elf_file, argv_ptr_ptr, envp_ptr_ptr, context)?;\n+    Ok(SyscallReturn::NoReturn)\n+}\n+\n+pub fn sys_execveat(\n+    dfd: FileDescripter,\n+    filename_ptr: Vaddr,\n+    argv_ptr_ptr: Vaddr,\n+    envp_ptr_ptr: Vaddr,\n+    flags: u32,\n+    context: &mut UserContext,\n+) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_EXECVEAT);\n+    let flags = OpenFlags::from_bits_truncate(flags);\n+    let filename = read_filename(filename_ptr)?;\n+    let elf_file = lookup_executable_file(dfd, filename, flags)?;\n+    do_execve(elf_file, argv_ptr_ptr, envp_ptr_ptr, context)?;\n+    Ok(SyscallReturn::NoReturn)\n+}\n+\n+fn lookup_executable_file(\n+    dfd: FileDescripter,\n+    filename: String,\n+    flags: OpenFlags,\n+) -> Result<Arc<Dentry>> {",
+          "body": "This function is named `lookup_executable_file`, which sounds like an accurate name. But it does not guarantee that the returned `Dentry` is a _regular_ file with the _executable_ permission."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-07-10T03:16:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/syscall/execve.rs",
+          "line": 54,
+          "diff_hunk": "@@ -15,9 +21,63 @@ pub fn sys_execve(\n     context: &mut UserContext,\n ) -> Result<SyscallReturn> {\n     log_syscall_entry!(SYS_EXECVE);\n-    let executable_path = read_cstring_from_user(filename_ptr, MAX_FILENAME_LEN)?;\n-    let executable_path = executable_path.into_string().unwrap();\n+    let executable_path = read_filename(filename_ptr)?;\n+    let elf_file = {\n+        let current = current!();\n+        let fs_resolver = current.fs().read();\n+        let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n+        fs_resolver.lookup(&fs_path)?\n+    };\n+    do_execve(elf_file, argv_ptr_ptr, envp_ptr_ptr, context)?;\n+    Ok(SyscallReturn::NoReturn)\n+}\n+\n+pub fn sys_execveat(\n+    dfd: FileDescripter,\n+    filename_ptr: Vaddr,\n+    argv_ptr_ptr: Vaddr,\n+    envp_ptr_ptr: Vaddr,\n+    flags: u32,\n+    context: &mut UserContext,\n+) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_EXECVEAT);\n+    let flags = OpenFlags::from_bits_truncate(flags);\n+    let filename = read_filename(filename_ptr)?;\n+    let elf_file = lookup_executable_file(dfd, filename, flags)?;\n+    do_execve(elf_file, argv_ptr_ptr, envp_ptr_ptr, context)?;\n+    Ok(SyscallReturn::NoReturn)\n+}\n+\n+fn lookup_executable_file(\n+    dfd: FileDescripter,\n+    filename: String,\n+    flags: OpenFlags,\n+) -> Result<Arc<Dentry>> {",
+          "body": "Fixed now. we now check InodeType and permission of a dentry"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-07-10T03:53:41Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

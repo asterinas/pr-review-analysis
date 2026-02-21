@@ -1,0 +1,165 @@
+{
+  "number": 1004,
+  "title": "Redo exceptions (faults, traps, interrupts)",
+  "url": "https://github.com/asterinas/asterinas/pull/1004",
+  "author": "junyang-zh",
+  "state": "CLOSED",
+  "created_at": "2024-06-29T11:13:39Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-04T08:50:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu.rs",
+          "line": 294,
+          "diff_hunk": "@@ -292,6 +290,8 @@ impl UserContextApiInternal for UserContext {\n         // Go back to user when it is syscall or cpu exception type is an immediately\n         // recoverable Fault or Trap. Otherwise return to handle the exception.\n         let return_reason = loop {\n+            // Make sure that when running the user code, the local interrupt is enabled.\n+            debug_assert!(crate::arch::irq::is_local_enabled());",
+          "body": "The modification to the RFlags has already enabled the interrupt in user mode since the CPU will load the RFlags from `self.user_context.general.rflags`. Therefore, there is no need to check whether the interrupt is enabled here."
+        },
+        {
+          "path": "ostd/src/exception/handler.rs",
+          "line": 73,
+          "diff_hunk": "@@ -0,0 +1,239 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! General trap handling in OSTD.\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use align_ext::AlignExt;\n+use log::debug;\n+#[cfg(feature = \"intel_tdx\")]\n+use tdx_guest::tdcall;\n+use trapframe::TrapFrame;\n+\n+#[cfg(feature = \"intel_tdx\")]\n+use crate::arch::tdx_guest::handle_virtual_exception;\n+use crate::{\n+    arch::{ex_table::ExTable, irq::IRQ_LIST},\n+    cpu::{CpuException, CpuExceptionInfo, CpuExceptionType, PageFaultErrorCode, UserContext},\n+    cpu_local,\n+    mm::{\n+        kspace::{KERNEL_PAGE_TABLE, LINEAR_MAPPING_BASE_VADDR, LINEAR_MAPPING_VADDR_RANGE},\n+        page_prop::{CachePolicy, PageProperty},\n+        PageFlags, PrivilegedPageFlags as PrivFlags, MAX_USERSPACE_VADDR, PAGE_SIZE,\n+    },\n+    task::current_task,\n+    user::{ReturnReason, UserContextApiInternal},\n+};\n+\n+cpu_local! {\n+    static IN_INTERRUPT_CONTEXT: AtomicBool = AtomicBool::new(false);\n+}\n+\n+/// Returns true if this function is called within the context of an IRQ handler\n+/// and the IRQ occurs while the CPU is executing in the kernel mode.\n+/// Otherwise, it returns false.\n+///\n+/// FIXME: For ISAs that supports re-entrant interrupts, we may need to record nested level here.\n+pub fn in_interrupt_context() -> bool {\n+    IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n+}\n+\n+// For x86 CPUs, interrupts are not re-entrant. Local interrupts will be disabled when\n+// an interrupt handler is called (unless interrupts are re-enabled in an interrupt handler).\n+fn re_enable_interrupts() {\n+    #[cfg(target_arch = \"x86_64\")]\n+    {\n+        debug_assert!(!crate::arch::irq::is_local_enabled());\n+        crate::arch::irq::enable_local();\n+    }\n+}\n+\n+/// Handles trap originated from the user mode.\n+///\n+/// It returns whether we can immediately return to the user mode without any\n+/// further handling. If so, the return value is `None`. Otherwise it returns\n+/// the reason why the user traps into the kernel mode. The caller can use it\n+/// to decide how to further handle the trap.\n+pub(crate) fn user_mode_exception_handler(ctx: &mut UserContext) -> Option<ReturnReason> {\n+    let trap_frame = ctx.as_trap_frame();\n+    let exception = CpuException::from_num(trap_frame.trap_num as u16);\n+    let reaction = match exception {\n+        #[cfg(feature = \"intel_tdx\")]\n+        CpuException::VirtualizationException => {\n+            let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+            handle_virtual_exception(ctx.general_regs_mut(), &ve_info);\n+            None\n+        }\n+        CpuException::Syscall => Some(ReturnReason::UserSyscall),\n+        _ => match exception.get_type() {\n+            CpuExceptionType::FaultOrTrap | CpuExceptionType::Fault | CpuExceptionType::Trap => {\n+                Some(ReturnReason::UserException)\n+            }\n+            CpuExceptionType::Interrupt => {\n+                handle_interrupt(&trap_frame);",
+          "body": "Actually, the CPU exception with interrupt type in x86 is called Non-maskable Interrupt (NMI). Hardware may trigger NMI when **unrecoverable or critical situations** happen. For now, we can panic here since we have no idea how to handle NMI."
+        },
+        {
+          "path": "ostd/src/exception/handler.rs",
+          "line": 133,
+          "diff_hunk": "@@ -0,0 +1,239 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! General trap handling in OSTD.\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use align_ext::AlignExt;\n+use log::debug;\n+#[cfg(feature = \"intel_tdx\")]\n+use tdx_guest::tdcall;\n+use trapframe::TrapFrame;\n+\n+#[cfg(feature = \"intel_tdx\")]\n+use crate::arch::tdx_guest::handle_virtual_exception;\n+use crate::{\n+    arch::{ex_table::ExTable, irq::IRQ_LIST},\n+    cpu::{CpuException, CpuExceptionInfo, CpuExceptionType, PageFaultErrorCode, UserContext},\n+    cpu_local,\n+    mm::{\n+        kspace::{KERNEL_PAGE_TABLE, LINEAR_MAPPING_BASE_VADDR, LINEAR_MAPPING_VADDR_RANGE},\n+        page_prop::{CachePolicy, PageProperty},\n+        PageFlags, PrivilegedPageFlags as PrivFlags, MAX_USERSPACE_VADDR, PAGE_SIZE,\n+    },\n+    task::current_task,\n+    user::{ReturnReason, UserContextApiInternal},\n+};\n+\n+cpu_local! {\n+    static IN_INTERRUPT_CONTEXT: AtomicBool = AtomicBool::new(false);\n+}\n+\n+/// Returns true if this function is called within the context of an IRQ handler\n+/// and the IRQ occurs while the CPU is executing in the kernel mode.\n+/// Otherwise, it returns false.\n+///\n+/// FIXME: For ISAs that supports re-entrant interrupts, we may need to record nested level here.\n+pub fn in_interrupt_context() -> bool {\n+    IN_INTERRUPT_CONTEXT.load(Ordering::Acquire)\n+}\n+\n+// For x86 CPUs, interrupts are not re-entrant. Local interrupts will be disabled when\n+// an interrupt handler is called (unless interrupts are re-enabled in an interrupt handler).\n+fn re_enable_interrupts() {\n+    #[cfg(target_arch = \"x86_64\")]\n+    {\n+        debug_assert!(!crate::arch::irq::is_local_enabled());\n+        crate::arch::irq::enable_local();\n+    }\n+}\n+\n+/// Handles trap originated from the user mode.\n+///\n+/// It returns whether we can immediately return to the user mode without any\n+/// further handling. If so, the return value is `None`. Otherwise it returns\n+/// the reason why the user traps into the kernel mode. The caller can use it\n+/// to decide how to further handle the trap.\n+pub(crate) fn user_mode_exception_handler(ctx: &mut UserContext) -> Option<ReturnReason> {\n+    let trap_frame = ctx.as_trap_frame();\n+    let exception = CpuException::from_num(trap_frame.trap_num as u16);\n+    let reaction = match exception {\n+        #[cfg(feature = \"intel_tdx\")]\n+        CpuException::VirtualizationException => {\n+            let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+            handle_virtual_exception(ctx.general_regs_mut(), &ve_info);\n+            None\n+        }\n+        CpuException::Syscall => Some(ReturnReason::UserSyscall),\n+        _ => match exception.get_type() {\n+            CpuExceptionType::FaultOrTrap | CpuExceptionType::Fault | CpuExceptionType::Trap => {\n+                Some(ReturnReason::UserException)\n+            }\n+            CpuExceptionType::Interrupt => {\n+                handle_interrupt(&trap_frame);\n+                // Whether to re-enable local interrupts is handled by the interrupt handler.\n+                // Just return in this case.\n+                return None;\n+            }\n+            _ => panic!(\n+                \"Unrecoverable CPU exception originated from user: {:?}. Context: {:#x?}.\",\n+                exception, ctx,\n+            ),\n+        },\n+    };\n+\n+    re_enable_interrupts();\n+\n+    reaction\n+}\n+\n+/// The trap handler defined for [`trapframe`].\n+///\n+/// This handles only traps happened in the kernel mode.\n+#[export_name = \"trap_handler\"]\n+extern \"sysv64\" fn kernel_mode_exception_handler(f: &mut TrapFrame) {\n+    let exception = CpuException::from_num(f.trap_num as u16);\n+    match exception {\n+        #[cfg(feature = \"intel_tdx\")]\n+        CpuException::VirtualizationException => {\n+            let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+            handle_virtual_exception(f.general_regs_mut(), &ve_info);\n+        }\n+        CpuException::PageFault => {\n+            // TODO: figure out how to get the page fault address for other ISAs.\n+            #[cfg(target_arch = \"x86_64\")]\n+            let page_fault_addr = x86_64::registers::control::Cr2::read().as_u64();\n+\n+            // The actual user space implementation should be responsible\n+            // for providing mechanism to treat the 0 virtual address.\n+            if (0..MAX_USERSPACE_VADDR).contains(&(page_fault_addr as usize)) {\n+                handle_user_page_fault_in_kernel(f, page_fault_addr);\n+            } else {\n+                handle_kernel_page_fault(f, page_fault_addr);\n+            }\n+        }\n+        _ => match exception.get_type() {\n+            CpuExceptionType::Interrupt => {\n+                IN_INTERRUPT_CONTEXT.store(true, Ordering::Release);\n+                handle_interrupt(f);",
+          "body": "Same as the review in `user_mode_exception_handler`."
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu.rs",
+          "line": 447,
+          "diff_hunk": "@@ -372,103 +344,107 @@ impl UserContextApiInternal for UserContext {\n     }\n }\n \n-/// As Osdev Wiki defines(<https://wiki.osdev.org/Exceptions>):\n-/// CPU exceptions are classified as:\n-///\n-/// Faults: These can be corrected and the program may continue as if nothing happened.\n-///\n-/// Traps: Traps are reported immediately after the execution of the trapping instruction.\n-///\n-/// Aborts: Some severe unrecoverable error.\n+/// CPU exceptions.\n ///\n-/// But there exists some vector which are special. Vector 1 can be both fault or trap and vector 2 is interrupt.\n-/// So here we also define FaultOrTrap and Interrupt\n+/// This summarizes all the \"abormal\" control flow events that can occur in the\n+/// CPU, which covers traps, faults and interrupts in the traditional sense.\n #[derive(PartialEq, Eq, Debug)]\n pub enum CpuExceptionType {\n-    /// CPU faults. Faults can be corrected, and the program may continue as if nothing happened.\n+    /// CPU faults.\n+    ///\n+    /// Faults can be corrected, and the program may continue as if nothing happened.\n     Fault,\n-    /// CPU traps. Traps are reported immediately after the execution of the trapping instruction\n+    /// CPU traps.\n+    ///\n+    /// Traps are reported immediately after the execution of the trapping instruction.\n     Trap,\n-    /// Faults or traps\n+    /// Faults or traps.\n+    ///\n+    /// This indicates that this event can be either a fault or a trap.\n     FaultOrTrap,\n-    /// CPU interrupts\n+    /// User-interpreted interrupts caused by either hardwares or softwares.\n     Interrupt,\n-    /// Some severe unrecoverable error\n+    /// Some severe unrecoverable error.\n     Abort,\n-    /// Reserved for future use\n+    /// Reserved exception type.\n+    ///\n+    /// Such a type won't be used or allowed to become user-interpreted interrupts. It's\n+    /// generally unacceptable if happening.\n     Reserved,\n }\n \n-/// CPU exception.\n-#[derive(Debug, Eq, PartialEq)]\n-pub struct CpuException {\n-    /// The ID of the CPU exception.\n-    pub number: u16,\n-    /// The type of the CPU exception.\n-    pub typ: CpuExceptionType,\n-}\n-\n-/// Copy from: https://veykril.github.io/tlborm/decl-macros/building-blocks/counting.html#slice-length\n-macro_rules! replace_expr {\n-    ($_t:tt $sub:expr) => {\n-        $sub\n-    };\n-}\n+macro_rules! define_cpu_exception {\n+    ( $([ $name: ident = $exception_num:expr, $exception_type:tt]),* ) => {\n+        /// A CPU exception.\n+        #[derive(Debug, Eq, PartialEq)]\n+        pub enum CpuException {\n+            $(\n+                #[doc = concat!(\"The \", stringify!($name), \" exception.\")]\n+                $name,\n+            )*\n+            /// This exception number is not explicitly defined in the ISA.\n+            /// It may be interpreted as an user-defined interrupt.\n+            NotExplicitInISA(u16),\n+        }\n \n-/// Copy from: https://veykril.github.io/tlborm/decl-macros/building-blocks/counting.html#slice-length\n-macro_rules! count_tts {\n-    ($($tts:tt)*) => {<[()]>::len(&[$(replace_expr!($tts ())),*])};\n-}\n+        impl CpuException {\n+            /// Get the type of the exception.\n+            pub fn get_type(&self) -> CpuExceptionType {\n+                match self {\n+                    $(\n+                        Self::$name => CpuExceptionType::$exception_type,\n+                    )*\n+                    Self::NotExplicitInISA(n) => {\n+                        if *n >= 32 && *n < 256 {\n+                            CpuExceptionType::Interrupt\n+                        } else {\n+                            CpuExceptionType::Reserved\n+                        }\n+                    }\n+                }\n+            }\n \n-macro_rules! define_cpu_exception {\n-    ( $([ $name: ident = $exception_num:tt, $exception_type:tt]),* ) => {\n-        const EXCEPTION_LIST : [CpuException;count_tts!($($name)*)] = [\n-            $($name,)*\n-        ];\n-        $(\n-            #[doc = concat!(\"The \", stringify!($name), \" exception\")]\n-            pub const $name : CpuException = CpuException{\n-                number: $exception_num,\n-                typ: CpuExceptionType::$exception_type,\n-            };\n-        )*\n+            /// Get the exception from the exception number.\n+            pub fn from_num(num: u16) -> Self {\n+                match num {\n+                    $(\n+                        $exception_num => Self::$name,\n+                    )*\n+                    n => CpuException::NotExplicitInISA(n),\n+                }\n+            }\n+        }\n     }\n }\n \n-// We also defined the RESERVED Exception so that we can easily use the index of EXCEPTION_LIST to get the Exception\n define_cpu_exception!(\n-    [DIVIDE_BY_ZERO = 0, Fault],\n-    [DEBUG = 1, FaultOrTrap],\n-    [NON_MASKABLE_INTERRUPT = 2, Interrupt],\n-    [BREAKPOINT = 3, Trap],\n-    [OVERFLOW = 4, Trap],\n-    [BOUND_RANGE_EXCEEDED = 5, Fault],\n-    [INVALID_OPCODE = 6, Fault],\n-    [DEVICE_NOT_AVAILABLE = 7, Fault],\n-    [DOUBLE_FAULT = 8, Abort],\n-    [COPROCESSOR_SEGMENT_OVERRUN = 9, Fault],\n-    [INVAILD_TSS = 10, Fault],\n-    [SEGMENT_NOT_PRESENT = 11, Fault],\n-    [STACK_SEGMENT_FAULT = 12, Fault],\n-    [GENERAL_PROTECTION_FAULT = 13, Fault],\n-    [PAGE_FAULT = 14, Fault],\n-    [RESERVED_15 = 15, Reserved],\n-    [X87_FLOATING_POINT_EXCEPTION = 16, Fault],\n-    [ALIGNMENT_CHECK = 17, Fault],\n-    [MACHINE_CHECK = 18, Abort],\n-    [SIMD_FLOATING_POINT_EXCEPTION = 19, Fault],\n-    [VIRTUALIZATION_EXCEPTION = 20, Fault],\n-    [CONTROL_PROTECTION_EXCEPTION = 21, Fault],\n-    [RESERVED_22 = 22, Reserved],\n-    [RESERVED_23 = 23, Reserved],\n-    [RESERVED_24 = 24, Reserved],\n-    [RESERVED_25 = 25, Reserved],\n-    [RESERVED_26 = 26, Reserved],\n-    [RESERVED_27 = 27, Reserved],\n-    [HYPERVISOR_INJECTION_EXCEPTION = 28, Fault],\n-    [VMM_COMMUNICATION_EXCEPTION = 29, Fault],\n-    [SECURITY_EXCEPTION = 30, Fault],\n-    [RESERVED_31 = 31, Reserved]\n+    // Hardware exceptions\n+    [DivideByZero = 0, Fault],\n+    [Debug = 1, FaultOrTrap],\n+    [NonMaskableInterrupt = 2, Interrupt],\n+    [Breakpoint = 3, Trap],\n+    [Overflow = 4, Trap],\n+    [BoundRangeExceeded = 5, Fault],\n+    [InvalidOpcode = 6, Fault],\n+    [DeviceNotAvailable = 7, Fault],\n+    [DoubleFault = 8, Abort],\n+    [CoprocessorSegmentOverrun = 9, Fault], // Not supported on AMD64\n+    [InvalidTss = 10, Fault],\n+    [SegmentNotPresent = 11, Fault],\n+    [StackSegmentFault = 12, Fault],\n+    [GeneralProtectionFault = 13, Fault],\n+    [PageFault = 14, Fault],\n+    [X87FloatingPointException = 16, Fault],\n+    [AlignmentCheck = 17, Fault],\n+    [MachineCheck = 18, Abort],\n+    [SimdFloatingPointException = 19, Fault],\n+    [VirtualizationException = 20, Fault],\n+    [ControlProtectionException = 21, Fault],\n+    [HypervisorInjectionException = 28, Fault],\n+    [VmmCommunicationException = 29, Fault],\n+    [SecurityException = 30, Fault],\n+    // User-interpreted interrupts\n+    [Syscall = 256, Interrupt]",
+          "body": "I don't think treating syscall and Non-maskable Interrupt as the same type is a good idea. Maybe we can create a new type for the syscall."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-04T12:13:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu.rs",
+          "line": 294,
+          "diff_hunk": "@@ -292,6 +290,8 @@ impl UserContextApiInternal for UserContext {\n         // Go back to user when it is syscall or cpu exception type is an immediately\n         // recoverable Fault or Trap. Otherwise return to handle the exception.\n         let return_reason = loop {\n+            // Make sure that when running the user code, the local interrupt is enabled.\n+            debug_assert!(crate::arch::irq::is_local_enabled());",
+          "body": "I introduced this check because I do not want the kernel mistakenly holding a irq guard before returning. Maybe it's not needed."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-04T12:15:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu.rs",
+          "line": 447,
+          "diff_hunk": "@@ -372,103 +344,107 @@ impl UserContextApiInternal for UserContext {\n     }\n }\n \n-/// As Osdev Wiki defines(<https://wiki.osdev.org/Exceptions>):\n-/// CPU exceptions are classified as:\n-///\n-/// Faults: These can be corrected and the program may continue as if nothing happened.\n-///\n-/// Traps: Traps are reported immediately after the execution of the trapping instruction.\n-///\n-/// Aborts: Some severe unrecoverable error.\n+/// CPU exceptions.\n ///\n-/// But there exists some vector which are special. Vector 1 can be both fault or trap and vector 2 is interrupt.\n-/// So here we also define FaultOrTrap and Interrupt\n+/// This summarizes all the \"abormal\" control flow events that can occur in the\n+/// CPU, which covers traps, faults and interrupts in the traditional sense.\n #[derive(PartialEq, Eq, Debug)]\n pub enum CpuExceptionType {\n-    /// CPU faults. Faults can be corrected, and the program may continue as if nothing happened.\n+    /// CPU faults.\n+    ///\n+    /// Faults can be corrected, and the program may continue as if nothing happened.\n     Fault,\n-    /// CPU traps. Traps are reported immediately after the execution of the trapping instruction\n+    /// CPU traps.\n+    ///\n+    /// Traps are reported immediately after the execution of the trapping instruction.\n     Trap,\n-    /// Faults or traps\n+    /// Faults or traps.\n+    ///\n+    /// This indicates that this event can be either a fault or a trap.\n     FaultOrTrap,\n-    /// CPU interrupts\n+    /// User-interpreted interrupts caused by either hardwares or softwares.\n     Interrupt,\n-    /// Some severe unrecoverable error\n+    /// Some severe unrecoverable error.\n     Abort,\n-    /// Reserved for future use\n+    /// Reserved exception type.\n+    ///\n+    /// Such a type won't be used or allowed to become user-interpreted interrupts. It's\n+    /// generally unacceptable if happening.\n     Reserved,\n }\n \n-/// CPU exception.\n-#[derive(Debug, Eq, PartialEq)]\n-pub struct CpuException {\n-    /// The ID of the CPU exception.\n-    pub number: u16,\n-    /// The type of the CPU exception.\n-    pub typ: CpuExceptionType,\n-}\n-\n-/// Copy from: https://veykril.github.io/tlborm/decl-macros/building-blocks/counting.html#slice-length\n-macro_rules! replace_expr {\n-    ($_t:tt $sub:expr) => {\n-        $sub\n-    };\n-}\n+macro_rules! define_cpu_exception {\n+    ( $([ $name: ident = $exception_num:expr, $exception_type:tt]),* ) => {\n+        /// A CPU exception.\n+        #[derive(Debug, Eq, PartialEq)]\n+        pub enum CpuException {\n+            $(\n+                #[doc = concat!(\"The \", stringify!($name), \" exception.\")]\n+                $name,\n+            )*\n+            /// This exception number is not explicitly defined in the ISA.\n+            /// It may be interpreted as an user-defined interrupt.\n+            NotExplicitInISA(u16),\n+        }\n \n-/// Copy from: https://veykril.github.io/tlborm/decl-macros/building-blocks/counting.html#slice-length\n-macro_rules! count_tts {\n-    ($($tts:tt)*) => {<[()]>::len(&[$(replace_expr!($tts ())),*])};\n-}\n+        impl CpuException {\n+            /// Get the type of the exception.\n+            pub fn get_type(&self) -> CpuExceptionType {\n+                match self {\n+                    $(\n+                        Self::$name => CpuExceptionType::$exception_type,\n+                    )*\n+                    Self::NotExplicitInISA(n) => {\n+                        if *n >= 32 && *n < 256 {\n+                            CpuExceptionType::Interrupt\n+                        } else {\n+                            CpuExceptionType::Reserved\n+                        }\n+                    }\n+                }\n+            }\n \n-macro_rules! define_cpu_exception {\n-    ( $([ $name: ident = $exception_num:tt, $exception_type:tt]),* ) => {\n-        const EXCEPTION_LIST : [CpuException;count_tts!($($name)*)] = [\n-            $($name,)*\n-        ];\n-        $(\n-            #[doc = concat!(\"The \", stringify!($name), \" exception\")]\n-            pub const $name : CpuException = CpuException{\n-                number: $exception_num,\n-                typ: CpuExceptionType::$exception_type,\n-            };\n-        )*\n+            /// Get the exception from the exception number.\n+            pub fn from_num(num: u16) -> Self {\n+                match num {\n+                    $(\n+                        $exception_num => Self::$name,\n+                    )*\n+                    n => CpuException::NotExplicitInISA(n),\n+                }\n+            }\n+        }\n     }\n }\n \n-// We also defined the RESERVED Exception so that we can easily use the index of EXCEPTION_LIST to get the Exception\n define_cpu_exception!(\n-    [DIVIDE_BY_ZERO = 0, Fault],\n-    [DEBUG = 1, FaultOrTrap],\n-    [NON_MASKABLE_INTERRUPT = 2, Interrupt],\n-    [BREAKPOINT = 3, Trap],\n-    [OVERFLOW = 4, Trap],\n-    [BOUND_RANGE_EXCEEDED = 5, Fault],\n-    [INVALID_OPCODE = 6, Fault],\n-    [DEVICE_NOT_AVAILABLE = 7, Fault],\n-    [DOUBLE_FAULT = 8, Abort],\n-    [COPROCESSOR_SEGMENT_OVERRUN = 9, Fault],\n-    [INVAILD_TSS = 10, Fault],\n-    [SEGMENT_NOT_PRESENT = 11, Fault],\n-    [STACK_SEGMENT_FAULT = 12, Fault],\n-    [GENERAL_PROTECTION_FAULT = 13, Fault],\n-    [PAGE_FAULT = 14, Fault],\n-    [RESERVED_15 = 15, Reserved],\n-    [X87_FLOATING_POINT_EXCEPTION = 16, Fault],\n-    [ALIGNMENT_CHECK = 17, Fault],\n-    [MACHINE_CHECK = 18, Abort],\n-    [SIMD_FLOATING_POINT_EXCEPTION = 19, Fault],\n-    [VIRTUALIZATION_EXCEPTION = 20, Fault],\n-    [CONTROL_PROTECTION_EXCEPTION = 21, Fault],\n-    [RESERVED_22 = 22, Reserved],\n-    [RESERVED_23 = 23, Reserved],\n-    [RESERVED_24 = 24, Reserved],\n-    [RESERVED_25 = 25, Reserved],\n-    [RESERVED_26 = 26, Reserved],\n-    [RESERVED_27 = 27, Reserved],\n-    [HYPERVISOR_INJECTION_EXCEPTION = 28, Fault],\n-    [VMM_COMMUNICATION_EXCEPTION = 29, Fault],\n-    [SECURITY_EXCEPTION = 30, Fault],\n-    [RESERVED_31 = 31, Reserved]\n+    // Hardware exceptions\n+    [DivideByZero = 0, Fault],\n+    [Debug = 1, FaultOrTrap],\n+    [NonMaskableInterrupt = 2, Interrupt],\n+    [Breakpoint = 3, Trap],\n+    [Overflow = 4, Trap],\n+    [BoundRangeExceeded = 5, Fault],\n+    [InvalidOpcode = 6, Fault],\n+    [DeviceNotAvailable = 7, Fault],\n+    [DoubleFault = 8, Abort],\n+    [CoprocessorSegmentOverrun = 9, Fault], // Not supported on AMD64\n+    [InvalidTss = 10, Fault],\n+    [SegmentNotPresent = 11, Fault],\n+    [StackSegmentFault = 12, Fault],\n+    [GeneralProtectionFault = 13, Fault],\n+    [PageFault = 14, Fault],\n+    [X87FloatingPointException = 16, Fault],\n+    [AlignmentCheck = 17, Fault],\n+    [MachineCheck = 18, Abort],\n+    [SimdFloatingPointException = 19, Fault],\n+    [VirtualizationException = 20, Fault],\n+    [ControlProtectionException = 21, Fault],\n+    [HypervisorInjectionException = 28, Fault],\n+    [VmmCommunicationException = 29, Fault],\n+    [SecurityException = 30, Fault],\n+    // User-interpreted interrupts\n+    [Syscall = 256, Interrupt]",
+          "body": "I hesitated when implementing it either. I suppose that making it standalone is better"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T01:28:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu.rs",
+          "line": 294,
+          "diff_hunk": "@@ -292,6 +290,8 @@ impl UserContextApiInternal for UserContext {\n         // Go back to user when it is syscall or cpu exception type is an immediately\n         // recoverable Fault or Trap. Otherwise return to handle the exception.\n         let return_reason = loop {\n+            // Make sure that when running the user code, the local interrupt is enabled.\n+            debug_assert!(crate::arch::irq::is_local_enabled());",
+          "body": " I think it's okay to check the IRQ guard here. In that case, the comment should be changed."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-08T15:14:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/exception/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Handles exceptions (including traps, faults or interrupts) across kernel and user space.\n+\n+pub mod handler;",
+          "body": "No need to expose this module as public. The only public API (`in_interrupt_context `) in the module has been re-exported."
+        },
+        {
+          "path": "ostd/src/exception/mod.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Handles exceptions (including traps, faults or interrupts) across kernel and user space.",
+          "body": "Although the current `exception` module includes fault handling logic, it is debatable whether the module should be called `exception`. The reason is that from `ostd` users' perspective, this module does not provide any API to handle faults or traps. It only provides API to handle IRQs directly or a bottom halve mechanism to delay the handling of IRQs--softirqs. Thus, combining traps, faults or interrupts into one module does not make sense to users."
+        },
+        {
+          "path": "ostd/src/sync/rwlock.rs",
+          "line": 194,
+          "diff_hunk": "@@ -191,7 +191,7 @@ impl<T: ?Sized> RwLock<T> {\n     /// does not guarantee any order. Interrupts will automatically be restored\n     /// when acquiring fails.\n     pub fn try_read_irq_disabled(&self) -> Option<RwLockReadGuard<T>> {\n-        let irq_guard = disable_local();\n+        let irq_guard = disable_local_irq();",
+          "body": "Instead of renaming `disable_local` to `disable_local_irq`, we should fix the user code:\r\n\r\n```rust\r\nuse crate::{\r\n    exception::irq,\r\n};\r\n\r\nlet irq_guard = irq::disable_local();\r\n```\r\n\r\nMore generally, the recommended way to use a function `bar` from module `foo` is as follows\r\n\r\n```rust\r\nuse foo::self;\r\n\r\nfoo::bar();\r\n```\r\n\r\nThis way is better than naming `bar` as `foo_bar` and importing the function directly.\r\n\r\n```rust\r\nuse foo::foo_bar;\r\n\r\nfoo_bar();\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process/timer_manager.rs",
+          "line": 77,
+          "diff_hunk": "@@ -76,7 +74,7 @@ fn update_cpu_time() {\n \n /// Registers a function to update the CPU clock in processes and\n /// threads during the system timer interrupt.\n-pub(super) fn init() {\n+pub fn timer_manager_init() {",
+          "body": "The recommended convention is to keep exactly one initialization method named `init` to do any kind of initialization work for a module. From the parent module's perspective, it should not be concerned as to why a sub-module needs to do initialization. So calling it `init` is enough. Furthermore, a module may need to do more initialization as the module grows more complex. Thus, giving its initialization function the most general name `init` is extensible for future needs.\r\n\r\nSo please revert the changes to `process::init` and `timer_manager::init`."
+        },
+        {
+          "path": "ostd/src/exception/mod.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Handles exceptions (including traps, faults or interrupts) across kernel and user space.\n+\n+pub mod handler;\n+mod irq;\n+pub mod softirq;\n+\n+pub use softirq::SoftIrqLine;\n+pub use trapframe::TrapFrame;",
+          "body": "`softirq::SoftIrqLine` should not be re-exported in the same fashion as the external API `trapframe::TrapFrame`."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-09T07:26:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/exception/mod.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Handles exceptions (including traps, faults or interrupts) across kernel and user space.\n+\n+pub mod handler;\n+mod irq;\n+pub mod softirq;\n+\n+pub use softirq::SoftIrqLine;\n+pub use trapframe::TrapFrame;",
+          "body": "I have no opinion on `softirq::SoftIrqLine`, but `trapframe::TrapFrame` is used by the handler API as parameters and used by driver crates. If we do not re-export `trapframe::TrapFrame` the driver crates need to explicitly depend on trapframe. This may lead to inconsistency."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-09T07:29:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/exception/mod.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,22 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Handles exceptions (including traps, faults or interrupts) across kernel and user space.",
+          "body": "It handles faults and traps. The definition is in `ostd::exception::handler`, although private."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-09T08:02:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/process/timer_manager.rs",
+          "line": 77,
+          "diff_hunk": "@@ -76,7 +74,7 @@ fn update_cpu_time() {\n \n /// Registers a function to update the CPU clock in processes and\n /// threads during the system timer interrupt.\n-pub(super) fn init() {\n+pub fn timer_manager_init() {",
+          "body": "`timer_manager::init` need to be called in the thread context while `process::posix_thread::futex::init` needs to be called way earlier. I explicitly separated them and removed `process::init`."
+        }
+      ]
+    }
+  ]
+}
