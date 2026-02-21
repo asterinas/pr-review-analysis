@@ -47,7 +47,7 @@ def list_all_prs() -> list[dict]:
         "pr", "list",
         "--repo", REPO,
         "--state", "all",
-        "--limit", "5000",
+        "--limit", "99999",
         "--json", "number,title,url,author,state,createdAt,mergedAt",
     ])
     return json.loads(raw)

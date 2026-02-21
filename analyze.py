@@ -342,11 +342,6 @@ def top_reviewers(comments):
     return c.most_common(20)
 
 
-def top_reviewed_paths(comments):
-    """Find most-reviewed file paths."""
-    c = Counter(c["path"] for c in comments if c["path"])
-    return c.most_common(30)
-
 
 def analyze():
     print("Loading dataset...")
