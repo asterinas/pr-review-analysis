@@ -2,8 +2,8 @@
 
 Tooling to collect, analyze, and summarize the code review history of
 [asterinas/asterinas](https://github.com/asterinas/asterinas).
-The distilled best practices inform the project's
-[style guidelines](https://asterinas.github.io/book/to-contribute/style-guidelines/).
+The distilled best practices (see [`summary.md`](summary.md)) are part of the
+effort to develop comprehensive code style guidelines for the Asterinas project.
 
 ## Dataset
 
@@ -46,10 +46,11 @@ python analyze.py
 Reads `dataset/*.json`, classifies comments by theme using keyword/pattern
 matching, and writes `analysis.json`.
 
-### 3. Generate a human-readable summary
+### 3. Summarize
 
-The analysis is further distilled into `summary.json` and the final
-`summary.md` — a Markdown document organizing best practices by theme with
+`summary.json` and `summary.md` are produced from `analysis.json` as a
+separate step (not automated by the scripts above). `summary.md` is the
+final human-readable document organizing best practices by theme with
 representative examples from real reviews.
 
 ## Repository layout
