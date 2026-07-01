@@ -1,0 +1,63 @@
+{
+  "number": 3376,
+  "title": "Fix `pidfd_send_signal` rejecting signal 0",
+  "url": "https://github.com/asterinas/asterinas/pull/3376",
+  "author": "Marsman1996",
+  "state": "MERGED",
+  "created_at": "2026-06-11T09:06:14Z",
+  "merged_at": "2026-06-15T09:51:53Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T09:07:15Z",
+      "body": "## Pull request overview\n\n> [!NOTE]\n> Copilot was unable to run its full agentic suite in this review.\n\nAdds support for `pidfd_send_signal(..., sig=0, ...)` (null signal used for existence/permission checks) and introduces a regression test covering this behavior.\n\n**Changes:**\n- Treat `sig_num == 0` as a “no signal” case in `sys_pidfd_send_signal` by passing `None` downstream.\n- Add a regression test that forks a child, opens a pidfd, and verifies `pidfd_send_signal(..., 0, NULL, 0)` succeeds.\n- Add setup/cleanup helpers for the new null-signal test scenario.\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated 5 comments.\n\n| File | Description |\n| ---- | ----------- |\n| test/initramfs/src/regression/process/signal/pidfd_send_signal.c | Adds a new regression test and lifecycle helpers for `sig=0` behavior. |\n| kernel/src/syscall/pidfd_send_signal.rs | Updates syscall implementation to allow `sig=0` by skipping siginfo construction and sending `None` downstream. |\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 154,
+          "diff_hunk": "@@ -121,6 +121,41 @@ FN_SETUP(cleanup_null_info_process)\n }\n END_SETUP()\n \n+/* ==========================\n+ *  Tests for null signal (0)\n+ * ========================== */\n+\n+int null_sig_child_pid;\n+int null_sig_pidfd;\n+\n+FN_SETUP(create_null_sig_process)\n+{\n+\tnull_sig_child_pid = CHECK(fork());\n+\tif (null_sig_child_pid == 0) {\n+\t\twhile (1) {\n+\t\t\tusleep(100);\n+\t\t}\n+\t}\n+\n+\tnull_sig_pidfd = CHECK(pidfd_open(null_sig_child_pid, 0));\n+}\n+END_SETUP()\n+\n+FN_TEST(pidfd_send_signal_null_signal)\n+{\n+\t// Signal 0 is a null signal used for permission/existence checks\n+\tTEST_SUCC(pidfd_send_signal(null_sig_pidfd, 0, NULL, 0));\n+}\n+END_TEST()\n+\n+FN_SETUP(cleanup_null_sig_process)\n+{\n+\tCHECK(kill(null_sig_child_pid, SIGKILL));\n+\tCHECK(waitid(P_PID, null_sig_child_pid, NULL, WEXITED));",
+          "body": "`waitid()` requires a non-NULL `siginfo_t *infop` on Linux; passing `NULL` will fail with `EFAULT`, causing cleanup to error and potentially leak/reap state. Allocate a local `siginfo_t info` and pass `&info` (or switch to `waitpid()` if the siginfo payload isn’t needed)."
+        },
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 137,
+          "diff_hunk": "@@ -121,6 +121,41 @@ FN_SETUP(cleanup_null_info_process)\n }\n END_SETUP()\n \n+/* ==========================\n+ *  Tests for null signal (0)\n+ * ========================== */\n+\n+int null_sig_child_pid;\n+int null_sig_pidfd;\n+\n+FN_SETUP(create_null_sig_process)\n+{\n+\tnull_sig_child_pid = CHECK(fork());\n+\tif (null_sig_child_pid == 0) {\n+\t\twhile (1) {\n+\t\t\tusleep(100);\n+\t\t}",
+          "body": "This creates a tight loop waking every 100µs, which can unnecessarily burn CPU in the test environment. Prefer a blocking primitive like `pause()`/`sigsuspend()` (or a much longer sleep) so the child stays idle until it’s killed."
+        },
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 129,
+          "diff_hunk": "@@ -121,6 +121,41 @@ FN_SETUP(cleanup_null_info_process)\n }\n END_SETUP()\n \n+/* ==========================\n+ *  Tests for null signal (0)\n+ * ========================== */\n+\n+int null_sig_child_pid;\n+int null_sig_pidfd;",
+          "body": "These should use more precise types and limited linkage for test globals: `pid_t` for the child PID, `int` for the pidfd, and `static` to avoid accidental cross-test/translation-unit symbol collisions (especially if the test suite grows or files are linked together in different ways)."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_send_signal.rs",
+          "line": 35,
+          "diff_hunk": "@@ -28,44 +28,54 @@ pub fn sys_pidfd_send_signal(\n     ctx: &Context,\n ) -> Result<SyscallReturn> {\n     let flags = PidfdSendSignalFlags::try_from(flags)?;\n-    let sig_num = SigNum::try_from(sig_num as u8)?;\n+    let sig_num = if sig_num == 0 {\n+        None\n+    } else {\n+        Some(SigNum::try_from(sig_num as u8)?)\n+    };",
+          "body": "With `sig_num == 0`, `info_ptr` is now silently ignored (no read/validation and no `si_code` checks). It would be clearer and more compatible to either (a) explicitly reject `info_ptr != 0` when `sig_num == 0` with `EINVAL`, or (b) document/implement a consistent validation rule for `sig=0` so callers don’t think their provided `siginfo_t` is being honored."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_send_signal.rs",
+          "line": 48,
+          "diff_hunk": "@@ -28,44 +28,54 @@ pub fn sys_pidfd_send_signal(\n     ctx: &Context,\n ) -> Result<SyscallReturn> {\n     let flags = PidfdSendSignalFlags::try_from(flags)?;\n-    let sig_num = SigNum::try_from(sig_num as u8)?;\n+    let sig_num = if sig_num == 0 {\n+        None\n+    } else {\n+        Some(SigNum::try_from(sig_num as u8)?)\n+    };\n     debug!(\n         \"pidfd={}, info_ptr={:#x}, flags={:?}\",\n         pidfd, info_ptr, flags\n     );\n \n-    let siginfo = read_siginfo_from_user(info_ptr, sig_num, ctx)?;\n-    let signal = RawSignal::new(siginfo);\n-\n     let target = get_target_from_pidfd(pidfd, flags, ctx)?;\n \n-    // Only check `si_code` permissions when the user explicitly provided a siginfo.\n-    // When `info_ptr` is `NULL`, the kernel generates the siginfo, so no restriction applies.\n-    if info_ptr != 0 {\n-        let is_self = match &target {\n-            SignalTarget::Thread { tid, tgid: _ } => *tid == ctx.posix_thread.tid(),\n-            SignalTarget::Process { pid } => *pid == ctx.posix_thread.tid(),\n-            SignalTarget::ProcessGroup { pgid: _ } => false,\n-        };\n+    let signal = if let Some(sig_num) = sig_num {\n+        let siginfo = read_siginfo_from_user(info_ptr, sig_num, ctx)?;\n \n-        if !is_self && (siginfo.si_code >= 0 || siginfo.si_code == SI_TKILL) {\n-            return_errno_with_message!(\n-                Errno::EPERM,\n-                \"signals with custom code can only be sent to the current thread/process\"\n-            );\n+        // Only check `si_code` permissions when the user explicitly provided a siginfo.\n+        // When `info_ptr` is `NULL`, the kernel generates the siginfo, so no restriction applies.\n+        if info_ptr != 0 {",
+          "body": "With `sig_num == 0`, `info_ptr` is now silently ignored (no read/validation and no `si_code` checks). It would be clearer and more compatible to either (a) explicitly reject `info_ptr != 0` when `sig_num == 0` with `EINVAL`, or (b) document/implement a consistent validation rule for `sig=0` so callers don’t think their provided `siginfo_t` is being honored."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-15T09:25:31Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-15T09:50:45Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

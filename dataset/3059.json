@@ -1,0 +1,161 @@
+{
+  "number": 3059,
+  "title": "Fix rename subtree check for existing targets",
+  "url": "https://github.com/asterinas/asterinas/pull/3059",
+  "author": "Fischer0522",
+  "state": "MERGED",
+  "created_at": "2026-03-20T08:46:00Z",
+  "merged_at": "2026-03-22T05:10:23Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-20T08:51:42Z",
+      "body": "## Pull request overview\n\nThis PR fixes incorrect subtree-move detection in `sys_renameat2` by switching from string-prefix path comparisons to VFS path-based ancestry checks, preventing valid renames from being incorrectly rejected (notably improving `xfstests` behavior).\n\n**Changes:**\n- Update `sys_renameat2` to resolve the destination parent using `lookup_unresolved_no_follow` and validate subtree relationships using `Path::is_equal_or_descendant_of`.\n- Add `Path::is_equal_or_descendant_of` helper for same-mount ancestry checks.\n- Add an ext2 regression test covering “rename into descendant”, “rename to self”, and a normal rename.\n\n### Reviewed changes\n\nCopilot reviewed 4 out of 4 changed files in this pull request and generated no comments.\n\n| File | Description |\n| ---- | ----------- |\n| test/initramfs/src/apps/fs/run_test.sh | Runs the new ext2 rename subtree regression test in the initramfs test suite. |\n| test/initramfs/src/apps/fs/ext2/rename_subtree.c | Adds coverage for correct EINVAL behavior on subtree renames and success cases for valid renames. |\n| kernel/src/syscall/rename.rs | Reworks destination resolution and replaces fragile string prefix checks with path-based ancestry validation. |\n| kernel/src/fs/vfs/path/mod.rs | Introduces `Path::is_equal_or_descendant_of` to support correct ancestry checks within a mount. |\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": []
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-20T09:39:05Z",
+      "body": "Thanks for fixing this bug!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 225,
+          "diff_hunk": "@@ -219,6 +219,13 @@ impl Path {\n         }\n     }\n \n+    /// Returns whether this path is the same as or a descendant of `ancestor`\n+    /// within the same mount.\n+    pub(crate) fn is_equal_or_descendant_of(&self, ancestor: &Path) -> bool {\n+        Arc::ptr_eq(&self.mount, &ancestor.mount)",
+          "body": "Here can use `self.mount.id() == ancestor.mount.id()`, which is more efficient.\n\nI think you can implement `Eq` for `Mount` to avoid inefficient equality checks in the future."
+        },
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 52,
+          "diff_hunk": "",
+          "body": "Rename `new_dir_path` to `new_parent_path` to keep consistency?"
+        },
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 72,
+          "diff_hunk": "@@ -53,28 +53,30 @@ pub fn sys_renameat2(\n         if old_path.type_() != InodeType::Dir && new_path_name.ends_with('/') {\n             return_errno_with_message!(Errno::EISDIR, \"the new path is a directory\");\n         }\n-        let (new_parent_path_name, new_name) = new_path_name.split_dirname_and_basename()?;\n-        let new_fs_path = FsPath::from_fd_and_path(new_dirfd, new_parent_path_name)?;\n-        (path_resolver.lookup(&new_fs_path)?, new_name)\n+        let new_fs_path = FsPath::from_fd_and_path(new_dirfd, &new_path_name)?;\n+        match path_resolver.lookup_unresolved_no_follow(&new_fs_path)? {\n+            LookupResult::AtParent(parent_result) => parent_result.into_parent_and_basename(),\n+            LookupResult::Resolved(_) => {\n+                // `rename` may target an existing path, so resolve its parent explicitly.\n+                let (new_parent_path_name, new_name) =\n+                    new_path_name.split_dirname_and_basename()?;\n+                let new_parent_fs_path = FsPath::from_fd_and_path(new_dirfd, new_parent_path_name)?;\n+                (\n+                    path_resolver.lookup(&new_parent_fs_path)?,\n+                    new_name.to_string(),\n+                )\n+            }\n+        }\n     };\n \n-    // Check the absolute path\n-    // FIXME: Using string prefix matching to check for path containment is incorrect.\n-    // It doesn't handle path components like '..' or '.' properly.\n-    let old_abs_path = path_resolver.make_abs_path(&old_path).into_string();\n-    let new_abs_path = path_resolver.make_abs_path(&new_dir_path).into_string() + \"/\" + new_name;\n-    if new_abs_path.starts_with(&old_abs_path) {\n-        if new_abs_path.len() == old_abs_path.len() {\n-            return Ok(SyscallReturn::Return(0));\n-        } else {\n-            return_errno_with_message!(\n-                Errno::EINVAL,\n-                \"the new path contains a path prefix of the old path\"\n-            );\n-        }\n+    if old_path.type_() == InodeType::Dir && new_dir_path.is_equal_or_descendant_of(&old_path) {",
+          "body": "Could this cause problems? Currently, `Path`'s `is_equal_or_descendant_of` only checks within the same mount, but subtree relationships can cross mounts."
+        },
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 69,
+          "diff_hunk": "@@ -53,28 +53,30 @@ pub fn sys_renameat2(\n         if old_path.type_() != InodeType::Dir && new_path_name.ends_with('/') {\n             return_errno_with_message!(Errno::EISDIR, \"the new path is a directory\");\n         }\n-        let (new_parent_path_name, new_name) = new_path_name.split_dirname_and_basename()?;\n-        let new_fs_path = FsPath::from_fd_and_path(new_dirfd, new_parent_path_name)?;\n-        (path_resolver.lookup(&new_fs_path)?, new_name)\n+        let new_fs_path = FsPath::from_fd_and_path(new_dirfd, &new_path_name)?;\n+        match path_resolver.lookup_unresolved_no_follow(&new_fs_path)? {\n+            LookupResult::AtParent(parent_result) => parent_result.into_parent_and_basename(),\n+            LookupResult::Resolved(_) => {\n+                // `rename` may target an existing path, so resolve its parent explicitly.\n+                let (new_parent_path_name, new_name) =\n+                    new_path_name.split_dirname_and_basename()?;\n+                let new_parent_fs_path = FsPath::from_fd_and_path(new_dirfd, new_parent_path_name)?;\n+                (\n+                    path_resolver.lookup(&new_parent_fs_path)?,\n+                    new_name.to_string(),\n+                )\n+            }\n+        }",
+          "body": "Regarding the change to obtain `(new_dir_path, new_name)`, I feel there's no logical difference. I think the original implementation is more concise, so what's the reason for this change?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-20T10:39:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 69,
+          "diff_hunk": "@@ -53,28 +53,30 @@ pub fn sys_renameat2(\n         if old_path.type_() != InodeType::Dir && new_path_name.ends_with('/') {\n             return_errno_with_message!(Errno::EISDIR, \"the new path is a directory\");\n         }\n-        let (new_parent_path_name, new_name) = new_path_name.split_dirname_and_basename()?;\n-        let new_fs_path = FsPath::from_fd_and_path(new_dirfd, new_parent_path_name)?;\n-        (path_resolver.lookup(&new_fs_path)?, new_name)\n+        let new_fs_path = FsPath::from_fd_and_path(new_dirfd, &new_path_name)?;\n+        match path_resolver.lookup_unresolved_no_follow(&new_fs_path)? {\n+            LookupResult::AtParent(parent_result) => parent_result.into_parent_and_basename(),\n+            LookupResult::Resolved(_) => {\n+                // `rename` may target an existing path, so resolve its parent explicitly.\n+                let (new_parent_path_name, new_name) =\n+                    new_path_name.split_dirname_and_basename()?;\n+                let new_parent_fs_path = FsPath::from_fd_and_path(new_dirfd, new_parent_path_name)?;\n+                (\n+                    path_resolver.lookup(&new_parent_fs_path)?,\n+                    new_name.to_string(),\n+                )\n+            }\n+        }",
+          "body": "Same question. It almost looks like an unrelated change. If the old code is problematic, add a separate bugfix commit. If the old code is correct, then why abandon the shorter version in favor of a longer version?"
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-20T10:55:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 69,
+          "diff_hunk": "@@ -53,28 +53,30 @@ pub fn sys_renameat2(\n         if old_path.type_() != InodeType::Dir && new_path_name.ends_with('/') {\n             return_errno_with_message!(Errno::EISDIR, \"the new path is a directory\");\n         }\n-        let (new_parent_path_name, new_name) = new_path_name.split_dirname_and_basename()?;\n-        let new_fs_path = FsPath::from_fd_and_path(new_dirfd, new_parent_path_name)?;\n-        (path_resolver.lookup(&new_fs_path)?, new_name)\n+        let new_fs_path = FsPath::from_fd_and_path(new_dirfd, &new_path_name)?;\n+        match path_resolver.lookup_unresolved_no_follow(&new_fs_path)? {\n+            LookupResult::AtParent(parent_result) => parent_result.into_parent_and_basename(),\n+            LookupResult::Resolved(_) => {\n+                // `rename` may target an existing path, so resolve its parent explicitly.\n+                let (new_parent_path_name, new_name) =\n+                    new_path_name.split_dirname_and_basename()?;\n+                let new_parent_fs_path = FsPath::from_fd_and_path(new_dirfd, new_parent_path_name)?;\n+                (\n+                    path_resolver.lookup(&new_parent_fs_path)?,\n+                    new_name.to_string(),\n+                )\n+            }\n+        }",
+          "body": "I checked the conversation in the last PR that related to this(#2794). I saw that @tatetian mentioned using the lookup_unresolved-family API.\r\n> Instead, the lookup_unresolved-family API should be used to obtain the Path object for the new parent directory (say, new_dir_path) and then check if new_dir_path.is_equal_or_descendant_of(old_dir_path) returns true. The is_equal_or_descendant_of method needs to be added to Path.\r\n\r\nBut I agree that this is an unrelated change. I have already rolled back to the original version."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-20T11:01:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 224,
+          "diff_hunk": "@@ -219,6 +219,13 @@ impl Path {\n         }\n     }\n \n+    /// Returns whether this path is the same as or a descendant of `ancestor`\n+    /// within the same mount.\n+    pub(crate) fn is_equal_or_descendant_of(&self, ancestor: &Path) -> bool {",
+          "body": "**`pub(crate)` vs `pub`**: The kernel crate has no downstream user crates, so `pub` and `pub(crate)` are functionally identical. Other methods in this module already use `pub`, so `pub(crate)` here is inconsistent without providing any extra protection."
+        },
+        {
+          "path": "test/initramfs/src/apps/fs/ext2/rename.c",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,109 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <errno.h>\n+#include <fcntl.h>\n+#include <sys/mount.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define RENAME_ROOT \"/ext2/rename_subtree_root\"\n+#define RENAME_CHILD \"/ext2/rename_subtree_root/child\"\n+#define RENAME_CHILD_RENAMED \"/ext2/rename_subtree_root/child_rename\"\n+#define RENAME_MOUNT \"/ext2/rename_subtree_root/mnt\"\n+#define RENAME_MOUNT_TARGET \"/ext2/rename_subtree_root/mnt/child_rename\"\n+#define RENAME_GRANDCHILD \"/ext2/rename_subtree_root/child/grandchild\"\n+#define RENAME_GRANDCHILD_RENAMED \\\n+\t\"/ext2/rename_subtree_root/child_rename/grandchild\"\n+#define RENAME_TARGET \"/ext2/rename_subtree_root/child/grandchild/moved\"",
+          "body": "**Duplicated path prefix and opaque names**: The string `\"/ext2/rename_subtree_root\"` is repeated in every macro (now 8 times), and the names describe tree depth rather than the relationship being tested. Consider building the paths via C string concatenation and choosing names that make each test's intent obvious:\r\n\r\n```c\r\n#define BASE_DIR              \"/ext2/rename_test\"\r\n#define DIR                   BASE_DIR \"/dir\"\r\n#define DIR_RENAMED           BASE_DIR \"/dir_renamed\"\r\n#define DIR_CHILD             DIR \"/child\"\r\n#define DIR_GRANDCHILD        DIR \"/child/grandchild\"\r\n\r\n#define DIR_RENAMED_CHILD     DIR_RENAMED \"/child\"\r\n#define CROSS_MOUNT_DIR       BASE_DIR \"/mnt\"\r\n#define CROSS_MOUNT_DIR_CHILD CROSS_MOUNT_DIR \"/child\"\r\n```\r\n\r\nWith these names, `rename(DIR, DIR_GRANDCHILD)` immediately signals \"rename into own subtree,\" `rename(DIR, DIR_RENAMED)` reads as a sibling rename, and `rename(DIR, CROSS_MOUNT_DIR)` makes the mount-crossing scenario clear."
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-20T11:35:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 224,
+          "diff_hunk": "@@ -219,6 +219,13 @@ impl Path {\n         }\n     }\n \n+    /// Returns whether this path is the same as or a descendant of `ancestor`\n+    /// within the same mount.\n+    pub(crate) fn is_equal_or_descendant_of(&self, ancestor: &Path) -> bool {",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-20T11:37:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/fs/ext2/rename.c",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,109 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <errno.h>\n+#include <fcntl.h>\n+#include <sys/mount.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define RENAME_ROOT \"/ext2/rename_subtree_root\"\n+#define RENAME_CHILD \"/ext2/rename_subtree_root/child\"\n+#define RENAME_CHILD_RENAMED \"/ext2/rename_subtree_root/child_rename\"\n+#define RENAME_MOUNT \"/ext2/rename_subtree_root/mnt\"\n+#define RENAME_MOUNT_TARGET \"/ext2/rename_subtree_root/mnt/child_rename\"\n+#define RENAME_GRANDCHILD \"/ext2/rename_subtree_root/child/grandchild\"\n+#define RENAME_GRANDCHILD_RENAMED \\\n+\t\"/ext2/rename_subtree_root/child_rename/grandchild\"\n+#define RENAME_TARGET \"/ext2/rename_subtree_root/child/grandchild/moved\"",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-03-21T05:04:31Z",
+      "body": "Only a small nit, otherwise LGTM!",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/fs/run_test.sh",
+          "line": 91,
+          "diff_hunk": "@@ -89,6 +89,7 @@ echo \"Start ext2 fs test......\"\n test_ext2 \"/ext2\" \"test_file.txt\"\n ./ext2/mknod\n ./ext2/rmdir\n+./ext2/rename",
+          "body": "Arrange tests in alphabetical order."
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-21T07:42:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/fs/run_test.sh",
+          "line": 91,
+          "diff_hunk": "@@ -89,6 +89,7 @@ echo \"Start ext2 fs test......\"\n test_ext2 \"/ext2\" \"test_file.txt\"\n ./ext2/mknod\n ./ext2/rmdir\n+./ext2/rename",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-03-22T05:10:16Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

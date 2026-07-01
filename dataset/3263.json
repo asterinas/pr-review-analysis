@@ -1,0 +1,147 @@
+{
+  "number": 3263,
+  "title": "Overhaul mount ID allocation: drop upper bound, add unique IDs",
+  "url": "https://github.com/asterinas/asterinas/pull/3263",
+  "author": "avasummer",
+  "state": "OPEN",
+  "created_at": "2026-05-22T15:10:50Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-23T07:48:19Z",
+      "body": "Thanks for following up with your previous PR. And I really appreciate it. ",
+      "comments": [
+        {
+          "path": "ostd/libs/id-alloc/src/lib.rs",
+          "line": 177,
+          "diff_hunk": "@@ -169,9 +172,71 @@ impl Debug for IdAlloc {\n     }\n }\n \n+/// A sparse `u32` ID allocator over a configurable `[min, max]` range.\n+#[derive(Clone, Debug)]\n+pub struct SparseIdAlloc {",
+          "body": "Per the [framekernel](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html#requirements-for-the-os-framework) architecture, the complexity of OSTD is ought to be kept minimal. This means if a module can be extract out of OSTD without compromising functionality and efficiency, then it should be moved out. I can't see why `SparseIdAlloc` should be implemented as a library that the OSTD relies on. `IdAlloc` is an OSTD library because OSTD needs basic ID allocator. But all current users of `SparseIdAlloc` live outside OSTD. So `SparseIdAlloc` should also be implemented outside OSTD."
+        },
+        {
+          "path": "ostd/libs/id-alloc/src/lib.rs",
+          "line": 181,
+          "diff_hunk": "@@ -169,9 +172,71 @@ impl Debug for IdAlloc {\n     }\n }\n \n+/// A sparse `u32` ID allocator over a configurable `[min, max]` range.\n+#[derive(Clone, Debug)]\n+pub struct SparseIdAlloc {\n+    min: u32,\n+    max: u32,\n+    next_id: Option<u32>,\n+    freed: BTreeSet<u32>,",
+          "body": "It is ok to consume memory space in $O(N)$ complexity, where $N$ is the number of allocated IDs. But consuming $O(N)$ complexity, where $N$ is the number of free IDs, is unreasonable. So the field should be `allocated: BTreeSet<u32>`.\r\n\r\n---\r\n\r\nThis `SparseIdAlloc` needs to reuse previously-freed IDs, but does it need to use the minimum available free IDs? This is user-visible behavior. You better document this behavior in the doc comments of this type and make sure that the Linux-compatible kernel user code (e.g., mount IDs) want this behavior.\r\n\r\n---\r\n\r\nAt a high level, we are keeping an allocation (or free) bitmap. Yes, it is a sparse bitmap. The most space-efficient data structure for a sparse bitmap is XArray (a radix tree). [XArray](https://github.com/asterinas/asterinas/tree/main/kernel/libs/xarray) is already provided as a kernel library, but there is a problem: currently its leaf nodes can only store pointers, not values. As such, the current `XArray` can only be used as a sparse key-pointer map, not a sparse bitmap. `XArray` as a sparse bitmap could find use cases beyond managing mount IDs. For example, it is common in file systems to manage a large amount of IDs for objects like inodes and blocks. So I think it would be highly useful to extend `Xarray` so that it can support both `XArray<P: NonNullPtr>` and `XArray<u64>`. There could be some non-trivial design to achieve this goal. Feel like to take on this challenge?\r\n\r\nSince this is mostly an optimization, it is ok to extend Xarray in a followup PR."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 38,
+          "diff_hunk": "@@ -34,6 +34,12 @@ pub struct MountNamespace {\n     owner: Arc<UserNamespace>,\n     /// The stashed dentry in nsfs.\n     stashed_dentry: StashedDentry,\n+    /// Live mounts that belong to this namespace, keyed by [`Mount::unique_id`].\n+    ///\n+    /// Mirrors Linux's per-namespace `mnt_namespace->mounts` rb-tree.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/mount.h#L14>\n+    mounts: SpinLock<BTreeMap<u64, Weak<Mount>>>,",
+          "body": "Consider adding the `listmount` syscall as a user of this map. Otherwise, this map would be introduced without any real user code."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 71,
+          "diff_hunk": "@@ -45,29 +45,38 @@ pub enum MountPropType {\n     // TODO: Implement other propagation types.\n }\n \n-static ID_ALLOCATOR: Once<SpinLock<IdAlloc>> = Once::new();\n+/// Recyclable 32-bit mount IDs.\n+/// `0` is reserved as the invalid mount ID. Exhaustion returns `ENOSPC`.\n+/// Leaf lock; no other lock may be acquired while this is held.\n+static MOUNT_ID_ALLOCATOR: Once<SpinLock<SparseIdAlloc>> = Once::new();\n \n-/// The reserved mount ID, which represents an invalid mount.\n-static RESERVED_MOUNT_ID: usize = 0;\n+/// Keeps `unique_id` above the recyclable `id` range so the two ID spaces\n+/// never numerically overlap.\n+/// Mirrors Linux's `MNT_UNIQUE_ID_OFFSET`.\n+/// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/namespace.c#L73>\n+const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;\n \n-pub(super) fn init() {\n-    // TODO: Make it configurable.\n-    const MAX_MOUNT_NUM: usize = 10000;\n-\n-    let mut id_allocator = IdAlloc::with_capacity(MAX_MOUNT_NUM);\n-    let _ = id_allocator.alloc_specific(RESERVED_MOUNT_ID).unwrap(); // Reserve mount ID 0.\n+/// Monotonically increasing 64-bit unique mount IDs.\n+static UNIQUE_ID_COUNTER: AtomicU64 = AtomicU64::new(MNT_UNIQUE_ID_OFFSET + 1);\n \n-    ID_ALLOCATOR.call_once(|| SpinLock::new(id_allocator));\n+pub(super) fn init() {\n+    // `[1, i32::MAX]` matches Linux's `mnt_id_xa` range `XA_LIMIT(1, INT_MAX)`,\n+    // so values fit a signed 32-bit slot in `/proc/.../mountinfo` and\n+    // `STATX_MNT_ID`'s legacy semantics.\n+    // Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/namespace.c#L282>\n+    MOUNT_ID_ALLOCATOR.call_once(|| SpinLock::new(SparseIdAlloc::new(1, i32::MAX as u32)));\n }\n \n-/// Allocates a new mount ID from the global pool.\n-fn alloc_mount_id() -> Result<usize> {\n-    ID_ALLOCATOR\n+/// Allocates the `(id, unique_id)` pair for a new mount.\n+fn alloc_mount_id() -> Result<(u32, u64)> {",
+          "body": "I suggest introducing a new type:\r\n\r\n```rust\r\npub MountId {\r\n    recyclable_id: u32,\r\n    unique_id: u64,\r\n}\r\n\r\nimpl MountId {\r\n    pub fn alloc() -> Option<Self> { ... }\r\n\r\n    pub fn recyclable_id(&self) -> u32 { ... }\r\n\r\n    pub fn unique_id(&self) -> u64 { ... }\r\n}\r\n\r\nimpl Drop for MountId { ... }\r\n```\r\n\r\nThe `Mount` struct can then (1) include this struct rather than two separate values, and (2) enjoy RAII rather than manually deallocating IDs."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 319,
+          "diff_hunk": "@@ -259,14 +273,27 @@ impl Mount {\n             mnt_ns,\n             flags: AtomicPerMountFlags::new(flags),\n             this: weak_self.clone(),\n-        }))\n+        });\n+        // `upgrade` returns `None` for pseudo mounts (no namespace) and for\n+        // mounts still being built by `MountNamespace::new_with_root` (the\n+        // namespace is a `UniqueArc` at that point). The latter are\n+        // registered by `new_with_root` after the namespace is finalized.\n+        if let Some(ns) = mount.mnt_ns.upgrade() {\n+            ns.register_mount(&mount);\n+        }\n+        Ok(mount)\n     }\n \n-    /// Gets the mount ID.\n-    pub fn id(&self) -> usize {\n+    /// Gets the recyclable 32-bit mount ID.\n+    pub fn id(&self) -> u32 {",
+          "body": "Maybe calling it `recyclable_id` would be better to emphasize the fact that there are two kinds of IDs and this method only returns the recyclable one. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-23T18:01:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 41,
+          "diff_hunk": "@@ -34,6 +34,12 @@ pub struct MountNamespace {\n     owner: Arc<UserNamespace>,\n     /// The stashed dentry in nsfs.\n     stashed_dentry: StashedDentry,\n+    /// Live mounts that belong to this namespace, keyed by [`Mount::unique_id`].\n+    ///\n+    /// Mirrors Linux's per-namespace `mnt_namespace->mounts` rb-tree.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/mount.h#L14>",
+          "body": "I don't think we should write comments / reference link like this. Aligning the internal structures to Linux is a non-goal."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 55,
+          "diff_hunk": "@@ -45,29 +45,38 @@ pub enum MountPropType {\n     // TODO: Implement other propagation types.\n }\n \n-static ID_ALLOCATOR: Once<SpinLock<IdAlloc>> = Once::new();\n+/// Recyclable 32-bit mount IDs.\n+/// `0` is reserved as the invalid mount ID. Exhaustion returns `ENOSPC`.\n+/// Leaf lock; no other lock may be acquired while this is held.\n+static MOUNT_ID_ALLOCATOR: Once<SpinLock<SparseIdAlloc>> = Once::new();\n \n-/// The reserved mount ID, which represents an invalid mount.\n-static RESERVED_MOUNT_ID: usize = 0;\n+/// Keeps `unique_id` above the recyclable `id` range so the two ID spaces\n+/// never numerically overlap.\n+/// Mirrors Linux's `MNT_UNIQUE_ID_OFFSET`.",
+          "body": "Add some blank lines. The first line should be a summary line and should be a noun for static constants.\r\n```rust\r\n/// 32-bit recyclable mount IDs.\r\n///\r\n/// `0` is reserved as the invalid mount ID. Exhaustion returns `ENOSPC`.\r\n/// The lock is a leaf lock; no other lock may be acquired while this is held.\r\nstatic MOUNT_ID_ALLOCATOR: Once<SpinLock<SparseIdAlloc>> = Once::new();\r\n\r\n/// An offset from which 64-bit unique mount IDs start.\r\n///\r\n/// The offset keeps the unique ID above the recyclable ID range, ensuring\r\n/// the two ID spaces never overlap numerically.\r\n/// \r\n/// This value is chosen to align with Linux.\r\n/// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/namespace.c#L73>\r\nconst MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/statx.rs",
+          "line": 141,
+          "diff_hunk": "@@ -138,9 +138,23 @@ impl Statx {\n             stx_attributes |= STATX_ATTR_MOUNT_ROOT;\n         }\n \n+        // Mirrors Linux's `vfs_statx_path` selection on `STATX_MNT_ID_UNIQUE`.",
+          "body": "Say the behavior. Mentioning Linux method name provides no real value. Readers can check the Linux implemenation via the link.\n```rust\n        // If `STATX_MNT_ID_UNIQUE` is specified, a 64-bit unique ID is provided\n        // instead of a 32-bit recyclable ID.\n        // Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/stat.c#L303>\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "avasummer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-25T16:20:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 319,
+          "diff_hunk": "@@ -259,14 +273,27 @@ impl Mount {\n             mnt_ns,\n             flags: AtomicPerMountFlags::new(flags),\n             this: weak_self.clone(),\n-        }))\n+        });\n+        // `upgrade` returns `None` for pseudo mounts (no namespace) and for\n+        // mounts still being built by `MountNamespace::new_with_root` (the\n+        // namespace is a `UniqueArc` at that point). The latter are\n+        // registered by `new_with_root` after the namespace is finalized.\n+        if let Some(ns) = mount.mnt_ns.upgrade() {\n+            ns.register_mount(&mount);\n+        }\n+        Ok(mount)\n     }\n \n-    /// Gets the mount ID.\n-    pub fn id(&self) -> usize {\n+    /// Gets the recyclable 32-bit mount ID.\n+    pub fn id(&self) -> u32 {",
+          "body": "Considered this — I lean toward keeping Mount::id() to mirror Linux's mnt_id / mnt_id_unique asymmetry. Call-site comparisons like self.mount.id() == other.mount.id() stay clearer; using a \"recyclable\" id as an identity key would read against itself. The distinction still lives on the MountId field (recyclable_id: u32) and in Mount::id()'s doc, with Mount::unique_id() next to it making both kinds visible. What do you think? :)"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-26T06:47:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 319,
+          "diff_hunk": "@@ -259,14 +273,27 @@ impl Mount {\n             mnt_ns,\n             flags: AtomicPerMountFlags::new(flags),\n             this: weak_self.clone(),\n-        }))\n+        });\n+        // `upgrade` returns `None` for pseudo mounts (no namespace) and for\n+        // mounts still being built by `MountNamespace::new_with_root` (the\n+        // namespace is a `UniqueArc` at that point). The latter are\n+        // registered by `new_with_root` after the namespace is finalized.\n+        if let Some(ns) = mount.mnt_ns.upgrade() {\n+            ns.register_mount(&mount);\n+        }\n+        Ok(mount)\n     }\n \n-    /// Gets the mount ID.\n-    pub fn id(&self) -> usize {\n+    /// Gets the recyclable 32-bit mount ID.\n+    pub fn id(&self) -> u32 {",
+          "body": "I am still leaning toward `recyclable_id` (or `legacy_id`), but this is just a personal preference. If you think calling `id` is better, then so be it 😄 "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-24T05:05:57Z",
+      "body": "Thanks for revising this PR. This PR looks in a good shape. I only found a major issue (about `SparseIdAlloc`) the and a few minor issues.",
+      "comments": [
+        {
+          "path": "kernel/libs/sparse-id-alloc/src/lib.rs",
+          "line": 25,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#![cfg_attr(not(test), no_std)]\n+#![deny(unsafe_code)]\n+\n+extern crate alloc;\n+\n+use alloc::collections::BTreeSet;\n+\n+/// A sparse `u32` ID allocator over a configurable `[min, max]` range.\n+///\n+/// # Allocation policy\n+///\n+/// IDs are issued in increasing order starting from `min`. Freed IDs\n+/// are not immediately reused; the allocator advances its watermark\n+/// past them so that every newly issued ID is greater than every\n+/// previously issued one while fresh IDs remain. Once the watermark\n+/// has covered the entire range, [`Self::alloc`] returns the smallest\n+/// unallocated ID in `[min, max]`, or `None` when every ID is in use.\n+#[derive(Clone, Debug)]\n+pub struct SparseIdAlloc {\n+    min: u32,\n+    max: u32,\n+    /// Next never-issued ID. `None` once the watermark has passed `max`.\n+    next_id: Option<u32>,",
+          "body": "The allocation strategy is hybrid: at first, it allocates\n\n> IDs are issued in increasing order starting from `min`\n\nthen \n\n> Once the watermark has covered the entire range, [`Self::alloc`] returns the smallest unallocated ID in `[min, max]`.\n\nThis hybrid strategy is weird to me. In the first phase, the strategy keeps the monotonicity of allocated IDs, in the second phase, it gives up the monotonicity completely.\n\nA more natural strategy would be an unified approach:\n\n> Always allocate the smallest free ID that is greater than the previously-allocated ID.\n\nIf there no free IDs greater than the previously-allocated ID, then take (min - 1) as if it is the previously-allocated ID to search for free IDs from the beginning. This unified approach tries its best to keep the monotonicity of allocated IDs, which reduces the odds of the userspace getting confused with reused IDs.\n\nSince the ID allocation strategy is visible to the userspace, could you dig into Linux's implementation?"
+        },
+        {
+          "path": "kernel/libs/sparse-id-alloc/src/lib.rs",
+          "line": 36,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#![cfg_attr(not(test), no_std)]\n+#![deny(unsafe_code)]\n+\n+extern crate alloc;\n+\n+use alloc::collections::BTreeSet;\n+\n+/// A sparse `u32` ID allocator over a configurable `[min, max]` range.\n+///\n+/// # Allocation policy\n+///\n+/// IDs are issued in increasing order starting from `min`. Freed IDs\n+/// are not immediately reused; the allocator advances its watermark\n+/// past them so that every newly issued ID is greater than every\n+/// previously issued one while fresh IDs remain. Once the watermark\n+/// has covered the entire range, [`Self::alloc`] returns the smallest\n+/// unallocated ID in `[min, max]`, or `None` when every ID is in use.\n+#[derive(Clone, Debug)]\n+pub struct SparseIdAlloc {\n+    min: u32,\n+    max: u32,\n+    /// Next never-issued ID. `None` once the watermark has passed `max`.\n+    next_id: Option<u32>,\n+    allocated: BTreeSet<u32>,\n+}\n+\n+impl SparseIdAlloc {\n+    /// Creates a new allocator that hands out IDs from the inclusive range\n+    /// `[min, max]`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// Panics if `min > max`.\n+    pub fn new(min: u32, max: u32) -> Self {",
+          "body": "If a constructor method can be marked `const`, then do so. This allows for defining a static variable of this type.\n\n---\n\nInterestingly, I wrote the above suggestion when reviewing the first commit. Then, when I did the second commit, such a use case indeed emerged:\n\n```rust\nstatic MOUNT_ID_ALLOCATOR: Once<SpinLock<SparseIdAlloc>> = Once::new();\n```\n\nIf `SparseIdAlloc::new` is const, then you can write:\n\n```rust\nstatic MOUNT_ID_ALLOCATOR: SpinLock<SparseIdAlloc> = {\n    let id_alloc = SparseIdAlloc::new(1, i32::max() as u32);\n    SpinLock::new(id_alloc);\n};\n```\n\nThis is a bit of more efficient as it avoids runtime check to see if the variable is initialized."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 64,
+          "diff_hunk": "@@ -45,29 +45,72 @@ pub enum MountPropType {\n     // TODO: Implement other propagation types.\n }\n \n-static ID_ALLOCATOR: Once<SpinLock<IdAlloc>> = Once::new();\n+/// 32-bit recyclable mount IDs.\n+///\n+/// `0` is reserved as the invalid mount ID. Exhaustion returns `ENOSPC`.\n+/// The lock is a leaf lock; no other lock may be acquired while this is held.\n+static MOUNT_ID_ALLOCATOR: Once<SpinLock<SparseIdAlloc>> = Once::new();\n \n-/// The reserved mount ID, which represents an invalid mount.\n-static RESERVED_MOUNT_ID: usize = 0;\n+/// An offset from which 64-bit unique mount IDs start.\n+///\n+/// The offset keeps the unique ID above the recyclable ID range, ensuring\n+/// the two ID spaces never overlap numerically.\n+///\n+/// This value is chosen to align with Linux.\n+/// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/namespace.c#L73>\n+const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;\n+\n+/// Monotonically increasing 64-bit unique mount IDs.\n+static UNIQUE_ID_COUNTER: AtomicU64 = AtomicU64::new(MNT_UNIQUE_ID_OFFSET + 1);",
+          "body": "This is not a \"counter\" as it does not reflect the count of unique IDs. Rename it `NEXT_FREE_UNIQUE_ID`."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 61,
+          "diff_hunk": "@@ -45,29 +45,72 @@ pub enum MountPropType {\n     // TODO: Implement other propagation types.\n }\n \n-static ID_ALLOCATOR: Once<SpinLock<IdAlloc>> = Once::new();\n+/// 32-bit recyclable mount IDs.\n+///\n+/// `0` is reserved as the invalid mount ID. Exhaustion returns `ENOSPC`.\n+/// The lock is a leaf lock; no other lock may be acquired while this is held.\n+static MOUNT_ID_ALLOCATOR: Once<SpinLock<SparseIdAlloc>> = Once::new();\n \n-/// The reserved mount ID, which represents an invalid mount.\n-static RESERVED_MOUNT_ID: usize = 0;\n+/// An offset from which 64-bit unique mount IDs start.\n+///\n+/// The offset keeps the unique ID above the recyclable ID range, ensuring\n+/// the two ID spaces never overlap numerically.\n+///\n+/// This value is chosen to align with Linux.\n+/// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/namespace.c#L73>\n+const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;",
+          "body": "Why defining `MNT_UNIQUE_ID_OFFSET` as `1 << 31` then `UNIQUE_ID_COUNTER` as `1 << 31 + `? Why not simply define `MNT_UNIQUE_ID_MIN` as `1 << 31 + 1`? This avoid the potential off-by-one mistake.\n\nIn addition, the `Mount::unique_id` method returns the 64-bit value of the unique mount ID. So as part of the contract of `unique_id` method, the method should state that the unique ID is allocated starting from `MNT_UNIQUE_ID_MIN`, rather than 0 or 1. This point would be unobvious without explicit documentation."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 170,
+          "diff_hunk": "@@ -129,6 +137,45 @@ impl MountNamespace {\n         })\n     }\n \n+    /// Records that `mount` is now part of this namespace's mount tree.\n+    pub(super) fn register_mount(&self, mount: &Arc<Mount>) {\n+        self.mounts\n+            .lock()\n+            .insert(mount.unique_id(), Arc::downgrade(mount));\n+    }\n+\n+    /// Removes `unique_id` from this namespace's lookup table.\n+    pub(super) fn deregister_mount(&self, unique_id: u64) {\n+        self.mounts.lock().remove(&unique_id);\n+    }\n+\n+    /// Looks up a live mount in this namespace by its unique 64-bit ID.\n+    ///\n+    /// No recyclable-`id` counterpart exists: the 32-bit ID space is reused\n+    /// on drop, so a keyed lookup would race the next allocation.\n+    #[expect(\n+        dead_code,\n+        reason = \"no in-tree consumer yet; staged for statmount/listmount\"\n+    )]\n+    pub fn lookup_by_unique_id(&self, unique_id: u64) -> Option<Arc<Mount>> {\n+        self.mounts.lock().get(&unique_id).and_then(Weak::upgrade)\n+    }\n+\n+    /// Walks the in-place mount tree and registers every mount in\n+    /// [`Self::mounts`].\n+    ///\n+    /// The `children` read guard is released before the next iteration so\n+    /// that `register_mount` (which takes `mounts.lock`) is never called\n+    /// under a per-`Mount` lock.\n+    fn register_existing_mount_tree(self: &Arc<Self>) {",
+          "body": "This function is vulnerable to a race condition where concurrent reader tries to inspect the mounts in the mount namespace. Because this function as a whole is not protected with a lock, the concurrent reader might see some mounts registered, while some are not. Rather than calling `register_mount` repeatedly, the method should acquire the guard from `self.mounts.lock()` at the beginning of this method."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 170,
+          "diff_hunk": "@@ -153,14 +153,52 @@ impl MountNamespace {\n     ///\n     /// No recyclable-`id` counterpart exists: the 32-bit ID space is reused\n     /// on drop, so a keyed lookup would race the next allocation.\n-    #[expect(\n-        dead_code,\n-        reason = \"no in-tree consumer yet; staged for statmount/listmount\"\n-    )]\n     pub fn lookup_by_unique_id(&self, unique_id: u64) -> Option<Arc<Mount>> {\n         self.mounts.lock().get(&unique_id).and_then(Weak::upgrade)\n     }\n \n+    /// Returns the unique IDs of mounts in this namespace that are strict\n+    /// descendants of `parent`, ordered by `unique_id`.\n+    ///\n+    /// `after` is exclusive: entries with `unique_id == after` are skipped;\n+    /// passing `0` yields the whole namespace. With `reverse = true` the order\n+    /// is reversed and `after` becomes the strict upper bound. At most `limit`\n+    /// IDs are returned.\n+    ///\n+    /// Ancestry is checked outside the `mounts` lock so that the per-`Mount`\n+    /// parent locks are never acquired while the table lock is held.\n+    pub fn descendant_ids_of(",
+          "body": "This API has been hardwired to satisfy the semantics of the syscall. A more desirable design is to this API _flexible_. For example, this method can be defined to \n\n```rust\npub fn child_mounts_of(\n    &self,\n    parent: &Arc<Mount>,\n) -> impl Iterator<Arc<Mount>> {\n    ...\n}\n```\n\nThe caller can use the iterator to limit, reverse, or filter `Mount` objects as the caller wants."
+        }
+      ]
+    }
+  ]
+}

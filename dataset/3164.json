@@ -1,0 +1,407 @@
+{
+  "number": 3164,
+  "title": "Set `procfs` `fd` ownership from task credentials",
+  "url": "https://github.com/asterinas/asterinas/pull/3164",
+  "author": "taosue",
+  "state": "MERGED",
+  "created_at": "2026-04-21T06:54:59Z",
+  "merged_at": "2026-05-11T06:02:58Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-21T07:01:10Z",
+      "body": "## Pull request overview\n\nThis PR updates procfs `/proc/[pid]/fd*` inode ownership to match the target task’s filesystem credentials (fsuid/fsgid), aligning permission behavior with Linux—particularly after UID/GID transitions—so processes can continue accessing `/proc/self/fd`-based paths.\n\n**Changes:**\n- Set `/proc/[pid]/fd` (and `/proc/[pid]/fdinfo`) directory inode owner/group from the target thread’s credentials at instantiation time.\n- Set `/proc/[pid]/fd/<n>` and `/proc/[pid]/fdinfo/<n>` inode owner/group from the target thread’s credentials at instantiation time.\n- Add an initramfs regression test covering “open inherited FIFO via `/proc/self/fd/<fd>` after setresuid/setresgid”.\n\n### Reviewed changes\n\nCopilot reviewed 3 out of 3 changed files in this pull request and generated no comments.\n\n| File | Description |\n| ---- | ----------- |\n| test/initramfs/src/regression/fs/run_test.sh | Adds the new procfs regression test to the initramfs test run list. |\n| test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c | New regression test that reproduces the permission failure after setid and validates the corrected behavior. |\n| kernel/src/fs/fs_impls/procfs/pid/task/fd.rs | Updates procfs fd/fdinfo inode ownership (dir + entries) to use target task fsuid/fsgid. |\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": []
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-27T11:49:15Z",
+      "body": "Thanks for fixing this problem!",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\t// `mkfifo` applies `umask`, which may remove the permissions for others.\n+\t// The child must still be able to reopen this FIFO after changing its ID.\n+\tTEST_SUCC(chmod(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint reopened_fd;\n+\n+\t\tCHECK(close(ready_pipe[0]));\n+\t\tCHECK(setresgid(65535, 65535, 65535));\n+\t\tCHECK(setresuid(65535, 65535, 65535));\n+\n+\t\treopened_fd = CHECK(\n+\t\t\topen(proc_fd_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK));\n+\t\tCHECK_WITH(fcntl(reopened_fd, F_SETFL,\n+\t\t\t\t fcntl(reopened_fd, F_GETFL) & ~O_NONBLOCK),\n+\t\t\t   _ret != -1);",
+          "body": "I do not see any test coverage for the changes you made to `/proc/pid/fd`. Since you have reset the owner and GID of the files under `/proc/pid/fd`, here is what I would expect the tests to verify:\n\n1. The parent process creates a file, so the file's owner is 0.\n2. The child process calls setuid, so its UID is no longer 0.\n3. The child process opens the file and obtains a file descriptor.\n4. The child process reopens the file via `/proc/self/fd`.\n5. The child process calls `fstat` on the reopened file and checks the returned UID — it should match the child process's UID, not 0.\n\nThe same checks should also be performed for GID."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 166,
+          "diff_hunk": "@@ -97,19 +145,25 @@ impl Common {\n     }\n \n     fn owner(&self) -> Result<Uid> {\n-        Ok(self.metadata.read().uid)\n+        Ok(self.dynamic_metadata().uid)\n     }\n \n     fn set_owner(&self, uid: Uid) -> Result<()> {\n+        // FIXME: Procfs permissions should be checked during each operation, not by relying on\n+        // mutable inode ownership. See Linux comment:\n+        // <https://github.com/torvalds/linux/blob/b4e07588e743c989499ca24d49e752c074924a9a/fs/proc/base.c#L107-L114>.\n         self.metadata.write().uid = uid;\n         Ok(())\n     }\n \n     fn group(&self) -> Result<Gid> {\n-        Ok(self.metadata.read().gid)\n+        Ok(self.dynamic_metadata().gid)\n     }\n \n     fn set_group(&self, gid: Gid) -> Result<()> {\n+        // FIXME: Procfs permissions should be checked during each operation, not by relying on\n+        // mutable inode ownership. See Linux comment:\n+        // <https://github.com/torvalds/linux/blob/b4e07588e743c989499ca24d49e752c074924a9a/fs/proc/base.c#L107-L114>.",
+          "body": "Could you use a reference from https://elixir.bootlin.com instead? This is the site we consistently use across the repository for referencing Linux source code.\n\nhttps://elixir.bootlin.com/linux/v6.13/source/fs/proc/base.c#L107"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 59,
+          "diff_hunk": "@@ -14,41 +14,89 @@ use crate::{\n         file::{InodeMode, InodeType},\n         vfs::{\n             file_system::FileSystem,\n-            inode::{Extension, Metadata},\n+            inode::{Extension, Inode, Metadata},\n         },\n     },\n     prelude::*,\n-    process::{Gid, Uid},\n+    process::{Gid, Uid, posix_thread::AsPosixThread},\n+    thread::Thread,\n };\n \n mod builder;\n mod dir;\n mod file;\n mod sym;\n \n+/// The source used to fill the dynamic owner fields of procfs metadata.\n+pub(super) enum OwnerSource {\n+    /// Keeps the owner stored in the inode metadata, which defaults to `root:root`.\n+    Static,\n+    /// Inherits the current owner from the parent inode.\n+    ///\n+    /// Most procfs child nodes use the same owner as their parent. This avoids storing duplicate\n+    /// task references in child builders while still following a dynamic task owner through the\n+    /// parent's metadata.\n+    Inherit(Weak<dyn Inode>),\n+    /// Computes the owner from the target thread's effective credentials.\n+    Thread(Arc<Thread>),\n+}\n+\n+impl OwnerSource {\n+    fn apply_to(&self, metadata: &mut Metadata) {\n+        match self {\n+            Self::Static => {}\n+            Self::Inherit(parent) => {\n+                let parent = parent\n+                    .upgrade()\n+                    .expect(\"procfs child inode should not outlive its parent inode\");\n+                let parent_metadata = parent.metadata();\n+                metadata.uid = parent_metadata.uid;\n+                metadata.gid = parent_metadata.gid;\n+            }\n+            Self::Thread(thread) => {\n+                let posix_thread = thread\n+                    .as_posix_thread()\n+                    .expect(\"procfs task owner should be backed by a POSIX thread\");",
+          "body": "Please use `unwrap` instead of `expect`. Based on our current code conventions, `as_posix_thread` is always followed by `unwrap`. The additional panic message provided by expect doesn't add much value here."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 154,
+          "diff_hunk": "@@ -97,19 +145,25 @@ impl Common {\n     }\n \n     fn owner(&self) -> Result<Uid> {\n-        Ok(self.metadata.read().uid)\n+        Ok(self.dynamic_metadata().uid)\n     }\n \n     fn set_owner(&self, uid: Uid) -> Result<()> {\n+        // FIXME: Procfs permissions should be checked during each operation, not by relying on\n+        // mutable inode ownership. See Linux comment:\n+        // <https://github.com/torvalds/linux/blob/b4e07588e743c989499ca24d49e752c074924a9a/fs/proc/base.c#L107-L114>.",
+          "body": "Please avoid repeating the same comment in multiple places. Instead, consider putting it in a central location — for example, in the struct-level or module-level documentation, or in a relevant function's doc comment. Other places can then simply reference it."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 99,
+          "diff_hunk": "@@ -14,41 +14,89 @@ use crate::{\n         file::{InodeMode, InodeType},\n         vfs::{\n             file_system::FileSystem,\n-            inode::{Extension, Metadata},\n+            inode::{Extension, Inode, Metadata},\n         },\n     },\n     prelude::*,\n-    process::{Gid, Uid},\n+    process::{Gid, Uid, posix_thread::AsPosixThread},\n+    thread::Thread,\n };\n \n mod builder;\n mod dir;\n mod file;\n mod sym;\n \n+/// The source used to fill the dynamic owner fields of procfs metadata.\n+pub(super) enum OwnerSource {\n+    /// Keeps the owner stored in the inode metadata, which defaults to `root:root`.\n+    Static,\n+    /// Inherits the current owner from the parent inode.\n+    ///\n+    /// Most procfs child nodes use the same owner as their parent. This avoids storing duplicate\n+    /// task references in child builders while still following a dynamic task owner through the\n+    /// parent's metadata.\n+    Inherit(Weak<dyn Inode>),\n+    /// Computes the owner from the target thread's effective credentials.\n+    Thread(Arc<Thread>),\n+}\n+\n+impl OwnerSource {\n+    fn apply_to(&self, metadata: &mut Metadata) {\n+        match self {\n+            Self::Static => {}\n+            Self::Inherit(parent) => {\n+                let parent = parent\n+                    .upgrade()\n+                    .expect(\"procfs child inode should not outlive its parent inode\");\n+                let parent_metadata = parent.metadata();\n+                metadata.uid = parent_metadata.uid;\n+                metadata.gid = parent_metadata.gid;\n+            }\n+            Self::Thread(thread) => {\n+                let posix_thread = thread\n+                    .as_posix_thread()\n+                    .expect(\"procfs task owner should be backed by a POSIX thread\");\n+                let credentials = posix_thread.credentials();\n+                metadata.uid = credentials.euid();\n+                metadata.gid = credentials.egid();\n+            }\n+        }\n+    }\n+}\n+\n struct Common {\n     metadata: RwLock<Metadata>,\n     extension: Extension,\n     fs: Weak<dyn FileSystem>,\n     is_volatile: bool,\n+    owner_source: OwnerSource,\n }\n \n impl Common {\n-    fn new(metadata: Metadata, fs: Weak<dyn FileSystem>, is_volatile: bool) -> Self {\n+    fn new(\n+        metadata: Metadata,\n+        fs: Weak<dyn FileSystem>,\n+        is_volatile: bool,\n+        owner_source: OwnerSource,\n+    ) -> Self {\n         Self {\n             metadata: RwLock::new(metadata),\n             extension: Extension::new(),\n             fs,\n             is_volatile,\n+            owner_source,\n         }\n     }\n \n     fn fs(&self) -> Arc<dyn FileSystem> {\n         self.fs.upgrade().unwrap()\n     }\n \n-    fn metadata(&self) -> Metadata {\n-        *self.metadata.read()\n+    fn dynamic_metadata(&self) -> Metadata {\n+        let mut metadata = *self.metadata.read();\n+        self.owner_source.apply_to(&mut metadata);\n+        metadata",
+          "body": "Why do we have both `dynamic_metadata` and `metadata` (inherited from the `FileLike` trait)? This is quite confusing. When I first saw `dynamic_metadata`, I assumed there would be a separate function for directly accessing the metadata field. Since direct access to the `metadata` field is not intended, I think this function should simply be named `metadata`."
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 98,
+          "diff_hunk": "@@ -0,0 +1,69 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint reopened_fd;\n+\n+\t\tCHECK(close(ready_pipe[0]));\n+\t\tCHECK(setresgid(65535, 65535, 65535));\n+\t\tCHECK(setresuid(65535, 65535, 65535));\n+\n+\t\treopened_fd = CHECK(\n+\t\t\topen(proc_fd_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK));\n+\t\tCHECK_WITH(fcntl(reopened_fd, F_SETFL,\n+\t\t\t\t fcntl(reopened_fd, F_GETFL) & ~O_NONBLOCK),\n+\t\t\t   _ret != -1);\n+\n+\t\tCHECK_WITH(write(ready_pipe[1], \"R\", 1), _ret == 1);\n+\t\tCHECK(close(ready_pipe[1]));\n+\t\tCHECK_WITH(read(reopened_fd, &buf, 1), _ret == 1);\n+\t\tCHECK(close(reopened_fd));\n+\n+\t\t_exit(buf == 'X' ? 0 : 1);\n+\t}\n+\n+\tTEST_SUCC(close(ready_pipe[1]));\n+\tTEST_RES(read(ready_pipe[0], &buf, 1), _ret == 1 && buf == 'R');\n+\tTEST_SUCC(close(ready_pipe[0]));\n+\n+\twriter_fd =\n+\t\tTEST_SUCC(open(FIFO_PATH, O_WRONLY | O_CLOEXEC | O_NONBLOCK));\n+\tTEST_RES(write(writer_fd, \"X\", 1), _ret == 1);\n+\tTEST_SUCC(close(writer_fd));\n+\n+\tTEST_RES(waitpid(child, &status, 0), _ret == child &&\n+\t\t\t\t\t\t     WIFEXITED(status) &&\n+\t\t\t\t\t\t     WEXITSTATUS(status) == 0);\n+\n+\tTEST_SUCC(close(fifo_fd));\n+\tTEST_SUCC(unlink(FIFO_PATH));\n+}\n+END_TEST()",
+          "body": "Since you mentioned that the owner of the `/proc/self/fd` directory also changes, could you add a test to cover the ownership of directories as well?"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 39,
+          "diff_hunk": "@@ -14,41 +14,89 @@ use crate::{\n         file::{InodeMode, InodeType},\n         vfs::{\n             file_system::FileSystem,\n-            inode::{Extension, Metadata},\n+            inode::{Extension, Inode, Metadata},\n         },\n     },\n     prelude::*,\n-    process::{Gid, Uid},\n+    process::{Gid, Uid, posix_thread::AsPosixThread},\n+    thread::Thread,\n };\n \n mod builder;\n mod dir;\n mod file;\n mod sym;\n \n+/// The source used to fill the dynamic owner fields of procfs metadata.\n+pub(super) enum OwnerSource {\n+    /// Keeps the owner stored in the inode metadata, which defaults to `root:root`.\n+    Static,\n+    /// Inherits the current owner from the parent inode.\n+    ///\n+    /// Most procfs child nodes use the same owner as their parent. This avoids storing duplicate\n+    /// task references in child builders while still following a dynamic task owner through the\n+    /// parent's metadata.\n+    Inherit(Weak<dyn Inode>),",
+          "body": "I'm not quite sure why the `Inherit` variant is needed. If the parent's ownership source is `FromThread`, couldn't we just initialize the child as `FromThread` directly? And if the parent is `Static`, shouldn't the child just be `Static` as well?\n\nOn a related note, I'm not sure `Static` is necessary either. If the owner is a fixed value, it should just be written directly into the `metadata` field at initialization time.\n\nWould it suffice to simply put an `owner_source: Option<Arc<Thread>>` field in the `Common` struct instead?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-29T06:20:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/pid/task/mountstats.rs",
+          "line": 46,
+          "diff_hunk": "@@ -43,6 +43,7 @@ impl MountStatsFileOps {\n     pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n         ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n             .parent(parent)\n+            .owner_from_thread(dir.thread())",
+          "body": "This is incorrect because executing a new program in a non-main thread replaces the main thread with the non-main thread under the same TID.\n\nThis means that `/proc/12345` does not correspond to one `Arc<Thread>`. The underlying thread may change to a different `Thread` object at any time.\n\nAdditionally, caching the thread in `Common` is odd. This information is duplicated in the `FileOps` or `DirOps`.\n\nSo it means that we really need to query the associated thread when we generate the metadata, instead of caching the `Thread`.\n\nNote also that https://github.com/asterinas/asterinas/pull/3048 is refactoring the procfs architecture. This PR will have significant conflicts with it."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-29T06:55:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/pid/task/mountstats.rs",
+          "line": 46,
+          "diff_hunk": "@@ -43,6 +43,7 @@ impl MountStatsFileOps {\n     pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n         ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n             .parent(parent)\n+            .owner_from_thread(dir.thread())",
+          "body": "Thank you for the information. I didn't realize this PR would conflict significantly with #3048. Could you clarify whether the conflicts arise primarily from rebasing or from a substantial design change? If it's the latter, how about we apply the minor fix first and defer the redesign task until after the new release?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-29T08:34:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/pid/task/mountstats.rs",
+          "line": 46,
+          "diff_hunk": "@@ -43,6 +43,7 @@ impl MountStatsFileOps {\n     pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n         ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n             .parent(parent)\n+            .owner_from_thread(dir.thread())",
+          "body": "There are no substantial design changes related to this PR. The conflict arises because they touch similar lines, and both PRs modify many files under procfs. I think the conflicts are not difficult to address; they're just a bit annoying."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-30T02:46:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/pid/task/cgroup.rs",
+          "line": 36,
+          "diff_hunk": "@@ -31,6 +32,10 @@ impl CgroupFileOps {\n }\n \n impl FileOps for CgroupFileOps {\n+    fn associated_thread(&self) -> Option<Arc<Thread>> {\n+        Some(self.0.thread())",
+          "body": "Is it \"associated thread\" or \"owner thread\"?"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/file.rs",
+          "line": 100,
+          "diff_hunk": "@@ -93,6 +93,17 @@ impl<F: FileOps + 'static> Inode for ProcFile<F> {\n     fn set_ctime(&self, time: Duration);\n     fn fs(&self) -> Arc<dyn FileSystem>;\n \n+    fn metadata(&self) -> Metadata {\n+        let mut metadata = self.common.metadata();\n+        if let Some(thread) = self.inner.associated_thread() {\n+            let posix_thread = thread.as_posix_thread().unwrap();\n+            let credentials = posix_thread.credentials();",
+          "body": "euid and egid come from credentials, which in turn come from the \"associated\" or \"owner\" thread. So I am wondering if the `XxxOps` traits should return a thread, a set of credentials, or a pair of ids?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-07T10:36:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/pid/mod.rs",
+          "line": 62,
+          "diff_hunk": "@@ -52,6 +56,12 @@ impl PidDirOps {\n }\n \n impl DirOps for PidDirOps {\n+    fn owner_ids(&self) -> Option<(Uid, Gid)> {\n+        let thread = self.0.thread()?;\n+        let credentials = thread.as_posix_thread().unwrap().credentials();\n+        Some((credentials.euid(), credentials.egid()))",
+          "body": "This is repeated too many times in various file impls. Why are those lines repeated?\r\n\r\nIn fact, this logic will become more complex in the future. For example, https://man7.org/linux/man-pages/man5/proc_pid.5.html:\r\n\r\n              The files inside each /proc/pid directory are normally\r\n              owned by the effective user and effective group ID of the\r\n              process.  However, as a security measure, the ownership is\r\n              made root:root if the process's \"dumpable\" attribute is set\r\n              to a value other than 1.\r\n\r\nI think returning an `Arc<Thread>` is the simplest way to centralize handling of all complexities. It looks like this has been changed to `owner_ids` per @tatetian's request. Could @tatetian explain more about how to deal with this case in the future?"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": "I think `root:root` is better than the last known owner. Instead of guessing an answer that is probably incorrect when we don't know it, I think we should choose the most conservative and safest option."
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 71,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\t\tuid_t uid;\n+\t\tgid_t gid;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(setresgid(65535, 65535, 65535));\n+\t\tTEST_SUCC(setresuid(65535, 65535, 65535));\n+\t\tuid = TEST_SUCC(getuid());\n+\t\tgid = TEST_SUCC(getgid());\n+\n+\t\tTEST_RES(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t proc_dir_stat.st_uid == uid &&\n+\t\t\t\t proc_dir_stat.st_gid == gid);\n+\n+\t\t// Open the procfs fd entry itself. With `O_PATH | O_NOFOLLOW`, `fstat`\n+\t\t// reports the owner of `/proc/self/fd/<n>` instead of the FIFO target.\n+\t\tproc_fd = TEST_SUCC(\n+\t\t\topen(proc_fd_path, O_PATH | O_NOFOLLOW | O_CLOEXEC));\n+\t\tTEST_RES(fstat(proc_fd, &proc_stat),\n+\t\t\t proc_stat.st_uid == uid && proc_stat.st_gid == gid);\n+\t\tTEST_SUCC(close(proc_fd));\n+\n+\t\t// Reopen the FIFO by following the procfs fd entry to its target. The\n+\t\t// reopened fd refers to the root-owned FIFO itself, so only reopen and I/O\n+\t\t// behavior is checked here, not its uid or gid.\n+\t\treopened_fd = TEST_SUCC(\n+\t\t\topen(proc_fd_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK));\n+\t\tTEST_SUCC(fcntl(reopened_fd, F_SETFL,\n+\t\t\t\tfcntl(reopened_fd, F_GETFL) & ~O_NONBLOCK));\n+\n+\t\tTEST_RES(write(ready_pipe[1], \"R\", 1), _ret == 1);\n+\t\tTEST_SUCC(close(ready_pipe[1]));\n+\t\tTEST_RES(read(reopened_fd, &buf, 1), _ret == 1);\n+\t\tTEST_SUCC(close(reopened_fd));\n+\n+\t\t_exit(__tests_failed == 0 && buf == 'X' ? 0 : 1);",
+          "body": " - We do not use the `TEST_*` macros in the child process. Follow the convention of all other test cases by using the `CHECK` macros instead.\r\n - We do not use the test framework's internal variable `__tests_failed` outside the test framework.\r\n - We do not write code like `exit(cond ? 0 : 1)`, just use `CHECK_WITH(read(), cond)` instead."
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\t\tuid_t uid;\n+\t\tgid_t gid;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(setresgid(65535, 65535, 65535));\n+\t\tTEST_SUCC(setresuid(65535, 65535, 65535));\n+\t\tuid = TEST_SUCC(getuid());\n+\t\tgid = TEST_SUCC(getgid());\n+\n+\t\tTEST_RES(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t proc_dir_stat.st_uid == uid &&\n+\t\t\t\t proc_dir_stat.st_gid == gid);",
+          "body": "Have you ever run this test on a Linux system?\n```\ntest_open_fifo_via_proc_fd_after_setid: `stat(\"/proc/self/fd\", &proc_dir_stat)` failed [got Success, but `proc_dir_stat.st_uid == uid && proc_dir_stat.st_gid == gid` is false]\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 76,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\t\tuid_t uid;\n+\t\tgid_t gid;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(setresgid(65535, 65535, 65535));\n+\t\tTEST_SUCC(setresuid(65535, 65535, 65535));\n+\t\tuid = TEST_SUCC(getuid());\n+\t\tgid = TEST_SUCC(getgid());\n+\n+\t\tTEST_RES(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t proc_dir_stat.st_uid == uid &&\n+\t\t\t\t proc_dir_stat.st_gid == gid);\n+\n+\t\t// Open the procfs fd entry itself. With `O_PATH | O_NOFOLLOW`, `fstat`\n+\t\t// reports the owner of `/proc/self/fd/<n>` instead of the FIFO target.\n+\t\tproc_fd = TEST_SUCC(\n+\t\t\topen(proc_fd_path, O_PATH | O_NOFOLLOW | O_CLOEXEC));\n+\t\tTEST_RES(fstat(proc_fd, &proc_stat),\n+\t\t\t proc_stat.st_uid == uid && proc_stat.st_gid == gid);\n+\t\tTEST_SUCC(close(proc_fd));\n+\n+\t\t// Reopen the FIFO by following the procfs fd entry to its target. The\n+\t\t// reopened fd refers to the root-owned FIFO itself, so only reopen and I/O\n+\t\t// behavior is checked here, not its uid or gid.\n+\t\treopened_fd = TEST_SUCC(\n+\t\t\topen(proc_fd_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK));\n+\t\tTEST_SUCC(fcntl(reopened_fd, F_SETFL,\n+\t\t\t\tfcntl(reopened_fd, F_GETFL) & ~O_NONBLOCK));\n+\n+\t\tTEST_RES(write(ready_pipe[1], \"R\", 1), _ret == 1);\n+\t\tTEST_SUCC(close(ready_pipe[1]));\n+\t\tTEST_RES(read(reopened_fd, &buf, 1), _ret == 1);\n+\t\tTEST_SUCC(close(reopened_fd));\n+\n+\t\t_exit(__tests_failed == 0 && buf == 'X' ? 0 : 1);\n+\t}\n+\n+\tTEST_SUCC(close(ready_pipe[1]));\n+\tTEST_RES(read(ready_pipe[0], &buf, 1), _ret == 1 && buf == 'R');\n+\tTEST_SUCC(close(ready_pipe[0]));",
+          "body": "This test is far too complex. Please try to simplify it. For example, `ready_pipe` is unnecessary. You can simply use `open(FIFO_PATH)` without `O_NONBLOCK`.\r\n\r\n"
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\t\tuid_t uid;\n+\t\tgid_t gid;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(setresgid(65535, 65535, 65535));\n+\t\tTEST_SUCC(setresuid(65535, 65535, 65535));\n+\t\tuid = TEST_SUCC(getuid());\n+\t\tgid = TEST_SUCC(getgid());",
+          "body": "I think it is unnecessary."
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\t\tuid_t uid;\n+\t\tgid_t gid;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(setresgid(65535, 65535, 65535));\n+\t\tTEST_SUCC(setresuid(65535, 65535, 65535));\n+\t\tuid = TEST_SUCC(getuid());\n+\t\tgid = TEST_SUCC(getgid());\n+\n+\t\tTEST_RES(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t proc_dir_stat.st_uid == uid &&\n+\t\t\t\t proc_dir_stat.st_gid == gid);\n+\n+\t\t// Open the procfs fd entry itself. With `O_PATH | O_NOFOLLOW`, `fstat`\n+\t\t// reports the owner of `/proc/self/fd/<n>` instead of the FIFO target.\n+\t\tproc_fd = TEST_SUCC(\n+\t\t\topen(proc_fd_path, O_PATH | O_NOFOLLOW | O_CLOEXEC));\n+\t\tTEST_RES(fstat(proc_fd, &proc_stat),\n+\t\t\t proc_stat.st_uid == uid && proc_stat.st_gid == gid);\n+\t\tTEST_SUCC(close(proc_fd));\n+\n+\t\t// Reopen the FIFO by following the procfs fd entry to its target. The\n+\t\t// reopened fd refers to the root-owned FIFO itself, so only reopen and I/O\n+\t\t// behavior is checked here, not its uid or gid.",
+          "body": "Instead of writing a comment, why not just check if the owner is root?"
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 64,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\t\tuid_t uid;\n+\t\tgid_t gid;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(setresgid(65535, 65535, 65535));\n+\t\tTEST_SUCC(setresuid(65535, 65535, 65535));\n+\t\tuid = TEST_SUCC(getuid());\n+\t\tgid = TEST_SUCC(getgid());\n+\n+\t\tTEST_RES(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t proc_dir_stat.st_uid == uid &&\n+\t\t\t\t proc_dir_stat.st_gid == gid);\n+\n+\t\t// Open the procfs fd entry itself. With `O_PATH | O_NOFOLLOW`, `fstat`\n+\t\t// reports the owner of `/proc/self/fd/<n>` instead of the FIFO target.\n+\t\tproc_fd = TEST_SUCC(\n+\t\t\topen(proc_fd_path, O_PATH | O_NOFOLLOW | O_CLOEXEC));\n+\t\tTEST_RES(fstat(proc_fd, &proc_stat),\n+\t\t\t proc_stat.st_uid == uid && proc_stat.st_gid == gid);\n+\t\tTEST_SUCC(close(proc_fd));\n+\n+\t\t// Reopen the FIFO by following the procfs fd entry to its target. The\n+\t\t// reopened fd refers to the root-owned FIFO itself, so only reopen and I/O\n+\t\t// behavior is checked here, not its uid or gid.\n+\t\treopened_fd = TEST_SUCC(\n+\t\t\topen(proc_fd_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK));\n+\t\tTEST_SUCC(fcntl(reopened_fd, F_SETFL,\n+\t\t\t\tfcntl(reopened_fd, F_GETFL) & ~O_NONBLOCK));",
+          "body": "Why do you need to set the FD to blocking mode? And if you really need to, why did you open the file in non-blocking mode?"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T02:39:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/pid/mod.rs",
+          "line": 62,
+          "diff_hunk": "@@ -52,6 +56,12 @@ impl PidDirOps {\n }\n \n impl DirOps for PidDirOps {\n+    fn owner_ids(&self) -> Option<(Uid, Gid)> {\n+        let thread = self.0.thread()?;\n+        let credentials = thread.as_posix_thread().unwrap().credentials();\n+        Some((credentials.euid(), credentials.egid()))",
+          "body": "It seems hard to avoid having a helper here if we want to remove the repeated lines. Such a helper also gives us a single place to extend the ownership logic later, for example to handle dumpable. With that in mind, maybe keeping `metadata()` focused on owner IDs, instead of exposing the owner thread to it directly, is better?"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T02:39:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": "This cache is meant to align with Linux, because our tests show that Linux does not change the uid/gid when a thread is dead. So I’m not sure a root:root fallback would be the safer choice here, since it would introduce a state that Linux does not seem to use and could affect permission checks or user-visible ownership reporting."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T02:57:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/pid/mod.rs",
+          "line": 62,
+          "diff_hunk": "@@ -52,6 +56,12 @@ impl PidDirOps {\n }\n \n impl DirOps for PidDirOps {\n+    fn owner_ids(&self) -> Option<(Uid, Gid)> {\n+        let thread = self.0.thread()?;\n+        let credentials = thread.as_posix_thread().unwrap().credentials();\n+        Some((credentials.euid(), credentials.egid()))",
+          "body": "Why not have a `owner_thread()` method here? That way, we'll have a centralized location to handle the conversion from the owner thread to the owner IDs. Then, no (public) helper methods would be needed."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T03:03:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": "> This cache is meant to align with Linux\r\n\r\nIf the intention is to align with Linux, just say so. I don't see the point from the words you wrote in the code comments...."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T03:07:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": " > If the intention is to align with Linux, just say so.\r\n\r\nOK, I'll add it to the comments."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T04:35:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": "In addition,\r\n - `the task` -> `the thread` (We usually don't mention `task` in `aster-kernel`. Here, procfs shouldn't be too closely related to the OSTD's tasks anyway);\r\n - `root:root` -> `the root user`.\r\n\r\n> Linux does not change the uid/gid when a thread is dead\r\n\r\nIf a thread initially belongs to user A and a file handle is opened under its procfs directory, `fstat` reports user A as the owner. If the thread's UID later changes to user B and the thread dies, `fstat` continues to report user A (instead of user B or the root user) as the owner.\r\n\r\nI've confirmed this behavior locally. Maybe we can have a regression test? Thanks!"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T10:54:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": "> I've confirmed this behavior locally.\r\n\r\nCould you share your local demo? Per my test, `fstat` reports user B...\r\n\r\n[proc_task_owner_demo.c](https://github.com/user-attachments/files/27516932/proc_task_owner_demo.c)\r\n\r\n```\r\nafter set A        uid=65534 gid=65534\r\nafter set B        uid=65535 gid=65535\r\nafter exit         uid=65535 gid=65535\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T11:03:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\t\tuid_t uid;\n+\t\tgid_t gid;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(setresgid(65535, 65535, 65535));\n+\t\tTEST_SUCC(setresuid(65535, 65535, 65535));\n+\t\tuid = TEST_SUCC(getuid());\n+\t\tgid = TEST_SUCC(getgid());\n+\n+\t\tTEST_RES(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t proc_dir_stat.st_uid == uid &&\n+\t\t\t\t proc_dir_stat.st_gid == gid);",
+          "body": "Thanks! I ran it on Linux and Linux reports `/proc/self/fd` and `/proc/self/fd/<n>` as `root:root` after `setuid/setgid`, so the previous expectation was wrong.\r\n\r\nHowever, Linux can still reopen `/proc/self/fd/<n>` because procfs does not rely only on the inode owner/mode bits for these paths. It performs procfs-specific runtime permission checks for task-related entries. This is also why Linux has the warning...\r\n\r\nCan we add a temporary FIXME for now? E.g.,\r\n```diff\r\ndiff --git a/kernel/src/fs/fs_impls/procfs/pid/task/fd.rs b/kernel/src/fs/fs_impls/procfs/pid/task/fd.rs\r\nindex 4c7f90bac..f9fcbc823 100644\r\n--- a/kernel/src/fs/fs_impls/procfs/pid/task/fd.rs\r\n+++ b/kernel/src/fs/fs_impls/procfs/pid/task/fd.rs\r\n@@ -38,7 +38,13 @@ impl<T: FdOps> FdDirOps<T> {\r\n             },\r\n             parent,\r\n             // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3317>\r\n-            mkmod!(u+rx),\r\n+            //\r\n+            // FIXME: Linux reports `/proc/[pid]/fd` as root user with mode 0500, but procfs\r\n+            // performs runtime permission checks instead of relying only on inode ownership.\r\n+            // Linux comment: <https://elixir.bootlin.com/linux/v6.13/source/fs/proc/base.c#L107>.\r\n+            // Asterinas currently uses generic DAC checks during path lookup, so use searchable\r\n+            // directory permissions here while keeping the inode owner as root.\r\n+            mkmod!(a+rx),\r\n         )\r\n     }\r\n }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T12:11:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": "> after set B        uid=65535 gid=65535\r\n\r\nThe cache be updated if you query after `setresuid`? If we don't query after `setresuid`, the UID will remain A even after the thread exits, which is what I mean. Am I misunderstanding anything?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-08T12:11:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tint ready_pipe[2];\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH | O_CLOEXEC));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\t\tuid_t uid;\n+\t\tgid_t gid;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(setresgid(65535, 65535, 65535));\n+\t\tTEST_SUCC(setresuid(65535, 65535, 65535));\n+\t\tuid = TEST_SUCC(getuid());\n+\t\tgid = TEST_SUCC(getgid());\n+\n+\t\tTEST_RES(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t proc_dir_stat.st_uid == uid &&\n+\t\t\t\t proc_dir_stat.st_gid == gid);",
+          "body": "> Thanks! I ran it on Linux and Linux reports `/proc/self/fd` and `/proc/self/fd/<n>` as `root:root` after `setuid/setgid`, so the previous expectation was wrong.\r\n\r\nWell, I think... Not really. This is the behavior I mentioned in https://github.com/asterinas/asterinas/pull/3164#discussion_r3200697552.\r\n\r\nWhat we're missing here is an explicitly `prctl(PR_SET_DUMPABLE, 1)` after `setresuid` in the regression test. The FIXME should be written as:\r\n```c\r\n// FIXME: ...\r\n#ifdef __asterinas__\r\n// Aserinas does not support the \"dumpable\" attribute yet.\r\nTEST_SUCC(prctl(PR_SET_DUMPABLE, 1));\r\nTEST_SUCC(prctl(PR_GET_DUMPABLE), _ret == 0);\r\n\r\n// So the procfs files are always owned by\r\n// the user corresponding to the thread's effective UID.\r\nTEST_RES(stat, uid == guest);\r\n#else\r\n// The procfs files are owned by the root user\r\n// if the \"dumpable\" attribute is not set.\r\nTEST_SUCC(prctl(PR_GET_DUMPABLE), _ret == 0);\r\nTEST_RES(stat, uid == root);\r\n\r\n// The procfs files are owned by\r\n// the user corresponding to the thread's effective UID\r\n// if the \"dumpable\" attribute is set.\r\nTEST_SUCC(prctl(PR_SET_DUMPABLE, 1));\r\nTEST_RES(stat, uid == guest);\r\n#endif\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-09T02:07:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": "> If we don't query after `setresuid`, the UID will remain A even after the thread exits\r\n\r\nDo you mean that we should not query the fd after switching to user B? I tested that case, but after the thread exits, `fstat()` on `/proc/self/task/<tid>` still reports user B.\r\n\r\n```\r\nafter set A              uid=65534 gid=65534\r\nafter exit               uid=65535 gid=65535\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-09T02:53:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/procfs/template/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -50,6 +55,20 @@ impl Common {\n         *self.metadata.read()\n     }\n \n+    fn metadata_with_owner(&self, owner_ids: Option<(Uid, Gid)>) -> Metadata {\n+        if let Some((uid, gid)) = owner_ids {\n+            let mut metadata = self.metadata.write();\n+            // Cache the dynamic owner into the metadata so that if the task\n+            // later exits and `owner_ids` returns `None`, subsequent calls\n+            // fall back to the last known owner instead of root:root.",
+          "body": "Oh I see the problem...\r\n\r\nWell, it seems that the Linux implementation is complex. Perhaps it's just full of implementation details that are hard to figure out, and it may be unnecessary to implement all the corner cases.\r\n\r\nThis case is what I originally meant:\r\n```patch\r\ndiff --git a/proc_task_owner_demo.c b/proc_task_owner_demo2.c\r\nindex aa0b1bd..f886a2e 100644\r\n--- a/proc_task_owner_demo.c\r\n+++ b/proc_task_owner_demo2.c\r\n@@ -6,6 +6,8 @@\r\n #include <stdlib.h>\r\n #include <sys/stat.h>\r\n #include <sys/syscall.h>\r\n+#include <sys/prctl.h>\r\n+#include <linux/prctl.h>\r\n #include <unistd.h>\r\n \r\n #define USER_A 65534\r\n@@ -60,6 +62,7 @@ static void *thread_fn(void *arg)\r\n \t\tperror(\"set A\");\r\n \t\texit(1);\r\n \t}\r\n+\tprctl(PR_SET_DUMPABLE, 1);\r\n \tsend_byte(to_main[1], 'A');\r\n \r\n \trecv_byte(to_thread[0], 'B');\r\n@@ -68,6 +71,7 @@ static void *thread_fn(void *arg)\r\n \t\tperror(\"set B\");\r\n \t\texit(1);\r\n \t}\r\n+\tprctl(PR_SET_DUMPABLE, 1);\r\n \tsend_byte(to_main[1], 'B');\r\n \r\n \trecv_byte(to_thread[0], 'X');\r\n@@ -90,8 +94,8 @@ int main(void)\r\n \t}\r\n \r\n \trecv_byte(to_main[0], 'A');\r\n-\tsnprintf(path, sizeof(path), \"/proc/self/task/%ld\", tid);\r\n-\tfd = open(path, O_RDONLY | O_DIRECTORY);\r\n+\tsnprintf(path, sizeof(path), \"/proc/self/task/%ld/stat\", tid);\r\n+\tfd = open(path, O_RDONLY);\r\n \tif (fd < 0) {\r\n \t\tperror(\"open\");\r\n \t\treturn 1;\r\n@@ -100,6 +104,9 @@ int main(void)\r\n \r\n \tsend_byte(to_thread[1], 'B');\r\n \trecv_byte(to_main[0], 'B');\r\n+#ifdef REFRESH_B\r\n+\tclose(open(path, O_RDONLY));\r\n+#endif\r\n \tshow_owner(\"after set B\", fd);\r\n \r\n \tsend_byte(to_thread[1], 'X');\r\n```\r\n\r\nI got:\r\n```\r\n> gcc proc_task_owner_demo2.c -o /tmp/x && sudo /tmp/x\r\nafter set A        uid=65534 gid=65534\r\nafter set B        uid=65534 gid=65534\r\nafter exit         uid=65534 gid=65534\r\n> gcc proc_task_owner_demo2.c -DREFRESH_B -o /tmp/x && sudo /tmp/x\r\nafter set A        uid=65534 gid=65534\r\nafter set B        uid=65535 gid=65535\r\nafter exit         uid=65535 gid=65535\r\n```\r\n\r\nSo:\r\n - `task/[tid]` behaves differently from `task/[tid]/stat`.\r\n - The ownership of `task/[tid]` seems to be automatically refreshed, but the ownership of `task/[tid]/stat` is cached and only refreshed upon `open()`, `readdir()`, etc., but not `fstat()`.\r\n\r\nI don't believe we can implement this specific Linux behavior with our current architecture. Refactoring the code for this corner case may also be unnecessary. So, a best-effort implementation in this PR is fine."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-10T07:26:01Z",
+      "body": "Thanks for the revision. Just some minor comments about the tests and/or the comment. Otherwise the changes look good to me.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 38,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/prctl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\n+\t\tCHECK(setresgid(65535, 65535, 65535));\n+\t\tCHECK(setresuid(65535, 65535, 65535));",
+          "body": "I don't think you need to change the real IDs or the saved-set IDs, as this test is designed to verify that the procfs files are owned by the user corresponding to the effective IDs."
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/prctl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\n+\t\tCHECK(setresgid(65535, 65535, 65535));\n+\t\tCHECK(setresuid(65535, 65535, 65535));\n+\n+/*\n+ * FIXME: Asterinas does not support the \"dumpable\" attribute\n+ * yet. So procfs files are always owned by the user\n+ * corresponding to the thread's effective UID.\n+ */",
+          "body": "Should we indent those lines?"
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 77,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/prctl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\n+\t\tCHECK(setresgid(65535, 65535, 65535));\n+\t\tCHECK(setresuid(65535, 65535, 65535));\n+\n+/*\n+ * FIXME: Asterinas does not support the \"dumpable\" attribute\n+ * yet. So procfs files are always owned by the user\n+ * corresponding to the thread's effective UID.\n+ */\n+#ifdef __asterinas__\n+\t\tCHECK(prctl(PR_SET_DUMPABLE, 1));\n+\t\tCHECK_WITH(prctl(PR_GET_DUMPABLE), _ret != 1);\n+#else\n+\t\tCHECK_WITH(prctl(PR_GET_DUMPABLE), _ret != 1);\n+\t\tCHECK_WITH(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t   proc_dir_stat.st_uid == 0 &&\n+\t\t\t\t   proc_dir_stat.st_gid == 0);\n+\t\tCHECK(prctl(PR_SET_DUMPABLE, 1));\n+\t\tCHECK_WITH(prctl(PR_GET_DUMPABLE), _ret == 1);\n+#endif\n+\n+\t\tCHECK_WITH(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t   proc_dir_stat.st_uid == 65535 &&\n+\t\t\t\t   proc_dir_stat.st_gid == 65535);\n+\n+\t\t// Open the procfs fd entry itself. With `O_PATH | O_NOFOLLOW`, `fstat`\n+\t\t// reports the owner of `/proc/self/fd/<n>` instead of the FIFO target.\n+\t\tproc_fd = CHECK(open(proc_fd_path, O_PATH | O_NOFOLLOW));\n+\t\tCHECK_WITH(fstat(proc_fd, &proc_stat),\n+\t\t\t   proc_stat.st_uid == 65535 &&\n+\t\t\t\t   proc_stat.st_gid == 65535);\n+\t\tCHECK(close(proc_fd));\n+\n+\t\treopened_fd = CHECK(open(proc_fd_path, O_RDONLY));",
+          "body": "```c\n\t\t// The FIFO target is owned by the root user, yet it is world-readable.\n\t\t// So it can be reopened.\n\t\treopened_fd = CHECK(open(proc_fd_path, O_RDONLY));\n\t\tCHECK_WITH(fstat(reopened_fd, &proc_stat),\n\t\t\t   proc_stat.st_uid == 0 && proc_stat.st_gid == 0);\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,90 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/prctl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\n+\t\tCHECK(setresgid(65535, 65535, 65535));\n+\t\tCHECK(setresuid(65535, 65535, 65535));\n+\n+/*\n+ * FIXME: Asterinas does not support the \"dumpable\" attribute\n+ * yet. So procfs files are always owned by the user\n+ * corresponding to the thread's effective UID.\n+ */",
+          "body": "```suggestion\n *\n * When resolving this FIXME, keep in mind that if the\n * \"dumpable\" attribute is not set, the procfs fd entry below\n * will be owned by the root user. However, the re-open should\n * still succeed because Linux uses special logic to bypass\n * the permission check.\n */\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-10T09:05:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c",
+          "line": 76,
+          "diff_hunk": "@@ -0,0 +1,98 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <fcntl.h>\n+#include <sys/prctl.h>\n+#include <sys/stat.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define FIFO_PATH \"/tmp/proc-fd-open-fifo-after-setid\"\n+\n+FN_TEST(open_fifo_via_proc_fd_after_setid)\n+{\n+\tchar proc_fd_path[64];\n+\tint fifo_fd;\n+\tpid_t child;\n+\tint writer_fd;\n+\tint status;\n+\tchar buf = 0;\n+\n+\tTEST_SUCC(mkfifo(FIFO_PATH, 0644));\n+\n+\tfifo_fd = TEST_SUCC(open(FIFO_PATH, O_PATH));\n+\tsnprintf(proc_fd_path, sizeof(proc_fd_path), \"/proc/self/fd/%d\",\n+\t\t fifo_fd);\n+\n+\tchild = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\tint proc_fd;\n+\t\tint reopened_fd;\n+\t\tstruct stat proc_dir_stat;\n+\t\tstruct stat proc_stat;\n+\n+\t\tCHECK(setresgid(-1, 65535, -1));\n+\t\tCHECK(setresuid(-1, 65535, -1));\n+\n+\t\t/*\n+\t\t * FIXME: Asterinas does not support the \"dumpable\" attribute\n+\t\t * yet. So procfs files are always owned by the user\n+\t\t * corresponding to the thread's effective UID.\n+\t\t *\n+\t\t * When resolving this FIXME, keep in mind that if the\n+\t\t * \"dumpable\" attribute is not set, the procfs fd entry below\n+\t\t * will be owned by the root user. However, the re-open should\n+\t\t * still succeed because Linux uses special logic to bypass\n+\t\t * the permission check.\n+\t\t */\n+#ifdef __asterinas__\n+\t\tCHECK(prctl(PR_SET_DUMPABLE, 1));\n+\t\tCHECK_WITH(prctl(PR_GET_DUMPABLE), _ret != 1);\n+#else\n+\t\tCHECK_WITH(prctl(PR_GET_DUMPABLE), _ret != 1);\n+\t\tCHECK_WITH(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t   proc_dir_stat.st_uid == 0 &&\n+\t\t\t\t   proc_dir_stat.st_gid == 0);\n+\t\tCHECK(prctl(PR_SET_DUMPABLE, 1));\n+\t\tCHECK_WITH(prctl(PR_GET_DUMPABLE), _ret == 1);\n+#endif\n+\n+\t\tCHECK_WITH(stat(\"/proc/self/fd\", &proc_dir_stat),\n+\t\t\t   proc_dir_stat.st_uid == 65535 &&\n+\t\t\t\t   proc_dir_stat.st_gid == 65535);\n+\n+\t\t// Open the procfs fd entry itself. With `O_PATH | O_NOFOLLOW`, `fstat`\n+\t\t// reports the owner of `/proc/self/fd/<n>` instead of the FIFO target.\n+\t\tproc_fd = CHECK(open(proc_fd_path, O_PATH | O_NOFOLLOW));\n+\t\tCHECK_WITH(fstat(proc_fd, &proc_stat),\n+\t\t\t   proc_stat.st_uid == 65535 &&\n+\t\t\t\t   proc_stat.st_gid == 65535);\n+\t\tCHECK(close(proc_fd));\n+\n+\t\t// The FIFO target is owned by the root user, yet it is world-readable.\n+\t\t// So it can be reopened.",
+          "body": "This issue is not worth addressing separately, but since you need another push anyway, let's fix the wording:\r\n```suggestion\r\n\t\t// So it can be re-opened.\r\n```\r\nto align with:\r\n```\r\nkernel/src/fs/fs_impls/pseudofs/mod.rs:            \"the pseudo inode is not re-openable\",\r\ntest/initramfs/src/regression/fs/procfs/proc_fd_open_fifo_after_setid.c:                * will be owned by the root user. However, the re-open should\r\n```\r\n\r\n(My bad in the suggestion..)\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-11T03:06:42Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

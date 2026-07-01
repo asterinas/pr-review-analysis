@@ -1,0 +1,124 @@
+{
+  "number": 3108,
+  "title": "Clarify whether DMA operations can be used in IRQs",
+  "url": "https://github.com/asterinas/asterinas/pull/3108",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2026-04-09T06:45:05Z",
+  "merged_at": "2026-04-15T03:20:40Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-14T07:12:23Z",
+      "body": "LGTM! Thanks for further clarifying the usage constraints about DMA!\n\n> Are there any other problematic drivers? I'm not aware of any concrete examples at this point.\n\nI haven’t noticed any other devices currently allocating DMA with IRQs disabled. However, I do feel that many device irq handle operations like those in virtio block devices should also be moved to softirq context. These fixes can be completed incrementally afterward. \n\n> However, my rewritten version will soon fix this problem by allocating DMA objects in soft IRQs.\n\nGiven the vsock issue you mentioned, would you prefer to merge this PR first, or wait until the new vsock PR is merged before merging this one?",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 53,
+          "diff_hunk": "@@ -42,6 +45,9 @@ impl DmaCoherent {\n     /// The `is_cache_coherent` argument specifies whether the target device\n     /// that the DMA mapping is prepared for can access the main memory in a\n     /// CPU cache coherent way or not.\n+    ///\n+    /// This method [requires](crate::mm::dma#usage-in-irqs) the caller to\n+    /// have IRQs enabled.\n     pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n         Self::alloc_uninit(nframes, is_cache_coherent).inspect(|dma| {",
+          "body": "Can we add something like `debug_assert!(is_local_enabled())` to help detect behavior that violates the constraints in time?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-14T07:51:42Z",
+      "body": "Thanks for working this more comprehensive fix to the deadlock problem.\n\nThe main concern is that `kvirt_area.rs` now holds IRQs disabled for the entire duration of KVirtArea creation and destruction (including page table iteration over potentially thousands of frames), when only the allocator access actually needs IRQ protection. This could be split to reduce interrupt latency.\n\nThere are also several documentation nits around broken doc links and incomplete method listings.\n\nFinally, there is a pre-existing bug regarding `DADDR_ALLOCATOR`. I am wondering if you could fix it.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/mod.rs",
+          "line": 12,
+          "diff_hunk": "@@ -5,6 +5,17 @@\n //! This module provides [`DmaCoherent`] and [`DmaStream`] abstractions for\n //! managing DMA memory regions with different remapping, caching and\n //! synchronization requirements.\n+//!\n+//! # Usage in IRQs\n+//!\n+//! Our current implementation requires DMA objects to be created with IRQs\n+//! enabled (e.g., [`DmaCoherent::alloc`] and [`DmaStream::map`]). This",
+          "body": "**Incomplete method listing**: The `e.g.` mentions only `DmaCoherent::alloc` and `DmaStream::map`, but five methods carry the \"requires IRQs enabled\" annotation: `DmaCoherent::alloc`, `DmaCoherent::alloc_uninit`, `DmaStream::alloc`, `DmaStream::alloc_uninit`, and `DmaStream::map`. A reader scanning the module-level doc could miss that the `alloc_uninit` and `DmaStream::alloc` variants also have this constraint.\n\nConsider rephrasing to cover all constructors, e.g.:\n```rust\n//! Creating DMA objects (via `alloc`, `alloc_uninit`, or `map` constructors)\n//! requires IRQs to be enabled, to avoid deadlocks during cross-CPU TLB flushes.\n```"
+        },
+        {
+          "path": "ostd/src/mm/kspace/kvirt_area.rs",
+          "line": 35,
+          "diff_hunk": "@@ -4,20 +4,39 @@\n \n use core::ops::Range;\n \n-use super::{KERNEL_PAGE_TABLE, VMALLOC_VADDR_RANGE};\n+use self::allocator::kvirt_area_allocator;\n+use super::{KERNEL_PAGE_TABLE, KernelPtConfig, MappedItem};\n use crate::{\n+    irq,\n     mm::{\n         HasSize, PAGE_SIZE, Paddr, Split, Vaddr,\n         frame::{Frame, meta::AnyFrameMeta},\n-        kspace::{KernelPtConfig, MappedItem},\n         page_prop::PageProperty,\n         page_table::largest_pages,\n     },\n-    task::disable_preempt,\n-    util::range_alloc::RangeAllocator,\n };\n \n-static KVIRT_AREA_ALLOCATOR: RangeAllocator = RangeAllocator::new(VMALLOC_VADDR_RANGE);\n+mod allocator {\n+    use crate::{\n+        irq::DisabledLocalIrqGuard, mm::kspace::VMALLOC_VADDR_RANGE,\n+        util::range_alloc::RangeAllocator,\n+    };\n+\n+    static KVIRT_AREA_ALLOCATOR: RangeAllocator = RangeAllocator::new(VMALLOC_VADDR_RANGE);\n+\n+    /// Returns a reference to the kernel virtual memory allocator.\n+    ///\n+    /// [`LocalIrqDisabled`] is required because DMA objects may be dropped in\n+    /// IRQ handlers. So the guard is necessary to prevent deadlocks. For more\n+    /// details, see [`crate::mm::dma`].\n+    ///\n+    /// Meanwhile, note that deadlocks may occur if the page table nodes locked\n+    /// in this file are also locked in other files where only preemption is\n+    /// disabled. This requires extra care.",
+          "body": "[**`backtick-identifiers`**](https://asterinas.github.io/book/to-contribute/coding-guidelines/rust-guidelines/language-items/comments-and-documentation.html#backtick-identifiers): The doc link `` [`LocalIrqDisabled`] `` refers to the marker type `crate::sync::LocalIrqDisabled`, but it is not imported in the inner `allocator` module, so this will be a broken intra-doc link. The parameter type is actually `DisabledLocalIrqGuard`, not `LocalIrqDisabled`. Use either `` [`DisabledLocalIrqGuard`](crate::irq::DisabledLocalIrqGuard) `` or the fully-qualified path."
+        },
+        {
+          "path": "ostd/src/mm/dma/util.rs",
+          "line": 54,
+          "diff_hunk": "@@ -46,8 +49,12 @@ static DADDR_ALLOCATOR: RangeAllocator = RangeAllocator::new({\n /// This is either to\n ///  - check if the same physical page is DMA mapped twice, or to\n ///  - track if we need to protect/unprotect pages in the CVM.\n+///\n+/// `LocalIrqDisabled` is required because DMA objects may be dropped from\n+/// IRQ handlers. For details, see [module-level docs](crate::mm::dma).",
+          "body": "**Clarify what `` `LocalIrqDisabled` `` refers to**: The phrasing \"`` `LocalIrqDisabled` `` is required\" reads as if there is a guard parameter or precondition, when it actually explains why the lock's type parameter is `LocalIrqDisabled` rather than `PreemptDisabled`. A small rewording would clarify:\n\n```rust\n/// The lock uses `LocalIrqDisabled` (rather than `PreemptDisabled`) because\n/// DMA objects may be dropped from IRQ handlers. For details, see\n/// [module-level docs](crate::mm::dma).\n```"
+        },
+        {
+          "path": "ostd/src/mm/kspace/kvirt_area.rs",
+          "line": 142,
+          "diff_hunk": "@@ -108,14 +130,13 @@ impl KVirtArea {\n         assert!(area_size.is_multiple_of(PAGE_SIZE));\n         assert!(map_offset.is_multiple_of(PAGE_SIZE));\n \n-        let range = KVIRT_AREA_ALLOCATOR.alloc(area_size).unwrap();\n+        let irq_guard = irq::disable_local();\n+\n+        let range = kvirt_area_allocator(&irq_guard).alloc(area_size).unwrap();\n         let cursor_range = range.start + map_offset..range.end;\n \n         let page_table = KERNEL_PAGE_TABLE.get().unwrap();\n-        let preempt_guard = disable_preempt();\n-        let mut cursor = page_table\n-            .cursor_mut(&preempt_guard, &cursor_range)\n-            .unwrap();\n+        let mut cursor = page_table.cursor_mut(&irq_guard, &cursor_range).unwrap();\n \n         for frame in frames.into_iter() {\n             // SAFETY: The constructor of the `KVirtArea` has already ensured",
+          "body": "**Excessive IRQ-disabled duration**: The `irq_guard` is held across the entire function — allocator access, cursor creation (which spin-waits on page table node locks), and iterating over every frame. For large allocations this is a significant IRQ-disabled section. For example, `BioSegmentPool::new` allocates 4096 frames (16 MiB) via `DmaStream::alloc_uninit`, and in a CVM guest this goes through `alloc_kva` → `KVirtArea::map_frames`, iterating over all 4096 frames with IRQs disabled.\n\nThe deadlock concern documented in the `kvirt_area_allocator` doc only applies to the allocator's internal lock, not to page table node locks (which are separate per-node locks). The `cursor_mut` API accepts `&'rcu dyn InAtomicMode`, so it would accept a `DisabledPreemptGuard` just as well. Consider splitting the scope:\n\n```rust\nlet range = {\n    let irq_guard = irq::disable_local();\n    kvirt_area_allocator(&irq_guard).alloc(area_size).unwrap()\n};\nlet preempt_guard = disable_preempt();\nlet mut cursor = page_table.cursor_mut(&preempt_guard, &cursor_range).unwrap();\n```\n\nThe same applies to `map_untracked_frames` (line 180) and `Drop` (line 203). The `Drop` path is arguably worse because it includes `take_next` over the entire range plus dropping each `PageTableFrag` (which may involve `RcuDrop`).\n\nIs there a reason the page table cursor itself needs IRQs disabled, beyond the allocator?"
+        },
+        {
+          "path": "ostd/src/mm/dma/util.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "**`DADDR_ALLOCATOR` device address leak and future IRQ-safety hazard**: `dma_remap` allocates from `DADDR_ALLOCATOR`, but `unmap_dma_remap` (line 263) calls `iommu::unmap` for each page without ever freeing the device address range back to `DADDR_ALLOCATOR`. This is a pre-existing device address leak.\n\nMore relevant to this PR: `DADDR_ALLOCATOR` internally uses `SpinLock<_, PreemptDisabled>`. Currently it is only accessed during DMA creation (which requires IRQs enabled per the new docs), so there is no IRQ-context deadlock. However, when the leak is eventually fixed by adding `DADDR_ALLOCATOR.free()` in `unmap_dma_remap`, that free will run from `unprepare_dma` in the DMA drop path — which this PR documents may execute in IRQ context. At that point, `DADDR_ALLOCATOR` will need the same IRQ-safety treatment as `KVIRT_AREA_ALLOCATOR`.\n\nConsider fixing this pre-existing bug or add a FIXME in this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-14T09:07:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/mod.rs",
+          "line": 12,
+          "diff_hunk": "@@ -5,6 +5,17 @@\n //! This module provides [`DmaCoherent`] and [`DmaStream`] abstractions for\n //! managing DMA memory regions with different remapping, caching and\n //! synchronization requirements.\n+//!\n+//! # Usage in IRQs\n+//!\n+//! Our current implementation requires DMA objects to be created with IRQs\n+//! enabled (e.g., [`DmaCoherent::alloc`] and [`DmaStream::map`]). This",
+          "body": "I'll change it to your version. However, there's a trade-off:\n 1. Your version can't be clicked.\n 2. We mention in the method's documentation whether the method can be called with IRQs disabled. Therefore, the non-exhaustiveness does not matter if the user remembers to check the method-level documentation.\n 3. An exhaustive list requires manual maintenance whenever it changes. Hyperlinks will cause `make check` errors when a method is removed/renamed.\n 4. I used \"e.g.\" instead of \"i.e.,\" so the list is intentionally non-exhaustive. \n\nI don't think there's a clear winner between our two versions. Nevertheless, I don't have a strong opinion on this. \n"
+        },
+        {
+          "path": "ostd/src/mm/kspace/kvirt_area.rs",
+          "line": 142,
+          "diff_hunk": "@@ -108,14 +130,13 @@ impl KVirtArea {\n         assert!(area_size.is_multiple_of(PAGE_SIZE));\n         assert!(map_offset.is_multiple_of(PAGE_SIZE));\n \n-        let range = KVIRT_AREA_ALLOCATOR.alloc(area_size).unwrap();\n+        let irq_guard = irq::disable_local();\n+\n+        let range = kvirt_area_allocator(&irq_guard).alloc(area_size).unwrap();\n         let cursor_range = range.start + map_offset..range.end;\n \n         let page_table = KERNEL_PAGE_TABLE.get().unwrap();\n-        let preempt_guard = disable_preempt();\n-        let mut cursor = page_table\n-            .cursor_mut(&preempt_guard, &cursor_range)\n-            .unwrap();\n+        let mut cursor = page_table.cursor_mut(&irq_guard, &cursor_range).unwrap();\n \n         for frame in frames.into_iter() {\n             // SAFETY: The constructor of the `KVirtArea` has already ensured",
+          "body": "> Is there a reason the page table cursor itself needs IRQs disabled, beyond the allocator?\n\nIf a lock is accessed in an IRQ handler, it should disable IRQs; otherwise, it will cause a deadlock.\n - If an IRQ occurs while holding the lock, we will lock the same lock again in the IRQ handler.\n\nPage table locks are not special here. Therefore, the rule applies to them.\n\nSo I don't understand this comment. Why do you think removing the IRQ guard for the page table lock won't cause deadlocks?"
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 53,
+          "diff_hunk": "@@ -42,6 +45,9 @@ impl DmaCoherent {\n     /// The `is_cache_coherent` argument specifies whether the target device\n     /// that the DMA mapping is prepared for can access the main memory in a\n     /// CPU cache coherent way or not.\n+    ///\n+    /// This method [requires](crate::mm::dma#usage-in-irqs) the caller to\n+    /// have IRQs enabled.\n     pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n         Self::alloc_uninit(nframes, is_cache_coherent).inspect(|dma| {",
+          "body": "It should be okay except the current vsock will become completely unusable in debug mode...\r\n\r\n> Given the vsock issue you mentioned, would you prefer to merge this PR first, or wait until the new vsock PR is merged before merging this one?\r\n\r\nI don't think it matters. Merging this PR first should be fine. Since the vsock PR is large, it might take some time. \r\n\r\n> However, I do feel that many device irq handle operations like those in virtio block devices should also be moved to softirq context.\r\n\r\nUnfortunately, from OSTD's perspective, we cannot use `BottomHalfDisabled`. This means that avoiding the hard IRQ context completely will be more difficult."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-14T13:05:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/util.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "> fixing this pre-existing bug\r\n\r\n[The CI fails...](https://github.com/asterinas/asterinas/actions/runs/24395490768/job/71257014684?pr=3108)\r\n\r\nCodex says:\r\n>>  I agree this is a real pre-existing issue, but I do not think it can be fixed safely in this PR.\r\n>>\r\n>>  The main reason is that adding `DADDR_ALLOCATOR.free()` in `unmap_dma_remap()` is not sufficient by itself. Today that path still does not invalidate the IOTLB after `iommu::unmap()` (there is already a `FIXME` for that). If we start returning DADDR ranges to the allocator before we have correct invalidation/ reuse semantics, those device addresses can be reused while stale IOTLB entries still exist, which turns the current leak into silent DMA corruption.\r\n>>\r\n>>  This is not just theoretical. I tried the obvious direction locally, and under `SCHEME=iommu` it regressed early block I/O: `/dev/vda` still mounts on `/ext2`, but inode 2 is read back as a regular file instead of a directory, so `make run_kernel AUTO_TEST=conformance ... CONFORMANCE_TEST_WORKDIR=/ext2 ...` fails immediately. The same command on `HEAD^` gets into LTP normally.\r\n>>\r\n>>  So I agree with the general point that:\r\n>>  - the DADDR leak is real; and\r\n>>  - once DADDRs are actually returned in the DMA drop path, that allocator must also be safe for IRQ-context use.\r\n>>\r\n>>  But I think that needs a dedicated follow-up that first fixes the DADDR lifetime / IOTLB invalidation story. Otherwise the \"fix\" is worse than the leak. For this PR, I think the right thing is to leave a FIXME / follow-up note rather than trying to fix it here."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-15T03:19:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/kspace/kvirt_area.rs",
+          "line": 142,
+          "diff_hunk": "@@ -108,14 +130,13 @@ impl KVirtArea {\n         assert!(area_size.is_multiple_of(PAGE_SIZE));\n         assert!(map_offset.is_multiple_of(PAGE_SIZE));\n \n-        let range = KVIRT_AREA_ALLOCATOR.alloc(area_size).unwrap();\n+        let irq_guard = irq::disable_local();\n+\n+        let range = kvirt_area_allocator(&irq_guard).alloc(area_size).unwrap();\n         let cursor_range = range.start + map_offset..range.end;\n \n         let page_table = KERNEL_PAGE_TABLE.get().unwrap();\n-        let preempt_guard = disable_preempt();\n-        let mut cursor = page_table\n-            .cursor_mut(&preempt_guard, &cursor_range)\n-            .unwrap();\n+        let mut cursor = page_table.cursor_mut(&irq_guard, &cursor_range).unwrap();\n \n         for frame in frames.into_iter() {\n             // SAFETY: The constructor of the `KVirtArea` has already ensured",
+          "body": "Yes, you are right. There won't be an easy fix to narrow the scope of the IRQ-disabled region. Since we do not have any measure of IRQ handling latency or scheduling latency, let's keep the code as it is now and worry about these concerns in the future."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-15T03:20:31Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

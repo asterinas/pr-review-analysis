@@ -1,0 +1,176 @@
+{
+  "number": 3339,
+  "title": "Fix TDX MapGPA retry handling",
+  "url": "https://github.com/asterinas/asterinas/pull/3339",
+  "author": "Hsy-Intel",
+  "state": "MERGED",
+  "created_at": "2026-06-06T14:26:50Z",
+  "merged_at": "2026-06-11T04:52:02Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-06T14:27:34Z",
+      "body": "## Pull request overview\n\n> [!NOTE]\n> Copilot was unable to run its full agentic suite in this review.\n\nThis PR improves Intel TDX guest page-conversion handling by enriching error reporting and adding retry logic for `map_gpa`, while also improving DMA page-conversion panic diagnostics.\n\n**Changes:**\n- Add structured `PageConvertError` details (including retry count and raw output) and implement `Display`.\n- Introduce `convert_gpa_range()` with bounded retry/spin behavior for `map_gpa` conversions.\n- Improve DMA conversion panic messages with action/gpa/size/error context.\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated 4 comments.\n\n| File | Description |\n| ---- | ----------- |\n| ostd/src/mm/dma/util.rs | Improves TDX DMA protect/unprotect failure diagnostics via centralized panic helper. |\n| ostd/src/arch/x86/tdx_guest.rs | Adds retrying GPA conversion helper and richer error types for TDX calls/vmcalls. |\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 26,
+          "diff_hunk": "@@ -1,17 +1,44 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use tdx_guest::{TdxTrapFrame, tdcall::accept_page, tdvmcall::map_gpa};\n+use core::fmt;\n+\n+use tdx_guest::{\n+    tdcall::{accept_page, TdCallError},\n+    tdvmcall::{map_gpa, TdVmcallError},\n+    TdxTrapFrame,\n+};\n \n use super::trap::TrapFrame;\n use crate::{mm::PAGE_SIZE, prelude::Paddr};\n \n const SHARED_BIT: u8 = 51;\n const SHARED_MASK: u64 = 1u64 << SHARED_BIT;\n+const MAX_MAP_GPA_RETRIES: usize = 64;\n \n #[derive(Debug)]\n pub enum PageConvertError {\n-    TdCall,\n-    TdVmcall,\n+    TdCall(TdCallError),\n+    TdVmcall {\n+        raw_output: u64,\n+        error: TdVmcallError,\n+        retry_count: usize,\n+    },\n+}",
+          "body": "Changing `PageConvertError` variants from unit-like (`TdCall`, `TdVmcall`) to data-carrying variants is an API-breaking change for any code pattern-matching on this public enum. If external callers (or other modules) rely on the old shape, consider preserving backward compatibility (e.g., keep old variants and add new ones, or introduce a new error type and re-export/convert), and/or adding `#[non_exhaustive]` to reduce future breakage."
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 216,
+          "diff_hunk": "@@ -162,3 +189,56 @@ impl TdxTrapFrame for TrapFrameWrapper<'_> {\n         self.0.rbp = rbp;\n     }\n }\n+\n+#[derive(Clone, Copy)]\n+enum TargetPageState {\n+    Private,\n+    Shared,\n+}\n+\n+impl TargetPageState {\n+    fn to_map_gpa(self, gpa: u64) -> u64 {\n+        match self {\n+            Self::Private => gpa,\n+            Self::Shared => gpa | SHARED_MASK,\n+        }\n+    }\n+}\n+\n+fn convert_gpa_range(\n+    start_gpa: u64,\n+    size: u64,\n+    target_state: TargetPageState,\n+) -> Result<(), PageConvertError> {\n+    debug_assert!(start_gpa.is_multiple_of(PAGE_SIZE as u64));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE as u64));\n+\n+    let end_gpa = start_gpa + size;",
+          "body": "`end_gpa = start_gpa + size` can overflow `u64` for large inputs, which would break the loop logic and could cause incorrect conversions or non-termination. Use a checked/saturating add (preferably `checked_add` returning an error) so overflow is handled explicitly."
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 234,
+          "diff_hunk": "@@ -162,3 +189,56 @@ impl TdxTrapFrame for TrapFrameWrapper<'_> {\n         self.0.rbp = rbp;\n     }\n }\n+\n+#[derive(Clone, Copy)]\n+enum TargetPageState {\n+    Private,\n+    Shared,\n+}\n+\n+impl TargetPageState {\n+    fn to_map_gpa(self, gpa: u64) -> u64 {\n+        match self {\n+            Self::Private => gpa,\n+            Self::Shared => gpa | SHARED_MASK,\n+        }\n+    }\n+}\n+\n+fn convert_gpa_range(\n+    start_gpa: u64,\n+    size: u64,\n+    target_state: TargetPageState,\n+) -> Result<(), PageConvertError> {\n+    debug_assert!(start_gpa.is_multiple_of(PAGE_SIZE as u64));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE as u64));\n+\n+    let end_gpa = start_gpa + size;\n+    let mut next_gpa = start_gpa;\n+    let mut retry_count = 0;\n+\n+    loop {\n+        let request_gpa = target_state.to_map_gpa(next_gpa);\n+        let remaining_size = end_gpa - next_gpa;\n+\n+        match map_gpa(request_gpa, remaining_size) {\n+            Ok(()) => return Ok(()),\n+            Err((raw_output, TdVmcallError::TdxRetry)) if retry_count < MAX_MAP_GPA_RETRIES => {\n+                retry_count += 1;\n+                if (next_gpa..end_gpa).contains(&raw_output)\n+                    && raw_output.is_multiple_of(PAGE_SIZE as u64)\n+                {\n+                    next_gpa = raw_output;\n+                }\n+                core::hint::spin_loop();\n+            }",
+          "body": "The retry path is a tight spin loop with only `spin_loop()` as a hint. In environments where `TdxRetry` may persist, this can burn CPU and impact system responsiveness. Consider adding a more explicit backoff strategy (e.g., exponentially increasing delay or a bounded pause loop) and/or yielding (where appropriate for your kernel/runtime) after some number of retries before failing."
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 16,
+          "diff_hunk": "@@ -1,17 +1,44 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use tdx_guest::{TdxTrapFrame, tdcall::accept_page, tdvmcall::map_gpa};\n+use core::fmt;\n+\n+use tdx_guest::{\n+    tdcall::{accept_page, TdCallError},\n+    tdvmcall::{map_gpa, TdVmcallError},\n+    TdxTrapFrame,\n+};\n \n use super::trap::TrapFrame;\n use crate::{mm::PAGE_SIZE, prelude::Paddr};\n \n const SHARED_BIT: u8 = 51;\n const SHARED_MASK: u64 = 1u64 << SHARED_BIT;\n+const MAX_MAP_GPA_RETRIES: usize = 64;",
+          "body": "`MAX_MAP_GPA_RETRIES` is a behavior-defining magic number without context. Add a brief comment explaining why 64 is chosen (e.g., based on TDX spec guidance or empirical behavior) and what the expected failure mode is when the limit is hit, so future changes don’t inadvertently degrade reliability."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T06:16:43Z",
+      "body": "> `TDG.VP.VMCALL<MapGPA>` defines a `RETRY` status, and on that status the TD must retry the operation starting from the GPA returned in R11.\n\nThanks for the information! I misunderstood the code previously..",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 225,
+          "diff_hunk": "@@ -162,3 +159,115 @@ impl TdxTrapFrame for TrapFrameWrapper<'_> {\n         self.0.rbp = rbp;\n     }\n }\n+\n+#[derive(Debug)]\n+pub(crate) enum PageConvertError {\n+    Overflow {\n+        start_gpa: u64,\n+        size: u64,\n+    },\n+    TdCall(TdCallError),\n+    TdVmcall {\n+        output_value: u64,\n+        error: TdVmcallError,\n+        retry_count: usize,\n+    },\n+}\n+\n+impl fmt::Display for PageConvertError {\n+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n+        match self {\n+            Self::Overflow { start_gpa, size } => {\n+                write!(\n+                    f,\n+                    \"Overflow {{ start_gpa: {start_gpa:#x}, size: {size:#x} }}\"\n+                )\n+            }\n+            Self::TdCall(error) => write!(f, \"TdCall({error:?})\"),\n+            Self::TdVmcall {\n+                output_value,\n+                error,\n+                retry_count,\n+            } => write!(\n+                f,\n+                \"TdVmcall {{ output_value: {output_value:#x}, error: {error:?}, retry_count: {retry_count} }}\"\n+            ),\n+        }\n+    }\n+}\n+\n+const SHARED_BIT: u8 = 51;\n+const SHARED_MASK: u64 = 1u64 << SHARED_BIT;\n+// Retrying the same page a second time should succeed; use 3 just in case.\n+const MAX_MAP_GPA_RETRIES_PER_PAGE: usize = 3;\n+\n+#[derive(Clone, Copy)]\n+enum TargetPageState {\n+    Private,\n+    Shared,\n+}\n+\n+impl TargetPageState {\n+    fn to_map_gpa(self, gpa: u64) -> u64 {\n+        match self {\n+            Self::Private => gpa,\n+            Self::Shared => gpa | SHARED_MASK,\n+        }\n+    }\n+}\n+\n+fn convert_gpa_range(\n+    start_gpa: u64,\n+    size: u64,\n+    target_state: TargetPageState,\n+) -> Result<(), PageConvertError> {\n+    debug_assert!(start_gpa.is_multiple_of(PAGE_SIZE as u64));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE as u64));",
+          "body": "`debug_assert!(start_gpa...)` is already done in:\n```rust\npub unsafe fn unprotect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\n    debug_assert!(gpa.is_multiple_of(PAGE_SIZE));\n```\n\n`debug_assert!(size...)` should be moved there.\n\nThis two conditions, as well as the overflow check below, are safety pre-conditions:\n```rust\n///  - The provided physical address is page aligned.\n///  - The provided physical address range is in bounds, i.e., it should fall\n///    within the maximum Guest Physical Address (GPA) limit.\n```\n\nSo debug assertions are fine and there is also no need to introduce a `Overflow` error variant.\n\nPerhaps we could just accept `end_gpa` here:\n```rust\npub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\n    debug_assert!(gpa.is_multiple_of(PAGE_SIZE));\n    debug_assert!(size.is_multiple_of(PAGE_SIZE));\n\n    map_gpa(gpa as u64, (gpa + size) as u64).map_err(|_| PageConvertError::TdVmcall)?;\n    convert_gpa_range(gpa as u64, size as u64, TargetPageState::Private)?;\n```\n```rust\nfn convert_gpa_range(\n    start_gpa: u64,\n    end_gpa: u64,\n    target_state: TargetPageState,\n) -> Result<(), PageConvertError> {\n```\n\nGiven that `size` isn't really used in this method."
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 178,
+          "diff_hunk": "@@ -162,3 +159,115 @@ impl TdxTrapFrame for TrapFrameWrapper<'_> {\n         self.0.rbp = rbp;\n     }\n }\n+\n+#[derive(Debug)]\n+pub(crate) enum PageConvertError {\n+    Overflow {\n+        start_gpa: u64,\n+        size: u64,\n+    },\n+    TdCall(TdCallError),\n+    TdVmcall {\n+        output_value: u64,\n+        error: TdVmcallError,\n+        retry_count: usize,\n+    },\n+}\n+\n+impl fmt::Display for PageConvertError {\n+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {",
+          "body": "I think `Debug` is sufficient. Why do we need to write a `Display` impl by hand?"
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 164,
+          "diff_hunk": "@@ -162,3 +159,115 @@ impl TdxTrapFrame for TrapFrameWrapper<'_> {\n         self.0.rbp = rbp;\n     }\n }\n+\n+#[derive(Debug)]\n+pub(crate) enum PageConvertError {",
+          "body": "This should have the same visibility as the existing method `pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {` to avoid confusion.\r\n\r\nIn addition, the new type/method order is odd. Why should a unrelated `TrapFrameWrapper` be inserted in between? The new types and methods added in this PR should be moved just below `protect_gpa_tdvm_call`.."
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 202,
+          "diff_hunk": "@@ -162,3 +159,115 @@ impl TdxTrapFrame for TrapFrameWrapper<'_> {\n         self.0.rbp = rbp;\n     }\n }\n+\n+#[derive(Debug)]\n+pub(crate) enum PageConvertError {\n+    Overflow {\n+        start_gpa: u64,\n+        size: u64,\n+    },\n+    TdCall(TdCallError),\n+    TdVmcall {\n+        output_value: u64,\n+        error: TdVmcallError,\n+        retry_count: usize,\n+    },\n+}\n+\n+impl fmt::Display for PageConvertError {\n+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n+        match self {\n+            Self::Overflow { start_gpa, size } => {\n+                write!(\n+                    f,\n+                    \"Overflow {{ start_gpa: {start_gpa:#x}, size: {size:#x} }}\"\n+                )\n+            }\n+            Self::TdCall(error) => write!(f, \"TdCall({error:?})\"),\n+            Self::TdVmcall {\n+                output_value,\n+                error,\n+                retry_count,\n+            } => write!(\n+                f,\n+                \"TdVmcall {{ output_value: {output_value:#x}, error: {error:?}, retry_count: {retry_count} }}\"\n+            ),\n+        }\n+    }\n+}\n+\n+const SHARED_BIT: u8 = 51;\n+const SHARED_MASK: u64 = 1u64 << SHARED_BIT;\n+// Retrying the same page a second time should succeed; use 3 just in case.\n+const MAX_MAP_GPA_RETRIES_PER_PAGE: usize = 3;",
+          "body": "Move these constants to a more suitable place, e.g.,\n\n```rust\nimpl TargetPageState {\n    const SHARED_BIT: u8 = 51;\n    const SHARED_MASK: u64 = 1u64 << SHARED_BIT;\n```\n\nand\n\n```rust\nfn convert_gpa_range(\n    start_gpa: u64,\n    end_gpa: u64,\n    target_state: TargetPageState,\n) -> Result<(), PageConvertError> {\n    // Retrying the same page a second time should succeed; use 3 just in case.\n    const MAX_MAP_GPA_RETRIES_PER_PAGE: usize = 3;\n\n    let mut next_gpa = start_gpa;\n    let mut retry_count = 0;\n```\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T08:37:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/util.rs",
+          "line": 323,
+          "diff_hunk": "@@ -301,3 +300,28 @@ fn unmap_dma_remap(daddr_range: Option<Range<Daddr>>) {\n         // FIXME: Flush IOTLBs to prevent any future DMA access to the frames.\n     }\n }\n+\n+#[cfg(all(target_arch = \"x86_64\", any(debug_assertions, feature = \"cvm_guest\")))]\n+fn panic_page_convert_error(\n+    action: &str,\n+    gpa: Paddr,\n+    size: usize,\n+    err: crate::arch::tdx_guest::PageConvertError,\n+) -> ! {\n+    match err {\n+        crate::arch::tdx_guest::PageConvertError::TdCall(error) => {\n+            panic!(\n+                \"failed to {action} the DMA segment in TDX guest: gpa={gpa:#x}, size={size:#x}, tdcall_error={error:?}\"\n+            )\n+        }\n+        crate::arch::tdx_guest::PageConvertError::TdVmcall {\n+            output_value,\n+            error,\n+            retry_count,\n+        } => {\n+            panic!(\n+                \"failed to {action} the DMA segment in TDX guest: gpa={gpa:#x}, size={size:#x}, output_value={output_value:#x}, tdvmcall_error={error:?}, retry_count={retry_count}\"",
+          "body": "Sorry, but I still don't understand why don't you just use the automatically generated version of the `Debug` trait? What's wrong with it? Do you want to print hex values only for `output_value`, but not for the other fields? Or you have other reasons?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T08:42:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 90,
+          "diff_hunk": "@@ -50,18 +46,100 @@ pub unsafe fn unprotect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), Pag\n ///    erasing the data will not cause memory safety issues.\n pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\n     debug_assert!(gpa.is_multiple_of(PAGE_SIZE));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE));\n \n-    map_gpa(gpa as u64, size as u64).map_err(|_| PageConvertError::TdVmcall)?;\n+    convert_gpa_range(gpa as u64, (gpa + size) as u64, TargetPageState::Private)?;\n     for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\n         // SAFETY: The caller ensures the safety of this operation.\n         unsafe {\n-            accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)?;\n+            accept_page(0, page_gpa as u64).map_err(PageConvertError::TdCall)?;\n         }\n     }\n \n     Ok(())\n }\n \n+#[derive(Debug)]\n+pub enum PageConvertError {\n+    TdCall(TdCallError),\n+    TdVmcall {\n+        output_value: u64,\n+        error: TdVmcallError,\n+        retry_count: usize,\n+    },\n+}\n+\n+#[derive(Clone, Copy)]\n+enum TargetPageState {\n+    Private,\n+    Shared,\n+}\n+\n+impl TargetPageState {\n+    fn to_map_gpa(self, gpa: u64) -> u64 {\n+        match self {\n+            Self::Private => gpa,\n+            Self::Shared => {\n+                debug_assert_eq!(SHARED_MASK, 1u64 << SHARED_BIT);\n+                gpa | SHARED_MASK\n+            }\n+        }\n+    }\n+}\n+\n+fn convert_gpa_range(",
+          "body": "Is this safe? I believe not. If so,\r\n\r\n```suggestion\r\n/// # Safety\r\n///\r\n/// The caller must ensure that `start_gpa..end_gpa` represents a valid GPA\r\n/// region that can be safely converted to `target_state`.\r\nunsafe fn convert_gpa_range(\r\n```\r\n\r\nAlso at the caller:\r\n```c\r\n        // SAFETY: The caller ensures the safety of this operation.\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 83,
+          "diff_hunk": "@@ -50,18 +46,100 @@ pub unsafe fn unprotect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), Pag\n ///    erasing the data will not cause memory safety issues.\n pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\n     debug_assert!(gpa.is_multiple_of(PAGE_SIZE));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE));\n \n-    map_gpa(gpa as u64, size as u64).map_err(|_| PageConvertError::TdVmcall)?;\n+    convert_gpa_range(gpa as u64, (gpa + size) as u64, TargetPageState::Private)?;\n     for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\n         // SAFETY: The caller ensures the safety of this operation.\n         unsafe {\n-            accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)?;\n+            accept_page(0, page_gpa as u64).map_err(PageConvertError::TdCall)?;\n         }\n     }\n \n     Ok(())\n }\n \n+#[derive(Debug)]\n+pub enum PageConvertError {\n+    TdCall(TdCallError),\n+    TdVmcall {\n+        output_value: u64,\n+        error: TdVmcallError,\n+        retry_count: usize,\n+    },\n+}\n+\n+#[derive(Clone, Copy)]\n+enum TargetPageState {\n+    Private,\n+    Shared,\n+}\n+\n+impl TargetPageState {\n+    fn to_map_gpa(self, gpa: u64) -> u64 {\n+        match self {\n+            Self::Private => gpa,\n+            Self::Shared => {\n+                debug_assert_eq!(SHARED_MASK, 1u64 << SHARED_BIT);",
+          "body": "```suggestion\n                const { assert!(SHARED_MASK == 1u64 << SHARED_BIT) };\n```\n\nHonestly, we could even do this at compile time."
+        }
+      ]
+    },
+    {
+      "reviewer": "Hsy-Intel",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T06:16:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/util.rs",
+          "line": 323,
+          "diff_hunk": "@@ -301,3 +300,28 @@ fn unmap_dma_remap(daddr_range: Option<Range<Daddr>>) {\n         // FIXME: Flush IOTLBs to prevent any future DMA access to the frames.\n     }\n }\n+\n+#[cfg(all(target_arch = \"x86_64\", any(debug_assertions, feature = \"cvm_guest\")))]\n+fn panic_page_convert_error(\n+    action: &str,\n+    gpa: Paddr,\n+    size: usize,\n+    err: crate::arch::tdx_guest::PageConvertError,\n+) -> ! {\n+    match err {\n+        crate::arch::tdx_guest::PageConvertError::TdCall(error) => {\n+            panic!(\n+                \"failed to {action} the DMA segment in TDX guest: gpa={gpa:#x}, size={size:#x}, tdcall_error={error:?}\"\n+            )\n+        }\n+        crate::arch::tdx_guest::PageConvertError::TdVmcall {\n+            output_value,\n+            error,\n+            retry_count,\n+        } => {\n+            panic!(\n+                \"failed to {action} the DMA segment in TDX guest: gpa={gpa:#x}, size={size:#x}, output_value={output_value:#x}, tdvmcall_error={error:?}, retry_count={retry_count}\"",
+          "body": "I’m just not quite used to writing `#[expect(dead_code)]` for struct fields. I’ve switched to using the `Debug` trait instead."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T10:00:58Z",
+      "body": "Just some minor nits. Otherwise the changes look good!",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 58,
+          "diff_hunk": "@@ -50,18 +47,107 @@ pub unsafe fn unprotect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), Pag\n ///    erasing the data will not cause memory safety issues.\n pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\n     debug_assert!(gpa.is_multiple_of(PAGE_SIZE));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE));\n \n-    map_gpa(gpa as u64, size as u64).map_err(|_| PageConvertError::TdVmcall)?;\n+    // SAFETY: The caller ensures the safety of this operation.\n+    unsafe { convert_gpa_range(gpa as u64, (gpa + size) as u64, TargetPageState::Private)? };\n     for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\n         // SAFETY: The caller ensures the safety of this operation.\n         unsafe {\n-            accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)?;\n+            accept_page(0, page_gpa as u64).map_err(PageConvertError::TdCall)?;\n         }",
+          "body": "Try this:\n```patch\ndiff --git a/ostd/src/arch/x86/tdx_guest.rs b/ostd/src/arch/x86/tdx_guest.rs\nindex 4c8b359f6..010ce9f72 100644\n--- a/ostd/src/arch/x86/tdx_guest.rs\n+++ b/ostd/src/arch/x86/tdx_guest.rs\n@@ -54,9 +54,7 @@ pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageC\n     map_gpa(gpa as u64, size as u64).map_err(|_| PageConvertError::TdVmcall)?;\n     for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\n         // SAFETY: The caller ensures the safety of this operation.\n-        unsafe {\n-            accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)?;\n-        }\n+        unsafe { accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)? };\n     }\n \n     Ok(())\n```\n\nIf rustfmt is happy with it, I think it is more consistent and concise."
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 110,
+          "diff_hunk": "@@ -50,18 +47,107 @@ pub unsafe fn unprotect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), Pag\n ///    erasing the data will not cause memory safety issues.\n pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\n     debug_assert!(gpa.is_multiple_of(PAGE_SIZE));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE));\n \n-    map_gpa(gpa as u64, size as u64).map_err(|_| PageConvertError::TdVmcall)?;\n+    // SAFETY: The caller ensures the safety of this operation.\n+    unsafe { convert_gpa_range(gpa as u64, (gpa + size) as u64, TargetPageState::Private)? };\n     for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\n         // SAFETY: The caller ensures the safety of this operation.\n         unsafe {\n-            accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)?;\n+            accept_page(0, page_gpa as u64).map_err(PageConvertError::TdCall)?;\n         }\n     }\n \n     Ok(())\n }\n \n+#[derive(Debug)]\n+pub enum PageConvertError {\n+    #[expect(dead_code)]\n+    TdCall(TdCallError),\n+    #[expect(dead_code)]\n+    TdVmcall {\n+        output_value: u64,\n+        error: TdVmcallError,\n+        retry_count: usize,\n+    },\n+}\n+\n+#[derive(Clone, Copy)]\n+enum TargetPageState {\n+    Private,\n+    Shared,\n+}\n+\n+impl TargetPageState {\n+    fn to_map_gpa(self, gpa: u64) -> u64 {\n+        match self {\n+            Self::Private => gpa,\n+            Self::Shared => {\n+                const { assert!(SHARED_MASK == 1u64 << SHARED_BIT) };\n+                gpa | SHARED_MASK\n+            }\n+        }\n+    }\n+}\n+\n+/// # Safety\n+///\n+/// The caller must ensure that `start_gpa..end_gpa` represents a valid GPA\n+/// region that can be safely converted to `target_state`.\n+unsafe fn convert_gpa_range(\n+    start_gpa: u64,\n+    end_gpa: u64,\n+    target_state: TargetPageState,\n+) -> Result<(), PageConvertError> {\n+    // Retrying the same page a second time should succeed; use 3 just in case.\n+    const MAX_MAP_GPA_RETRIES_PER_PAGE: usize = 3;\n+\n+    let mut next_gpa = start_gpa;\n+    let mut retry_count = 0;\n+\n+    loop {\n+        let request_gpa = target_state.to_map_gpa(next_gpa);",
+          "body": "To be honest, `to_map_gpa` and `request_gpa` sound like bad names to me. The result is not a GPA, it is a GPA with some masks. I suggest:\r\n```rust\r\nlet gpa_with_mask = next_gpa | target_state.as_gpa_mask();\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 124,
+          "diff_hunk": "@@ -50,18 +47,107 @@ pub unsafe fn unprotect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), Pag\n ///    erasing the data will not cause memory safety issues.\n pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\n     debug_assert!(gpa.is_multiple_of(PAGE_SIZE));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE));\n \n-    map_gpa(gpa as u64, size as u64).map_err(|_| PageConvertError::TdVmcall)?;\n+    // SAFETY: The caller ensures the safety of this operation.\n+    unsafe { convert_gpa_range(gpa as u64, (gpa + size) as u64, TargetPageState::Private)? };\n     for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\n         // SAFETY: The caller ensures the safety of this operation.\n         unsafe {\n-            accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)?;\n+            accept_page(0, page_gpa as u64).map_err(PageConvertError::TdCall)?;\n         }\n     }\n \n     Ok(())\n }\n \n+#[derive(Debug)]\n+pub enum PageConvertError {\n+    #[expect(dead_code)]\n+    TdCall(TdCallError),\n+    #[expect(dead_code)]\n+    TdVmcall {\n+        output_value: u64,\n+        error: TdVmcallError,\n+        retry_count: usize,\n+    },\n+}\n+\n+#[derive(Clone, Copy)]\n+enum TargetPageState {\n+    Private,\n+    Shared,\n+}\n+\n+impl TargetPageState {\n+    fn to_map_gpa(self, gpa: u64) -> u64 {\n+        match self {\n+            Self::Private => gpa,\n+            Self::Shared => {\n+                const { assert!(SHARED_MASK == 1u64 << SHARED_BIT) };\n+                gpa | SHARED_MASK\n+            }\n+        }\n+    }\n+}\n+\n+/// # Safety\n+///\n+/// The caller must ensure that `start_gpa..end_gpa` represents a valid GPA\n+/// region that can be safely converted to `target_state`.\n+unsafe fn convert_gpa_range(\n+    start_gpa: u64,\n+    end_gpa: u64,\n+    target_state: TargetPageState,\n+) -> Result<(), PageConvertError> {\n+    // Retrying the same page a second time should succeed; use 3 just in case.\n+    const MAX_MAP_GPA_RETRIES_PER_PAGE: usize = 3;\n+\n+    let mut next_gpa = start_gpa;\n+    let mut retry_count = 0;\n+\n+    loop {\n+        let request_gpa = target_state.to_map_gpa(next_gpa);\n+        let remaining_size = end_gpa - next_gpa;\n+\n+        match map_gpa(request_gpa, remaining_size) {\n+            Ok(()) => return Ok(()),\n+            Err((retry_gpa, TdVmcallError::TdxRetry)) => {\n+                if !(next_gpa..end_gpa).contains(&retry_gpa)\n+                    || !retry_gpa.is_multiple_of(PAGE_SIZE as u64)\n+                {\n+                    return Err(PageConvertError::TdVmcall {\n+                        output_value: retry_gpa,\n+                        error: TdVmcallError::TdxRetry,\n+                        retry_count,\n+                    });\n+                }",
+          "body": "I think you can just do:\n```\nErr((retry_gpa, TdVmcallError::TdxRetry))\n    if (next_gpa..end_gpa).contains(&retry_gpa) &&\n       retry_gpa.is_multiple_of(PAGE_SIZE as u64)\n=> {}\n```\n\nWe can fall back to the error branch below naturally in all other cases, right?\n```rust\n            Err((output_value, error)) => {\n                return Err(PageConvertError::TdVmcall {\n                    output_value,\n                    error,\n                    retry_count,\n                });\n            }\n```"
+        },
+        {
+          "path": "ostd/src/mm/dma/util.rs",
+          "line": 305,
+          "diff_hunk": "@@ -301,3 +300,15 @@ fn unmap_dma_remap(daddr_range: Option<Range<Daddr>>) {\n         // FIXME: Flush IOTLBs to prevent any future DMA access to the frames.\n     }\n }\n+\n+#[cfg(all(target_arch = \"x86_64\", any(debug_assertions, feature = \"cvm_guest\")))]\n+fn panic_page_convert_error(",
+          "body": "This should be moved below `dealloc_protect_physical_range`. It has no relationship to `dma_remap` and `unmap_dma_remap`."
+        }
+      ]
+    },
+    {
+      "reviewer": "Hsy-Intel",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T13:53:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/tdx_guest.rs",
+          "line": 58,
+          "diff_hunk": "@@ -50,18 +47,107 @@ pub unsafe fn unprotect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), Pag\n ///    erasing the data will not cause memory safety issues.\n pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\n     debug_assert!(gpa.is_multiple_of(PAGE_SIZE));\n+    debug_assert!(size.is_multiple_of(PAGE_SIZE));\n \n-    map_gpa(gpa as u64, size as u64).map_err(|_| PageConvertError::TdVmcall)?;\n+    // SAFETY: The caller ensures the safety of this operation.\n+    unsafe { convert_gpa_range(gpa as u64, (gpa + size) as u64, TargetPageState::Private)? };\n     for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\n         // SAFETY: The caller ensures the safety of this operation.\n         unsafe {\n-            accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)?;\n+            accept_page(0, page_gpa as u64).map_err(PageConvertError::TdCall)?;\n         }",
+          "body": "Seems only this format works fine with `make check`:\r\n\r\n```rust\r\n    for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\r\n        // SAFETY: The caller ensures the safety of this operation.\r\n        unsafe { accept_page(0, page_gpa as u64).map_err(PageConvertError::TdCall)? };\r\n    }\r\n```\r\n\r\nWritten this way will throw out an error:\r\n\r\n```rust\r\n    for page_gpa in (gpa..gpa + size).step_by(PAGE_SIZE) {\r\n        // SAFETY: The caller ensures the safety of this operation.\r\n        unsafe { accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)? };\r\n    }\r\n```\r\n\r\n```txt\r\n$:~/asterinas# make check\r\nChecking default workspace members\r\n    Checking ostd v0.18.0 (/root/asterinas/ostd)\r\nerror[E0277]: `?` couldn't convert the error to `arch::tdx_guest::PageConvertError`\r\n  --> ostd/src/arch/x86/tdx_guest.rs:56:87\r\n   |\r\n48 | pub unsafe fn protect_gpa_tdvm_call(gpa: Paddr, size: usize) -> Result<(), PageConvertError> {\r\n   |                                                                 ---------------------------- expected `arch::tdx_guest::PageConvertError` because of this\r\n...\r\n56 |         unsafe { accept_page(0, page_gpa as u64).map_err(|_| PageConvertError::TdCall)? };\r\n   |                  ------------------------------- -------------------------------------^ the trait `core::convert::From<fn(tdx_guest::tdcall::TdCallError) -> arch::tdx_guest::PageConvertError {arch::tdx_guest::PageConvertError::TdCall}>` is not implemented for `arch::tdx_guest::PageConvertError`\r\n   |                  |                               |\r\n   |                  |                               this can't be annotated with `?` because it has type `Result<_, fn(TdCallError) -> PageConvertError {PageConvertError::TdCall}>`\r\n   |                  this has type `Result<_, tdx_guest::tdcall::TdCallError>`\r\n   |\r\nnote: `arch::tdx_guest::PageConvertError` needs to implement `From<fn(tdx_guest::tdcall::TdCallError) -> arch::tdx_guest::PageConvertError {arch::tdx_guest::PageConvertError::TdCall}>`\r\n  --> ostd/src/arch/x86/tdx_guest.rs:63:1\r\n   |\r\n63 | pub enum PageConvertError {\r\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^\r\n   = note: the question mark operation (`?`) implicitly performs a conversion on the error value using the `From` trait\r\n   = note: the full name for the type has been written to '/root/asterinas/target/x86_64-unknown-none/debug/deps/ostd-48262ca29e257736.long-type-13095716261815850816.txt'\r\n   = note: consider using `--verbose` to print the full type name to the console\r\n\r\nFor more information about this error, try `rustc --explain E0277`.\r\nerror: could not compile `ostd` (lib) due to 1 previous error\r\n[Error]: Command RUSTFLAGS=\"-Dwarnings --check-cfg cfg(ktest)\" \"cargo\" \"clippy\" \"-Zbuild-std=core,alloc,compiler_builtins\" \"-Zbuild-std-features=compiler-builtins-mem\" \"--target\" \"x86_64-unknown-none\" \"--no-deps\" failed with status: ExitStatus(unix_wait_status(25856))\r\nmake: *** [Makefile:425: check] Error 101\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-11T04:51:53Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

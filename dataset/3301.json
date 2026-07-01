@@ -1,0 +1,57 @@
+{
+  "number": 3301,
+  "title": "Inspect output flags (`OPOST`/`ONLCR`/`OCRNL`) when echoing characters in TTY line discipline",
+  "url": "https://github.com/asterinas/asterinas/pull/3301",
+  "author": "Solicey",
+  "state": "CLOSED",
+  "created_at": "2026-05-31T06:39:35Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T11:57:05Z",
+      "body": "Thanks for your contribution!\n\nCould you also please add some regression test for it? Perhaps under `test/initramfs/src/regression/device/pty`.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/line_discipline.rs",
+          "line": 174,
+          "diff_hunk": "@@ -157,11 +157,25 @@ impl LineDiscipline {\n         Ok(())\n     }\n \n-    // TODO: respect output flags\n     fn output_char<F: FnMut(&[u8])>(&self, ch: u8, mut echo_callback: F) {\n+        let oflags = self.termios.output_flags();\n+        let opost = oflags.contains(COutputFlags::OPOST);\n+\n         match ch {\n-            b'\\n' => echo_callback(b\"\\n\"),\n-            b'\\r' => echo_callback(b\"\\r\\n\"),\n+            b'\\n' => {\n+                if opost && oflags.contains(COutputFlags::ONLCR) {\n+                    echo_callback(b\"\\r\\n\");\n+                } else {\n+                    echo_callback(b\"\\n\");\n+                }\n+            }\n+            b'\\r' => {\n+                if opost && oflags.contains(COutputFlags::OCRNL) {\n+                    echo_callback(b\"\\r\\n\");",
+          "body": "`OCRNL` will map `\\r` to `\\n`, not to `\\r\\n`.\n\nhttps://elixir.bootlin.com/linux/v7.0/source/drivers/tty/n_tty.c#L427"
+        },
+        {
+          "path": "kernel/src/device/tty/line_discipline.rs",
+          "line": 160,
+          "diff_hunk": "@@ -157,11 +157,25 @@ impl LineDiscipline {\n         Ok(())\n     }\n \n-    // TODO: respect output flags",
+          "body": "Not all output flags are handled yet. I suggest narrowing the comment to explicitly state which flags are currently supported (e.g., ONLCR, OCRNL) and which are not, and placing it inside the `output_char` method."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-03T07:39:41Z",
+      "body": "After taking a closer look at the current implementation, I found that the main issue is that the output flags are only applied to the echo path, but not to the data read by the other end (i.e., when the slave writes and the master reads, the output flags should also take effect). This makes the value of this PR somewhat difficult to assess, because the primary goal of handling output flags should be to ensure that what the other end reads is correct. Moreover, with the current implementation, the echoed characters and the characters read by the other end may end up being inconsistent.\n\nTherefore, I would prefer that if you are going to handle output flags, you address the issue of the other end's read path being controlled by the output flags first. It would be great if you could fix both problems together in this PR. If you run into any difficulties during implementation, feel free to discuss them in the comments below.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/line_discipline.rs",
+          "line": 165,
+          "diff_hunk": "@@ -157,11 +157,30 @@ impl LineDiscipline {\n         Ok(())\n     }\n \n-    // TODO: respect output flags\n+    /// Echoes a character back to the output, respecting output processing flags.\n+    ///\n+    /// Currently supported output flags: `OPOST`, `ONLCR`, `OCRNL`.\n+    ///\n+    /// TODO: Implement remaining output flags: `OLCUC`, `ONOCR`, `ONLRET`, `OFILL`, `OFDEL`.\n     fn output_char<F: FnMut(&[u8])>(&self, ch: u8, mut echo_callback: F) {",
+          "body": "This method might be better renamed to `echo_char`, as it only handles the echo path rather than general output processing."
+        },
+        {
+          "path": "test/initramfs/src/regression/device/pty/output_flags_echo.c",
+          "line": 18,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <termios.h>\n+#include <pty.h>\n+#include <poll.h>\n+#include \"../../common/test.h\"\n+\n+static int master;\n+static int slave;\n+\n+// Verify that with OPOST|ONLCR (the default), echoing a newline produces \\r\\n.\n+FN_TEST(onlcr_enabled)\n+{\n+\tstruct termios term;\n+\tCHECK(openpty(&master, &slave, NULL, NULL, NULL));",
+          "body": "Always prefer `TEST_SUCC`/`TEST_RES` in `FN_TEST` than `CHECK`, if possible. So we should use `TEST_SUCC` here."
+        },
+        {
+          "path": "test/initramfs/src/regression/device/pty/output_flags_echo.c",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,89 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <termios.h>\n+#include <pty.h>\n+#include <poll.h>\n+#include \"../../common/test.h\"\n+\n+static int master;\n+static int slave;\n+\n+// Verify that with OPOST|ONLCR (the default), echoing a newline produces \\r\\n.\n+FN_TEST(onlcr_enabled)\n+{\n+\tstruct termios term;\n+\tCHECK(openpty(&master, &slave, NULL, NULL, NULL));\n+\n+\t// Use default termios: OPOST|ONLCR is on, ECHO is on, ICANON is on.\n+\tCHECK(tcgetattr(slave, &term));\n+\tTEST_RES(term.c_oflag & OPOST, _ret);\n+\tTEST_RES(term.c_oflag & ONLCR, _ret);",
+          "body": "For the common usage pattern, the first param in `TEST_RES` is an operation, usually call library functions or syscalls, the second param is the condition. The above three lines can be simplified as one:\n\n`TEST_RES(tcgetattr(slave, &term), (term.c_oflag & OPOST != 0) && (term.c_oflag & ONLCR != 0))`"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,141 @@
+{
+  "number": 3401,
+  "title": "Support virtio-mmio devices from kernel command line on x86",
+  "url": "https://github.com/asterinas/asterinas/pull/3401",
+  "author": "dsadsasdaddas",
+  "state": "OPEN",
+  "created_at": "2026-06-16T15:35:54Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-30T02:52:51Z",
+      "body": "Thanks for working on this. This support is important because it makes `virtio-mmio` discovery on x86 less tied to QEMU MicroVM implementation details and enables booting with Linux-style `virtio_mmio.device=` parameters.",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 68,
+          "diff_hunk": "@@ -46,6 +58,150 @@ pub(super) fn probe_for_device() {\n     }\n }\n \n+/// Probes Linux-compatible `virtio_mmio.device=<size>@<base>:<irq>[:<id>]` parameters.\n+///\n+/// This format follows Linux's `virtio_mmio.device` kernel parameter.\n+fn probe_from_kernel_cmdline() -> bool {\n+    let mut has_cmdline_device = false;\n+    let irq_chip = IRQ_CHIP.get().unwrap();\n+\n+    for arg in boot::boot_info().kernel_cmdline.split_ascii_whitespace() {",
+          "body": "This should not hand-parse `boot_info().kernel_cmdline` directly. Asterinas already has a kernel command-line framework for Linux-compatible parameter semantics; see `kernel/comps/cmdline/src/lib.rs`.\n\nFor example, parameters after `--` must be forwarded to `init` rather than consumed by kernel drivers, and parameter names should follow the framework's normalization rules such as `-`/`_` equivalence. Directly scanning the raw cmdline with`split_ascii_whitespace()` bypasses those rules.\n\nSince `virtio_mmio.device` is repeatable, please register it through `define_repeatable_kv_param!` and parse the collected occurrences from the cmdline framework instead of re-parsing the raw boot string in the MMIO probe path."
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 20,
+          "diff_hunk": "@@ -1,17 +1,29 @@\n // SPDX-License-Identifier: MPL-2.0\n \n pub(super) use ostd::arch::irq::MappedIrqLine;\n-use ostd::{arch::irq::IRQ_CHIP, debug};\n+use ostd::{arch::irq::IRQ_CHIP, boot, debug};\n \n use crate::transport::mmio::bus::MmioRegisterError;\n \n+const VIRTIO_MMIO_DEVICE_PREFIX: &str = \"virtio_mmio.device=\";\n+\n+#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n+struct VirtioMmioCmdlineDevice {\n+    base: usize,\n+    size: usize,\n+    irq: u32,\n+}\n+\n pub(super) fn probe_for_device() {\n-    // TODO: The correct method for detecting VirtIO-MMIO devices on x86_64 systems is to parse the\n-    // kernel command line if ACPI tables are absent [1], or the ACPI SSDT if ACPI tables are\n-    // present [2]. Neither of them is supported for now. This function's approach of blindly\n-    // scanning the MMIO region is only a workaround.\n-    // [1]: https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/drivers/virtio/virtio_mmio.c#L733\n-    // [2]: https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/drivers/virtio/virtio_mmio.c#L840\n+    if probe_from_kernel_cmdline() {\n+        return;\n+    }",
+          "body": "I don't think a syntactically valid cmdline entry should disable the MicroVM fallback entirely. In Linux, cmdline-created `virtio-mmio` platform devices are independent from firmware-described devices such as ACPI/OF ones; the `virtio-mmio` driver does not treat the presence of one discovery source as a reason to skip the others.\n\nFor Asterinas, the MicroVM scan is only a temporary fallback, but it still should not be bypassed just because at least one cmdline parameter was parsed. This is especially problematic if the cmdline device fails to register, or if it describes only one MMIO slot while the remaining MicroVM slots still need to be discovered.\n\nDuplicate devices should not be a major concern here: if the same MMIO range is discovered twice, the second `try_register_mmio_device()` will fail at `IoMem::acquire()`, because the physical MMIO range has already been removed from the `IoMemAllocator` freelist."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-07-01T03:16:28Z",
+      "body": "Thanks for the update.",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 162,
+          "diff_hunk": "@@ -46,6 +61,161 @@ pub(super) fn probe_for_device() {\n     }\n }\n \n+/// Probes Linux-compatible `virtio_mmio.device=<size>@<base>:<irq>[:<id>]` parameters.\n+///\n+/// This format follows Linux's `virtio_mmio.device` kernel parameter.\n+fn probe_from_kernel_cmdline() {\n+    let Some(devices) = VIRTIO_MMIO_CMDLINE_DEVICES.get() else {\n+        return;\n+    };\n+\n+    let irq_chip = IRQ_CHIP.get().unwrap();\n+\n+    for device in devices {\n+        let Some(mmio_end) = device.base.checked_add(device.size) else {\n+            debug!(\n+                \"Ignore VirtIO-MMIO command-line device at {:#x} because its range overflows\",\n+                device.base\n+            );\n+            continue;\n+        };\n+\n+        debug!(\n+            \"Probe VirtIO-MMIO command-line device: base={:#x}, size={:#x}, irq={}\",\n+            device.base, device.size, device.irq\n+        );\n+\n+        if super::try_register_mmio_device(device.base..mmio_end, |irq_line| {\n+            irq_chip.map_gsi_pin_to(irq_line, device.irq)\n+        })\n+        .is_err()\n+        {\n+            debug!(\n+                \"Ignore VirtIO-MMIO command-line device at {:#x}\",\n+                device.base\n+            );\n+        }\n+    }\n+}\n+\n+impl FromStr for VirtioMmioCmdlineDevice {\n+    type Err = ();\n+\n+    fn from_str(value: &str) -> Result<Self, Self::Err> {\n+        parse_virtio_mmio_cmdline_device(value).ok_or(())\n+    }\n+}\n+\n+fn parse_virtio_mmio_cmdline_device(value: &str) -> Option<VirtioMmioCmdlineDevice> {\n+    let (size, rest) = value.split_once('@')?;\n+    let mut rest_segments = rest.split(':');\n+\n+    let base = parse_usize(rest_segments.next()?)?;\n+    let irq = parse_u32(rest_segments.next()?)?;\n+    if let Some(device_id) = rest_segments.next() {\n+        parse_u32(device_id)?;\n+    }\n+    if rest_segments.next().is_some() {\n+        return None;\n+    }\n+\n+    let size = parse_size(size)?;\n+    if size == 0 || irq == 0 {\n+        return None;\n+    }\n+\n+    Some(VirtioMmioCmdlineDevice { base, size, irq })\n+}\n+\n+fn parse_size(value: &str) -> Option<usize> {\n+    let (number, shift) = match value.as_bytes().last()? {\n+        b'k' | b'K' => (&value[..value.len() - 1], 10),\n+        b'm' | b'M' => (&value[..value.len() - 1], 20),\n+        b'g' | b'G' => (&value[..value.len() - 1], 30),\n+        b't' | b'T' => (&value[..value.len() - 1], 40),\n+        _ => (value, 0),\n+    };\n+\n+    parse_usize(number)?.checked_mul(1usize.checked_shl(shift)?)\n+}\n+\n+fn parse_usize(value: &str) -> Option<usize> {\n+    if let Some(value) = value\n+        .strip_prefix(\"0x\")\n+        .or_else(|| value.strip_prefix(\"0X\"))\n+    {\n+        usize::from_str_radix(value, 16).ok()\n+    } else {\n+        value.parse().ok()\n+    }\n+}\n+\n+fn parse_u32(value: &str) -> Option<u32> {\n+    if let Some(value) = value\n+        .strip_prefix(\"0x\")\n+        .or_else(|| value.strip_prefix(\"0X\"))\n+    {\n+        u32::from_str_radix(value, 16).ok()\n+    } else {\n+        value.parse().ok()\n+    }\n+}",
+          "body": "Can we move the common parsing logic into `kernel/comps/cmdline/src/types.rs` and introduce a reusable `MmioDevice` type there? The `virtio_mmio.device` parser could then implement `ParseParamValue` for `MmioDevice`, and we could generalize the existing        `ParseRepeatableParamValue` for `Vec<T>` impl from `T: FromStr` to `T: ParseParamValue`. Although this is currently only used by the x86 `virtio-mmio` code, the value format and parsing helpers look generic enough for the `cmdline` type module, similar to `CpuList`."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "APPROVED",
+      "submitted_at": "2026-07-01T07:23:44Z",
+      "body": "Only one nit. Otherwise, LGTM. Thanks for your contribution!",
+      "comments": [
+        {
+          "path": "kernel/comps/cmdline/src/types.rs",
+          "line": 220,
+          "diff_hunk": "@@ -208,6 +208,116 @@ fn parse_u32(s: &str) -> Result<u32, ParamError> {\n     s.parse::<u32>().map_err(|_| ParamError::InvalidValue)\n }\n \n+/// Linux-style MMIO device descriptor.\n+///\n+/// This type parses values in the form `<size>@<base>:<irq>[:<id>]`.\n+/// `size` supports binary suffixes (`K`, `M`, `G`, and `T`), while `base`,\n+/// `irq`, and `id` may be decimal or hexadecimal with a `0x` prefix.\n+#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n+pub struct MmioDevice {\n+    base: usize,\n+    size: usize,\n+    irq: u32,",
+          "body": "Consider changing `irq` from `u32` to `NonZeroU32` to align with the book’s constraint that `irq` must be non-zero."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-07-01T08:48:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 20,
+          "diff_hunk": "@@ -1,17 +1,25 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use alloc::vec::Vec;\n+\n+use aster_cmdline::types::MmioDevice;\n pub(super) use ostd::arch::irq::MappedIrqLine;\n use ostd::{arch::irq::IRQ_CHIP, debug};\n+use spin::Once;\n \n use crate::transport::mmio::bus::MmioRegisterError;\n \n+static VIRTIO_MMIO_CMDLINE_DEVICES: Once<Vec<MmioDevice>> = Once::new();\n+\n+aster_cmdline::define_repeatable_kv_param!(\"virtio_mmio.device\", VIRTIO_MMIO_CMDLINE_DEVICES);\n+\n pub(super) fn probe_for_device() {\n-    // TODO: The correct method for detecting VirtIO-MMIO devices on x86_64 systems is to parse the\n-    // kernel command line if ACPI tables are absent [1], or the ACPI SSDT if ACPI tables are\n-    // present [2]. Neither of them is supported for now. This function's approach of blindly\n-    // scanning the MMIO region is only a workaround.\n-    // [1]: https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/drivers/virtio/virtio_mmio.c#L733\n-    // [2]: https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/drivers/virtio/virtio_mmio.c#L840\n+    probe_from_kernel_cmdline();\n+\n+    // TODO: If ACPI tables are present, the correct method for detecting VirtIO-MMIO\n+    // devices is to parse the ACPI SSDT [1]. It is not supported yet. Also fall",
+          "body": "```suggestion\n    // devices is to parse the ACPI SSDT [1]. It is not supported yet, so we fall\n```"
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 77,
+          "diff_hunk": "@@ -46,6 +54,45 @@ pub(super) fn probe_for_device() {\n     }\n }\n \n+/// Probes Linux-compatible `virtio_mmio.device=<size>@<base>:<irq>[:<id>]` parameters.\n+///\n+/// This format follows Linux's `virtio_mmio.device` kernel parameter.\n+fn probe_from_kernel_cmdline() {\n+    let Some(devices) = VIRTIO_MMIO_CMDLINE_DEVICES.get() else {\n+        return;\n+    };\n+\n+    let irq_chip = IRQ_CHIP.get().unwrap();\n+\n+    for device in devices {\n+        let Some(mmio_end) = device.base().checked_add(device.size()) else {\n+            debug!(\n+                \"Ignore VirtIO-MMIO command-line device at {:#x} because its range overflows\",\n+                device.base()\n+            );\n+            continue;\n+        };\n+\n+        debug!(\n+            \"Probe VirtIO-MMIO command-line device: base={:#x}, size={:#x}, irq={}\",",
+          "body": "```suggestion\r\n            \"Probe MMIO command-line device: base={:#x}, size={:#x}, irq={}\",\r\n```\r\n\r\nThis crate has a log prefix \"virtio: \". Don't repeat the log prefix in log messages.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/8234ad29c7114a05e0a596cd5e08f2ce6fe8cdf9/kernel/comps/virtio/src/lib.rs#L28-L33\r\n\r\n---\r\n\r\n 1. Fix other log messages as well.\r\n 2. Move this to the beginning of the loop. So we will have more information about the exact parsed command line even if the range overflows.\r\n 3. Use `info!` here and `warn!` for the two error logs."
+        },
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 89,
+          "diff_hunk": "@@ -46,6 +54,45 @@ pub(super) fn probe_for_device() {\n     }\n }\n \n+/// Probes Linux-compatible `virtio_mmio.device=<size>@<base>:<irq>[:<id>]` parameters.\n+///\n+/// This format follows Linux's `virtio_mmio.device` kernel parameter.\n+fn probe_from_kernel_cmdline() {\n+    let Some(devices) = VIRTIO_MMIO_CMDLINE_DEVICES.get() else {\n+        return;\n+    };\n+\n+    let irq_chip = IRQ_CHIP.get().unwrap();\n+\n+    for device in devices {\n+        let Some(mmio_end) = device.base().checked_add(device.size()) else {\n+            debug!(\n+                \"Ignore VirtIO-MMIO command-line device at {:#x} because its range overflows\",\n+                device.base()\n+            );\n+            continue;\n+        };\n+\n+        debug!(\n+            \"Probe VirtIO-MMIO command-line device: base={:#x}, size={:#x}, irq={}\",\n+            device.base(),\n+            device.size(),\n+            device.irq()\n+        );\n+\n+        if super::try_register_mmio_device(device.base()..mmio_end, |irq_line| {\n+            irq_chip.map_gsi_pin_to(irq_line, device.irq())\n+        })\n+        .is_err()\n+        {\n+            debug!(\n+                \"Ignore VirtIO-MMIO command-line device at {:#x}\",",
+          "body": "```rust\nif let Err(err) = super::try_register_mmio_device() {\n    warn!(\n        \"Ignore MMIO command-line device at {:#x} due to an error ({:?})\",\n        device.base(), err,\n    );\n}"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-07-01T09:05:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/cmdline/src/types.rs",
+          "line": 267,
+          "diff_hunk": "@@ -208,6 +208,116 @@ fn parse_u32(s: &str) -> Result<u32, ParamError> {\n     s.parse::<u32>().map_err(|_| ParamError::InvalidValue)\n }\n \n+/// Linux-style MMIO device descriptor.\n+///\n+/// This type parses values in the form `<size>@<base>:<irq>[:<id>]`.\n+/// `size` supports binary suffixes (`K`, `M`, `G`, and `T`), while `base`,\n+/// `irq`, and `id` may be decimal or hexadecimal with a `0x` prefix.\n+#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n+pub struct MmioDevice {\n+    base: usize,\n+    size: usize,\n+    irq: NonZeroU32,\n+    id: Option<u32>,\n+}\n+\n+impl MmioDevice {\n+    /// Returns the base address of the MMIO region.\n+    pub fn base(&self) -> usize {\n+        self.base\n+    }\n+\n+    /// Returns the size of the MMIO region.\n+    pub fn size(&self) -> usize {\n+        self.size\n+    }\n+\n+    /// Returns the interrupt line described by the command-line value.\n+    pub fn irq(&self) -> NonZeroU32 {\n+        self.irq\n+    }\n+\n+    /// Returns the optional device ID.\n+    pub fn id(&self) -> Option<u32> {\n+        self.id\n+    }\n+}\n+\n+impl ParseParamValue for MmioDevice {\n+    fn parse_param(value: &str) -> Result<Self, ParamError> {\n+        parse_mmio_device(value).ok_or(ParamError::InvalidValue)\n+    }\n+}\n+\n+fn parse_mmio_device(value: &str) -> Option<MmioDevice> {\n+    let (size, rest) = value.split_once('@')?;\n+    let mut rest_segments = rest.split(':');\n+\n+    let base = parse_usize_with_hex_prefix(rest_segments.next()?)?;\n+    let irq = NonZeroU32::new(parse_u32_with_hex_prefix(rest_segments.next()?)?)?;\n+    let id = match rest_segments.next() {\n+        Some(device_id) => Some(parse_u32_with_hex_prefix(device_id)?),\n+        None => None,\n+    };\n+    if rest_segments.next().is_some() {\n+        return None;\n+    }\n+\n+    let size = parse_size(size)?;\n+    if size == 0 {",
+          "body": "Actually, if you check this, `size` should also be `NonZeroUsize`. Right?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-07-01T09:12:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 14,
+          "diff_hunk": "@@ -1,17 +1,25 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use alloc::vec::Vec;\n+\n+use aster_cmdline::types::MmioDevice;\n pub(super) use ostd::arch::irq::MappedIrqLine;\n-use ostd::{arch::irq::IRQ_CHIP, debug};\n+use ostd::{arch::irq::IRQ_CHIP, debug, info, warn};\n+use spin::Once;\n \n use crate::transport::mmio::bus::MmioRegisterError;\n \n+static VIRTIO_MMIO_CMDLINE_DEVICES: Once<Vec<MmioDevice>> = Once::new();\n+\n+aster_cmdline::define_repeatable_kv_param!(\"virtio_mmio.device\", VIRTIO_MMIO_CMDLINE_DEVICES);",
+          "body": "Also move these lines to where it is used (e.g., above `probe_from_kernel_cmdline`). Remove the blank line in the middle.\n\n```rust\nstatic VIRTIO_MMIO_CMDLINE_DEVICES: Once<Vec<MmioDevice>> = Once::new();\naster_cmdline::define_repeatable_kv_param!(\"virtio_mmio.device\", VIRTIO_MMIO_CMDLINE_DEVICES);\n\n/// Probes Linux-compatible `virtio_mmio.device=<size>@<base>:<irq>[:<id>]` parameters.\n///\n/// This format follows Linux's `virtio_mmio.device` kernel parameter.\nfn probe_from_kernel_cmdline() {}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-07-01T11:28:46Z",
+      "body": "Thanks for your updates to the code and the PR description. One last comment. Otherwise looks good to me!",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 50,
+          "diff_hunk": "@@ -46,6 +50,47 @@ pub(super) fn probe_for_device() {\n     }",
+          "body": "Extract this as a separate method. Put it before `MmioRegisterError::is_fatal`.\n\nWe should end up with something like:\n```rust\npub(super) fn probe_for_device() {\n    probe_from_kernel_cmdline();\n\n    probe_from_microvm_constants();\n}\n\nfn probe_from_kernel_cmdline() {}\n\nfn probe_from_microvm_constants() {}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-07-01T11:30:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/transport/mmio/bus/arch/x86.rs",
+          "line": 50,
+          "diff_hunk": "@@ -46,6 +50,47 @@ pub(super) fn probe_for_device() {\n     }",
+          "body": "> Extract this\n\nEmm... GitHub is buggy to render the code. The selected code is from the TODO comment to the end of the method:\n```rust\n    // TODO: If ACPI tables are present, the correct method for detecting VirtIO-MMIO\n    // devices is to parse the ACPI SSDT [1]. It is not supported yet, so we fall\n    // back to blindly scanning QEMU MicroVM's fixed MMIO window as a workaround.\n    // [1]: https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/drivers/virtio/virtio_mmio.c#L840\n\n    // Constants from QEMU MicroVM. We should remove them as they're QEMU's implementation details.\n    //\n    // https://github.com/qemu/qemu/blob/3c5a5e213e5f08fbfe70728237f7799ac70f5b99/hw/i386/microvm.c#L201\n    const QEMU_MMIO_BASE: usize = 0xFEB0_0000;\n    const QEMU_MMIO_SIZE: usize = 512;\n    // https://github.com/qemu/qemu/blob/3c5a5e213e5f08fbfe70728237f7799ac70f5b99/hw/i386/microvm.c#L196\n    const QEMU_IOAPIC1_GSI_BASE: u32 = 16;\n    const QEMU_IOAPIC1_NUM_TRANS: u32 = 8;\n    // https://github.com/qemu/qemu/blob/3c5a5e213e5f08fbfe70728237f7799ac70f5b99/hw/i386/microvm.c#L192\n    const QEMU_IOAPIC2_GSI_BASE: u32 = 24;\n    const QEMU_IOAPIC2_NUM_TRANS: u32 = 24;\n\n    let irq_chip = IRQ_CHIP.get().unwrap();\n    let (gsi_base, num_trans) = match irq_chip.count_io_apics() {\n        1 => (QEMU_IOAPIC1_GSI_BASE, QEMU_IOAPIC1_NUM_TRANS),\n        2.. => (QEMU_IOAPIC2_GSI_BASE, QEMU_IOAPIC2_NUM_TRANS),\n        0 => {\n            debug!(\"Skip MMIO detection because there are no I/O APICs\");\n            return;\n        }\n    };\n\n    for index in 0..num_trans {\n        let mmio_base = QEMU_MMIO_BASE + (index as usize) * QEMU_MMIO_SIZE;\n        match super::try_register_mmio_device(mmio_base..(mmio_base + QEMU_MMIO_SIZE), |irq_line| {\n            irq_chip.map_gsi_pin_to(irq_line, gsi_base + index)\n        }) {\n            Err(e) if e.is_fatal() => break,\n            _ => continue,\n        }\n    }\n```"
+        }
+      ]
+    }
+  ]
+}

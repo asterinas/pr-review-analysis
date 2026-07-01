@@ -1,0 +1,71 @@
+{
+  "number": 3358,
+  "title": "Fix `arch_prctl` ARCH_GET_FS/GS returning value",
+  "url": "https://github.com/asterinas/asterinas/pull/3358",
+  "author": "Marsman1996",
+  "state": "MERGED",
+  "created_at": "2026-06-09T17:02:27Z",
+  "merged_at": "2026-06-10T03:02:32Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T17:08:28Z",
+      "body": "## Pull request overview\n\n> [!NOTE]\n> Copilot was unable to run its full agentic suite in this review.\n\nFixes `arch_prctl(ARCH_GET_FS/ARCH_GET_GS)` to match Linux behavior by writing the base value into the user-provided pointer and returning `0` on success, preventing libc/userspace from misinterpreting the base as an error code.\n\n**Changes:**\n- Update kernel `arch_prctl` implementation to `write_val()` the FS/GS base to userspace and return `0`.\n- Update GS regression test to pass a pointer and assert the value is written.\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated 2 comments.\n\n| File | Description |\n| ---- | ----------- |\n| test/initramfs/src/regression/process/arch_prctl/fsgsbase.c | Adjusts regression expectations to validate `ARCH_GET_GS` writes to memory rather than returning the base. |\n| kernel/src/syscall/arch_prctl.rs | Implements Linux-compatible `ARCH_GET_FS/GS` semantics by writing the base to userspace and returning `0`. |\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/arch_prctl/fsgsbase.c",
+          "line": 35,
+          "diff_hunk": "@@ -29,9 +29,9 @@ static int cpu_has_fsgsbase(void)\n \treturn ebx & CPUID_FSGSBASE;\n }\n \n-static long arch_get_gs(void)\n+static int arch_get_gs(uintptr_t *gs_base)\n {\n-\treturn syscall(SYS_arch_prctl, ARCH_GET_GS, 0);\n+\treturn syscall(SYS_arch_prctl, ARCH_GET_GS, gs_base);\n }",
+          "body": "`syscall()` returns `long`, but this helper returns `int`, which can trigger implicit-conversion warnings and is inconsistent with the syscall ABI. Consider making `arch_get_gs` return `long` and explicitly casting the pointer argument to an integer type expected by the syscall (e.g., `uintptr_t` / `unsigned long`) to avoid compiler warnings on stricter toolchains."
+        },
+        {
+          "path": "kernel/src/syscall/arch_prctl.rs",
+          "line": 58,
+          "diff_hunk": "@@ -46,7 +46,15 @@ fn do_arch_prctl(code: ArchPrctlCode, addr: u64, ctx: &Context) -> Result<u64> {\n             supp.fs_base().set(FsBase::new(addr as usize));\n             Ok(0)\n         }\n-        ArchPrctlCode::ARCH_GET_FS => Ok(supp.fs_base().get().addr() as u64),\n-        ArchPrctlCode::ARCH_GET_GS => Ok(supp.gs_base().get().addr() as u64),\n+        ArchPrctlCode::ARCH_GET_FS => {\n+            let base = supp.fs_base().get().addr() as u64;\n+            ctx.user_space().write_val(addr as usize, &base)?;\n+            Ok(0)\n+        }\n+        ArchPrctlCode::ARCH_GET_GS => {\n+            let base = supp.gs_base().get().addr() as u64;\n+            ctx.user_space().write_val(addr as usize, &base)?;\n+            Ok(0)\n+        }",
+          "body": "This introduces/changes behavior for both `ARCH_GET_FS` and `ARCH_GET_GS`, but the updated regression in this PR only asserts the write-back semantics for GS. Add an equivalent assertion for `ARCH_GET_FS` (same pattern as the updated GS test) so the FS path is covered and future regressions are caught."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T01:26:55Z",
+      "body": "Thanks for fixing this. It seems that no one has run `fsgsbase.c` in Linux...",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/arch_prctl.rs",
+          "line": 31,
+          "diff_hunk": "",
+          "body": "`addr: u64` -> `addr: usize`, because\n```\nint syscall(SYS_arch_prctl, int op, unsigned long addr);\n```\n"
+        },
+        {
+          "path": "kernel/src/syscall/arch_prctl.rs",
+          "line": 50,
+          "diff_hunk": "@@ -46,7 +46,15 @@ fn do_arch_prctl(code: ArchPrctlCode, addr: u64, ctx: &Context) -> Result<u64> {\n             supp.fs_base().set(FsBase::new(addr as usize));\n             Ok(0)\n         }\n-        ArchPrctlCode::ARCH_GET_FS => Ok(supp.fs_base().get().addr() as u64),\n-        ArchPrctlCode::ARCH_GET_GS => Ok(supp.gs_base().get().addr() as u64),\n+        ArchPrctlCode::ARCH_GET_FS => {\n+            let base = supp.fs_base().get().addr() as u64;",
+          "body": "Remove `as u64` because `usize` is correct:\n```\n       int syscall(SYS_arch_prctl, int op, unsigned long *addr);\n```\n"
+        },
+        {
+          "path": "test/initramfs/src/regression/process/arch_prctl/fsgsbase.c",
+          "line": 65,
+          "diff_hunk": "@@ -60,12 +60,15 @@ FN_TEST(sync_gsbase_from_cpu)\n \tTEST_SUCC(arch_set_gs(syscall_gs));\n \tusleep(100); // Trigger a syscall and context switch.\n \tTEST_RES(read_gsbase(), _ret == syscall_gs);\n-\tTEST_RES(arch_get_gs(), _ret == syscall_gs);\n+\tuintptr_t got_gs;\n+\tTEST_SUCC(arch_get_gs(&got_gs));\n+\tTEST_RES(got_gs, _ret == syscall_gs);",
+          "body": "Define `got_gs` in a separate code block for better symmetry.\n\nCombine `TEST_SUCC` and `TEST_RES` together:\n```c\n\tuintptr_t got_gs;\n\n\tuintptr_t syscall_gs = (uintptr_t)&gs_slots[0];\n\tTEST_SUCC(arch_set_gs(syscall_gs));\n\tusleep(100); // Trigger a syscall and context switch.\n\tTEST_RES(read_gsbase(), _ret == syscall_gs);\n\tTEST_RES(arch_get_gs(&got_gs), got_gs == syscall_gs);\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-10T02:43:57Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-10T03:02:22Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

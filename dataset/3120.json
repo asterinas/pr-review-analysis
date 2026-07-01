@@ -1,0 +1,106 @@
+{
+  "number": 3120,
+  "title": "Map CPU exceptions to fault signals on x86 and LoongArch",
+  "url": "https://github.com/asterinas/asterinas/pull/3120",
+  "author": "zevorn",
+  "state": "MERGED",
+  "created_at": "2026-04-11T12:28:36Z",
+  "merged_at": "2026-04-14T03:27:22Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-12T15:44:38Z",
+      "body": "Thanks for handling these exceptions correctly and adding the tests to confirm the Linux behavior. The changes look great. There are just a few minor comments.\r\n\r\nIt looks like this will also fix https://github.com/asterinas/asterinas/issues/2921. I've linked that issue to this PR.\r\n\r\nCC @vvvvsv, I guess your ptrace PR will contain similar changes to handle the #BP and #DB exceptions. This PR should not be controversial to be merged first, though.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/sigtrap.c",
+          "line": 69,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// Regression test for mapping Debug and BreakPoint exceptions to SIGTRAP.\n+\n+#define _GNU_SOURCE\n+#include <signal.h>\n+#include <stdio.h>\n+#include <string.h>\n+#include <ucontext.h>\n+#include <unistd.h>\n+\n+static volatile int trap_brkpt_received;\n+static volatile int trap_trace_received;\n+\n+static void sigtrap_handler(int sig, siginfo_t *info, void *ctx)\n+{\n+\tif (sig != SIGTRAP) {\n+\t\tfprintf(stderr, \"expected SIGTRAP, got %d\\n\", sig);\n+\t\t_exit(1);\n+\t}\n+\n+\tif (info->si_code == TRAP_BRKPT) {\n+\t\ttrap_brkpt_received = 1;\n+\t} else if (info->si_code == TRAP_TRACE) {\n+\t\tucontext_t *uc = (ucontext_t *)ctx;\n+\t\tuc->uc_mcontext.gregs[REG_EFL] &= ~0x100UL;\n+\t\ttrap_trace_received = 1;\n+\t}\n+}\n+\n+static int test_trap_brkpt(void)\n+{\n+\ttrap_brkpt_received = 0;\n+\tasm volatile(\"int3\");\n+\n+\tif (!trap_brkpt_received) {\n+\t\tfprintf(stderr, \"TRAP_BRKPT not received after int3\\n\");\n+\t\treturn -1;\n+\t}\n+\tprintf(\"TRAP_BRKPT: OK\\n\");\n+\treturn 0;\n+}\n+\n+static int test_trap_trace(void)\n+{\n+\ttrap_trace_received = 0;\n+\tasm volatile(\"pushfq; orq $0x100,(%%rsp); popfq; nop\"\n+\t\t     :\n+\t\t     :\n+\t\t     : \"memory\", \"cc\");\n+\n+\tif (!trap_trace_received) {\n+\t\tfprintf(stderr, \"TRAP_TRACE not received after TF\\n\");\n+\t\treturn -1;\n+\t}\n+\tprintf(\"TRAP_TRACE: OK\\n\");\n+\treturn 0;\n+}\n+\n+int main(void)\n+{\n+\tstruct sigaction sa;\n+\n+\tmemset(&sa, 0, sizeof(sa));\n+\tsa.sa_sigaction = sigtrap_handler;\n+\tsa.sa_flags = SA_SIGINFO;\n+\tsigemptyset(&sa.sa_mask);\n+\n+\tif (sigaction(SIGTRAP, &sa, NULL) < 0) {",
+          "body": "We have a [framework for regression tests now](https://github.com/asterinas/asterinas/blob/9e961e07d414a44be3e8ccb82681fc9f79f9a3ba/test/initramfs/src/regression/common/test.h#L7).\n\nThis test is small enough that it is perhaps acceptable to use or not use the framework. However, I assume that if we use it, it won't cause any harm and still improve the clarity.\n\nSomething like:\n```c\nFN_SETUP(init)\n{\n\tstruct sigaction sa;\n\n\t/* ... */\n\n\tCHECK(sigaction(...));\n}\nEND_SETUP()\n\nFN_TEST(sigtrap)\n{\n\ttrap_brkpt_received = 0;\n\tTEST_RES(trap_brkpt(), trap_brkpt_received == 1);\n\n\t/* ... */\n}\nEND_TEST()\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/process/signal/sigtrap.c",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// Regression test for mapping Debug and BreakPoint exceptions to SIGTRAP.",
+          "body": "In regression tests, use the exception name from the Intel manuals instead of the Rust code.\n```suggestion\n// Regression test for mapping #DE and #BP exceptions to SIGTRAP.\n```"
+        },
+        {
+          "path": "kernel/src/arch/loongarch/signal.rs",
+          "line": 33,
+          "diff_hunk": "@@ -13,7 +16,31 @@ impl SignalContext for UserContext {\n }\n \n impl From<&CpuExceptionInfo> for FaultSignal {\n-    fn from(_trap_info: &CpuExceptionInfo) -> Self {\n-        unimplemented!()\n+    fn from(trap_info: &CpuExceptionInfo) -> Self {\n+        let (num, code, addr) = match trap_info.code {\n+            Exception::LoadPageFault | Exception::StorePageFault | Exception::FetchPageFault => {\n+                (SIGSEGV, SEGV_MAPERR, Some(trap_info.page_fault_addr as u64))\n+            }\n+            Exception::PageModifyFault\n+            | Exception::PageNonReadableFault\n+            | Exception::PageNonExecutableFault\n+            | Exception::PagePrivilegeIllegal => {\n+                (SIGSEGV, SEGV_ACCERR, Some(trap_info.page_fault_addr as u64))\n+            }\n+            Exception::AddressNotAligned => (SIGBUS, BUS_ADRALN, None),\n+            Exception::FetchInstructionAddressError | Exception::MemoryAccessAddressError => {\n+                (SIGBUS, BUS_ADRERR, None)\n+            }",
+          "body": "`AddressNotAligned` seems to come after `AddressError` in [the LoongArch exception list](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#exception-status).\n```suggestion\n            Exception::FetchInstructionAddressError | Exception::MemoryAccessAddressError => {\n                (SIGBUS, BUS_ADRERR, None)\n            }\n            Exception::AddressNotAligned => (SIGBUS, BUS_ADRALN, None),\n```\n"
+        },
+        {
+          "path": "kernel/src/arch/loongarch/signal.rs",
+          "line": 41,
+          "diff_hunk": "@@ -13,7 +16,31 @@ impl SignalContext for UserContext {\n }\n \n impl From<&CpuExceptionInfo> for FaultSignal {\n-    fn from(_trap_info: &CpuExceptionInfo) -> Self {\n-        unimplemented!()\n+    fn from(trap_info: &CpuExceptionInfo) -> Self {\n+        let (num, code, addr) = match trap_info.code {\n+            Exception::LoadPageFault | Exception::StorePageFault | Exception::FetchPageFault => {\n+                (SIGSEGV, SEGV_MAPERR, Some(trap_info.page_fault_addr as u64))\n+            }\n+            Exception::PageModifyFault\n+            | Exception::PageNonReadableFault\n+            | Exception::PageNonExecutableFault\n+            | Exception::PagePrivilegeIllegal => {\n+                (SIGSEGV, SEGV_ACCERR, Some(trap_info.page_fault_addr as u64))\n+            }\n+            Exception::AddressNotAligned => (SIGBUS, BUS_ADRALN, None),\n+            Exception::FetchInstructionAddressError | Exception::MemoryAccessAddressError => {\n+                (SIGBUS, BUS_ADRERR, None)\n+            }\n+            Exception::BoundsCheckFault => (SIGSEGV, SEGV_BNDERR, None),\n+            Exception::Breakpoint => (SIGTRAP, TRAP_BRKPT, None),\n+            Exception::InstructionNotExist | Exception::InstructionPrivilegeIllegal => {\n+                (SIGILL, ILL_ILLOPC, None)\n+            }\n+            Exception::FloatingPointUnavailable => (SIGFPE, FPE_FLTINV, None),\n+            Exception::Syscall => unreachable!(),\n+            Exception::TLBRFill => unreachable!(),",
+          "body": "Should we merge them?\n```suggestion\n            Exception::Syscall | Exception::TLBRFill => unreachable!(),\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-13T06:15:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/sigtrap.c",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// Regression test for mapping Debug and BreakPoint exceptions to SIGTRAP.",
+          "body": "> #DE\n\nThis should be `#DB`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-13T06:35:25Z",
+      "body": "Thanks for handling `#DB` and `#BP`!",
+      "comments": [
+        {
+          "path": "kernel/src/arch/x86/signal.rs",
+          "line": 27,
+          "diff_hunk": "@@ -23,6 +23,8 @@ impl From<&CpuException> for FaultSignal {\n             }\n             CpuException::BoundRangeExceeded => (SIGSEGV, SEGV_BNDERR, None),\n             CpuException::AlignmentCheck => (SIGBUS, BUS_ADRALN, None),\n+            CpuException::Debug => (SIGTRAP, TRAP_TRACE, None),\n+            CpuException::BreakPoint => (SIGTRAP, TRAP_BRKPT, None),",
+          "body": "Running the regression test in your PR on Linux produces the following output:\n\n```\nTRAP_BRKPT not received after int3\nTRAP_TRACE: OK\n```\n\nThis is because, for an `int3` executed in user mode, the `si_code` of its fault signal should be `SI_KERNEL`, not `TRAP_BRKPT`.\n\nLinux source: https://elixir.bootlin.com/linux/v6.16.5/source/arch/x86/kernel/traps.c#L879\n(do_int3_user -> do_trap -> force_sig -> info.si_code = SI_KERNEL)\n\n```suggestion\n            CpuException::BreakPoint => (SIGTRAP, SI_KERNEL, None),\n```\n\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-13T07:31:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/sigtrap.c",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// Regression test for mapping Debug and BreakPoint exceptions to SIGTRAP.",
+          "body": "Yes... My bad."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-13T15:46:47Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-14T01:49:56Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-14T02:03:01Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

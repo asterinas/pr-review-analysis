@@ -1,0 +1,64 @@
+{
+  "number": 3254,
+  "title": "Add (kernel-side) patches, verified usage docs, and CI for GDB",
+  "url": "https://github.com/asterinas/asterinas/pull/3254",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2026-05-20T14:16:13Z",
+  "merged_at": "2026-05-21T12:48:40Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-20T14:27:14Z",
+      "body": "## Pull request overview\n\nThis PR moves previously app-side GDB-enabling patches into the kernel by adding minimal kernel support for `personality(ADDR_NO_RANDOMIZE)` and making x86 `PTRACE_PEEKUSER` return sensible default debug-register values. It also adds CI/regression coverage plus user docs for verified GDB usage.\n\n**Changes:**\n- Add `personality(2)` syscall support (including `ADDR_NO_RANDOMIZE` acceptance) and persist the value on `PosixThread`.\n- Extend x86 ptrace USER-area handling to allow reading default debug registers (DR0–DR7) and add regression coverage for it.\n- Add NixOS CI coverage + documentation for running GDB successfully.\n\n### Reviewed changes\n\nCopilot reviewed 17 out of 17 changed files in this pull request and generated 2 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/nixos/tests/development-tools/src/main.rs | Adds a NixOS integration test that compiles a sample program and exercises GDB in batch mode. |\r\n| test/nixos/tests/development-tools/extra_config.nix | Installs `gdb` in the development-tools NixOS test environment. |\r\n| test/initramfs/src/regression/process/run_test.sh | Wires the new `personality` regression test into the initramfs process test suite. |\r\n| test/initramfs/src/regression/process/ptrace/read_write_regs.c | Adds regression checks ensuring x86 debug registers are readable via `PTRACE_PEEKUSER` with expected defaults. |\r\n| test/initramfs/src/regression/process/personality/personality.c | Adds a regression test for `personality()` query/set behavior (including `ADDR_NO_RANDOMIZE`). |\r\n| test/initramfs/src/regression/process/personality/Makefile | Adds build integration for the new `personality` regression test. |\r\n| test/initramfs/src/regression/process/Makefile | Adds `personality` to the process regression subdir build list. |\r\n| kernel/src/syscall/personality.rs | Implements the `personality` syscall handler (with warning for non-functional `ADDR_NO_RANDOMIZE`). |\r\n| kernel/src/syscall/mod.rs | Registers the new `personality` syscall module. |\r\n| kernel/src/syscall/arch/x86.rs | Adds syscall dispatch entry for `SYS_PERSONALITY` on x86_64. |\r\n| kernel/src/syscall/arch/generic.rs | Adds syscall dispatch entry for `SYS_PERSONALITY` in the generic syscall table. |\r\n| kernel/src/process/posix_thread/personality.rs | Introduces `Personality` bitflags and `PosixThread` accessors for the personality value. |\r\n| kernel/src/process/posix_thread/mod.rs | Adds a `personality` field to `PosixThread` and re-exports `Personality`. |\r\n| kernel/src/process/posix_thread/builder.rs | Initializes the new `PosixThread::personality` field. |\r\n| kernel/src/arch/x86/ptrace.rs | Adds debug-register handling for USER-area reads and rejects writes; expands offset validation. |\r\n| book/src/distro/popular-applications/README.md | Adds GDB to the “Development Tools” index list. |\r\n| book/src/distro/popular-applications/development-tools/README.md | Adds a new “GDB” entry with installation + verified usage steps. |\n</details>\n\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/arch/x86/ptrace.rs",
+          "line": 357,
+          "diff_hunk": "@@ -321,20 +341,44 @@ const USER_MODIFIABLE_RFLAGS_MASK: usize = (RFlags::CARRY_FLAG.bits()\n //\n // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/arch/x86/include/asm/user_64.h#L103-L132>\n fn check_user_offset(offset: usize) -> Result<()> {\n-    // We only support the offsets for general-purpose registers currently.\n+    // We only support the offsets for general-purpose registers,\n+    // and x86 debug registers currently.\n     // `struct user_regs_struct` is the first field in `struct user`.\n-    if offset >= size_of::<CUserRegsStruct>() {\n-        return_errno_with_message!(\n-            Errno::EOPNOTSUPP,\n-            \"only offsets for general-purpose registers are supported currently\"\n-        );\n+    if offset < size_of::<CUserRegsStruct>() {\n+        if !offset.is_multiple_of(size_of::<usize>()) {\n+            return_errno_with_message!(Errno::EIO, \"invalid USER area offset\");\n+        }\n+\n+        return Ok(());\n+    }\n+\n+    if debug_register_index(offset).is_some() {\n+        return Ok(());\n     }",
+          "body": "`check_user_offset` only returns `EIO` for unaligned offsets when `offset < size_of::<CUserRegsStruct>()`. For offsets in the debug-register range, `debug_register_index()` returns `None` on misalignment, which makes `check_user_offset` fall through to `EOPNOTSUPP`. This creates inconsistent errno behavior for unaligned USER-area offsets (and differs from the existing expectation that unaligned offsets yield `EIO`). Consider doing a single alignment check at the start of `check_user_offset` (or having `debug_register_index` communicate misalignment separately) so any unaligned offset returns `EIO` regardless of region."
+        },
+        {
+          "path": "kernel/src/syscall/personality.rs",
+          "line": 25,
+          "diff_hunk": "@@ -0,0 +1,25 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{prelude::*, process::posix_thread::Personality};\n+\n+pub fn sys_personality(personality: usize, ctx: &Context) -> Result<SyscallReturn> {\n+    // FIXME: Figure out how personality is inherited across `clone` or `execve` in Linux,\n+    // and implement it properly.\n+    let old_personality = ctx.posix_thread.personality() as isize;\n+    if personality == GET_PERSONALITY {\n+        return Ok(SyscallReturn::Return(old_personality));\n+    }\n+\n+    if Personality::from_bits_truncate(personality).contains(Personality::ADDR_NO_RANDOMIZE) {\n+        // FIXME: Figure out the Linux behavior when `ADDR_NO_RANDOMIZE` is set.\n+        warn!(\"`personality(ADDR_NO_RANDOMIZE)` is accepted, but still does not disable ASLR\");\n+    }\n+\n+    // Linux accepts any value for `personality` except the query value.\n+    // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/kernel/exec_domain.c#L38-L46>\n+    ctx.posix_thread.set_personality(personality);\n+    Ok(SyscallReturn::Return(old_personality))\n+}\n+\n+const GET_PERSONALITY: usize = 0xffffffff;",
+          "body": "The Linux `personality` syscall ABI uses a 32-bit value (the kernel takes an `unsigned int` personality), so upper bits supplied in the syscall argument should be ignored/truncated. This implementation takes a `usize` and stores/returns the full pointer-width value, which can diverge from Linux behavior for values with bits above 32 set. Consider changing the argument type (and stored value) to `u32` (and making `GET_PERSONALITY` a `u32`) so the syscall handler naturally truncates the incoming value to match Linux semantics.\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T10:29:18Z",
+      "body": "Thanks for the quick workaround!",
+      "comments": [
+        {
+          "path": "book/src/distro/popular-applications/development-tools/README.md",
+          "line": 462,
+          "diff_hunk": "@@ -427,6 +427,48 @@ ninja -C build\n ninja -C build -t targets\n ```\n \n+## Debugging Tools\n+\n+### GDB\n+\n+[GDB](https://www.sourceware.org/gdb/), the GNU Project debugger, helps developers debug programs by inspecting variables, controlling execution, and analyzing runtime behavior.\n+\n+#### Installation\n+\n+```nix\n+environment.systemPackages = [ pkgs.gdb ];\n+```\n+\n+#### Verified Usage\n+\n+```bash\n+# Build a debug-friendly test program\n+gcc -g -O0 hello.c -o hello\n+\n+# Set a software breakpoint and stop in `hello_world`\n+gdb ./hello\n+(gdb) break hello_world\n+(gdb) run\n+(gdb) continue\n+\n+# Inspect the current stop\n+(gdb) backtrace\n+(gdb) frame 0\n+(gdb) print x\n+(gdb) info registers rip rsp\n+\n+# Modify the register and memory\n+(gdb) set var x = 1000\n+(gdb) print heap_value",
+          "body": "I am not familiar wit GDB. It looks that `x` and `heap_value` are variables defined in `hello.c`. I suggest giving the C file in the doc so that people can reproduce the results by following the exact steps."
+        },
+        {
+          "path": "test/nixos/tests/development-tools/src/main.rs",
+          "line": 316,
+          "diff_hunk": "@@ -304,6 +304,88 @@ fn meson_build(nixos_shell: &mut Session) -> Result<(), Error> {\n     Ok(())\n }\n \n+// ============================================================================\n+// Debugging Tools - GDB\n+// ============================================================================\n+\n+#[nixos_test]\n+fn gdb_debug(nixos_shell: &mut Session) -> Result<(), Error> {\n+    nixos_shell.run_cmd(concat!(\n+        r#\"printf '%b' '\"#,\n+        r#\"#include <stdio.h>\\n\"#,\n+        r#\"#include <stdlib.h>\\n\"#,",
+          "body": "Save the C source code in a file so that both the test code and the doc can directly include the source code without duplication."
+        },
+        {
+          "path": "test/nixos/tests/development-tools/src/main.rs",
+          "line": 342,
+          "diff_hunk": "@@ -304,6 +304,88 @@ fn meson_build(nixos_shell: &mut Session) -> Result<(), Error> {\n     Ok(())\n }\n \n+// ============================================================================\n+// Debugging Tools - GDB\n+// ============================================================================\n+\n+#[nixos_test]\n+fn gdb_debug(nixos_shell: &mut Session) -> Result<(), Error> {\n+    nixos_shell.run_cmd(concat!(\n+        r#\"printf '%b' '\"#,\n+        r#\"#include <stdio.h>\\n\"#,\n+        r#\"#include <stdlib.h>\\n\"#,\n+        r#\"__attribute__((noinline)) void hello_world(int x, int *heap_value)\\n{\\n\"#,\n+        r#\"    printf(\"Hello, World %d!\\\\n\", x);\\n\"#,\n+        r#\"    fflush(stdout);\\n\"#,\n+        r#\"}\\n\"#,\n+        r#\"int main(void)\\n{\\n\"#,\n+        r#\"    int *heap_value = malloc(sizeof(*heap_value));\\n\"#,\n+        r#\"    if (heap_value == NULL)\\n\"#,\n+        r#\"        return 2;\\n\"#,\n+        r#\"    *heap_value = 4321;\\n\"#,\n+        r#\"    for (int i = 0; i < 5; i++)\\n\"#,\n+        r#\"        hello_world(i, heap_value);\\n\"#,\n+        r#\"    if (*heap_value != 1234)\\n    {\\n\"#,\n+        r#\"        printf(\"memory check failed: %d\\\\n\", *heap_value);\\n\"#,\n+        r#\"        free(heap_value);\\n\"#,\n+        r#\"        return 3;\\n\"#,\n+        r#\"    }\\n\"#,\n+        r#\"    printf(\"memory check passed: %d\\\\n\", *heap_value);\\n\"#,\n+        r#\"    free(heap_value);\\n\"#,\n+        r#\"    return 0;\\n\"#,\n+        r#\"}\\n' > /tmp/gdb_sample.c\"#,\n+    ))?;\n+    nixos_shell.run_cmd(\"gcc -g -O0 /tmp/gdb_sample.c -o /tmp/gdb_sample\")?;\n+\n+    nixos_shell.run_cmd_and_expect(\n+        concat!(\n+            r#\"gdb -q -batch /tmp/gdb_sample \"#,",
+          "body": "Defining the string in the `concat` form causes too much visual noise. I guess the following, more readable form can work?\n\n```\nlet text = r#\"gdb -q -batch /tmp/gdb_sample \\\n    -ex 'set pagination off' \\\n    -ex 'break hello_world' \\\n    ...\n    -ex 'continue' > /tmp/gdb.out 2>&1 && echo GDB_OK\"#;\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-21T12:48:16Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

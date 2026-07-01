@@ -1,0 +1,99 @@
+{
+  "number": 3393,
+  "title": "Add NOREPLACE flag support for rename",
+  "url": "https://github.com/asterinas/asterinas/pull/3393",
+  "author": "co63oc",
+  "state": "CLOSED",
+  "created_at": "2026-06-15T00:56:48Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-15T09:49:04Z",
+      "body": "Thanks for your contribution! I took a quick look and there are a few issues that\nneed to be addressed.\n\nBy the way, I previously added similar support (including `RENAME_EXCHANGE`) while\nfixing LTP test cases in #3148 — feel free to use that as a reference. If possible,\nit would be great to also include `RENAME_EXCHANGE` support in this PR.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 718,
+          "diff_hunk": "@@ -701,6 +709,15 @@ impl DirDentry<'_> {\n \n             let mut children = old_dir.children.write();\n             children.check_mountpoint(new_name)?;\n+            if noreplace {\n+                let target_exists = match children.find(new_name) {\n+                    Some(entry) => entry.is_positive(),\n+                    None => old_dir_inode.lookup(new_name).is_ok(),\n+                };\n+                if target_exists {\n+                    return_errno_with_message!(Errno::EEXIST, \"the new path already exists\");",
+          "body": "In `DirDentry::rename`, the same-directory path has an early return:\n\n```rust\nif old_name == new_name {\n    return Ok(());\n}\n```\n\nThis fires before the NOREPLACE check is reached. On Linux,\n`renameat2(AT_FDCWD, \"foo\", AT_FDCWD, \"foo\", RENAME_NOREPLACE)` returns `EEXIST`."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 696,
+          "diff_hunk": "@@ -677,16 +677,24 @@ impl DirDentry<'_> {\n     }\n \n     /// Renames a `Dentry` to the new `Dentry` by `rename()` the inner inode.\n+    ///\n+    /// When `noreplace` is true, the operation fails with `EEXIST` if the\n+    /// target `new_name` already exists. This check is performed under the\n+    /// dentry write lock to avoid TOCTOU races.\n     pub(super) fn rename(\n         old_dir_arc: &Arc<Dentry>,\n         old_name: &str,\n         new_dir_arc: &Arc<Dentry>,\n         new_name: &str,\n+        noreplace: bool,\n     ) -> Result<()> {\n         let old_dir = old_dir_arc.as_dir_dentry_or_err()?;\n         let new_dir = new_dir_arc.as_dir_dentry_or_err()?;\n \n         if is_dot_or_dotdot(old_name) || is_dot_or_dotdot(new_name) {\n+            if noreplace {\n+                return_errno_with_message!(Errno::EINVAL, \"old_name or new_name is a directory\");",
+          "body": "The return value `EINVAL` is incorrect. When `new_name` is `.`/`..` and NOREPLACE is set, Linux returns `EEXIST`; for `old_name` it returns `EBUSY` regardless."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 689,
+          "diff_hunk": "@@ -677,16 +677,24 @@ impl DirDentry<'_> {\n     }\n \n     /// Renames a `Dentry` to the new `Dentry` by `rename()` the inner inode.\n+    ///\n+    /// When `noreplace` is true, the operation fails with `EEXIST` if the\n+    /// target `new_name` already exists. This check is performed under the\n+    /// dentry write lock to avoid TOCTOU races.\n     pub(super) fn rename(\n         old_dir_arc: &Arc<Dentry>,\n         old_name: &str,\n         new_dir_arc: &Arc<Dentry>,\n         new_name: &str,\n+        noreplace: bool,",
+          "body": "The coding guidelines state: \"Avoid boolean arguments — use an enum or split into two functions.\" (`book/src/to-contribute/coding-guidelines/rust-guidelines/language-items/functions-and-methods.md#no-bool-args`) Uses a `RenameMode` enum instead:\n```rust\npub enum RenameMode {\n    Replace,\n    NoReplace,\n    Exchange,\n}\n```\n\nThis is more expressive, self-documenting, and directly extensible for future `EXCHANGE`/`WHITEOUT` support without a second refactor."
+        },
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 32,
+          "diff_hunk": "@@ -28,8 +28,8 @@ pub fn sys_renameat2(\n     let Some(flags) = Flags::from_bits(flags) else {\n         return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n     };\n-    // TODO: Add support for handling the `NOREPLACE`, `EXCHANGE`, and `WHITEOUT` flags.\n-    if !flags.is_empty() {\n+    // TODO: Add support for handling the `EXCHANGE` and `WHITEOUT` flags.\n+    if flags.intersects(Flags::EXCHANGE | Flags::WHITEOUT) {",
+          "body": "This conflates two distinct concerns: unsupported flags (`WHITEOUT`) and mutually exclusive flag combinations (`NOREPLACE | EXCHANGE`). Linux requires that `NOREPLACE` and `EXCHANGE` are mutually exclusive — combining them returns `EINVAL` regardless of whether `EXCHANGE` is implemented. Suggestion:\n```rust\nif flags.contains(Flags::WHITEOUT) || flags.contains(Flags::NOREPLACE | Flags::EXCHANGE) {\n    return_errno_with_message!(Errno::EINVAL, \"invalid renameat2 flag combination\");\n}\n```\n\nWhile the PR's `intersects` check happens to block the combined case (because `EXCHANGE` is in the mask), the intent is unclear and will cause confusion when `EXCHANGE` support is added later."
+        }
+      ]
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-15T12:35:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 718,
+          "diff_hunk": "@@ -701,6 +709,15 @@ impl DirDentry<'_> {\n \n             let mut children = old_dir.children.write();\n             children.check_mountpoint(new_name)?;\n+            if noreplace {\n+                let target_exists = match children.find(new_name) {\n+                    Some(entry) => entry.is_positive(),\n+                    None => old_dir_inode.lookup(new_name).is_ok(),\n+                };\n+                if target_exists {\n+                    return_errno_with_message!(Errno::EEXIST, \"the new path already exists\");",
+          "body": "done"
+        }
+      ]
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-15T12:35:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 696,
+          "diff_hunk": "@@ -677,16 +677,24 @@ impl DirDentry<'_> {\n     }\n \n     /// Renames a `Dentry` to the new `Dentry` by `rename()` the inner inode.\n+    ///\n+    /// When `noreplace` is true, the operation fails with `EEXIST` if the\n+    /// target `new_name` already exists. This check is performed under the\n+    /// dentry write lock to avoid TOCTOU races.\n     pub(super) fn rename(\n         old_dir_arc: &Arc<Dentry>,\n         old_name: &str,\n         new_dir_arc: &Arc<Dentry>,\n         new_name: &str,\n+        noreplace: bool,\n     ) -> Result<()> {\n         let old_dir = old_dir_arc.as_dir_dentry_or_err()?;\n         let new_dir = new_dir_arc.as_dir_dentry_or_err()?;\n \n         if is_dot_or_dotdot(old_name) || is_dot_or_dotdot(new_name) {\n+            if noreplace {\n+                return_errno_with_message!(Errno::EINVAL, \"old_name or new_name is a directory\");",
+          "body": "done"
+        }
+      ]
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-15T12:35:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 689,
+          "diff_hunk": "@@ -677,16 +677,24 @@ impl DirDentry<'_> {\n     }\n \n     /// Renames a `Dentry` to the new `Dentry` by `rename()` the inner inode.\n+    ///\n+    /// When `noreplace` is true, the operation fails with `EEXIST` if the\n+    /// target `new_name` already exists. This check is performed under the\n+    /// dentry write lock to avoid TOCTOU races.\n     pub(super) fn rename(\n         old_dir_arc: &Arc<Dentry>,\n         old_name: &str,\n         new_dir_arc: &Arc<Dentry>,\n         new_name: &str,\n+        noreplace: bool,",
+          "body": "done"
+        }
+      ]
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-15T12:35:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 32,
+          "diff_hunk": "@@ -28,8 +28,8 @@ pub fn sys_renameat2(\n     let Some(flags) = Flags::from_bits(flags) else {\n         return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n     };\n-    // TODO: Add support for handling the `NOREPLACE`, `EXCHANGE`, and `WHITEOUT` flags.\n-    if !flags.is_empty() {\n+    // TODO: Add support for handling the `EXCHANGE` and `WHITEOUT` flags.\n+    if flags.intersects(Flags::EXCHANGE | Flags::WHITEOUT) {",
+          "body": "done"
+        }
+      ]
+    }
+  ]
+}

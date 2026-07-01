@@ -1,0 +1,232 @@
+{
+  "number": 3033,
+  "title": "Support devices/FIFO in initramfs",
+  "url": "https://github.com/asterinas/asterinas/pull/3033",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2026-03-13T09:13:59Z",
+  "merged_at": "2026-03-18T06:58:27Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-13T09:17:43Z",
+      "body": "## Pull request overview\n\nAdds support for special file types when unpacking the initramfs into the kernel rootfs, preventing boot failures with initramfs images (e.g., kata initfs) that include device nodes or FIFOs.\n\n**Changes:**\n- Handle `Char`, `Block`, and `FiFo` CPIO entry types by creating the corresponding special nodes via `mknod`.\n- Add device-number decoding from CPIO metadata for char/block device nodes.\n- Narrow unsupported handling to `Socket` entries (still panics).\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.<br><br>You can also share your feedback on Copilot code review. [Take the survey](https://www.surveymonkey.com/r/XP6L3XJ).",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 113,
+          "diff_hunk": "@@ -97,12 +98,29 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                panic!(\"socket files are not supported in initramfs\");",
+          "body": "Boot-time `panic!` on `FileType::Socket` will still crash if the initramfs contains UNIX-domain sockets (some initramfs images include `/dev/log`, etc.). Since this function already returns `Result`, consider returning a structured error (e.g., `return_errno_with_message!(Errno::EINVAL, ...)`) or explicitly skipping sockets with a warning if they are expected to be non-critical.\n"
+        },
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 124,
+          "diff_hunk": "@@ -97,12 +98,29 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                panic!(\"socket files are not supported in initramfs\");\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.dev_maj() as _);\n+    let minor = MinorId::new(metadata.dev_min());",
+          "body": "For device nodes in the CPIO newc header, the *represented* device number is in `rdev_maj`/`rdev_min`, while `dev_maj`/`dev_min` refer to the containing filesystem device. Using `dev_*` here will create device nodes with the wrong major/minor (often 0:0) and break lookups like `/dev/null`.\n"
+        },
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 125,
+          "diff_hunk": "@@ -97,12 +98,29 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                panic!(\"socket files are not supported in initramfs\");\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.dev_maj() as _);\n+    let minor = MinorId::new(metadata.dev_min());\n+    DeviceId::new(major, minor).as_encoded_u64()",
+          "body": "`MajorId::new`/`MinorId::new` assert on out-of-range values, and `metadata.dev_maj() as _` also truncates from `u32` to `u16`. A malformed/unexpected initramfs could panic the kernel during boot. Consider making `device_id_from_metadata` return `Result<u64>` and using fallible conversions (`u16::try_from`, `MajorId::try_from`, `MinorId::try_from`) to return an `EINVAL` (or similar) instead of panicking."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T05:04:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 126,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"\n+                )\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.rdev_maj() as _);",
+          "body": "`MajorId::new` panics for out-of-bound marjor IDs. So to have consistent behavior for those IDs, we can just use:\n```rust\n    let major = MajorId::new(metadata.rdev_maj().try_into().unwrap());\n```\n?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T08:30:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 115,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"",
+          "body": "Failing the entire kernel just because a socket file is unsupported sounds too strict. Maybe we should be more tolerable and just log a warning."
+        },
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 126,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"\n+                )\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.rdev_maj() as _);",
+          "body": "It is undesirable to allow user-given inputs to trigger panics. Panicking is the last resort when unrecoverable programming errors (most likely a bug of the kernel). I think we should make this function fallible and the caller only logs a warning if the function fails. Now that the function is fallible, rename the function to make it sound a bit more dangerous."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T09:08:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 126,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"\n+                )\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.rdev_maj() as _);",
+          "body": "I don't think initramfs/kcmdline are \"user-given\" inputs. It's \"administrator-given\" input. In production environments, they're even signed by administrators. So we can assume that they're correct and panicking (refusing to boot) if they're incorrect.\r\n\r\nSo I don't think panicking here is problem. Even if we return an error, we will panic at:\r\nhttps://github.com/asterinas/asterinas/blob/4d5af25230b6beabd9f548f7b9da1e870ebf0597/kernel/src/fs/mod.rs#L32-L33"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T09:25:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 115,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"",
+          "body": "initramfs is something that should be signed by system administrators. Therefore, they shouldn't contain anything unsupported. It may be fine to log a warning, but panicking should also be a reasonable choice....\r\n\r\nRegardless of our choice, we currently do fail the entire method in the following loop due to various ways:\r\nhttps://github.com/asterinas/asterinas/blob/160e8dd4177b03a6619449aed6498f407155faa4/kernel/src/fs/rootfs.rs#L56-L59\r\n\r\nI think this comment is out of the scope of this PR. You may want to see:\r\n```rust\r\n    loop {\r\n        let Some(entry_result) = decoder.next() else {\r\n            break;\r\n        };\r\n\r\n        let res = some_method_deal_with(entry_result);\r\n        if res.is_err() {\r\n            log::warn!(\"xxx\");\r\n        }\r\n    }\r\n```\r\nSo we won't abort if some entry is corrupted.\r\n\r\nHowever, again, the initramfs should be signed by the system administrators, along with the kernel image itself. Is it worth continuing if errors occur when parsing the initramfs image?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T09:31:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 126,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"\n+                )\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.rdev_maj() as _);",
+          "body": "> kcmdline\r\n\r\nMention it because I also notice this:\r\nhttps://github.com/asterinas/asterinas/blob/d27a16ec511da0a144a71a32a2eca685b1d8e3fb/kernel/src/process/process/init_proc.rs#L75\r\nOr:\r\nhttps://github.com/asterinas/asterinas/blob/d27a16ec511da0a144a71a32a2eca685b1d8e3fb/kernel/comps/cmdline/src/lib.rs#L171-L173\r\n\r\nDo you think we need to deal with the situation when the cmdline is not valid? To make the code simpler, I think it is okay to just refuse to boot... We must trust the cmdline because it may contain security-sensitive (e.g., `root=`/`init=`) or debugging options. So handling the error does not sound quite necessary."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T10:02:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 126,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"\n+                )\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.rdev_maj() as _);",
+          "body": "Administrators are also human and human makes mistakes.\r\n\r\n```rust\r\n if result.initproc.path.is_some() { \r\n     panic!(\"[KCmdline] Init process specified twice\"); \r\n } \r\n```\r\n\r\nI am glad that you brought up this example. I was told by @taosue the other day that Linux's behavior is to allow an empty `init` CLI argument. If it is empty (not given), Linux will try to read several known paths such as `/init` and see if it can load a program there. So you see Linux is forgiven for administrators.\r\n\r\n```rust\r\nargv.insert(0, CString::new(executable_path).unwrap()); \r\n```\r\n\r\nGiven the immaturity of Asterinas, not all precedent cases can be used to justify design decisions. Some existing design decisions are simply not well thought.\r\n\r\nBack to our case. Ignoring a broken file and logging an warning only adds a negligible complexity compared to simply throwing a result and eventually panicking.\r\n\r\nThis is all my personal preference vs your preference. Maybe we should stop arguing and simply study and follow Linux's behavior in the name of compatibility 😄 \r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T10:15:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 126,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"\n+                )\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.rdev_maj() as _);",
+          "body": "> This is all my personal preference vs your preference. Maybe we should stop arguing and simply study and follow Linux's behavior in the name of compatibility 😄\r\n\r\nI have no strong opinion or preference here. I just want to emphasize that initramfs/kcmdline should be **signed** so that it's not bad to trust it. For example, you will not be able to change your smartphone's kernel command line or kernel initramfs unless you unlock your phone's bootloader.\r\n\r\nFor the initramfs, it would be fine if we just skip corrupted entries like the code snippet I mentioned below? (though I said it's out of the original scope of this PR, but we can do it in a separate commit). Then I agree that `device_id_from_metadata` should be made fallible."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T10:54:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 126,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"\n+                )\n             }\n         }\n     }\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n+\n+fn device_id_from_metadata(metadata: &FileMetadata) -> u64 {\n+    let major = MajorId::new(metadata.rdev_maj() as _);",
+          "body": "> I just want to emphasize that initramfs/kcmdline should be **signed** so that it's not bad to trust it.\r\n\r\nOf course. The initramfs is trusted. But this fact is not quite relevant since we are not discussing a security issue, but a usability/compatibility issue."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T11:00:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 115,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"",
+          "body": "Yes, your code snippet above reflected my intent.\r\n\r\nMy opinion does not really matter. This is a user-visible behavior, so following Linux's behavior is the safest bet."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-17T11:21:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 115,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"",
+          "body": "> My opinion does not really matter. This is a user-visible behavior, so following Linux's behavior is the safest bet.\r\n\r\nhttps://elixir.bootlin.com/linux/v6.19.8/source/init/initramfs.c#L385-L387\r\n\r\nLinux will (silently!) ignore the errors here. So, we can do so and print warnings. I assume."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-18T03:06:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 115,
+          "diff_hunk": "@@ -97,12 +98,32 @@ pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n                 };\n                 path.inode().write_link(&link_content)?;\n             }\n-            type_ => {\n-                panic!(\"unsupported file type = {:?} in initramfs\", type_);\n+            FileType::Char => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::CharDevice(device_id))?;\n+            }\n+            FileType::Block => {\n+                let device_id = device_id_from_metadata(metadata);\n+                parent.mknod(name, mode, MknodType::BlockDevice(device_id))?;\n+            }\n+            FileType::FiFo => {\n+                parent.mknod(name, mode, MknodType::NamedPipe)?;\n+            }\n+            FileType::Socket => {\n+                return_errno_with_message!(\n+                    Errno::EINVAL,\n+                    \"socket files are not supported in initramfs\"",
+          "body": "> Linux will (silently!) ignore the errors here. So, we can do so and print warnings. I assume.\r\n\r\nThis problem is fixed in the second commit."
+        }
+      ]
+    },
+    {
+      "reviewer": "github-actions[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-18T04:36:41Z",
+      "body": "## Reviews by Codex\n\nMust-fix issue: the PR introduces broad error swallowing during initramfs unpack, which can boot with an incomplete rootfs and hide the real failure source. Restore fail-fast behavior (or narrowly scope tolerated errors) before merging.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 58,
+          "diff_hunk": "@@ -28,81 +29,106 @@ impl Read for BoxedReader<'_> {\n \n /// Unpack and prepare the rootfs from the initramfs CPIO buffer.\n pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n-    let initramfs_buf = boot_info().initramfs.expect(\"No initramfs found!\");\n-\n-    let reader = {\n-        let mut initramfs_suffix = \"\";\n-        let reader = match &initramfs_buf[..4] {\n-            // Gzip magic number: 0x1F 0x8B\n-            &[0x1F, 0x8B, _, _] => {\n-                initramfs_suffix = \".gz\";\n-                let gzip_decoder = GZipDecoder::new(initramfs_buf)\n-                    .map_err(|_| Error::with_message(Errno::EINVAL, \"invalid gzip buffer\"))?;\n-                BoxedReader::new(Box::new(gzip_decoder))\n-            }\n-            _ => BoxedReader::new(Box::new(Cursor::new(initramfs_buf))),\n-        };\n-\n-        println!(\n-            \"[kernel] unpacking the initramfs.cpio{} to rootfs ...\",\n-            initramfs_suffix\n-        );\n-\n-        reader\n+    let initramfs_buf = boot_info()\n+        .initramfs\n+        .ok_or_else(|| Error::with_message(Errno::EINVAL, \"no initramfs found\"))?;\n+\n+    let (reader, suffix) = match &initramfs_buf[..4] {\n+        // Gzip magic number: 0x1F 0x8B\n+        &[0x1F, 0x8B, _, _] => {\n+            let gzip_decoder = GZipDecoder::new(initramfs_buf)\n+                .map_err(|_| Error::with_message(Errno::EINVAL, \"invalid gzip buffer\"))?;\n+            (BoxedReader::new(Box::new(gzip_decoder)), \".gz\")\n+        }\n+        _ => (BoxedReader::new(Box::new(Cursor::new(initramfs_buf))), \"\"),\n     };\n-    let mut decoder = CpioDecoder::new(reader);\n \n-    loop {\n-        let Some(entry_result) = decoder.next() else {\n-            break;\n-        };\n+    println!(\"[kernel] unpacking initramfs.cpio{} to rootfs ...\", suffix);\n \n+    let mut decoder = CpioDecoder::new(reader);\n+\n+    while let Some(entry_result) = decoder.next() {\n         let mut entry = entry_result?;\n+        if let Err(e) = try_append_entry_to_rootfs(&mut entry, path_resolver) {\n+            warn!(\n+                \"[kernel] failed to add entry {} to rootfs: {:?}\",\n+                entry.name(),\n+                e\n+            );\n+        }",
+          "body": "**Rootfs unpack now silently ignores all entry errors and reports success**\n\n`init_in_first_kthread` changed from fail-fast behavior to best-effort: any error from `try_append_entry_to_rootfs` is downgraded to a warning, and the function still prints `rootfs is ready` and returns `Ok(())`. This can leave a partially populated/broken rootfs (e.g., missing `/init`, parent lookup failures, read errors, invalid metadata) while boot continues, causing later failures far from the real cause. The error should be propagated (or at least only selectively ignored for explicitly non-fatal entry types).\n\n_Confidence: 0.98 | Priority: P1_"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-18T06:07:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 58,
+          "diff_hunk": "@@ -28,81 +29,106 @@ impl Read for BoxedReader<'_> {\n \n /// Unpack and prepare the rootfs from the initramfs CPIO buffer.\n pub fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {\n-    let initramfs_buf = boot_info().initramfs.expect(\"No initramfs found!\");\n-\n-    let reader = {\n-        let mut initramfs_suffix = \"\";\n-        let reader = match &initramfs_buf[..4] {\n-            // Gzip magic number: 0x1F 0x8B\n-            &[0x1F, 0x8B, _, _] => {\n-                initramfs_suffix = \".gz\";\n-                let gzip_decoder = GZipDecoder::new(initramfs_buf)\n-                    .map_err(|_| Error::with_message(Errno::EINVAL, \"invalid gzip buffer\"))?;\n-                BoxedReader::new(Box::new(gzip_decoder))\n-            }\n-            _ => BoxedReader::new(Box::new(Cursor::new(initramfs_buf))),\n-        };\n-\n-        println!(\n-            \"[kernel] unpacking the initramfs.cpio{} to rootfs ...\",\n-            initramfs_suffix\n-        );\n-\n-        reader\n+    let initramfs_buf = boot_info()\n+        .initramfs\n+        .ok_or_else(|| Error::with_message(Errno::EINVAL, \"no initramfs found\"))?;\n+\n+    let (reader, suffix) = match &initramfs_buf[..4] {\n+        // Gzip magic number: 0x1F 0x8B\n+        &[0x1F, 0x8B, _, _] => {\n+            let gzip_decoder = GZipDecoder::new(initramfs_buf)\n+                .map_err(|_| Error::with_message(Errno::EINVAL, \"invalid gzip buffer\"))?;\n+            (BoxedReader::new(Box::new(gzip_decoder)), \".gz\")\n+        }\n+        _ => (BoxedReader::new(Box::new(Cursor::new(initramfs_buf))), \"\"),\n     };\n-    let mut decoder = CpioDecoder::new(reader);\n \n-    loop {\n-        let Some(entry_result) = decoder.next() else {\n-            break;\n-        };\n+    println!(\"[kernel] unpacking initramfs.cpio{} to rootfs ...\", suffix);\n \n+    let mut decoder = CpioDecoder::new(reader);\n+\n+    while let Some(entry_result) = decoder.next() {\n         let mut entry = entry_result?;\n+        if let Err(e) = try_append_entry_to_rootfs(&mut entry, path_resolver) {\n+            warn!(\n+                \"[kernel] failed to add entry {} to rootfs: {:?}\",\n+                entry.name(),\n+                e\n+            );\n+        }",
+          "body": "This is intentional. If the init process fails to spawn, the kernel will panic during subsequent checks. Any errors encountered while appending entries are logged."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-03-18T06:58:21Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

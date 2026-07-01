@@ -1,0 +1,98 @@
+{
+  "number": 3199,
+  "title": "(Lots of) bug fixes to System V semaphores",
+  "url": "https://github.com/asterinas/asterinas/pull/3199",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2026-05-06T03:28:20Z",
+  "merged_at": "2026-05-08T02:29:54Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-07T11:00:26Z",
+      "body": "Thanks for your excellent work! The PR looks good to me. Only a few minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/ipc/ipc_ns.rs",
+          "line": 62,
+          "diff_hunk": "@@ -59,10 +58,16 @@ impl IpcNamespace {\n     }\n \n     fn new(owner: Arc<UserNamespace>) -> Arc<Self> {\n+        const MAX_SEM_ID: IpcId = {\n+            assert!(SEMMNI <= u32::MAX as usize);",
+          "body": "Can the assertion be removed?\r\n\r\nThe reason is that `IpcId` is defined as `pub type IpcId = RangedU32<1, { i32::MAX as u32 }>;`, so `IpcId::new` already asserts that `SEMMNI < i32::MAX`, which is a strictly tighter bound."
+        },
+        {
+          "path": "kernel/src/ipc/semaphore/system_v/sem.rs",
+          "line": 364,
+          "diff_hunk": "@@ -248,33 +353,50 @@ fn do_smart_update(inner: &mut SemSetInner, pending_op: &PendingOp) -> LinkedLis\n         do_smart_wakeup_zero(sems, pending_const, pending_op, &mut wake_queue);\n     }\n     if !pending_alter.is_empty() {\n-        update_pending_alter(sems, pending_alter, pending_const, &mut wake_queue);\n+        let _ = update_pending_alter(sems, pending_alter, pending_const, &mut wake_queue);\n     }\n \n     wake_queue\n }\n \n /// Looks for alteration operations that can be completed and then completes them.\n ///\n+/// This method returns whether there is at least one operation has been completed. The caller",
+          "body": "```suggestion\n/// This method returns whether at least one operation has been completed. The caller\n```\n\nThe same issue applies to line 422."
+        },
+        {
+          "path": "test/initramfs/src/conformance/gvisor/blocklists/semaphore_test",
+          "line": 12,
+          "diff_hunk": "@@ -4,14 +4,5 @@ SemaphoreTest.SemCtlValAll\n SemaphoreTest.SemInfo\n SemaphoreTest.SemIpcSet\n SemaphoreTest.SemopGetncnt\n-SemaphoreTest.SemopGetncntOnSetRemoval\n-SemaphoreTest.SemopGetncntOnSignal\n SemaphoreTest.SemopGetzcnt\n-SemaphoreTest.SemopGetzcntOnSetRemoval\n-SemaphoreTest.SemopGetzcntOnSignal\n-# SemOpMultiNoBlock requires handling the dupsop situation",
+          "body": "Was removing this comment intentional? The `SemOpMultiNoBlock` test still appears to be blocked."
+        },
+        {
+          "path": "kernel/src/ipc/semaphore/system_v/sem_set.rs",
+          "line": 125,
+          "diff_hunk": "@@ -120,32 +122,37 @@ impl SemSetInner {\n }\n \n impl SemaphoreSet {\n-    pub fn pending_const_count(&self, sem_num: u16) -> usize {\n-        let inner = self.inner.lock();\n-        let pending_const = &inner.pending_const;\n-        let mut count = 0;\n-        for i in pending_const.iter() {\n-            for sem_buf in i.sops_iter() {\n-                if sem_buf.sem_num() == sem_num {\n-                    count += 1;\n-                }\n-            }\n+    pub fn pending_const_count(&self, sem_num: usize) -> Result<usize> {",
+          "body": "The method name seems to have become inappropriate after this PR, since it now counts operations across both the `pending_const` and `pending_alter` lists.\n\nHow about renaming it to pending_zero_count?\n\n```rust\n/// Returns the number of pending operations waiting for the semaphore at\n/// `sem_num` to become zero.\npub fn pending_zero_count(&self, sem_num: usize) -> Result<usize> {\n```\n\nThe same issue applies to `pending_alter_count` — perhaps it could be renamed to `pending_decrease_count`."
+        },
+        {
+          "path": "kernel/src/ipc/semaphore/system_v/sem.rs",
+          "line": 132,
+          "diff_hunk": "@@ -71,6 +94,43 @@ impl PendingOp {\n     pub(super) fn waker(&self) -> Option<&Arc<Waker>> {\n         self.waker.as_ref()\n     }\n+\n+    /// Returns the ID of the semaphore that the operation is blocked on, if there is one.\n+    ///\n+    /// The caller should provide `sems` whose size matches the number used to construct this\n+    /// `PendingOp`. Otherwise, this method may panic.\n+    pub(super) fn blocker(\n+        &self,\n+        sems: &[Semaphore],\n+    ) -> core::result::Result<PendingBlocker, Status> {\n+        for op in self.sops.iter() {\n+            let sem_num = op.sem_num as usize;\n+            let sem = sems.get(sem_num).unwrap();\n+            let val = sem.val();\n+\n+            let flags = IpcFlags::from_bits_truncate(op.sem_flags as u32);\n+\n+            // Zero condition\n+            if op.sem_op == 0 && val != 0 {\n+                if flags.contains(IpcFlags::IPC_NOWAIT) {\n+                    return Err(Status::ErrWouldBlock);\n+                }\n+                return Ok(PendingBlocker::Zero(sem_num));\n+            }\n+\n+            if i32::from(op.sem_op) < -val {\n+                if flags.contains(IpcFlags::IPC_NOWAIT) {\n+                    return Err(Status::ErrWouldBlock);\n+                }\n+                return Ok(PendingBlocker::Decrease(sem_num));\n+            }\n+            if i32::from(op.sem_op) > SEMVMX - val {\n+                return Err(Status::ErrValRange);\n+            }\n+        }\n+\n+        Err(Status::Normal)",
+          "body": "This is not really an error case — it simply means no semaphore operation is blocking, right?\n\nInstead of returning an error, I would suggest adding a new variant to `PendingBlocker`, so that this becomes `Ok(PendingBlocker::NotBlock)`, which would be clearer:\n\n```rust\npub enum PendingBlocker {\n     Zero(usize), \n     Decrease(usize),\n     NotBlock,\n}\n```\n\nAnother benefit of this approach is that we could revert the function signature back to returning `core::result::Result<PendingBlocker, Error>`, eliminating the need to keep the `ErrWouldBlock` and `ErrValRange` variants in `Status`. I'm not entirely sure whether other parts of the code require these two variants to remain in `Status`, but it would be preferable to remove them if possible, as they feel somewhat out of place there."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-07T11:05:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/conformance/gvisor/blocklists/semaphore_test",
+          "line": 12,
+          "diff_hunk": "@@ -4,14 +4,5 @@ SemaphoreTest.SemCtlValAll\n SemaphoreTest.SemInfo\n SemaphoreTest.SemIpcSet\n SemaphoreTest.SemopGetncnt\n-SemaphoreTest.SemopGetncntOnSetRemoval\n-SemaphoreTest.SemopGetncntOnSignal\n SemaphoreTest.SemopGetzcnt\n-SemaphoreTest.SemopGetzcntOnSetRemoval\n-SemaphoreTest.SemopGetzcntOnSignal\n-# SemOpMultiNoBlock requires handling the dupsop situation",
+          "body": "It was caused because I deleted the file and regenerated it from scratch. Sorry, I think we can re-add it..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-07T11:17:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/ipc/semaphore/system_v/sem.rs",
+          "line": 132,
+          "diff_hunk": "@@ -71,6 +94,43 @@ impl PendingOp {\n     pub(super) fn waker(&self) -> Option<&Arc<Waker>> {\n         self.waker.as_ref()\n     }\n+\n+    /// Returns the ID of the semaphore that the operation is blocked on, if there is one.\n+    ///\n+    /// The caller should provide `sems` whose size matches the number used to construct this\n+    /// `PendingOp`. Otherwise, this method may panic.\n+    pub(super) fn blocker(\n+        &self,\n+        sems: &[Semaphore],\n+    ) -> core::result::Result<PendingBlocker, Status> {\n+        for op in self.sops.iter() {\n+            let sem_num = op.sem_num as usize;\n+            let sem = sems.get(sem_num).unwrap();\n+            let val = sem.val();\n+\n+            let flags = IpcFlags::from_bits_truncate(op.sem_flags as u32);\n+\n+            // Zero condition\n+            if op.sem_op == 0 && val != 0 {\n+                if flags.contains(IpcFlags::IPC_NOWAIT) {\n+                    return Err(Status::ErrWouldBlock);\n+                }\n+                return Ok(PendingBlocker::Zero(sem_num));\n+            }\n+\n+            if i32::from(op.sem_op) < -val {\n+                if flags.contains(IpcFlags::IPC_NOWAIT) {\n+                    return Err(Status::ErrWouldBlock);\n+                }\n+                return Ok(PendingBlocker::Decrease(sem_num));\n+            }\n+            if i32::from(op.sem_op) > SEMVMX - val {\n+                return Err(Status::ErrValRange);\n+            }\n+        }\n+\n+        Err(Status::Normal)",
+          "body": "> I'm not entirely sure whether other parts of the code require these two variants to remain in `Status`\r\n\r\nIt is needed because we need to prograte the error after the thread gets blocked...\r\n\r\nConsider the following case:\r\n```\r\n [ Thread A ]                           [ Thread B ]\r\n\r\n semop()\r\n\r\n   wait()\r\n     => blocked\r\n\r\n                                         semctl(SETVAL)\r\n\r\n                                             peform_semop() = ErrValRange\r\n\r\n                                             wake(Thread A)\r\n\r\n   status.load() = ErrValRange\r\n\r\n   return Err(ERANGE)\r\n```\r\n\r\nWe need to pass the error code from Thread B to Thread A to explain why the previously blocked semaphore operation is failing. This is passed as an atomic value, so the fat `Error` type is not appropriate.\r\n\r\nSo, we need to store the error type in the `Status` type. That seems a bit odd to me, either, but I think the strategy makes sense in general.\r\n\r\n> This is not really an error case — it simply means no semaphore operation is blocking, right?\r\n>\r\n> Instead of returning an error, I would suggest adding a new variant to PendingBlocker, so that this becomes Ok(PendingBlocker::NotBlock), which would be clearer:\r\n\r\nThanks for the suggestion! It makes sense, and I will try it out to see if it works."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-07T11:22:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/ipc/ipc_ns.rs",
+          "line": 62,
+          "diff_hunk": "@@ -59,10 +58,16 @@ impl IpcNamespace {\n     }\n \n     fn new(owner: Arc<UserNamespace>) -> Arc<Self> {\n+        const MAX_SEM_ID: IpcId = {\n+            assert!(SEMMNI <= u32::MAX as usize);",
+          "body": "This is meant to prevent the `as u32` cast in the next line from dropping bits:\r\n```rust\r\n            assert!(SEMMNI <= u32::MAX as usize); \r\n            IpcId::new(SEMMNI as u32)\r\n```\r\n\r\nOtherwise, if `SEMMNI == (1usize << 32) + 1`, we will end up with a `IpcId::new(1)`...\r\n\r\nAlso note that `SEMMNI.try_into().unwrap()` cannot be used here because trait methods cannot be called during constant evaluation. So, I manually added an assertion to fail the complication if it occurs."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-08T02:27:28Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

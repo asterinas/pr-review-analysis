@@ -1,0 +1,85 @@
+{
+  "number": 3300,
+  "title": "Avoid immediate ephemeral port reuse",
+  "url": "https://github.com/asterinas/asterinas/pull/3300",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2026-05-31T04:16:15Z",
+  "merged_at": "2026-06-01T06:23:51Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-31T04:33:43Z",
+      "body": "## Pull request overview\n\nThis PR updates `aster-bigtcp`’s ephemeral port allocator to avoid immediately reusing a just-released ephemeral port, aligning behavior more closely with Linux and preventing bind races seen with workloads like Ollama (bind to `:0`, close, then re-bind to the chosen port).\n\n**Changes:**\n- Track a per-interface “next ephemeral port” cursor (`next_ephemeral_port`) to continue scanning from the port after the last successful allocation.\n- Replace the fixed-range linear scan (`IP_LOCAL_PORT_START..=IP_LOCAL_PORT_END`) with a wrap-around scan starting from the cursor.\n- Convert `alloc_ephemeral_port` from an associated function to a method so it can update the cursor state.\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T02:11:48Z",
+      "body": "Thanks for revising the ephemeral port allocation logic.",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/iface/common.rs",
+          "line": 72,
+          "diff_hunk": "@@ -69,6 +69,7 @@ pub struct IfaceCommon<E: Ext> {\n     used_ports: SpinLock<BTreeMap<IpAddress, BTreeMap<u16, PortState>>, BottomHalfDisabled>,\n     sockets: SpinLock<SocketTable<E>, BottomHalfDisabled>,\n     sched_poll: E::ScheduleNextPoll,\n+    next_ephemeral_port: AtomicU32,",
+          "body": "I don't think it should be an atomic variable. However, I understand that this is a quick fix that results in minimal code changes.\n\nWould it make more sense to add a new `PortTable` type and make `next_ephemeral_port` a field?\n```rust\nused_ports: SpinLock<PortTable<E>, BottomHalfDisabled>\n```\n\nWhat do you think?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T02:27:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/iface/common.rs",
+          "line": 72,
+          "diff_hunk": "@@ -69,6 +69,7 @@ pub struct IfaceCommon<E: Ext> {\n     used_ports: SpinLock<BTreeMap<IpAddress, BTreeMap<u16, PortState>>, BottomHalfDisabled>,\n     sockets: SpinLock<SocketTable<E>, BottomHalfDisabled>,\n     sched_poll: E::ScheduleNextPoll,\n+    next_ephemeral_port: AtomicU32,",
+          "body": "It sounds reasonable. I will refactor it as suggested."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T02:52:11Z",
+      "body": "Just some minor nits.",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/iface/common.rs",
+          "line": 194,
+          "diff_hunk": "@@ -191,102 +191,19 @@ impl<E: Ext> IfaceCommon<E> {\n         })\n     }\n \n-    /// Allocates an ephemeral port.\n-    ///\n-    /// We follow the port range that many Linux kernels use by default, which is 32768-60999.\n-    ///\n-    /// See <https://en.wikipedia.org/wiki/Ephemeral_port>.\n-    fn alloc_ephemeral_port(\n-        used_ports: &mut BTreeMap<PortKey, PortState>,\n-        addr: NormalizedAddress,\n-        protocol: PortProtocol,\n-        _can_reuse: bool,\n-    ) -> Option<u16> {\n-        let mut key = PortKey {\n-            addr,\n-            port: 0,\n-            protocol,\n-        };\n-        for port in IP_LOCAL_PORT_START..=IP_LOCAL_PORT_END {\n-            key.port = port;\n-            if !used_ports.contains_key(&key) {\n-                return Some(port);\n-            }\n-        }\n-\n-        // FIXME: If `can_reuse` is `true`, we should also check all in-use ephemeral ports\n-        // to see if any can be reused instead of directly returning `None`.\n-\n-        None\n-    }\n-\n     fn bind_port(",
+          "body": "Looks like this method should be removed now?"
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/iface/common.rs",
+          "line": 438,
+          "diff_hunk": "@@ -456,6 +367,146 @@ enum PortProtocol {\n     Udp,\n }\n \n+struct PortTable {\n+    used_ports: BTreeMap<PortKey, PortState>,\n+    next_ephemeral_port: u16,\n+}\n+\n+impl PortTable {\n+    fn new() -> Self {\n+        Self {\n+            used_ports: BTreeMap::new(),\n+            next_ephemeral_port: IP_LOCAL_PORT_START,\n+        }\n+    }\n+\n+    fn bind(\n+        &mut self,\n+        config: BindPortConfig,\n+        protocol: PortProtocol,\n+    ) -> Result<(u16, bool), BindError> {\n+        let config_can_reuse = config.can_reuse();\n+        let addr = NormalizedAddress::from(config.addr());\n+\n+        let port = if let Some(port) = config.port() {\n+            port\n+        } else {\n+            match self.alloc_ephemeral_port(addr, protocol, config_can_reuse) {\n+                Some(port) => port,\n+                None => return Err(BindError::Exhausted),\n+            }\n+        };\n+\n+        let key = PortKey {\n+            addr,\n+            port,\n+            protocol,\n+        };\n+        let entry = self.used_ports.entry(key);\n+        match entry {\n+            Entry::Occupied(mut occupied) => {\n+                let port_state = occupied.get_mut();\n+                // FIXME: If the socket is not a backlog socket,\n+                // we should check whether there is a listening socket on the port.\n+                // If there is, the socket cannot be bound to that port.\n+                let can_reuse = config.is_backlog() || (port_state.can_reuse() & config_can_reuse);\n+                if can_reuse {\n+                    port_state.nsocket += 1;\n+                    if config_can_reuse {\n+                        port_state.nreuse += 1;\n+                    }\n+                } else {\n+                    return Err(BindError::InUse);\n+                }\n+            }\n+            Entry::Vacant(vacant) => {\n+                let port_state = PortState::new(config_can_reuse);\n+                vacant.insert(port_state);\n+            }\n+        };\n+\n+        Ok((port, config_can_reuse))\n+    }\n+\n+    /// Allocates an ephemeral port.\n+    ///\n+    /// We follow the port range that many Linux kernels use by default, which is 32768-60999.\n+    ///\n+    /// Each allocation starts scanning from the port immediately\n+    /// after the last successfully allocated ephemeral port.\n+    /// This ensures that a recently released port is not immediately\n+    /// reused by a new socket, which mirrors Linux's ephemeral port allocation strategy.",
+          "body": "This is actually the most reasonable way to allocate ephemeral ports. The previous method is sub-optimal because:\n 1. It is inefficient because we scan from the start each time.\n 2. It is easy to cause port conflicts for in-flight packets (packets may be delayed, duplicated, or reordered in the network);\n 3. It is also possible to cause port conflicts for applications, as reported by this PR. I'm surprised that this may happen.\n\nSo minimizing the Linux strategy is not the most important reason here....\n```suggestion\n    /// reused by a new socket, which avoids potential port conflicts.\n```"
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/iface/common.rs",
+          "line": 379,
+          "diff_hunk": "@@ -456,6 +367,146 @@ enum PortProtocol {\n     Udp,\n }\n \n+struct PortTable {",
+          "body": "Should this type and its methods be moved after `PortState`?"
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/iface/common.rs",
+          "line": 500,
+          "diff_hunk": "@@ -456,6 +367,146 @@ enum PortProtocol {\n     Udp,\n }\n \n+struct PortTable {\n+    used_ports: BTreeMap<PortKey, PortState>,\n+    next_ephemeral_port: u16,\n+}\n+\n+impl PortTable {\n+    fn new() -> Self {\n+        Self {\n+            used_ports: BTreeMap::new(),\n+            next_ephemeral_port: IP_LOCAL_PORT_START,\n+        }\n+    }\n+\n+    fn bind(\n+        &mut self,\n+        config: BindPortConfig,\n+        protocol: PortProtocol,\n+    ) -> Result<(u16, bool), BindError> {\n+        let config_can_reuse = config.can_reuse();\n+        let addr = NormalizedAddress::from(config.addr());\n+\n+        let port = if let Some(port) = config.port() {\n+            port\n+        } else {\n+            match self.alloc_ephemeral_port(addr, protocol, config_can_reuse) {\n+                Some(port) => port,\n+                None => return Err(BindError::Exhausted),\n+            }\n+        };\n+\n+        let key = PortKey {\n+            addr,\n+            port,\n+            protocol,\n+        };\n+        let entry = self.used_ports.entry(key);\n+        match entry {\n+            Entry::Occupied(mut occupied) => {\n+                let port_state = occupied.get_mut();\n+                // FIXME: If the socket is not a backlog socket,\n+                // we should check whether there is a listening socket on the port.\n+                // If there is, the socket cannot be bound to that port.\n+                let can_reuse = config.is_backlog() || (port_state.can_reuse() & config_can_reuse);\n+                if can_reuse {\n+                    port_state.nsocket += 1;\n+                    if config_can_reuse {\n+                        port_state.nreuse += 1;\n+                    }\n+                } else {\n+                    return Err(BindError::InUse);\n+                }\n+            }\n+            Entry::Vacant(vacant) => {\n+                let port_state = PortState::new(config_can_reuse);\n+                vacant.insert(port_state);\n+            }\n+        };\n+\n+        Ok((port, config_can_reuse))\n+    }\n+\n+    /// Allocates an ephemeral port.\n+    ///\n+    /// We follow the port range that many Linux kernels use by default, which is 32768-60999.\n+    ///\n+    /// Each allocation starts scanning from the port immediately\n+    /// after the last successfully allocated ephemeral port.\n+    /// This ensures that a recently released port is not immediately\n+    /// reused by a new socket, which mirrors Linux's ephemeral port allocation strategy.\n+    ///\n+    /// See <https://en.wikipedia.org/wiki/Ephemeral_port>.\n+    fn alloc_ephemeral_port(\n+        &mut self,\n+        addr: NormalizedAddress,\n+        protocol: PortProtocol,\n+        _can_reuse: bool,\n+    ) -> Option<u16> {\n+        const fn next_ephemeral_port_after(port: u16) -> u16 {\n+            if port >= IP_LOCAL_PORT_END {\n+                IP_LOCAL_PORT_START\n+            } else {\n+                port + 1\n+            }\n+        }\n+\n+        let mut key = PortKey {\n+            addr,\n+            port: 0,\n+            protocol,\n+        };\n+        let start_port = self.next_ephemeral_port;\n+        let mut port = start_port;\n+        loop {\n+            key.port = port;\n+            if !self.used_ports.contains_key(&key) {\n+                self.next_ephemeral_port = next_ephemeral_port_after(port);\n+                return Some(port);\n+            }\n+\n+            port = next_ephemeral_port_after(port);\n+            if port == start_port {\n+                break;\n+            }\n+        }\n+\n+        // FIXME: If `can_reuse` is `true`, we should also check all in-use ephemeral ports\n+        // to see if any can be reused instead of directly returning `None`.\n+\n+        None\n+    }\n+\n+    fn release(&mut self, addr: IpAddress, port: u16, can_reuse: bool, protocol: PortProtocol) {\n+        let key = PortKey {\n+            addr: NormalizedAddress::from(addr),\n+            port,\n+            protocol,\n+        };\n+        if let Entry::Occupied(mut occupied) = self.used_ports.entry(key) {\n+            let port_state = occupied.get_mut();\n+            port_state.nsocket -= 1;\n+            if can_reuse {\n+                port_state.nreuse -= 1;\n+            }\n+            if port_state.nsocket == 0 {\n+                occupied.remove();\n+            }\n+        }\n+    }\n+\n+    fn set_can_reuse(&mut self, key: PortKey, can_reuse: bool) {\n+        if let Some(port_state) = self.used_ports.get_mut(&key) {",
+          "body": "I think we can use early returns for `release` and `set_can_reuse` now."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-01T06:23:43Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

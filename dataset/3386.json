@@ -1,0 +1,73 @@
+{
+  "number": 3386,
+  "title": "Fix futimesat with O_PATH fd",
+  "url": "https://github.com/asterinas/asterinas/pull/3386",
+  "author": "WaterWhisperer",
+  "state": "MERGED",
+  "created_at": "2026-06-12T10:24:41Z",
+  "merged_at": "2026-06-24T09:56:10Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-12T10:24:47Z",
+      "body": "Copilot was unable to review this pull request because the user who requested the review has reached their quota limit.",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-16T03:31:17Z",
+      "body": "Thanks for the revision! Just two minor nits.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/fs/utimensat/utimensat.c",
+          "line": 84,
+          "diff_hunk": "@@ -70,6 +70,19 @@ FN_TEST(legacy_null_pathname_with_nonzero_flag_returns_einval)\n }\n END_TEST()\n \n+FN_TEST(utimensat_null_pathname_with_o_path_returns_ebadf)\n+{\n+\tint opath_fd = TEST_SUCC(open(TEST_FILE, O_PATH));\n+\tstruct timespec times[2] = {\n+\t\t{ .tv_sec = 10, .tv_nsec = 0 },\n+\t\t{ .tv_sec = 20, .tv_nsec = 0 },\n+\t};\n+\n+\tTEST_ERRNO(syscall(SYS_utimensat, opath_fd, NULL, times, 0), EBADF);\n+\tTEST_SUCC(close(opath_fd));",
+          "body": "Actually I am wondering what will happen if we use `AT_EMPTY_PATH` and `path = \"\"`. It seems to pass, so what was changed in this PR is correct.\n\nLet's make this explicit:\n```c\n\tTEST_ERRNO(syscall(SYS_utimensat, opath_fd, NULL, times, 0), EBADF);\n\tTEST_SUCC(syscall(SYS_utimensat, opath_fd, \"\", times, AT_EMPTY_PATH));\n\n\tTEST_SUCC(close(opath_fd));\n```\n\n(Also add a blank line to move the `close()` call to a separate code block)."
+        },
+        {
+          "path": "kernel/src/syscall/utimens.rs",
+          "line": 187,
+          "diff_hunk": "@@ -171,27 +174,26 @@ fn do_utimes(\n         Some(pathname.to_string_lossy().into_owned())\n     };\n \n-    let path = {\n-        let fs_path = if let Some(pathname) = pathname.as_ref() {\n-            FsPath::from_fd_at(dirfd, pathname, EmptyPathStr::AllowIfFlag(flags.bits()))?\n-        } else {\n-            // Matches Linux `do_utimes_fd`: no flags are accepted when pathname is NULL.\n-            if !flags.is_empty() {\n-                return_errno_with_message!(\n-                    Errno::EINVAL,\n-                    \"flags must be zero when pathname is NULL\"\n-                );\n-            }\n-            FsPath::from_fd(dirfd)?\n-        };\n-\n+    let path = if let Some(pathname) = pathname.as_ref() {\n+        let fs_path = FsPath::from_fd_at(dirfd, pathname, EmptyPathStr::AllowIfFlag(flags.bits()))?;\n         let fs_ref = ctx.thread_local.borrow_fs();\n         let path_resolver = fs_ref.resolver().read();\n         if flags.contains(UtimensFlags::AT_SYMLINK_NOFOLLOW) {\n             path_resolver.lookup_no_follow(&fs_path)?\n         } else {\n             path_resolver.lookup(&fs_path)?\n         }\n+    } else {\n+        // Matches Linux `do_utimes_fd`: no flags are accepted when pathname is NULL.",
+          "body": "This needs to be updated. It seems that the special path in Linux is the exact reason why we need to reject non-zero flags and `O_PATH` files.\n\nAlso, we should add a reference link instead of mentioning the Linux function name. In this case, it's an existing problem. However, since we need to change the code here anyway, just fix it here.\n\n```patch\ndiff --git a/kernel/src/syscall/utimens.rs b/kernel/src/syscall/utimens.rs\nindex b50a0d0db..111596281 100644\n--- a/kernel/src/syscall/utimens.rs\n+++ b/kernel/src/syscall/utimens.rs\n@@ -184,9 +184,10 @@ fn do_utimes(\n             path_resolver.lookup(&fs_path)?\n         }\n     } else {\n-        // Matches Linux `do_utimes_fd`: no flags are accepted when pathname is NULL.\n+        // Linux will reject non-zero flags and `O_PATH` files if the pathname is null.\n+        // Reference: <https://elixir.bootlin.com/linux/v7.1/source/fs/utimes.c#L108>\n         if !flags.is_empty() {\n-            return_errno_with_message!(Errno::EINVAL, \"flags must be zero when pathname is NULL\");\n+            return_errno_with_message!(Errno::EINVAL, \"flags must be zero when the pathname is NULL\");\n         }\n         let mut file_table = ctx.thread_local.borrow_file_table_mut();\n         let file = get_file_fast!(&mut file_table, dirfd.try_into()?);\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "WaterWhisperer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-16T11:12:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/utimens.rs",
+          "line": 187,
+          "diff_hunk": "@@ -171,27 +174,26 @@ fn do_utimes(\n         Some(pathname.to_string_lossy().into_owned())\n     };\n \n-    let path = {\n-        let fs_path = if let Some(pathname) = pathname.as_ref() {\n-            FsPath::from_fd_at(dirfd, pathname, EmptyPathStr::AllowIfFlag(flags.bits()))?\n-        } else {\n-            // Matches Linux `do_utimes_fd`: no flags are accepted when pathname is NULL.\n-            if !flags.is_empty() {\n-                return_errno_with_message!(\n-                    Errno::EINVAL,\n-                    \"flags must be zero when pathname is NULL\"\n-                );\n-            }\n-            FsPath::from_fd(dirfd)?\n-        };\n-\n+    let path = if let Some(pathname) = pathname.as_ref() {\n+        let fs_path = FsPath::from_fd_at(dirfd, pathname, EmptyPathStr::AllowIfFlag(flags.bits()))?;\n         let fs_ref = ctx.thread_local.borrow_fs();\n         let path_resolver = fs_ref.resolver().read();\n         if flags.contains(UtimensFlags::AT_SYMLINK_NOFOLLOW) {\n             path_resolver.lookup_no_follow(&fs_path)?\n         } else {\n             path_resolver.lookup(&fs_path)?\n         }\n+    } else {\n+        // Matches Linux `do_utimes_fd`: no flags are accepted when pathname is NULL.",
+          "body": "Updated and thanks a lot"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-16T12:33:22Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-24T09:00:38Z",
+      "body": "",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-24T09:01:03Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}
