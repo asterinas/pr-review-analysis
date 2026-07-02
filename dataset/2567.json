@@ -1,0 +1,275 @@
+{
+  "number": 2567,
+  "title": "Use private memory for TDX `get_report` TDCALL to enhance security",
+  "url": "https://github.com/asterinas/asterinas/pull/2567",
+  "author": "taosue",
+  "state": "MERGED",
+  "created_at": "2025-11-07T10:07:49Z",
+  "merged_at": "2025-11-17T07:26:45Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-07T10:09:43Z",
+      "body": "## Pull Request Overview\n\nThis PR refactors frame metadata constraint checking and optimizes TDX guest report generation. The changes introduce compile-time validation for frame metadata types and simplify memory management in the TDX guest device driver.\n\nKey changes:\n- Added compile-time constraints checking for untyped frame metadata size and alignment\n- Updated comment to use correct constant name `FRAME_METADATA_MAX_ALIGN`\n- Refactored `tdx_get_report` to return `USegment` directly instead of copying data through DMA memory\n\n### Reviewed Changes\n\nCopilot reviewed 3 out of 3 changed files in this pull request and generated 1 comment.\n\n| File | Description |\n| ---- | ----------- |\n| ostd/src/mm/frame/untyped.rs | Added `@check_constraints` internal macro rule to enforce metadata size and alignment constraints at compile-time |\n| ostd/src/mm/frame/meta.rs | Updated comment to reference the correct constant name `FRAME_METADATA_MAX_ALIGN` |\n| kernel/src/device/tdxguest/mod.rs | Refactored TDX report generation to use `USegment` directly, eliminating unnecessary memory allocation and data copying |\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 208,
+          "diff_hunk": "@@ -175,36 +181,34 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, &mut report.reader().limit(TDX_REPORT_LEN))?;\n     Ok(0)\n }\n \n-fn tdx_get_report(inblob: &[u8]) -> Result<Box<[u8]>> {\n+const TDREPORT_REPORTDATA_OFFSET: usize = 128;\n+\n+fn tdx_get_report(inblob: &[u8]) -> Result<USegment> {\n     if inblob.len() != TDX_REPORTDATA_LEN {\n         return_errno_with_message!(Errno::EINVAL, \"Invalid inblob length\");\n     }\n \n-    let segment = FrameAllocOptions::new().alloc_segment(2)?;\n-    let dma_coherent = DmaCoherent::map(segment.into(), false).unwrap();\n-    dma_coherent.write_bytes(0, &inblob).unwrap();\n+    let report: USegment = FrameAllocOptions::new().alloc_segment(1)?.into();\n+    report\n+        .write_bytes(TDREPORT_REPORTDATA_OFFSET, &inblob)\n+        .unwrap();\n \n     // FIXME: The `get_report` API from the `tdx_guest` crate should have been marked `unsafe`\n     // because it has no way to determine if the input physical address is safe or not.\n+    //\n+    // From TDX Module Specification, the physical address of `REPORTDATA` must be 64B-aligned.\n+    // `TDREPORT_REPORTDATA_OFFSET` which is the offset of `REPORTDATA` in the report structure\n+    // can ensure the alignment.\n     get_report(\n-        ((dma_coherent.paddr() + 1024) as u64) | SHARED_MASK,\n-        (dma_coherent.paddr() as u64) | SHARED_MASK,\n+        report.paddr() as u64,\n+        (report.paddr() + TDREPORT_REPORTDATA_OFFSET) as u64,",
+          "body": "The physical addresses passed to `get_report` are missing the `SHARED_MASK` bit required for TDX shared memory access. In the original implementation, these addresses were ORed with `SHARED_MASK`. The current code passes private memory addresses which will likely cause the TDX operation to fail. The addresses should be: `report.paddr() as u64 | SHARED_MASK` and `(report.paddr() + TDREPORT_REPORTDATA_OFFSET) as u64 | SHARED_MASK`.\n```suggestion\n        report.paddr() as u64 | SHARED_MASK,\n        (report.paddr() + TDREPORT_REPORTDATA_OFFSET) as u64 | SHARED_MASK,\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T01:55:02Z",
+      "body": "Good job on fixing this bug!",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 188,
+          "diff_hunk": "@@ -175,36 +181,34 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, &mut report.reader().limit(TDX_REPORT_LEN))?;\n     Ok(0)\n }\n \n-fn tdx_get_report(inblob: &[u8]) -> Result<Box<[u8]>> {\n+const TDREPORT_REPORTDATA_OFFSET: usize = 128;",
+          "body": "First off, the name of this magic number fails to do a decent job on explaining and justifying the validity and rationale of choosing this magic value. The following comment seems to provide the necessary justification for this magic number:\r\n\r\n```rust\r\n// `TDREPORT_REPORTDATA_OFFSET` which is the offset of `REPORTDATA` in the report structure\r\n```\r\n\r\nBut I am even more confused by the comment. Does `report: USegment` follow the report structure? What exactly is the format? Is it defined by this module, or `tdx-guest`, or the TDX spec? What `REPORTDATA` refers to exactly? This is the first time that the name appears.\r\n\r\nSecond, move this const definition into `tdx_get_report` because that is the only place that the const is ever used. In general, if a type/const/function has only one user, then moving the code close to this only user would make the code more clear. In addition, narrowing the scope or visibility of a type/const/function also helps with clarity.\r\n\r\nIn conclusion, based on my best guess, the following code expresses your original intention but in a more clear way:\r\n\r\n```rust\r\nfn tdx_get_report(inblob: &[u8]) -> Result<USegment> {\r\n    if inblob.len() != TDX_REPORTDATA_LEN {\r\n        return_errno_with_message!(Errno::EINVAL, \"Invalid inblob length\");\r\n    }\r\n\r\n    let report: USegment = FrameAllocOptions::new().alloc_segment(1)?.into();\r\n\r\n    // Use `inblob` as the data associated with the report.\r\n    let report_data_paddr = {\r\n        // The `get_report` function requires report data to be 64-byte aligned.\r\n        const REPORT_DATA_OFFSET: usize = align_up(TDX_REPORT_LEN, 64);\r\n        report\r\n            .write_bytes(REPORT_DATA_OFFSET, &inblob)\r\n            .unwrap();\r\n        report.paddr() + REPORT_DATA_OFFSET\r\n    };\r\n\r\n    // FIXME: The `get_report` API from the `tdx_guest` crate should have been marked `unsafe`\r\n    // because it has no way to determine if the input physical address is safe or not.\r\n    get_report(report.paddr() as u64, report_data_paddr);\r\n    Ok(report)\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 249,
+          "diff_hunk": "@@ -175,36 +181,34 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, &mut report.reader().limit(TDX_REPORT_LEN))?;\n     Ok(0)\n }\n \n-fn tdx_get_report(inblob: &[u8]) -> Result<Box<[u8]>> {\n+const TDREPORT_REPORTDATA_OFFSET: usize = 128;\n+\n+fn tdx_get_report(inblob: &[u8]) -> Result<USegment> {",
+          "body": "Changing the return type from `Box<[u8]>` to `USegment` makes less clear the length of the returned report. Clarify this point by adding some Rust doc.\r\n\r\n```rust\r\n/// Gets the TDX report given the specified data in `inblob`.\r\n///\r\n/// The first `TDX_REPORT_LEN` bytes of data in the returned `USegment` is the report.\r\n/// The rest in `USegment` should be ignored.\r\nfn tdx_get_report(inblob: &[u8]) -> Result<USegment> {\r\n```"
+        },
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 135,
+          "diff_hunk": "@@ -127,7 +130,10 @@ pub fn tdx_get_quote(inblob: &[u8]) -> Result<Box<[u8]>> {\n     field_ptr!(&report_ptr, TdxQuoteHdr, status).write(&0u64)?;\n     field_ptr!(&report_ptr, TdxQuoteHdr, in_len).write(&(TDX_REPORT_LEN as u32))?;\n     field_ptr!(&report_ptr, TdxQuoteHdr, out_len).write(&0u32)?;\n-    buf.write_bytes(size_of::<TdxQuoteHdr>(), &report)?;\n+    buf.write(\n+        size_of::<TdxQuoteHdr>(),\n+        &mut report.reader().limit(TDX_REPORT_LEN).clone().to_fallible(),",
+          "body": "Are you sure that `clone` is necessary?"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T06:56:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 188,
+          "diff_hunk": "@@ -175,36 +181,34 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, &mut report.reader().limit(TDX_REPORT_LEN))?;\n     Ok(0)\n }\n \n-fn tdx_get_report(inblob: &[u8]) -> Result<Box<[u8]>> {\n+const TDREPORT_REPORTDATA_OFFSET: usize = 128;",
+          "body": "> Does `report: USegment` follow the report structure? What exactly is the format? Is it defined by this module, or `tdx-guest`, or the TDX spec? What `REPORTDATA` refers to exactly? This is the first time that the name appears.\r\n> \r\n\r\n`report: USegment` is the report structure which is written by TDX Module. From TDX spec, report structure is `TDREPORT_STRUCT` and the offset 128 is `REPORTDATA` which stores the report data provided by user, i.e. `inblob`.\r\n\r\n> In conclusion, based on my best guess, the following code expresses your original intention but in a more clear way:\r\n> \r\n> ```rust\r\n> fn tdx_get_report(inblob: &[u8]) -> Result<USegment> {\r\n>     if inblob.len() != TDX_REPORTDATA_LEN {\r\n>         return_errno_with_message!(Errno::EINVAL, \"Invalid inblob length\");\r\n>     }\r\n> \r\n>     let report: USegment = FrameAllocOptions::new().alloc_segment(1)?.into();\r\n> \r\n>     // Use `inblob` as the data associated with the report.\r\n>     let report_data_paddr = {\r\n>         // The `get_report` function requires report data to be 64-byte aligned.\r\n>         const REPORT_DATA_OFFSET: usize = align_up(TDX_REPORT_LEN, 64);\r\n\r\nSorry, I didn't describe it clearly here. Is it better to use the offset of `REPORTDATA`(128)? Because\r\n1. The Linux TDX driver also uses offset 128 for report data placement, maintaining consistency with the kernel behavior.\r\n2. The report structure returned by TDX Module places the report data at offset 128, so using the same offset keeps our memory layout consistent with the TDX Module's output format.\r\n3. When we implement report refresh (e.g., when extending RTMRs), we can directly call `get_report` on the existing report structure without needing to rewrite the report data, as it's already at the correct offset.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T06:56:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 135,
+          "diff_hunk": "@@ -127,7 +130,10 @@ pub fn tdx_get_quote(inblob: &[u8]) -> Result<Box<[u8]>> {\n     field_ptr!(&report_ptr, TdxQuoteHdr, status).write(&0u64)?;\n     field_ptr!(&report_ptr, TdxQuoteHdr, in_len).write(&(TDX_REPORT_LEN as u32))?;\n     field_ptr!(&report_ptr, TdxQuoteHdr, out_len).write(&0u32)?;\n-    buf.write_bytes(size_of::<TdxQuoteHdr>(), &report)?;\n+    buf.write(\n+        size_of::<TdxQuoteHdr>(),\n+        &mut report.reader().limit(TDX_REPORT_LEN).clone().to_fallible(),",
+          "body": "`clone` can be removed using\r\n```rust\r\n    buf.write(\r\n        size_of::<TdxQuoteHdr>(),\r\n        report.reader().to_fallible().limit(TDX_REPORT_LEN),\r\n    )?;\r\n```\r\nThanks for the reminder!"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T09:57:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 188,
+          "diff_hunk": "@@ -175,36 +181,34 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, &mut report.reader().limit(TDX_REPORT_LEN))?;\n     Ok(0)\n }\n \n-fn tdx_get_report(inblob: &[u8]) -> Result<Box<[u8]>> {\n+const TDREPORT_REPORTDATA_OFFSET: usize = 128;",
+          "body": "```\r\nstruct TdxReport {\r\n    ...\r\n    report_data: [u8; REPORT_DATA_SIZE],\r\n    ...\r\n}\r\n\r\nlet report_data_paddr = core::mem::offset_of!(TdxReport, report_data);\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T02:09:03Z",
+      "body": "Thanks for the revision. The code looks much better.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 212,
+          "diff_hunk": "@@ -168,6 +177,42 @@ struct TdxQuoteHdr {\n     out_len: u32,\n }\n \n+/// TDX Report structure (`TDREPORT_STRUCT`) as defined in the Intel TDX Module Specification.\n+#[repr(C)]\n+struct TdReport {\n+    report_mac: ReportMac,\n+    _reserved: [u8; 256],\n+    td_info: TdInfo,\n+}\n+\n+#[repr(C)]\n+struct ReportMac {\n+    _reserved1: [u8; 128],\n+    report_data: [u8; 64],\n+    _reserved2: [u8; 64],\n+}\n+\n+#[repr(C)]\n+struct TdInfo {\n+    attributes: [u8; 8],\n+    xfam: [u8; 8],\n+    mrtd: [u8; 48],\n+    mrconfigid: [u8; 48],\n+    mrowner: [u8; 48],\n+    mrownerconfig: [u8; 48],\n+    rtmr1: [u8; 48],\n+    rtmr2: [u8; 48],\n+    rtmr3: [u8; 48],\n+    rtmr4: [u8; 48],\n+    servtd_hash: [u8; 48],\n+}\n+\n+impl TdReport {\n+    fn report_data_offset() -> usize {\n+        offset_of!(ReportMac, report_data) + offset_of!(TdReport, report_mac)",
+          "body": "First, make this function a const so that the value can be determined at the compile time.\r\n\r\nSecond, reverse the components in the sum expression to make it more natural in logic:\r\n\r\n```rust\r\n        offset_of!(TdReport, report_mac) + offset_of!(ReportMac, report_data)\r\n```"
+        },
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 224,
+          "diff_hunk": "@@ -176,36 +221,40 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, report.reader().limit(TDX_REPORT_LEN))?;",
+          "body": "I am wondering if `TDX_REPORT_LEN == size_of::<TdReport>()`. If so, use the latter one to draw a connection between the struct definition and the copy length. If not, this could be surprising and need some clarifications.\r\n\r\nIn fact, my bigger question is that what is the connection between `TdReport` and `TdxReportRequest`?\r\n\r\n```rust\r\nconst TDX_REPORTDATA_LEN: usize = 64;\r\nconst TDX_REPORT_LEN: usize = 1024;\r\n\r\n#[derive(Debug, Clone, Copy, Pod)]\r\n#[repr(C)]\r\npub struct TdxReportRequest {\r\n    report_data: [u8; TDX_REPORTDATA_LEN],\r\n    tdx_report: [u8; TDX_REPORT_LEN],\r\n}\r\n```\r\n\r\nIs `TdxReportRequest::tdx_report` actually a `TdReport`? Is `TdxReportRequest::report_data` same as `ReportMac::report_data`? I believe so. If this is indeed the case, then we need to make the common parts of `TdReport` and `TdxReportRequest` use the same struct."
+        },
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 237,
+          "diff_hunk": "@@ -176,36 +221,40 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, report.reader().limit(TDX_REPORT_LEN))?;\n     Ok(0)\n }\n \n-fn tdx_get_report(inblob: &[u8]) -> Result<Box<[u8]>> {\n+/// Gets the TDX report given the specified data in `inblob`.\n+///\n+/// The first `TDX_REPORT_LEN` bytes of data in the returned `USegment` is the report.\n+/// The rest in `USegment` should be ignored.\n+fn tdx_get_report(inblob: &[u8]) -> Result<USegment> {\n     if inblob.len() != TDX_REPORTDATA_LEN {\n         return_errno_with_message!(Errno::EINVAL, \"Invalid inblob length\");\n     }\n \n-    let segment = FrameAllocOptions::new().alloc_segment(2)?;\n-    let dma_coherent = DmaCoherent::map(segment.into(), false).unwrap();\n-    dma_coherent.write_bytes(0, &inblob).unwrap();\n+    let report: USegment = FrameAllocOptions::new().alloc_segment(1)?.into();",
+          "body": "When I read the code for the first time, it got me wonder whether one page is large enough. The following code would make this point more clear.\r\n\r\n```rust\r\nlet report: USegment = {\r\n    const REPORT_SIZE_IN_PAGES: usize = size_of::<TdReport>().div_ceil(PAGE_SIZE);\r\n    FrameAllocOptions::new().alloc_segment(REPORT_SIZE_IN_PAGES)?.into()\r\n};\r\n```\r\n\r\nNote that the above code is as efficient as the current one because `REPORT_NR_PAGES` can be calculated at the runtime."
+        },
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 241,
+          "diff_hunk": "@@ -176,36 +221,40 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, report.reader().limit(TDX_REPORT_LEN))?;\n     Ok(0)\n }\n \n-fn tdx_get_report(inblob: &[u8]) -> Result<Box<[u8]>> {\n+/// Gets the TDX report given the specified data in `inblob`.\n+///\n+/// The first `TDX_REPORT_LEN` bytes of data in the returned `USegment` is the report.\n+/// The rest in `USegment` should be ignored.\n+fn tdx_get_report(inblob: &[u8]) -> Result<USegment> {\n     if inblob.len() != TDX_REPORTDATA_LEN {\n         return_errno_with_message!(Errno::EINVAL, \"Invalid inblob length\");\n     }\n \n-    let segment = FrameAllocOptions::new().alloc_segment(2)?;\n-    let dma_coherent = DmaCoherent::map(segment.into(), false).unwrap();\n-    dma_coherent.write_bytes(0, &inblob).unwrap();\n+    let report: USegment = FrameAllocOptions::new().alloc_segment(1)?.into();\n+\n+    // Use `inblob` as the data associated with the report.\n+    let report_data_paddr = {\n+        // The `get_report` function requires report data to be 64-byte aligned.",
+          "body": "Now that you have defined `TdReport`, you don't need to justify the paddr. If `TdReport` is defined correctly and the starting address of `TdReport` is well aligned, then the addresses of _all_ its fields must have aligned well."
+        },
+        {
+          "path": "ostd/src/mm/frame/untyped.rs",
+          "line": 67,
+          "diff_hunk": "@@ -60,6 +61,14 @@ macro_rules! impl_untyped_frame_meta_for {\n             }\n         }\n         impl $crate::mm::frame::untyped::AnyUFrameMeta for $t {}\n+        $crate::impl_untyped_frame_meta_for!(@check_constraints $t);\n+    };\n+    // Check the size and alignment constraints of the metadata type.\n+    (@check_constraints $t:ty) => {",
+          "body": "@taosue Sharp eye! I believe that you have found a soundness hole.\r\n\r\n@junyang-zh Could you confirm it?"
+        },
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 190,
+          "diff_hunk": "@@ -168,6 +177,42 @@ struct TdxQuoteHdr {\n     out_len: u32,\n }\n \n+/// TDX Report structure (`TDREPORT_STRUCT`) as defined in the Intel TDX Module Specification.\n+#[repr(C)]\n+struct TdReport {\n+    report_mac: ReportMac,\n+    _reserved: [u8; 256],\n+    td_info: TdInfo,\n+}",
+          "body": "Add an assertion to verify the error-prone struct definition is actually correct.\r\n\r\n```rust\r\nconst EXPECTED_SIZE_OF_TD_REPORT: usize = XXX;\r\nconst_assert!(size_of::<TdReport> == EXPECTED_SIZE_OF_TD_REPORT);\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T09:16:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 224,
+          "diff_hunk": "@@ -176,36 +221,40 @@ fn handle_get_report(arg: usize) -> Result<i32> {\n     let report = tdx_get_report(&user_request.report_data)?;\n \n     let tdx_report_vaddr = arg + TDX_REPORTDATA_LEN;\n-    user_space.write_bytes(tdx_report_vaddr, &mut VmReader::from(report.as_ref()))?;\n+    user_space.write_bytes(tdx_report_vaddr, report.reader().limit(TDX_REPORT_LEN))?;",
+          "body": "Yes, they are same. Thanks for the great suggestion!"
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T09:17:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 190,
+          "diff_hunk": "@@ -168,6 +177,42 @@ struct TdxQuoteHdr {\n     out_len: u32,\n }\n \n+/// TDX Report structure (`TDREPORT_STRUCT`) as defined in the Intel TDX Module Specification.\n+#[repr(C)]\n+struct TdReport {\n+    report_mac: ReportMac,\n+    _reserved: [u8; 256],\n+    td_info: TdInfo,\n+}",
+          "body": "I just use\r\n```rust\r\nconst_assert!(size_of::<TdReport>() == 1024);\r\n```\r\n\r\nBecause the const definition will trigger a warning:\r\n```\r\nwarning: constant `EXPECTED_SIZE_OF_TD_REPORT` is never used\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-16T07:46:24Z",
+      "body": "LGTM. Thanks for the contribution!\r\n\r\nNeed to @junyang-zh double check the second commit before merging this PR. In fact, I don't even know why the second commit is part of this PR. I guess @taosue found the bug while making the changes in this PR, so the bugfix is included in this PR, although it is independent from the main content of this PR.",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-16T09:00:37Z",
+      "body": "Good job!",
+      "comments": [
+        {
+          "path": "ostd/src/mm/frame/meta.rs",
+          "line": 85,
+          "diff_hunk": "@@ -82,7 +82,7 @@ pub(in crate::mm) struct MetaSlot {\n     ///  - the implementation can simply cast a `*const MetaSlot`\n     ///    to a `*const AnyFrameMeta` for manipulation;\n     ///  - if the metadata need special alignment, we can provide\n-    ///    at most `PAGE_METADATA_ALIGN` bytes of alignment;\n+    ///    at most `FRAME_METADATA_MAX_ALIGN` bytes of alignment;",
+          "body": "We can wrap it in square brackets so that rustdoc and analyzer can navigate to the definition.\r\n\r\n```suggestion\r\n   ///    at most [`FRAME_METADATA_MAX_ALIGN`] bytes of alignment;\r\n```"
+        },
+        {
+          "path": "ostd/src/mm/frame/untyped.rs",
+          "line": 67,
+          "diff_hunk": "@@ -60,6 +61,14 @@ macro_rules! impl_untyped_frame_meta_for {\n             }\n         }\n         impl $crate::mm::frame::untyped::AnyUFrameMeta for $t {}\n+        $crate::impl_untyped_frame_meta_for!(@check_constraints $t);\n+    };\n+    // Check the size and alignment constraints of the metadata type.\n+    (@check_constraints $t:ty) => {",
+          "body": "Yes, the following code passes the check in the main branch.\r\n\r\n```\r\n#[expect(dead_code)]\r\npub struct TestOversizedMeta([u8; 512]);\r\ncrate::impl_untyped_frame_meta_for!(TestOversizedMeta);\r\n```\r\n\r\nThe bug was introduced when we switched from dynamic checking to static checking. And only `impl_frame_meta_for` was modified."
+        },
+        {
+          "path": "ostd/src/mm/frame/untyped.rs",
+          "line": 71,
+          "diff_hunk": "@@ -60,6 +61,14 @@ macro_rules! impl_untyped_frame_meta_for {\n             }\n         }\n         impl $crate::mm::frame::untyped::AnyUFrameMeta for $t {}\n+        $crate::impl_untyped_frame_meta_for!(@check_constraints $t);\n+    };\n+    // Check the size and alignment constraints of the metadata type.\n+    (@check_constraints $t:ty) => {\n+        $crate::const_assert!(size_of::<$t>() <= $crate::mm::frame::meta::FRAME_METADATA_MAX_SIZE);\n+        $crate::const_assert!(\n+            $crate::mm::frame::meta::FRAME_METADATA_MAX_ALIGN % align_of::<$t>() == 0\n+        );",
+          "body": "I suggest reusing the code from `impl_frame_meta_for` and separating the checking logic from `impl_frame_meta_for` into a new macro `check_frame_meta_layout` to improve conciseness."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-16T12:38:02Z",
+      "body": "LGTM! Thanks for the contribution.",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-16T16:21:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/frame/untyped.rs",
+          "line": 67,
+          "diff_hunk": "@@ -60,6 +61,14 @@ macro_rules! impl_untyped_frame_meta_for {\n             }\n         }\n         impl $crate::mm::frame::untyped::AnyUFrameMeta for $t {}\n+        $crate::impl_untyped_frame_meta_for!(@check_constraints $t);\n+    };\n+    // Check the size and alignment constraints of the metadata type.\n+    (@check_constraints $t:ty) => {",
+          "body": "> The bug was introduced when we switched from dynamic checking to static checking. And only `impl_frame_meta_for` was modified.\r\n\r\nYes, you can define it, but it should fail here when you try to use it:\r\nhttps://github.com/asterinas/asterinas/blob/9c8a8f8df972d171e655093437c071ac93a72cf3/ostd/src/mm/frame/meta.rs#L360-L363\r\n\r\nSo this is not a soundness bug, though having `check_frame_meta_layout` may not be a bad idea (for clarity?)."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T01:41:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/frame/untyped.rs",
+          "line": 67,
+          "diff_hunk": "@@ -60,6 +61,14 @@ macro_rules! impl_untyped_frame_meta_for {\n             }\n         }\n         impl $crate::mm::frame::untyped::AnyUFrameMeta for $t {}\n+        $crate::impl_untyped_frame_meta_for!(@check_constraints $t);\n+    };\n+    // Check the size and alignment constraints of the metadata type.\n+    (@check_constraints $t:ty) => {",
+          "body": "Yes, the second commit is mainly for compile-time checks and alignment with `impl_frame_meta_for`. Maybe we can remove the runtime checks in the future?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T06:04:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/frame/untyped.rs",
+          "line": 67,
+          "diff_hunk": "@@ -60,6 +61,14 @@ macro_rules! impl_untyped_frame_meta_for {\n             }\n         }\n         impl $crate::mm::frame::untyped::AnyUFrameMeta for $t {}\n+        $crate::impl_untyped_frame_meta_for!(@check_constraints $t);\n+    };\n+    // Check the size and alignment constraints of the metadata type.\n+    (@check_constraints $t:ty) => {",
+          "body": "> Yes, the second commit is mainly for compile-time checks and alignment with `impl_frame_meta_for`. Maybe we can remove the runtime checks in the future?\r\n\r\n`const {}` is evaluated at compile time. It will fail to compile if an oversized meta is used. There is no runtime check."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T06:23:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/frame/untyped.rs",
+          "line": 67,
+          "diff_hunk": "@@ -60,6 +61,14 @@ macro_rules! impl_untyped_frame_meta_for {\n             }\n         }\n         impl $crate::mm::frame::untyped::AnyUFrameMeta for $t {}\n+        $crate::impl_untyped_frame_meta_for!(@check_constraints $t);\n+    };\n+    // Check the size and alignment constraints of the metadata type.\n+    (@check_constraints $t:ty) => {",
+          "body": "OK, so the previous behavior would only trigger a compilation error when there was a call such as `alloc_segment_with(nframes, |_| TestOversizedMeta)`, while the change I made is to bring it forward to the declaration, i.e., `impl_untyped_frame_meta_for!(TestOversizedMeta)`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T06:27:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/frame/untyped.rs",
+          "line": 67,
+          "diff_hunk": "@@ -60,6 +61,14 @@ macro_rules! impl_untyped_frame_meta_for {\n             }\n         }\n         impl $crate::mm::frame::untyped::AnyUFrameMeta for $t {}\n+        $crate::impl_untyped_frame_meta_for!(@check_constraints $t);\n+    };\n+    // Check the size and alignment constraints of the metadata type.\n+    (@check_constraints $t:ty) => {",
+          "body": "Yes, I'm not against it as the current behavior might be clearer. I just want to clarify it."
+        }
+      ]
+    }
+  ]
+}

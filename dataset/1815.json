@@ -1,0 +1,121 @@
+{
+  "number": 1815,
+  "title": "Implementing `FileLike` for all `Socket`s",
+  "url": "https://github.com/asterinas/asterinas/pull/1815",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-01-23T05:58:31Z",
+  "merged_at": "2025-02-08T07:44:44Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-23T08:35:20Z",
+      "body": "LGTM! I only have a few minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/mod.rs",
+          "line": 30,
+          "diff_hunk": "@@ -17,8 +20,42 @@ pub mod unix;\n mod util;\n pub mod vsock;\n \n+mod private {\n+    use crate::{events::IoEvents, prelude::*, process::signal::Pollable};\n+\n+    /// Common methods for sockets, but private to the network module.\n+    ///\n+    /// These are implementation details of sockets, so shouldn't be accessed outside the network\n+    /// module. Therefore, the whole trait is sealed.\n+    pub trait SocketPriv: Pollable {",
+          "body": "This trait might be better named `SocketPrivate` or `SocketInternal`, as the abbreviation `Priv` doesn't clearly convey the meaning of `Private` to me.\r\n\r\nDo you expect any other methods to be added to this trait? If not, I may suggest renaming the trait as `BlockingIo`, as it is all related to blocking and non blocking io."
+        },
+        {
+          "path": "kernel/src/net/socket/mod.rs",
+          "line": 42,
+          "diff_hunk": "@@ -17,8 +20,42 @@ pub mod unix;\n mod util;\n pub mod vsock;\n \n+mod private {\n+    use crate::{events::IoEvents, prelude::*, process::signal::Pollable};\n+\n+    /// Common methods for sockets, but private to the network module.\n+    ///\n+    /// These are implementation details of sockets, so shouldn't be accessed outside the network\n+    /// module. Therefore, the whole trait is sealed.\n+    pub trait SocketPriv: Pollable {\n+        /// Returns whether the socket is in non-blocking mode.\n+        fn is_nonblocking(&self) -> bool;\n+\n+        /// Sets whether the socket is in non-blocking mode.\n+        fn set_nonblocking(&self, nonblocking: bool);\n+\n+        /// Blocks until some events occur to complete I/O operations.\n+        ///\n+        /// If the socket is in non-blocking mode and the I/O operations cannot be completed\n+        /// immediately, this method will fail with [`Errno::EAGAIN`] instead of blocking.\n+        ///\n+        /// [`Errno::EAGAIN`]: `crate::Errno::EAGAIN`",
+          "body": "The error may be better refactored as\r\n\r\n```rust\r\n/// [`EAGAIN`]: crate::error::Errno::EAGAIN\r\n```\r\n\r\nto be consistent with exisiting code."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 161,
+          "diff_hunk": "@@ -138,6 +129,52 @@ impl DatagramSocket {\n         })\n     }\n \n+    fn with_remote_endpoint<F, R>(&self, remote: Option<&IpEndpoint>, op: F) -> Result<R>\n+    where\n+        F: FnOnce(&BoundDatagram, &IpEndpoint) -> Result<R>,\n+    {\n+        let mut inner = self.inner.read();\n+\n+        // Not really a loop, since we always break on the first iteration. But we need to use\n+        // `loop` here because we want to use `break` later.\n+        #[expect(clippy::never_loop)]\n+        let bound_datagram = loop {\n+            // Fast path: The socket is already bound.\n+            if let Inner::Bound(bound_datagram) = inner.as_ref() {\n+                break bound_datagram;\n+            }\n+\n+            // Slow path: Try to bind the socket to an ephemeral endpoint.\n+            drop(inner);",
+          "body": "Do we really need the slow path? If the socket is not bound, it shouldn't have a remote endpoint, correct?\r\n\r\nIf the slow path is indeed necessary, I find the function name a bit misleading. The function will also bind to an ephemeral port if the socket is not bound, but it seems that binding the socket to an ephemeral port has no relevance to the remote endpoint."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-23T09:37:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 161,
+          "diff_hunk": "@@ -138,6 +129,52 @@ impl DatagramSocket {\n         })\n     }\n \n+    fn with_remote_endpoint<F, R>(&self, remote: Option<&IpEndpoint>, op: F) -> Result<R>\n+    where\n+        F: FnOnce(&BoundDatagram, &IpEndpoint) -> Result<R>,\n+    {\n+        let mut inner = self.inner.read();\n+\n+        // Not really a loop, since we always break on the first iteration. But we need to use\n+        // `loop` here because we want to use `break` later.\n+        #[expect(clippy::never_loop)]\n+        let bound_datagram = loop {\n+            // Fast path: The socket is already bound.\n+            if let Inner::Bound(bound_datagram) = inner.as_ref() {\n+                break bound_datagram;\n+            }\n+\n+            // Slow path: Try to bind the socket to an ephemeral endpoint.\n+            drop(inner);",
+          "body": "> If the slow path is indeed necessary, I find the function name a bit misleading. The function will also bind to an ephemeral port if the socket is not bound, but it seems that binding the socket to an ephemeral port has no relevance to the remote endpoint.\r\n\r\nWe need to assign an ephemeral port to it, at least:\r\n```python\r\nPython 3.13.1 (main, Dec  4 2024, 18:05:56) [GCC 14.2.1 20240910] on linux\r\nType \"help\", \"copyright\", \"credits\" or \"license\" for more information.\r\n>>> import socket\r\n>>> s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, 0)\r\n>>> s.getsockname()\r\n('0.0.0.0', 0)\r\n>>> s.sendto(b'123', ('1.1.1.1', 2333))\r\n3\r\n>>> s.getsockname()\r\n('0.0.0.0', 57333)\r\n>>> \r\n```\r\nAs of today, we do not have support for `0.0.0.0`, so we must choose an iface to bind to.\r\n\r\nMaybe renaming the method to `with_remote_and_bound`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-23T09:44:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/mod.rs",
+          "line": 30,
+          "diff_hunk": "@@ -17,8 +20,42 @@ pub mod unix;\n mod util;\n pub mod vsock;\n \n+mod private {\n+    use crate::{events::IoEvents, prelude::*, process::signal::Pollable};\n+\n+    /// Common methods for sockets, but private to the network module.\n+    ///\n+    /// These are implementation details of sockets, so shouldn't be accessed outside the network\n+    /// module. Therefore, the whole trait is sealed.\n+    pub trait SocketPriv: Pollable {",
+          "body": "> Do you expect any other methods to be added to this trait? If not, I may suggest renaming the trait as `BlockingIo`, as it is all related to blocking and non blocking io.\r\n\r\nYes. We currently don't have enough support for flags, so we only support the nonblocking flag, but in the future we may want to support more.\r\n\r\nAnother example is [`ioctl`](https://elixir.bootlin.com/linux/v6.12.6/source/net/ipv4/tcp_ipv4.c#L3352).\r\n- `ioctl` belongs to `FileLike`. However, if we provide a blanket implementation for all `Socket`s, and if different sockets have different implementations of `ioctl`, we will have to delegate the implementation to either `Socket` or `SocketPrivate`.\r\n- I think `SocketPrivate` is a more appropriate position because it's private to the network module (other users should access `ioctl` through `FileLike`, not through `Socket`)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-23T09:55:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 161,
+          "diff_hunk": "@@ -138,6 +129,52 @@ impl DatagramSocket {\n         })\n     }\n \n+    fn with_remote_endpoint<F, R>(&self, remote: Option<&IpEndpoint>, op: F) -> Result<R>\n+    where\n+        F: FnOnce(&BoundDatagram, &IpEndpoint) -> Result<R>,\n+    {\n+        let mut inner = self.inner.read();\n+\n+        // Not really a loop, since we always break on the first iteration. But we need to use\n+        // `loop` here because we want to use `break` later.\n+        #[expect(clippy::never_loop)]\n+        let bound_datagram = loop {\n+            // Fast path: The socket is already bound.\n+            if let Inner::Bound(bound_datagram) = inner.as_ref() {\n+                break bound_datagram;\n+            }\n+\n+            // Slow path: Try to bind the socket to an ephemeral endpoint.\n+            drop(inner);",
+          "body": "> Maybe renaming the method to `with_remote_and_bound`?\r\n\r\nMaybe `with_remote_or_bound` is more accurate? It the socket does not have remote socket, we will only bound it to ephemeral port, but since it didnot have remote endpoint, `op` will still not be called."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-23T10:32:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 161,
+          "diff_hunk": "@@ -138,6 +129,52 @@ impl DatagramSocket {\n         })\n     }\n \n+    fn with_remote_endpoint<F, R>(&self, remote: Option<&IpEndpoint>, op: F) -> Result<R>\n+    where\n+        F: FnOnce(&BoundDatagram, &IpEndpoint) -> Result<R>,\n+    {\n+        let mut inner = self.inner.read();\n+\n+        // Not really a loop, since we always break on the first iteration. But we need to use\n+        // `loop` here because we want to use `break` later.\n+        #[expect(clippy::never_loop)]\n+        let bound_datagram = loop {\n+            // Fast path: The socket is already bound.\n+            if let Inner::Bound(bound_datagram) = inner.as_ref() {\n+                break bound_datagram;\n+            }\n+\n+            // Slow path: Try to bind the socket to an ephemeral endpoint.\n+            drop(inner);",
+          "body": "> Maybe `with_remote_or_bound` is more accurate? It the socket does not have remote socket, we will only bound it to ephemeral port, but since it didnot have remote endpoint, `op` will still not be called.\r\n\r\nWe will only bind to the ephemeral port when the user provides a remote endpoint (via `sendto`). As long as the user provides a remote endpoint, `op` will always be called.\r\n\r\n`op` will not be called if the user does not provide the remote endpoint and the socket is not bound or not connected. In this case the socket will not be bound to an ephemeral port.\r\n\r\nPerhaps we can use the word \"select\" to mean that we select remote endpoints from the argument (`sendto`) and the socket state (`connect`ed). Then we bind the socket if it isn't already bound. So, `select_remote_and_bind`? (How to accurately express \"bind if not bound\" in the method name, which seems to be the hardest part)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-01-23T11:08:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 161,
+          "diff_hunk": "@@ -138,6 +129,52 @@ impl DatagramSocket {\n         })\n     }\n \n+    fn with_remote_endpoint<F, R>(&self, remote: Option<&IpEndpoint>, op: F) -> Result<R>\n+    where\n+        F: FnOnce(&BoundDatagram, &IpEndpoint) -> Result<R>,\n+    {\n+        let mut inner = self.inner.read();\n+\n+        // Not really a loop, since we always break on the first iteration. But we need to use\n+        // `loop` here because we want to use `break` later.\n+        #[expect(clippy::never_loop)]\n+        let bound_datagram = loop {\n+            // Fast path: The socket is already bound.\n+            if let Inner::Bound(bound_datagram) = inner.as_ref() {\n+                break bound_datagram;\n+            }\n+\n+            // Slow path: Try to bind the socket to an ephemeral endpoint.\n+            drop(inner);",
+          "body": "Well, the term select seems appropriate to me. I can't think of a better name that accurately conveys the idea of “bind if not already bound.”"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-01-23T11:08:44Z",
+      "body": "LGTM！",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-08T07:44:38Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "number": 2186,
+  "title": "Add basic configfs implementation",
+  "url": "https://github.com/asterinas/asterinas/pull/2186",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-06-19T10:49:26Z",
+  "merged_at": "2025-10-09T09:38:09Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-04T04:40:56Z",
+      "body": "Good job. The code looks in a great shape.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/configfs/test.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,257 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{string::ToString, sync::Arc};\n+use core::{\n+    fmt::Debug,\n+    mem::size_of,\n+    sync::atomic::{AtomicU16, Ordering},\n+};\n+\n+use aster_systree::{\n+    inherit_sys_branch_node, inherit_sys_leaf_node, BranchNodeFields, Error, NormalNodeFields,\n+    Result, SysAttrSet, SysAttrSetBuilder, SysObj, SysPerms, SysStr,\n+};\n+use inherit_methods_macro::inherit_methods;\n+use ostd::{\n+    mm::{VmReader, VmWriter},\n+    prelude::ktest,\n+    Pod,\n+};\n+use spin::Once;\n+\n+use crate::{\n+    fs::utils::{FileSystem, InodeMode, InodeType},\n+    time::clocks::init_for_ktest as time_init_for_ktest,\n+};\n+\n+/// A simplified USB Gadget Subsystem.",
+          "body": "It is surprising to me to see USB in the config FS test. I understand that you want this test to look real. But seeing USB gadget is a distraction to me: shifting a reader's focus from examining configfs logic to understanding the connection between USB and configfs.\r\n\r\nSo I suggest refactoring this module by adding the following module-level Rust docs, which outlines how the test can be made more abstract.\r\n\r\n```rust\r\n//! Testing ConfigFS by adding to it a top-level directory called `demo_set`,\r\n//! whose structure is illustrated as follows:\r\n//!\r\n//! ```\r\n//! configfs/\r\n//!     demo_set/\r\n//!         demo_foo/\r\n//!              attr_a\r\n//!              attr_b\r\n//!         demo_bar/\r\n//!              attr_a\r\n//!              attr_b\r\n//! ```\r\n//!\r\n//! The `demo_set` is initially empty. One can create directories to trigger creating an in-kernel object\r\n//! that represents a new demo. Each demo has two attributes called `attr_a` and `attr_b`.\r\n```\r\n\r\nThis module-level Rust doc provides a much-needed outline for a reader to quickly understand how the ConfigFS is tested."
+        },
+        {
+          "path": "kernel/src/fs/configfs/mod.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::sync::Arc;\n+\n+use aster_systree::SysBranchNode;\n+use fs::ConfigFs;\n+use spin::Once;\n+use systree_node::ConfigRootNode;\n+\n+use crate::fs::configfs::fs::ConfigFsType;\n+\n+mod fs;\n+mod inode;\n+mod systree_node;\n+#[cfg(ktest)]\n+mod test;\n+\n+static CONFIG_SINGLETON: Once<Arc<ConfigFs>> = Once::new();\n+\n+/// Returns a reference to the global [`ConfigFs`] instance. Panics if not initialized.",
+          "body": "Be consistent with yourself.\r\n\r\nThe three functions in this module refer to the concept of ConfigFS in three different ways:\r\n\r\n> [`ConfigFs`]\r\n\r\n> ConfigFs`\r\n\r\n> configfs\r\n\r\nThe docs about panics are not consistent, either.\r\n\r\nIn `register_subsystem`, you have correctly documented the panicking condition in the `Panics` section. But in this function, the panicking condition is given in the summary sentence, which is not a good style."
+        },
+        {
+          "path": "kernel/src/fs/configfs/mod.rs",
+          "line": 33,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::sync::Arc;\n+\n+use aster_systree::SysBranchNode;\n+use fs::ConfigFs;\n+use spin::Once;\n+use systree_node::ConfigRootNode;\n+\n+use crate::fs::configfs::fs::ConfigFsType;\n+\n+mod fs;\n+mod inode;\n+mod systree_node;\n+#[cfg(ktest)]\n+mod test;\n+\n+static CONFIG_SINGLETON: Once<Arc<ConfigFs>> = Once::new();\n+\n+/// Returns a reference to the global [`ConfigFs`] instance. Panics if not initialized.\n+pub fn singleton() -> &'static Arc<ConfigFs> {\n+    CONFIG_SINGLETON.get().expect(\"ConfigFs is not initialized\")\n+}\n+\n+/// Initializes the `ConfigFs` singleton and adds the config directory to the `SysTree`.\n+pub fn init() {\n+    let config_root = ConfigRootNode::new();\n+    let config_fs_type = ConfigFsType::new(config_root.clone());\n+    super::kernel_config::register(config_root).unwrap();\n+    super::registry::register(config_fs_type).unwrap();\n+}\n+\n+/// Registers a subsystem the the configfs.",
+          "body": "```rust\r\n/// Registers a `SysTree` node under the root `SysTree` node of `ConfigFS`.\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/configfs/fs.rs",
+          "line": 93,
+          "diff_hunk": "@@ -0,0 +1,105 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::sync::Arc;\n+\n+use aster_block::BlockDevice;\n+use aster_systree::SysBranchNode;\n+\n+use super::inode::ConfigInode;\n+use crate::{\n+    fs::{\n+        configfs::systree_node::ConfigRootNode,\n+        registry::{FsProperties, FsType},\n+        utils::{systree_inode::SysTreeInodeTy, FileSystem, FsFlags, Inode, SuperBlock},\n+        Result,\n+    },\n+    prelude::*,\n+};\n+\n+/// A file system that can act as a manager of kernel objects\n+pub struct ConfigFs {\n+    sb: SuperBlock,\n+    root: Arc<dyn Inode>,\n+    systree_root: Arc<ConfigRootNode>,\n+}\n+\n+// Magic number for configfs (taken from Linux)\n+const MAGIC_NUMBER: u64 = 0x62656570;\n+const BLOCK_SIZE: usize = 4096;\n+const NAME_MAX: usize = 255;\n+\n+impl ConfigFs {\n+    pub(super) fn new(root_node: Arc<ConfigRootNode>) -> Arc<Self> {\n+        let sb = SuperBlock::new(MAGIC_NUMBER, BLOCK_SIZE, NAME_MAX);\n+        let root_inode = ConfigInode::new_root(root_node.clone());\n+\n+        Arc::new(Self {\n+            sb,\n+            root: root_inode,\n+            systree_root: root_node,\n+        })\n+    }\n+\n+    pub(super) fn systree_root(&self) -> &Arc<ConfigRootNode> {\n+        &self.systree_root\n+    }\n+}\n+\n+impl FileSystem for ConfigFs {\n+    fn sync(&self) -> Result<()> {\n+        // ConfigFs is volatile, sync is a no-op\n+        Ok(())\n+    }\n+\n+    fn root_inode(&self) -> Arc<dyn Inode> {\n+        self.root.clone()\n+    }\n+\n+    fn sb(&self) -> SuperBlock {\n+        self.sb.clone()\n+    }\n+\n+    fn flags(&self) -> FsFlags {\n+        FsFlags::empty()\n+    }\n+}\n+\n+pub(super) struct ConfigFsType {\n+    systree_root: Arc<ConfigRootNode>,\n+}\n+\n+impl ConfigFsType {\n+    pub(super) fn new(systree_root: Arc<ConfigRootNode>) -> Arc<Self> {\n+        Arc::new(Self { systree_root })\n+    }\n+}\n+\n+impl FsType for ConfigFsType {\n+    fn name(&self) -> &'static str {\n+        \"configfs\"\n+    }\n+\n+    fn properties(&self) -> FsProperties {\n+        FsProperties::empty()\n+    }\n+\n+    fn create(\n+        &self,\n+        _args: Option<CString>,\n+        _disk: Option<Arc<dyn BlockDevice>>,\n+        _ctx: &Context,\n+    ) -> Result<Arc<dyn FileSystem>> {\n+        if super::CONFIG_SINGLETON.is_completed() {\n+            return_errno_with_message!(Errno::EBUSY, \"the configfs has been created\");",
+          "body": "I think both this check and the one in `SysFsType::create` are wrong.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/3b606f5b6c127c1a5631d8c2c652d23b9a8f9937/kernel/src/syscall/mount.rs#L155-L184\r\n\r\nThe user space is allowed to mount a ProcFS, SysFS, or ConfigFS multiple times; for example, when each container will mount these special FSes. This means that the corresponding `FsType::create` may be invoked multiple times. So this function should simply return the FS singleton if it is already initialized."
+        },
+        {
+          "path": "kernel/src/fs/kernel_config.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,77 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::sync::Arc;\n+\n+use aster_systree::{\n+    inherit_sys_branch_node, BranchNodeFields, Error, Result, SysAttrSetBuilder, SysBranchNode,\n+    SysObj, SysPerms, SysStr,\n+};\n+use inherit_methods_macro::inherit_methods;\n+use ostd::mm::{VmReader, VmWriter};\n+use spin::Once;\n+\n+/// Registers a new kernel configuration object.\n+pub fn register(config_obj: Arc<dyn SysObj>) -> Result<()> {",
+          "body": "I didn't get the purpose of the `kernel_config` module. No one seems to rely on this module."
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-05T07:58:39Z",
+      "body": "## Pull Request Overview\n\nThis PR adds a basic configfs implementation to the kernel, building on top of the systree framework. This enables user-space configuration of kernel objects through a virtual filesystem interface, complementing the existing sysfs functionality.\n\nKey changes:\n- Adds complete configfs filesystem implementation with mount support\n- Updates systree library to support multiple tree instances and generic root nodes\n- Refactors existing filesystem types to use the updated SysNode interface\n\n### Reviewed Changes\n\nCopilot reviewed 24 out of 24 changed files in this pull request and generated 3 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/src/etc/profile.d/init.sh | Adds configfs mount point to system initialization |\r\n| kernel/src/fs/configfs/ | New configfs implementation with filesystem, inode, and systree components |\r\n| kernel/comps/systree/src/ | Updates systree to support generic root nodes and adds EmptyNode utility |\r\n| kernel/src/fs/*/fs.rs | Updates filesystem types to use SysNode instead of SysBranchNode interface |\r\n| kernel/src/fs/sysfs/ | Refactors sysfs to use updated systree singleton and adds kernel node management |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/fs/sysfs/kernel.rs",
+          "line": 67,
+          "diff_hunk": "@@ -0,0 +1,83 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::sync::Arc;\n+\n+use aster_systree::{\n+    inherit_sys_branch_node, BranchNodeFields, Error, Result, SysAttrSetBuilder, SysBranchNode,\n+    SysNode, SysObj, SysPerms, SysStr,\n+};\n+use inherit_methods_macro::inherit_methods;\n+use ostd::mm::{VmReader, VmWriter};\n+use spin::Once;\n+\n+/// Registers a new kernel `SysNode`.\n+pub(super) fn register(config_obj: Arc<dyn SysNode>) -> crate::Result<()> {\n+    KERNEL_SYS_NODE_ROOT.get().unwrap().add_child(config_obj)?;\n+    Ok(())\n+}\n+\n+/// Unregisters a kernel `SysNode`.\n+pub(super) fn unregister(name: &str) -> crate::Result<Arc<dyn SysObj>> {\n+    let child = KERNEL_SYS_NODE_ROOT.get().unwrap().remove_child(name)?;\n+    Ok(child)\n+}\n+\n+pub(super) fn init() {\n+    KERNEL_SYS_NODE_ROOT.call_once(|| {\n+        let singleton = KernelSysNodeRoot::new();\n+        super::systree_singleton()\n+            .root()\n+            .add_child(singleton.clone())\n+            .unwrap();\n+        singleton\n+    });\n+}\n+\n+static KERNEL_SYS_NODE_ROOT: Once<Arc<KernelSysNodeRoot>> = Once::new();\n+\n+/// A systree node representing the `/sys/kernel` directory.\n+///\n+/// This node serves as the root for all kernel-related sysfs entries,\n+/// including kernel parameters, debugging interfaces, and various\n+/// kernel subsystem information. It corresponds to the `/kernel`\n+/// directory in the sysfs filesystem.\n+#[derive(Debug)]\n+pub struct KernelSysNodeRoot {\n+    fields: BranchNodeFields<dyn SysNode, Self>,\n+}\n+\n+#[inherit_methods(from = \"self.fields\")]\n+impl KernelSysNodeRoot {\n+    /// Creates a new `KernelSysNodeRoot` instance.\n+    fn new() -> Arc<Self> {\n+        let name = SysStr::from(\"kernel\");\n+        let builder = SysAttrSetBuilder::new();\n+        // TODO: Add more kernel-specific attributes.\n+        let attrs = builder\n+            .build()\n+            .expect(\"Failed to build kernel attribute set\");\n+        Arc::new_cyclic(|weak_self| {\n+            let fields = BranchNodeFields::new(name, attrs, weak_self.clone());\n+            KernelSysNodeRoot { fields }\n+        })\n+    }\n+\n+    /// Adds a kernel `SysNode` to this node.\n+    fn add_child(&self, new_child: Arc<dyn SysNode>) -> Result<()>;",
+          "body": "This method declaration appears redundant since `add_child` is already inherited from the `BranchNodeFields` through the `#[inherit_methods]` macro on line 49. The inherited method should provide the same functionality.\n```suggestion\n\n```"
+        },
+        {
+          "path": "kernel/src/fs/cgroupfs/fs.rs",
+          "line": 88,
+          "diff_hunk": "@@ -84,17 +77,14 @@ impl FsType for CgroupFsType {\n         _disk: Option<Arc<dyn BlockDevice>>,\n         _ctx: &Context,\n     ) -> Result<Arc<dyn FileSystem>> {\n-        if super::CGROUP_SINGLETON.is_completed() {\n-            return_errno_with_message!(Errno::EBUSY, \"the cgroupfs has been created\");\n-        }\n+        Ok(super::singleton().clone())\n+    }\n \n-        let cgroupfs = CgroupFs::new(self.systree_root.clone());\n-        super::CGROUP_SINGLETON.call_once(|| cgroupfs.clone());\n+    fn sysnode(&self) -> Option<Arc<dyn SysNode>> {\n+        static CGROUP_SYS_NODE: Once<Arc<EmptyNode>> = Once::new();\n \n-        Ok(cgroupfs)\n-    }\n+        CGROUP_SYS_NODE.call_once(|| EmptyNode::new(\"cgroup\".into()));\n \n-    fn sysnode(&self) -> Option<Arc<dyn SysBranchNode>> {\n-        Some(self.systree_root.clone())\n+        Some(CGROUP_SYS_NODE.get().unwrap().clone())",
+          "body": "The static `Once` variable inside the function creates a potential memory leak as it will never be deallocated. Consider moving this to module level or using a different initialization pattern."
+        },
+        {
+          "path": "kernel/comps/systree/src/tree.rs",
+          "line": 42,
+          "diff_hunk": "@@ -34,14 +32,27 @@ impl SysTree {\n \n         Self { root: root_node }\n     }\n+}\n+\n+impl<Root: SysBranchNode> SysTree<Root> {\n+    /// Creates a new `SysTree` instance with the provided root node.\n+    pub fn new_with_root(root: Arc<Root>) -> Result<Self> {\n+        if !root.is_root() {\n+            return Err(crate::Error::InternalError(\n+                \"The provided root is not a root node\",",
+          "body": "The error message should be more descriptive and include the name of the node that failed validation to aid in debugging.\n```suggestion\n                &format!(\n                    \"The provided root node '{}' is not a root node\",\n                    root.name()\n                ),\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-09T09:37:58Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

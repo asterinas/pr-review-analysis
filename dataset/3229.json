@@ -1,0 +1,108 @@
+{
+  "number": 3229,
+  "title": "Remove `PageCacheBackend::npages`",
+  "url": "https://github.com/asterinas/asterinas/pull/3229",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2026-05-15T05:27:20Z",
+  "merged_at": "2026-05-19T08:25:18Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-18T03:46:47Z",
+      "body": "Thanks for further improving the `PageCache` API! Removing the `npages` API makes sense to me. It makes the overall implementation clearer. I only have a few minor questions.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/mod.rs",
+          "line": 429,
+          "diff_hunk": "@@ -420,12 +415,6 @@ pub trait BlockAsPageCacheBackend: Sync + Send {\n         complete_fn: Option<BioCompleteFn>,\n         io_batch: &mut IoBatch,\n     ) -> Result<()>;\n-\n-    /// Returns the number of pages addressable in the backend storage.\n-    ///\n-    /// This defines the upper bound of valid page indices for I/O operations.\n-    /// Requests beyond this limit are treated as holes (zero-filled).\n-    fn npages(&self) -> usize;\n }",
+          "body": "After removing `npages`, I think we could mention in the documentation for `PageCacheBackend` that implementers are responsible for handling valid-page checks themselves, including zero-filling."
+        },
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 720,
+          "diff_hunk": "",
+          "body": "After removing `npages`, it seems that `flush` could end up writing back a dirty page beyond EOF. In `Ext2`, it looks like this case is currently handled by directly returning an error, but I wonder whether treating it as a no-op would be more reasonable. I did a quick check on how Linux handles similar cases:\n\nhttps://github.com/torvalds/linux/blob/5200f5f493f79f14bbdc349e402a40dfb32f23c8/fs/buffer.c#L2635-L2639"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T03:01:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 720,
+          "diff_hunk": "",
+          "body": "It appears that truncation can only occur after the inode write lock is held. Currently, we cannot trigger writeback without holding the inode lock. Therefore, they cannot happen concurrently.\r\n\r\nI do wonder if we should relax the lock usage for writeback. What rules should we use? Do you have any insights?\r\n\r\nPerhaps we only need to require the reverse mapping lock for writeback? But truncation also needs to hold the reverse mapping lock...."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T03:27:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 720,
+          "diff_hunk": "",
+          "body": "> It appears that truncation can only occur after the inode write lock is held. Currently, we cannot trigger writeback without holding the inode lock. Therefore, they cannot happen concurrently.\r\n\r\nYes, currently writeback is only synchronous, so there is no race.\r\n\r\n> I do wonder if we should relax the lock usage for writeback. What rules should we use? Do you have any insights?\r\n\r\nThe locking rules for writeback are indeed looser; they are different from those for the direct interface to the page cache. In Linux, writeback can be performed by dedicated background threads that can flush pages. Such background writeback operations take the page lock, but not the inode mutex, and when the page is not mapped, they also do not take the reverse-mapping lock. It is probably only after this full mechanism is implemented that concurrent writeback and truncate could actually occur..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T04:35:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 720,
+          "diff_hunk": "",
+          "body": "> In Linux, writeback can be performed by dedicated background threads that can flush pages. Such background writeback operations take the page lock, but not the inode mutex, and when the page is not mapped, they also do not take the reverse-mapping lock.\r\n\r\nIt doesn't sound like something we'll have in the near future.\r\n\r\nSo I am a bit unsure what I should do here...\r\n\r\n---\r\n\r\nI tried to follow the suggestion. I think it means that we should return `Ok(())` for an out-of-bounds `idx` in `submit_write_bio`. However, when I wrote the doc comments to explain why `Ok(())` is correct, I found that the case does not exist in our current codebase.\r\n\r\nThe current version still returns `EINVAL` with the following doc comments.\r\n\r\n```patch\r\ndiff --git a/kernel/src/vm/page_cache/mod.rs b/kernel/src/vm/page_cache/mod.rs\r\nindex 9e31ace37..6739a5782 100644\r\n--- a/kernel/src/vm/page_cache/mod.rs\r\n+++ b/kernel/src/vm/page_cache/mod.rs\r\n@@ -345,6 +345,11 @@ impl VmIo for PageCache {\r\n /// devices usually implement [`BlockAsPageCacheBackend`] instead.\r\n pub trait PageCacheBackend: Sync + Send {\r\n     /// Reads a page from the backend asynchronously.\r\n+    ///\r\n+    /// The caller may try to pass an index that exceeds the size of the\r\n+    /// underlying backend (e.g., the file size). This can occur if file\r\n+    /// truncation and a page fault occur at the same time. If this happens,\r\n+    /// this method should fail with `EINVAL`.\r\n     fn read_page_async(\r\n         &self,\r\n         idx: usize,\r\n@@ -353,18 +358,17 @@ pub trait PageCacheBackend: Sync + Send {\r\n     ) -> Result<()>;\r\n \r\n     /// Writes a page to the backend asynchronously.\r\n+    ///\r\n+    /// If the caller tries to pass an index that exceeds the size of the\r\n+    /// underlying backend (e.g. the file size), this method should fail with\r\n+    /// `EINVAL`. Note that this cannot happen until we support concurrent file\r\n+    /// truncation and page writeback.\r\n     fn write_page_async(\r\n         &self,\r\n         idx: usize,\r\n         locked_page: cache_page::LockedCachePage,\r\n         io_batch: &mut IoBatch,\r\n     ) -> Result<()>;\r\n-\r\n-    /// Returns the number of pages addressable in the backend storage.\r\n-    ///\r\n-    /// This defines the upper bound of valid page indices for I/O operations.\r\n-    /// Requests beyond this limit are treated as holes (zero-filled).\r\n-    fn npages(&self) -> usize;\r\n }\r\n \r\n impl dyn PageCacheBackend {\r\n```\r\n\r\nBut I don't really have a preference either way..."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T06:01:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 720,
+          "diff_hunk": "",
+          "body": "> It doesn't sound like something we'll have in the near future.\r\n\r\nYes there’s still quite a long way to go before this is actually implemented. \r\n\r\n> The current version still returns EINVAL with the following doc comments.\r\n\r\nThe current version is also OK for me, since a race condition won’t actually happen in practice. Perhaps we could add an additional `TODO` to remind ourselves to handle the behavior here if/when asynchronous flush is implemented in the future?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T07:40:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 720,
+          "diff_hunk": "",
+          "body": "I think the fact has already been noted, though it is not an explicit TODO.\r\n\r\nDo you mean this?\r\n```rust\r\n    /// Writes a page to the backend asynchronously.\r\n    ///\r\n    /// If the caller tries to pass an index that exceeds the size of the\r\n    /// underlying backend (e.g. the file size), this method should fail with\r\n    /// `EINVAL`. Note that this cannot happen until we support concurrent file\r\n    /// truncation and page writeback.\r\n    //\r\n    // TODO: Revise this behavior once file truncation and page writeback can\r\n    // happen concurrently.\r\n    fn write_page_async(\r\n        &self,\r\n        idx: usize,\r\n        locked_page: cache_page::LockedCachePage,\r\n        io_batch: &mut IoBatch,\r\n    ) -> Result<()>;\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-19T08:24:41Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

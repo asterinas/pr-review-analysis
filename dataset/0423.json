@@ -1,0 +1,152 @@
+{
+  "number": 423,
+  "title": "Support wait timeout and wait interruptible",
+  "url": "https://github.com/asterinas/asterinas/pull/423",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2023-09-21T02:59:25Z",
+  "merged_at": "2023-10-10T21:52:40Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-07T23:52:29Z",
+      "body": "This PR is of high quality. Being organized in atomic commits really streamlines my reviewing process. I like how the idea of introducing a `SigQueueObserver`. It not only enables listening signals from multiple sources, not also avoids duplicated code.",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/timer/mod.rs",
+          "line": 42,
+          "diff_hunk": "@@ -35,11 +35,14 @@ pub fn init() {\n }\n \n fn timer_callback(trap_frame: &TrapFrame) {\n-    let current_ms = TICK.fetch_add(1, Ordering::SeqCst);\n+    let current_ticks = TICK.fetch_add(1, Ordering::SeqCst);\n     let mut timeout_list = TIMEOUT_LIST.get().unwrap().lock();\n     let mut callbacks: Vec<Arc<TimerCallback>> = Vec::new();\n     while let Some(t) = timeout_list.peek() {\n-        if t.expire_ms <= current_ms && t.is_enable() {",
+          "body": "The original condition seems to be buggy: after encountering the first expired-yet-disabled timers, there may still be expired-and-enabled timers after it. So the loop should NOT have stopped.\r\n\r\nWe can easily fix the loop termination condition, but it leads to the next question: _why we should still provide the `enable`, `disable`, `is_enable` methods considering the fact that the `cancel` and `is_cancalled` methods are introduced_? If you think about it, the latter makes more sense. Because in our use usage, we would not re-enable `TimerCallback` after it is disabled. So the action _disable_ is in effect _cancel_."
+        },
+        {
+          "path": "framework/jinux-frame/src/sync/wait.rs",
+          "line": 61,
+          "diff_hunk": "@@ -33,21 +37,57 @@ impl WaitQueue {\n     ///\n     /// By taking a condition closure, his wait-wakeup mechanism becomes\n     /// more efficient and robust.\n-    pub fn wait_until<F, R>(&self, mut cond: F) -> R\n+    ///\n+    /// The only error result is Error::TIMEOUT, which means the timeout is readched\n+    /// and the condition returns false.\n+    pub fn wait_until<F, R>(&self, mut cond: F, timeout: Option<&Duration>) -> Result<R>\n     where\n         F: FnMut() -> Option<R>,\n     {\n         if let Some(res) = cond() {\n-            return res;\n+            return Ok(res);\n         }\n \n         let waiter = Arc::new(Waiter::new());\n         self.enqueue(&waiter);\n+\n+        let timer_callback = timeout.map(|timeout| {\n+            let remaining_ticks = {\n+                let ms_per_tick = 1000 / TIMER_FREQ;\n+\n+                // FIXME: We currently require 1000 to be a multiple of TIMER_FREQ, but\n+                // this may not hold true in the future, because TIMER_FREQ can be greater\n+                // than 1000. Then, the code need to be refactored.\n+                debug_assert!(ms_per_tick * TIMER_FREQ == 1000);",
+          "body": "Can we use a static assertion? This error can be captured at compile time. And please rewrite the condition as `TIMER_FREQ % 1000 == 0` since it corresponds more directly to your comment of \"1000 to be a multiple of TIMER_FREQ\"."
+        },
+        {
+          "path": "framework/jinux-frame/src/sync/wait.rs",
+          "line": 43,
+          "diff_hunk": "@@ -33,21 +37,57 @@ impl WaitQueue {\n     ///\n     /// By taking a condition closure, his wait-wakeup mechanism becomes\n     /// more efficient and robust.\n-    pub fn wait_until<F, R>(&self, mut cond: F) -> R\n+    ///\n+    /// The only error result is Error::TIMEOUT, which means the timeout is readched\n+    /// and the condition returns false.\n+    pub fn wait_until<F, R>(&self, mut cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "How about having two separate APIs?\r\n* `wait_util<F, R>(&self, cond: F) -> R`\r\n* `wait_until_or_timeout<F, R>(&self, cond: F, timeout: &Duration) -> Option<R>`."
+        },
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/poll.rs",
+          "line": 161,
+          "diff_hunk": "@@ -157,8 +158,9 @@ impl Poller {\n     }\n \n     /// Wait until there are any interesting events happen since last `wait`.\n-    pub fn wait(&self) {\n-        self.inner.event_counter.read();\n+    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {",
+          "body": "Need to update the API Rust doc.\r\n\r\nAnd I would suggest adding a separate API named `wait_timeout` instead of changing the `wait` method. I checked all usages of the wait methods: the no-timeout cases are even more common than the timeout cases. For the former cases, providing a timeout argument looks ugly and would be a distraction to a reader."
+        },
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/poll.rs",
+          "line": 168,
+          "diff_hunk": "@@ -157,9 +158,15 @@ impl Poller {\n         }\n     }\n \n-    /// Wait until there are any interesting events happen since last `wait`.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.inner.event_counter.read(timeout)?;\n+    /// Wait until there are any interesting events happen since last `wait`. The `wait`\n+    /// can be interrupted by signal.\n+    pub fn wait_interruptible(&self, timeout: Option<&Duration>) -> Result<()> {\n+        self.inner.event_counter.read_interruptible(timeout)?;\n+        Ok(())\n+    }\n+\n+    pub fn wait_uninterruptible(&self, timeout: Option<&Duration>) -> Result<()> {",
+          "body": "I think there is no need to have two separate APIs because the whole point of `Poller`/`Pollee` APIs is to make blocking I/O operations _interruptible_. That is, `Poller::wait` is by design _interruptible_. This can be seen from its usage pattern.\r\n\r\n```rust\r\n        let poller = Poller::new();\r\n        loop {\r\n            self.do_io()?;\r\n\r\n            self.pollee.poll(IoEvents::IN, Some(&mut Poller));\r\n\r\n            // The I/O logic can naturally exit from here,\r\n            // making the I/O operation interruptible.\r\n            poller.wait()?;\r\n        }\r\n```\r\n\r\n"
+        },
+        {
+          "path": "services/libs/jinux-std/src/process/signal/events.rs",
+          "line": 58,
+          "diff_hunk": "@@ -0,0 +1,127 @@\n+use core::sync::atomic::{AtomicBool, Ordering};\n+use core::time::Duration;\n+\n+use jinux_frame::sync::WaitQueue;\n+\n+use crate::events::{Events, EventsFilter, Observer};\n+use crate::prelude::*;\n+use crate::process::posix_thread::PosixThreadExt;\n+\n+use super::sig_mask::SigMask;\n+use super::sig_num::SigNum;\n+\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct SigEvents(SigNum);\n+\n+impl SigEvents {\n+    pub fn new(sig_num: SigNum) -> Self {\n+        Self(sig_num)\n+    }\n+}\n+\n+impl Events for SigEvents {}\n+\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct SigEventsFilter(SigMask);\n+\n+impl SigEventsFilter {\n+    pub fn new(mask: SigMask) -> Self {\n+        Self(mask)\n+    }\n+}\n+\n+impl EventsFilter<SigEvents> for SigEventsFilter {\n+    fn filter(&self, event: &SigEvents) -> bool {\n+        self.0.contains(event.0)\n+    }\n+}\n+\n+pub struct SigQueueObserver {\n+    wait_queue: WaitQueue,\n+    mask: SigMask,\n+    is_interrupted: AtomicBool,\n+}\n+\n+impl SigQueueObserver {\n+    pub fn new(mask: SigMask) -> Arc<Self> {\n+        let wait_queue = WaitQueue::new();\n+        Arc::new(Self {\n+            wait_queue,\n+            mask,\n+            is_interrupted: AtomicBool::new(false),\n+        })\n+    }\n+\n+    /// Wait until cond() returns Some(_).\n+    ///\n+    /// If some signal is caught before cond() returns Some(_), it will returns EINTR.\n+    pub fn wait_until_interruptible<F, R>(",
+          "body": "A signal observer watches for signals. It is by definition _interruptible_ by signals. So there is no point of emphasizing interruptible in its method name."
+        },
+        {
+          "path": "services/libs/jinux-std/src/process/signal/events.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,127 @@\n+use core::sync::atomic::{AtomicBool, Ordering};\n+use core::time::Duration;\n+\n+use jinux_frame::sync::WaitQueue;\n+\n+use crate::events::{Events, EventsFilter, Observer};\n+use crate::prelude::*;\n+use crate::process::posix_thread::PosixThreadExt;\n+\n+use super::sig_mask::SigMask;\n+use super::sig_num::SigNum;\n+\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct SigEvents(SigNum);\n+\n+impl SigEvents {\n+    pub fn new(sig_num: SigNum) -> Self {\n+        Self(sig_num)\n+    }\n+}\n+\n+impl Events for SigEvents {}\n+\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct SigEventsFilter(SigMask);\n+\n+impl SigEventsFilter {\n+    pub fn new(mask: SigMask) -> Self {\n+        Self(mask)\n+    }\n+}\n+\n+impl EventsFilter<SigEvents> for SigEventsFilter {\n+    fn filter(&self, event: &SigEvents) -> bool {\n+        self.0.contains(event.0)\n+    }\n+}\n+\n+pub struct SigQueueObserver {",
+          "body": "Technically, this is an observer as it implements `Observer<SigEvents>`. But calling it an observer is not quite helpful to the user or reader because the fact that it is an observer and registers itself to a current process and thread is all implementation details. From the user perspective, what matters is that a user can wait until a condition or a signal. So I think it is fair to call it `SigWaiter` or `SignalWaiter`. This name is also more aligned with its wait-style methods, which mimics those of `WaiterQueue`.\r\n\r\nWith that said, I am not too enthusiastic with the name `SigWaiter` because it would read as _a waiter for signals_. But in fact, it is a _signal-aware waiter_. For one reason, `SigWaiter` does not return to its user what signals it receives. Furthermore, there are currently three users of `SigWaiters`: `clock_nanosleep`, `pause`, and `EventCounter`. None of them are really interested in what signals they receive. They are interested in a customizable condition or a timeout. So mentioning signal in its name would lead the reader's mind to the wrong direction. A more appropriate name that comes to my mind is `Pause` as it can _pause_ the execution of the current thread until a condition comes true, or a timeout, or a signal. Importing `Pause` from the `signal` module should be sufficient to remind the user that the type is signal aware. Introducing a new verb _pause_ rather than re-using _wait_ and _observe_ can help distinguish `Pause` from the related `Observer`, `Waiter`/`WaiterQueue`, and `Poller`/`Pollee`.\r\n\r\nAdd public Rust doc to describe the functionality of this type. Need to emphasize that this type listens to the signals of the _current_ process and thread."
+        },
+        {
+          "path": "services/libs/jinux-std/src/process/signal/events.rs",
+          "line": 57,
+          "diff_hunk": "@@ -0,0 +1,127 @@\n+use core::sync::atomic::{AtomicBool, Ordering};\n+use core::time::Duration;\n+\n+use jinux_frame::sync::WaitQueue;\n+\n+use crate::events::{Events, EventsFilter, Observer};\n+use crate::prelude::*;\n+use crate::process::posix_thread::PosixThreadExt;\n+\n+use super::sig_mask::SigMask;\n+use super::sig_num::SigNum;\n+\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct SigEvents(SigNum);\n+\n+impl SigEvents {\n+    pub fn new(sig_num: SigNum) -> Self {\n+        Self(sig_num)\n+    }\n+}\n+\n+impl Events for SigEvents {}\n+\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct SigEventsFilter(SigMask);\n+\n+impl SigEventsFilter {\n+    pub fn new(mask: SigMask) -> Self {\n+        Self(mask)\n+    }\n+}\n+\n+impl EventsFilter<SigEvents> for SigEventsFilter {\n+    fn filter(&self, event: &SigEvents) -> bool {\n+        self.0.contains(event.0)\n+    }\n+}\n+\n+pub struct SigQueueObserver {\n+    wait_queue: WaitQueue,\n+    mask: SigMask,\n+    is_interrupted: AtomicBool,\n+}\n+\n+impl SigQueueObserver {\n+    pub fn new(mask: SigMask) -> Arc<Self> {\n+        let wait_queue = WaitQueue::new();\n+        Arc::new(Self {\n+            wait_queue,\n+            mask,\n+            is_interrupted: AtomicBool::new(false),\n+        })\n+    }\n+\n+    /// Wait until cond() returns Some(_).\n+    ///\n+    /// If some signal is caught before cond() returns Some(_), it will returns EINTR.",
+          "body": "Need to be more precise. \r\n\r\n```\r\n/// If some signal is caught before cond() returns `Ok(_)`, it will returns `Err(EINTR)`.\r\n```"
+        },
+        {
+          "path": "services/libs/jinux-std/src/process/signal/events.rs",
+          "line": 99,
+          "diff_hunk": "@@ -0,0 +1,127 @@\n+use core::sync::atomic::{AtomicBool, Ordering};\n+use core::time::Duration;\n+\n+use jinux_frame::sync::WaitQueue;\n+\n+use crate::events::{Events, EventsFilter, Observer};\n+use crate::prelude::*;\n+use crate::process::posix_thread::PosixThreadExt;\n+\n+use super::sig_mask::SigMask;\n+use super::sig_num::SigNum;\n+\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct SigEvents(SigNum);\n+\n+impl SigEvents {\n+    pub fn new(sig_num: SigNum) -> Self {\n+        Self(sig_num)\n+    }\n+}\n+\n+impl Events for SigEvents {}\n+\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct SigEventsFilter(SigMask);\n+\n+impl SigEventsFilter {\n+    pub fn new(mask: SigMask) -> Self {\n+        Self(mask)\n+    }\n+}\n+\n+impl EventsFilter<SigEvents> for SigEventsFilter {\n+    fn filter(&self, event: &SigEvents) -> bool {\n+        self.0.contains(event.0)\n+    }\n+}\n+\n+pub struct SigQueueObserver {\n+    wait_queue: WaitQueue,\n+    mask: SigMask,\n+    is_interrupted: AtomicBool,\n+}\n+\n+impl SigQueueObserver {\n+    pub fn new(mask: SigMask) -> Arc<Self> {\n+        let wait_queue = WaitQueue::new();\n+        Arc::new(Self {\n+            wait_queue,\n+            mask,\n+            is_interrupted: AtomicBool::new(false),\n+        })\n+    }\n+\n+    /// Wait until cond() returns Some(_).\n+    ///\n+    /// If some signal is caught before cond() returns Some(_), it will returns EINTR.\n+    pub fn wait_until_interruptible<F, R>(\n+        self: &Arc<Self>,\n+        mut cond: F,\n+        timeout: Option<&Duration>,\n+    ) -> Result<R>\n+    where\n+        F: FnMut() -> Option<R>,\n+    {\n+        self.is_interrupted.store(false, Ordering::Release);\n+\n+        // Register observers on sigqueues\n+\n+        let observer = Arc::downgrade(self) as Weak<dyn Observer<SigEvents>>;\n+        let filter = SigEventsFilter::new(self.mask);\n+\n+        let current = current!();\n+        current.register_sigqueue_observer(observer.clone(), filter);\n+\n+        let current_thread = current_thread!();\n+        let posix_thread = current_thread.as_posix_thread().unwrap();\n+        posix_thread.register_sigqueue_observer(observer.clone(), filter);",
+          "body": "```\r\n        let current = current!();\r\n        current.register_sigqueue_observer(observer.clone(), filter);\r\n\r\n        let current_thread = current_thread!();\r\n        let posix_thread = current_thread.as_posix_thread().unwrap();\r\n        posix_thread.register_sigqueue_observer(observer.clone(), filter);\r\n```\r\n\r\nI don't know if this observer-based solution for handling signals from multiple sources is borrowed from Occlum or invented originally by you. But it looks neat. Good job ❤️ "
+        },
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/poll.rs",
+          "line": 203,
+          "diff_hunk": "@@ -193,19 +200,39 @@ impl Drop for Poller {\n /// A counter for wait and wakeup.\n struct EventCounter {\n     counter: AtomicUsize,\n-    wait_queue: WaitQueue,\n+    observer: Arc<SigQueueObserver>,",
+          "body": "```rust\r\n// file: fs/utils/poll.rs\r\n\r\nuse crate::process::signal::SigQueueObserver;\r\n\r\nstruct EventCounter {\r\n    // ...\r\n    observer: Arc<SigQueueObserver>,\r\n}\r\n\r\n// file: process/signal/events.rs\r\n\r\nuse crate::events::{Events, EventsFilter, Observer};\r\n\r\npub struct SigQueueObserver {\r\n    wait_queue: WaitQueue,\r\n    mask: SigMask,\r\n    is_interrupted: AtomicBool,\r\n}\r\n```\r\n\r\nYou see the problem here? Originally, `Event`/`Pollee`/`Poller` APIs are self-contained. But with the new changes, now `Pollee`/`Poller` APIs and `Signal`/`SigQueueObserver` becomes entangled with each other. Not a good sign of clean code. Any idea on how to resolve this inter-dependency issue? One straightforward solution is to move `poll.rs` into `signal/`."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-08T09:51:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/fs/utils/poll.rs",
+          "line": 203,
+          "diff_hunk": "@@ -193,19 +200,39 @@ impl Drop for Poller {\n /// A counter for wait and wakeup.\n struct EventCounter {\n     counter: AtomicUsize,\n-    wait_queue: WaitQueue,\n+    observer: Arc<SigQueueObserver>,",
+          "body": "I move `poll.rs` to `signal/` and `io_events.rs` to `events/`. Then `fs` relies on `signals` and `events`, `signals` relies on `events`. "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-09T04:53:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/process/signal/events.rs",
+          "line": 65,
+          "diff_hunk": "@@ -52,14 +59,28 @@ impl SigQueueObserver {\n         })\n     }\n \n-    /// Wait until cond() returns Some(_).\n+    /// Wait until cond() returns `Some(_)`.\n     ///\n-    /// If some signal is caught before cond() returns Some(_), it will returns EINTR.\n-    pub fn wait_until_interruptible<F, R>(\n-        self: &Arc<Self>,\n-        mut cond: F,\n-        timeout: Option<&Duration>,\n-    ) -> Result<R>\n+    /// If some signal is caught before cond() returns `Some(_)`, it will returns `Err(EINTR)`.\n+    pub fn wait_until<F, R>(self: &Arc<Self>, cond: F) -> Result<R>",
+          "body": "For consistency, I suggest replace the word _wait_ with _pause_ and _wake_ with _resume_."
+        },
+        {
+          "path": "services/libs/jinux-std/src/process/signal/events.rs",
+          "line": 46,
+          "diff_hunk": "@@ -36,13 +36,20 @@ impl EventsFilter<SigEvents> for SigEventsFilter {\n     }\n }\n \n-pub struct SigQueueObserver {\n+/// `Pause` is used to watch whether the current **process** or **thread** has received a signal. If\n+/// some thread needs to wait for certain events and this waiting thread can be interrupted by\n+/// a signal (i.e., once a signal is received, the waiting thread will be waken up, and EINTR is\n+/// returned), then the `Pause` struct should be used.\n+///\n+/// When calling the `wait` method, it will pause the execution of current thread until\n+/// some condition becomes true, or some signal is caugut, or a given timeout is reached.\n+pub struct Pause {",
+          "body": "As a second though, use a verb as a type name is unconventional. The resulting usage code would look a bit strange.\r\n\r\n```rust\r\nlet pause = Pause::new();\r\npause.wait_until(|| {});\r\n```\r\n\r\nAfter renaming it to `Pauser`, the code reads more naturally.\r\n\r\n```rust\r\nlet pauser = Pauser::new();\r\npauser.wait_until(|| {});\r\n```"
+        },
+        {
+          "path": "services/libs/jinux-std/src/process/signal/events.rs",
+          "line": 45,
+          "diff_hunk": "@@ -36,13 +36,20 @@ impl EventsFilter<SigEvents> for SigEventsFilter {\n     }\n }\n \n-pub struct SigQueueObserver {\n+/// `Pause` is used to watch whether the current **process** or **thread** has received a signal. If\n+/// some thread needs to wait for certain events and this waiting thread can be interrupted by\n+/// a signal (i.e., once a signal is received, the waiting thread will be waken up, and EINTR is\n+/// returned), then the `Pause` struct should be used.\n+///\n+/// When calling the `wait` method, it will pause the execution of current thread until\n+/// some condition becomes true, or some signal is caugut, or a given timeout is reached.",
+          "body": "I reword the description as follows.\r\n\r\n```rust\r\n/// A pauser allows pausing the execution of the current thread until certain conditions are reached.\r\n///\r\n/// Behind the scene, `Pauser` is implemented with `Waiter` and `WaiterQueue`.\r\n/// But unlike its `Waiter` relatives, `Pauser` is aware of POSIX signals:\r\n/// if a thread paused by a `Pauser` receives a signal, then the thread will resume its execution.\r\n///\r\n/// Another key difference is that `Pauser` combines the two roles of `Waiter` and `WaiterQueue` \r\n/// into one. Both putting the current thread to sleep and waking it up can be done through the\r\n/// same `Pauser` object, using its `pause`- and `resume`-family methods.\r\n///\r\n/// # Example\r\n///\r\n/// Here is how the current thread can be put to sleep with a `Pauser`.\r\n///\r\n/// ```rust\r\n/// let pauser = Arc::new(Pauser::new());\r\n/// // Pause the execution of the current thread until a user-given condition is met\r\n/// // or the current thread is interrupted by a signal.\r\n/// let res = pauser.pause_until(|| {\r\n///     if cond() {\r\n///         Some(())\r\n///     } else {\r\n///         None\r\n///     }\r\n/// });\r\n/// match res {\r\n///     Ok(_) => {\r\n///         // The user-given condition is met...\r\n///     }\r\n///     Err(EINTR) => {\r\n///         // A signal is received...\r\n///     }\r\n///     _ => unreachable!()\r\n/// }\r\n/// ```\r\n///\r\n/// Let's assume that another thread has access to the same object of `Arc<Pauser>`.\r\n/// Then, this second thread can resume the execution of the first thread \r\n/// even when `cond()` does not return `true`.\r\n///\r\n/// ```\r\n/// pauser.resume_all();\r\n/// ```\r\n```"
+        },
+        {
+          "path": "services/libs/jinux-std/src/process/signal/events.rs",
+          "line": 39,
+          "diff_hunk": "@@ -36,13 +36,20 @@ impl EventsFilter<SigEvents> for SigEventsFilter {\n     }\n }\n \n-pub struct SigQueueObserver {",
+          "body": "Unlike `SigQueueObserver`, I think `Pauser` deserves its own file."
+        },
+        {
+          "path": "services/libs/jinux-std/src/process/wait.rs",
+          "line": 29,
+          "diff_hunk": "@@ -26,51 +26,48 @@ pub fn wait_child_exit(\n     wait_options: WaitOptions,\n ) -> Result<(Pid, ExitCode)> {\n     let current = current!();\n-    let (pid, exit_code) = current.waiting_children().wait_until(\n-        || {\n-            let unwaited_children = current\n-                .children()\n-                .lock()\n-                .values()\n-                .filter(|child| match child_filter {\n-                    ProcessFilter::Any => true,\n-                    ProcessFilter::WithPid(pid) => child.pid() == pid,\n-                    ProcessFilter::WithPgid(pgid) => child.pgid() == pgid,\n-                })\n-                .cloned()\n-                .collect::<Vec<_>>();\n+    let (pid, exit_code) = current.waiting_children().wait_until(|| {",
+          "body": "The `wait` system call is also interruptible by signals, right? So in theory, it should also use `Pauser`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-09T21:42:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/process/signal/pauser.rs",
+          "line": 63,
+          "diff_hunk": "@@ -0,0 +1,164 @@\n+use core::sync::atomic::{AtomicBool, Ordering};\n+use core::time::Duration;\n+\n+use jinux_frame::sync::WaitQueue;\n+\n+use crate::events::Observer;\n+use crate::prelude::*;\n+use crate::process::posix_thread::PosixThreadExt;\n+\n+use super::sig_mask::SigMask;\n+use super::{SigEvents, SigEventsFilter};\n+\n+/// A pauser allows pausing the execution of the current thread until certain conditions are reached.\n+///\n+/// Behind the scene, `Pauser` is implemented with `Waiter` and `WaiterQueue`.\n+/// But unlike its `Waiter` relatives, `Pauser` is aware of POSIX signals:\n+/// if a thread paused by a `Pauser` receives a signal, then the thread will resume its execution.\n+///\n+/// Another key difference is that `Pauser` combines the two roles of `Waiter` and `WaiterQueue`\n+/// into one. Both putting the current thread to sleep and waking it up can be done through the\n+/// same `Pauser` object, using its `pause`- and `resume`-family methods.\n+///\n+/// # Example\n+///\n+/// Here is how the current thread can be put to sleep with a `Pauser`.\n+///\n+/// ```rust\n+/// let pauser = Pauser::new(SigMask::new_full());\n+/// // Pause the execution of the current thread until a user-given condition is met\n+/// // or the current thread is interrupted by a signal.\n+/// let res = pauser.pause_until(|| {\n+///     if cond() {\n+///         Some(())\n+///     } else {\n+///         None\n+///     }\n+/// });\n+/// match res {\n+///     Ok(_) => {\n+///         // The user-given condition is met...\n+///     }\n+///     Err(EINTR) => {\n+///         // A signal is received...\n+///     }\n+///     _ => unreachable!()\n+/// }\n+/// ```\n+///\n+/// Let's assume that another thread has access to the same object of `Arc<Pauser>`.\n+/// Then, this second thread can resume the execution of the first thread\n+/// even when `cond()` does not return `true`.\n+///\n+/// ```\n+/// pauser.resume_all();\n+/// ```\n+pub struct Pauser {\n+    wait_queue: WaitQueue,\n+    mask: SigMask,\n+    is_interrupted: AtomicBool,\n+}\n+\n+impl Pauser {\n+    pub fn new(mask: SigMask) -> Arc<Self> {",
+          "body": ">        The sigaction structure is defined as something like:\r\n>\r\n>           struct sigaction {\r\n>               void     (*sa_handler)(int);\r\n>               void     (*sa_sigaction)(int, siginfo_t *, void *);\r\n>               sigset_t   sa_mask;\r\n>               int        sa_flags;\r\n>               void     (*sa_restorer)(void);\r\n>           };\r\n>\r\n> sa_mask specifies a mask of signals which should be blocked\r\n\r\n`SigMask` is called _mask_ for a reason: it is supposed to specify the set of signals that are _blocked_, not allowed. But apparently, the `SigMask` provided to the constructor of `Pauser` is the set of signals that are allowed to interrupt a paused thread. So the argument is ambiguous, especially when it is not explained by Rust docs.\r\n\r\nI think `Pauser` is going to be used throughout the codebase. So it is important that `Pauser` has a well-defined, easy-to-use, and well-documented interface. This is why I have written the type-level Rust doc for it. And I encourage you to do the same: invest more time and effort to add all missing Rust docs for its API and polish the text to meet the par of a high standard.\r\n\r\nI am a bit of skeptical as to whether `Pauser` really needs to support specifying the signal mask. In the current codebase, the only user of a non-default mask is the `wait` system call. But I think the implementation can be easily adjusted so that it works despite of the possibility of being interrupted by `SIGCHLD` (or any other signals).\r\n\r\nEven if the argument is really needed sometime, I expect that most users would not need it. So I think we are doing the users a favor by providing two constructors, a default `new` constructor without any argument to make the easy case easy, and a `with` constructor to make the complex case possible."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-10-10T21:52:35Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

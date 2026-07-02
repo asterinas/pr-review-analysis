@@ -1,0 +1,372 @@
+{
+  "number": 1822,
+  "title": "Fix a potential race condition during PTE read/write operations",
+  "url": "https://github.com/asterinas/asterinas/pull/1822",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-02-07T02:50:38Z",
+  "merged_at": "2025-02-20T14:36:35Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T07:02:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 191,
+          "diff_hunk": "@@ -188,7 +188,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            let cur_pte = unsafe { E::read_once(cur_pt_ptr.add(start_idx) as *const E) };",
+          "body": "I found it very strange to implement methods on `T: PodOnce` for `*const T` or `*mut T`. This is quite unnatural and unexpected. Simply calling `read_volatile` looks fine with me.\r\n\r\n```rust\r\nlet cur_pte = unsafe { cur_pt_ptr.add(start_idx).read_volatile() };\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T08:31:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 191,
+          "diff_hunk": "@@ -188,7 +188,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            let cur_pte = unsafe { E::read_once(cur_pt_ptr.add(start_idx) as *const E) };",
+          "body": "We need at least one Release/Acquire operation so that `Cursor` can see a valid page table node created by `CursorMut`. Otherwise, due to the lack of Release/Acquire synchronization, `Cursor` may see a garbage page that contains nothing valid.\r\n\r\n - Neither `PodOnce` nor `read_volatile`/`write_volatile` can provide this Release/Acquire semantics, so I think it is literally wrong to do this.\r\n\r\n[Also, `read_volatile`/`write_volatile` cannot solve a data race problem at all.](https://doc.rust-lang.org/std/ptr/fn.read_volatile.html#safety) I think the official Miri feels the same way. While we can suppress such warnings on untyped memory, I don't think page tables are untyped. So if volatile operations cause data races on page tables, I think KernMiri should report them as soundness problems."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T08:52:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 191,
+          "diff_hunk": "@@ -188,7 +188,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            let cur_pte = unsafe { E::read_once(cur_pt_ptr.add(start_idx) as *const E) };",
+          "body": "> Otherwise, due to the lack of Release/Acquire synchronization, Cursor may see a garbage page that contains nothing valid. \r\n\r\nYou mean that Cursor might read data that has been partially written even with both single instructions when a race condition occurs? It seems like we would need an additional lock here."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T08:55:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 191,
+          "diff_hunk": "@@ -188,7 +188,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            let cur_pte = unsafe { E::read_once(cur_pt_ptr.add(start_idx) as *const E) };",
+          "body": "This concern flied through my mind. I thought the author intended to provide a quick solution to the easier problem (the data race), not the harder one (the race condition). So I didn't bring it up. You put it really well 👍\r\n\r\nI guess that @junyang-zh wants to weigh in on the harder one."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T09:15:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 191,
+          "diff_hunk": "@@ -188,7 +188,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            let cur_pte = unsafe { E::read_once(cur_pt_ptr.add(start_idx) as *const E) };",
+          "body": "> You mean that Cursor might read data that has been partially written even with both single instructions when a race condition occurs?\r\n\r\nWell, let me illustrate this with a concrete example:\r\n```\r\nThread A:                                   Thread B\r\n\r\nAllocate page table node PT_x\r\n\r\n[Now PT_x contains garbage data\r\nbecause it is just allocated]\r\n\r\nFill PT_x with zeros\r\n\r\n[Now PT_x contains zeros, so\r\nPT_x is a valid page table node]            Locate PT_y\r\n\r\nwrite_by_a(PT_y[page idx], PT_x)            PT_x = read_by_b(PT_y[page idx])\r\n\r\n                                            Q: PT_x[0] == 0 or garbage ?\r\n```\r\n\r\nIf you want to make sure that `PT_x[0] == 0`, you have to make sure that\r\n - `write_by_a` is (at least) an atomic Release operation.\r\n - `read_by_b` is (at least) an atomic Acquire operation.\r\n\r\nOtherwise, if you use `PodOnce` or `write_volatile`/`read_volatile` as `write_by_a`/`read_by_b`, thread B may see `PT_x[0] == garbage` because _the CPU reorders the instructions_.\r\n\r\n> It seems like we would need an additional lock here.\r\n\r\nThis can be fixed by using atomic operations. I don't think additional locks are needed."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T09:17:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 191,
+          "diff_hunk": "@@ -188,7 +188,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            let cur_pte = unsafe { E::read_once(cur_pt_ptr.add(start_idx) as *const E) };",
+          "body": "> the easier problem (the data race), not the harder one (the race condition).\r\n\r\nActually, what I'm talking about is also the data race. I'm not sure whether there is a race condition.\r\n\r\nAssuming we never recycle page table nodes, it _seems_ there are no race conditions. But I'm not sure, so some confirmation is needed from @junyang-zh."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T10:13:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 191,
+          "diff_hunk": "@@ -188,7 +188,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            let cur_pte = unsafe { E::read_once(cur_pt_ptr.add(start_idx) as *const E) };",
+          "body": "> Well, let me illustrate this with a concrete example: ...\r\n\r\nThis example sure makes sense and is a race condition. I guess that this is not the specific reason that KernMiri is worrying about, it may complains because it look as if there's a data race.\r\n\r\nThe race condition is worth fixing. We might use atomic intrinsics in this case specifically.\r\n\r\n> Assuming we never recycle page table nodes, it seems there are no race conditions.\r\n\r\nYes we never recycle page table nodes when there may be concurrency. The only recycle happens [here](https://github.com/asterinas/asterinas/blob/418f58ec89342e79039a12a26d524c37406bb542/ostd/src/mm/vm_space.rs#L73), which performs under a lock."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T10:39:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 191,
+          "diff_hunk": "@@ -188,7 +188,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            let cur_pte = unsafe { E::read_once(cur_pt_ptr.add(start_idx) as *const E) };",
+          "body": "> This example sure makes sense and is a race condition. I guess that this is not the specific reason that KernMiri is worrying about, it may complains because it look as if there's a data race.\r\n\r\nHowever, KernMiri should report data races when we use `read_volatile`/`write_volatile`, because volatile operations can't prevent data races.\r\n\r\nThe only legal way to fix data races is to use atomic operations instead. If we go further and choose the right memory orders, the race condition also disappears.\r\n\r\nSo, in summary:\r\n - The original implementation: data race + race condition (KernMir should complain data races)\r\n - `PodOnce` or volatile operations: data race + race condition (KernMir should complain data races)\r\n - Atomic operations with Relaxed memory orders: no data race, but race condition\r\n - Atomic operations with Release/Acquire memory orders: no data race, and no race condition\r\n\r\n> Yes we never recycle page table nodes when there may be concurrency. The only recycle happens [here](https://github.com/asterinas/asterinas/blob/418f58ec89342e79039a12a26d524c37406bb542/ostd/src/mm/vm_space.rs#L73), which performs under a lock.\r\n\r\nOK, that matches my understanding. Thanks for the confirmation."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T03:54:08Z",
+      "body": "In fact, I'm also concerned about whether it's UB if a memory location is simultaneously accessed by atomic operations and also by hardware (CPU can also modify the accessed/dirty bits of the PTE).\r\n\r\nHowever, atomic + volatile operations are not available in Rust, not even in [intrinsics](https://doc.rust-lang.org/std/intrinsics/index.html). So maybe the best we can do is accept the current implementation. (Otherwise we'll have to use inline assembly, which is ugly).",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 391,
+          "diff_hunk": "@@ -380,4 +380,22 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Reads the value from the given pointer using an atomic read operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for reading the `Self` type value.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_read(ptr: *const Self, order: Ordering) -> Self;",
+          "body": "I suggest `read_atomic`/`write_atomic`, which should be more consistent with `read_volatile`/`write_volatile` (and other `read_xxx`/`write_xxx` methods) in the Rust standard library."
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 388,
+          "diff_hunk": "@@ -380,4 +380,22 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Reads the value from the given pointer using an atomic read operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for reading the `Self` type value.",
+          "body": "Please refer to the safety condition for `AtomicUsize::from_ptr` instead.\r\n\r\nhttps://doc.rust-lang.org/std/sync/atomic/struct.AtomicUsize.html#safety"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/mod.rs",
+          "line": 286,
+          "diff_hunk": "@@ -278,6 +281,16 @@ impl PageTableEntryTrait for PageTableEntry {\n     fn is_last(&self, _level: PagingLevel) -> bool {\n         self.0 & PageTableFlags::HUGE.bits() != 0\n     }\n+\n+    unsafe fn atomic_read(ptr: *const Self, order: Ordering) -> Self {\n+        let val_ref = &*(ptr as *const AtomicUsize);",
+          "body": "```rust\r\n// SAFETY: The safety is upheld by the caller.\r\nlet val_ref = unsafe { AtomicUsize::from_ptr(ptr.cast()) };\r\n```"
+        },
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 192,
+          "diff_hunk": "@@ -188,7 +190,7 @@ where\n             // SAFETY: The pointer and index is valid since the root page table\n             // does not short-live it. The child page table node won't be\n             // recycled by another thread while we are using it.",
+          "body": "SAFETY:\r\n - The page table node is alive because (1) the root node is alive and (2) all child nodes cannot be recycled if there are cursors.\r\n - The index is inside the bound, so the page table entry is valid.\r\n - All page table entries are aligned and accessed with atomic operations only."
+        },
+        {
+          "path": "ostd/src/mm/page_table/node/mod.rs",
+          "line": 333,
+          "diff_hunk": "@@ -331,7 +331,7 @@ where\n         debug_assert!(idx < nr_subpage_per_huge::<C>());\n         let ptr = paddr_to_vaddr(self.page.start_paddr()) as *mut E;\n         // SAFETY: The index is within the bound and the PTE is plain-old-data.",
+          "body": "SAFETY:\r\n - The page table node is alive. The index is inside the bound, so the page table entry is valid.\r\n - All page table entries are aligned and accessed with atomic operations only."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T04:57:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/mod.rs",
+          "line": 334,
+          "diff_hunk": "@@ -331,7 +331,7 @@ where\n         debug_assert!(idx < nr_subpage_per_huge::<C>());\n         let ptr = paddr_to_vaddr(self.page.start_paddr()) as *mut E;\n         // SAFETY: The index is within the bound and the PTE is plain-old-data.\n-        unsafe { ptr.add(idx).write(pte) }\n+        unsafe { E::atomic_write(ptr.add(idx), pte, Ordering::Release) }",
+          "body": "https://github.com/asterinas/asterinas/blob/96363999aca7af92b55b83523cad81b7a0248f8f/ostd/src/mm/page_table/node/mod.rs#L313-L314\r\n\r\nThis also needs to be converted to an atomic read, because mixing atomic and non-atomic operations is UB.\r\n\r\nI suppose an atomic read with `Ordering::Relaxed` is fine. Having a `PageTableNode` means that the page table lock has been taken, so by the lock synchronization we guarantee that we'll see correct PTEs.\r\n\r\n(Please also fix the safety comments.)"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T06:40:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 400,
+          "diff_hunk": "@@ -380,4 +380,22 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Reads the value from the given pointer using an atomic read operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for reading the `Self` type value.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_read(ptr: *const Self, order: Ordering) -> Self;\n+\n+    /// Writes the value `val` to the given pointer using an atomic write operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for writing the `new_val`.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_write(ptr: *mut Self, val: Self, order: Ordering);",
+          "body": "I think a better style would be adding utility functions, rather than adding methods to `PageTableEntryTrait`.\r\n\r\n```rust\r\n// file: mm/page_table/mod.rs\r\n\r\n/// Loads a page table entry.\r\n///\r\n/// # Safety\r\n///\r\n/// The safety preconditions are same as those of `AtomicUsize::from_ptr`.\r\nunsafe fn load_pte<E: PageTableEntry>(ptr: *const E, ordering: Ordering) {\r\n    // We assume a page table entry is as large as a usize on all CPU archs\r\n    static_assert!(mem::size_of::<E>() == mem::size_of::<usize>());\r\n\r\n    let atomic = unsafe { AtomicUsize::from_ptr(ptr) };\r\n    atomic.load(ordering)\r\n}\r\n\r\n/// Stores a page table entry.\r\n///\r\n/// # Safety\r\n///\r\n/// The safety preconditions are same as those of `AtomicUsize::from_ptr`.\r\nunsafe fn store_pte<E: PageTableEntry>(ptr: *mut E, new_val: E, ordering: Ordering) {\r\n    // We assume a page table entry is as large as a usize on all CPU archs\r\n    static_assert!(mem::size_of::<E>() == mem::size_of::<usize>());\r\n\r\n    let atomic = unsafe { AtomicUsize::from_ptr(ptr) };\r\n    atomic.store(new_val, ordering)\r\n}\r\n```\r\n\r\nFor one thing, the utility-function approach requires only one implementation, while the trait-method approach leads to several duplicated ones."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T07:04:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 400,
+          "diff_hunk": "@@ -380,4 +380,22 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Reads the value from the given pointer using an atomic read operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for reading the `Self` type value.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_read(ptr: *const Self, order: Ordering) -> Self;\n+\n+    /// Writes the value `val` to the given pointer using an atomic write operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for writing the `new_val`.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_write(ptr: *mut Self, val: Self, order: Ordering);",
+          "body": "Implementing in this way would require some unsafe type conversions between `E` and `usize`. I think is it possible to still implement the method in the trait, and add the default implementations that assume the size of `E` is the same as the `usize`? This way, there would only be one code implementation, and even if there are future cases where the size of `E` is not equal to `usize`, the implementation can still be overloaded."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T08:07:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 400,
+          "diff_hunk": "@@ -380,4 +380,22 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Reads the value from the given pointer using an atomic read operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for reading the `Self` type value.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_read(ptr: *const Self, order: Ordering) -> Self;\n+\n+    /// Writes the value `val` to the given pointer using an atomic write operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for writing the `new_val`.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_write(ptr: *mut Self, val: Self, order: Ordering);",
+          "body": "> even if there are future cases where the size of E is not equal to usize, the implementation can still be overloaded.\r\n\r\nI don't think there is such a future. All 64-bit CPU archs, including x86-64, ARM (AArch64), and RISC-V (Sv39 / Sv48 / Sv57), have 64-bit page table entries. And Asterinas only supports 64-bit CPUs. So I think it is totally fine to assume 64-bit page table entries.\r\n\r\n> add the default implementations that assume the size of E is the same as the usize?... Implementing in this way would require some unsafe type conversions between E and usize.\r\n\r\nBut the default implementation also needs unsafe type conversion, wouldn't it?\r\n\r\nI guess that `PageTableEntryTrait` needs to provide some support for conversion between `T: PageTableEntryTrait` and usize.\r\n\r\n```rust\r\npub trait PageTableEntryTrait:\r\n    Clone + Copy + Debug + Default + Pod + PodOnce + Sized + Send + Sync + 'static\r\n{\r\n    fn as_usize(self) -> usize {\r\n        static_assert!(mem::size_of::<Self>() == mem::size_of::<usize>());\r\n        // SAFETY: Self is Copy and has the same size as usize\r\n        unsafe { transmute(self) }\r\n    }\r\n\r\n    unsafe fn from_usize(pte_raw: usize) -> Self;\r\n}\r\n```\r\n\r\nThis allows the following implementation for the utility functions.\r\n\r\n```rust\r\n// file: mm/page_table/mod.rs\r\n\r\n/// Loads a page table entry.\r\n///\r\n/// # Safety\r\n///\r\n/// The safety preconditions are same as those of `AtomicUsize::from_ptr`.\r\nunsafe fn load_pte<E: PageTableEntry>(ptr: *const E, ordering: Ordering) {\r\n    // We assume a page table entry is as large as a usize on all CPU archs\r\n    static_assert!(mem::size_of::<E>() == mem::size_of::<usize>());\r\n\r\n    let atomic = unsafe { AtomicUsize::from_ptr(ptr) };\r\n    let pte_raw = atomic.load(ordering);\r\n    // SAFETY: the raw value must only be set via `store_pte`, which ensures the value is valid.\r\n    unsafe {\r\n        E::from_usize(pte_raw)\r\n    }\r\n}\r\n\r\n/// Stores a page table entry.\r\n///\r\n/// # Safety\r\n///\r\n/// The safety preconditions are same as those of `AtomicUsize::from_ptr`.\r\nunsafe fn store_pte<E: PageTableEntry>(ptr: *mut E, new_val: E, ordering: Ordering) {\r\n    // We assume a page table entry is as large as a usize on all CPU archs\r\n    static_assert!(mem::size_of::<E>() == mem::size_of::<usize>());\r\n\r\n    let new_raw = new_val.as_usize();\r\n    let atomic = unsafe { AtomicUsize::from_ptr(ptr) };\r\n    atomic.store(new_raw, ordering)\r\n}\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T09:58:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 400,
+          "diff_hunk": "@@ -380,4 +380,22 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Reads the value from the given pointer using an atomic read operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for reading the `Self` type value.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_read(ptr: *const Self, order: Ordering) -> Self;\n+\n+    /// Writes the value `val` to the given pointer using an atomic write operation.\n+    ///\n+    /// # Safety\n+    ///\n+    /// - `ptr` must be [valid] for writing the `new_val`.\n+    ///\n+    /// [valid]: crate::mm::io#safety\n+    unsafe fn atomic_write(ptr: *mut Self, val: Self, order: Ordering);",
+          "body": "Updated an implementation, with a different approach to constraining the size of PTE to usize, because the scope of static_assert cannot be used with generics."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T10:13:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 192,
+          "diff_hunk": "@@ -185,10 +187,12 @@ where\n             }\n \n             let cur_pt_ptr = paddr_to_vaddr(cur_pt_addr) as *mut E;\n-            // SAFETY: The pointer and index is valid since the root page table\n-            // does not short-live it. The child page table node won't be\n-            // recycled by another thread while we are using it.\n-            let cur_pte = unsafe { cur_pt_ptr.add(start_idx).read() };\n+            // SAFETY:\n+            // - The page table node is alive because (1) the root node is alive and (2) all child nodes cannot\n+            // be recycled if there are cursors.",
+          "body": "```suggestion\r\n            //    be recycled if there are cursors.\r\n```"
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 401,
+          "diff_hunk": "@@ -380,4 +386,43 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Converts the PTE into its corresponding `usize` value.\n+    fn as_usize(self) -> usize {\n+        // SAFETY: `Self` is Copy and has the same memory representation as usize\n+        unsafe { transmute_unchecked(self) }\n+    }\n+\n+    /// Converts a usize `pte_raw` into a PTE.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The `pte_raw` must represents a valid PTE.\n+    unsafe fn from_usize(pte_raw: usize) -> Self {",
+          "body": "If `PageTableEntryTrait` is `Pod`, it means that `PageTableEntryTrait` must be valid for _every_ byte pattern.\r\n - Then, I don't see why `from_usize` is unsafe.\r\n\r\nI believe we should either remove `Pod` or make it safe."
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 401,
+          "diff_hunk": "@@ -380,4 +386,43 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Converts the PTE into its corresponding `usize` value.\n+    fn as_usize(self) -> usize {\n+        // SAFETY: `Self` is Copy and has the same memory representation as usize\n+        unsafe { transmute_unchecked(self) }\n+    }\n+\n+    /// Converts a usize `pte_raw` into a PTE.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The `pte_raw` must represents a valid PTE.\n+    unsafe fn from_usize(pte_raw: usize) -> Self {",
+          "body": "`from_usize`/`as_usize` seems to be more suitable to be methods of `PodUsize`, right?"
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 402,
+          "diff_hunk": "@@ -380,4 +386,43 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Converts the PTE into its corresponding `usize` value.\n+    fn as_usize(self) -> usize {\n+        // SAFETY: `Self` is Copy and has the same memory representation as usize\n+        unsafe { transmute_unchecked(self) }\n+    }\n+\n+    /// Converts a usize `pte_raw` into a PTE.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The `pte_raw` must represents a valid PTE.\n+    unsafe fn from_usize(pte_raw: usize) -> Self {\n+        // SAFETY: `Self` is Copy and has the same memory representation as usize",
+          "body": "```suggestion\r\n        // SAFETY: `Self` is `Pod` and has the same memory representation as `usize`.\r\n```\r\n\r\n`Copy` is not enough.\r\n\r\nFor example, transmutation of pointers to `usize` is explicitly [warned against](https://doc.rust-lang.org/std/mem/fn.transmute.html#transmutation-between-pointers-and-integers) in the Rust documentation.[^1]\r\n\r\n[^1]: I hope (and assume) we don't implement `Pod` for `*mut T`/`*const T` now."
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 423,
+          "diff_hunk": "@@ -380,4 +386,43 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Converts the PTE into its corresponding `usize` value.\n+    fn as_usize(self) -> usize {\n+        // SAFETY: `Self` is Copy and has the same memory representation as usize\n+        unsafe { transmute_unchecked(self) }\n+    }\n+\n+    /// Converts a usize `pte_raw` into a PTE.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The `pte_raw` must represents a valid PTE.\n+    unsafe fn from_usize(pte_raw: usize) -> Self {\n+        // SAFETY: `Self` is Copy and has the same memory representation as usize\n+        unsafe { transmute_unchecked(pte_raw) }\n+    }\n+}\n+\n+/// Loads a page table entry with an atomic instruction.\n+///\n+/// # Safety\n+///\n+/// The safety preconditions are same as those of (`AtomicUsize::from_ptr`)[https://doc.rust-lang.org/std/sync/atomic/struct.AtomicUsize.html#safety].\n+pub unsafe fn load_pte<E: PageTableEntryTrait>(ptr: *mut E, ordering: Ordering) -> E {\n+    let atomic = unsafe { AtomicUsize::from_ptr(ptr.cast()) };\n+    let pte_raw = atomic.load(ordering);\n+    // SAFETY: the raw value must only be set via `store_pte`, which ensures the value is valid.\n+    unsafe { E::from_usize(pte_raw) }\n+}\n+\n+/// Stores a page table entry with an atomic instruction.\n+///\n+/// # Safety\n+///\n+/// The safety preconditions are same as those of (`AtomicUsize::from_ptr`)[https://doc.rust-lang.org/std/sync/atomic/struct.AtomicUsize.html#safety].",
+          "body": "```suggestion\r\n/// The safety preconditions are same as those of [`AtomicUsize::from_ptr`].\r\n```\r\n"
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 411,
+          "diff_hunk": "@@ -380,4 +386,43 @@ pub trait PageTableEntryTrait:\n     /// The level of the page table the entry resides is given since architectures\n     /// like amd64 only uses a huge bit in intermediate levels.\n     fn is_last(&self, level: PagingLevel) -> bool;\n+\n+    /// Converts the PTE into its corresponding `usize` value.\n+    fn as_usize(self) -> usize {\n+        // SAFETY: `Self` is Copy and has the same memory representation as usize\n+        unsafe { transmute_unchecked(self) }\n+    }\n+\n+    /// Converts a usize `pte_raw` into a PTE.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The `pte_raw` must represents a valid PTE.\n+    unsafe fn from_usize(pte_raw: usize) -> Self {\n+        // SAFETY: `Self` is Copy and has the same memory representation as usize\n+        unsafe { transmute_unchecked(pte_raw) }\n+    }\n+}\n+\n+/// Loads a page table entry with an atomic instruction.\n+///\n+/// # Safety\n+///\n+/// The safety preconditions are same as those of (`AtomicUsize::from_ptr`)[https://doc.rust-lang.org/std/sync/atomic/struct.AtomicUsize.html#safety].\n+pub unsafe fn load_pte<E: PageTableEntryTrait>(ptr: *mut E, ordering: Ordering) -> E {\n+    let atomic = unsafe { AtomicUsize::from_ptr(ptr.cast()) };",
+          "body": "```rust\r\n    // SAFETY: The safety is upheld by the caller.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T11:15:49Z",
+      "body": "Thanks, LGTM!",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 972,
+          "diff_hunk": "@@ -950,3 +950,21 @@ const fn is_pod_once<T: Pod>() -> bool {\n \n     size == 1 || size == 2 || size == 4 || size == 8\n }\n+\n+/// A marker trait for POD types that incorporates the functionality of [`PodOnce`],\n+/// while also enforcing that their size must be equal to `usize`.\n+pub trait PodUsize: PodOnce {\n+    /// Converts the `PodUsize` into its corresponding `usize` value.\n+    fn as_usize(self) -> usize {\n+        // SAFETY: `Self` is `Pod` and has the same memory representation as usize.\n+        unsafe { transmute_unchecked(self) }\n+    }\n+\n+    /// Converts a usize `pte_raw` into a `PodUsize`.\n+    fn from_usize(pte_raw: usize) -> Self {\n+        // SAFETY: `Self` is `Pod` and has the same memory representation as usize.\n+        unsafe { transmute_unchecked(pte_raw) }\n+    }",
+          "body": "Please don't mention \"PTE\" in this method (doc comments and the variable name): `pte_raw` -> `val`"
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 959,
+          "diff_hunk": "@@ -950,3 +950,21 @@ const fn is_pod_once<T: Pod>() -> bool {\n \n     size == 1 || size == 2 || size == 4 || size == 8\n }\n+\n+/// A marker trait for POD types that incorporates the functionality of [`PodOnce`],\n+/// while also enforcing that their size must be equal to `usize`.\n+pub trait PodUsize: PodOnce {\n+    /// Converts the `PodUsize` into its corresponding `usize` value.\n+    fn as_usize(self) -> usize {\n+        // SAFETY: `Self` is `Pod` and has the same memory representation as usize.",
+          "body": "`usize` -> `` `usize` ``"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-10T11:16:22Z",
+      "body": "",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "CHANGES_REQUESTED",
+      "submitted_at": "2025-02-10T12:30:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 956,
+          "diff_hunk": "@@ -950,3 +950,21 @@ const fn is_pod_once<T: Pod>() -> bool {\n \n     size == 1 || size == 2 || size == 4 || size == 8\n }\n+\n+/// A marker trait for POD types that incorporates the functionality of [`PodOnce`],\n+/// while also enforcing that their size must be equal to `usize`.\n+pub trait PodUsize: PodOnce {",
+          "body": "Shouldn't this trait be `unsafe`? Otherwise we can `impl PodUsize for T` even if `T` is not transmutable."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T13:13:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 956,
+          "diff_hunk": "@@ -950,3 +950,21 @@ const fn is_pod_once<T: Pod>() -> bool {\n \n     size == 1 || size == 2 || size == 4 || size == 8\n }\n+\n+/// A marker trait for POD types that incorporates the functionality of [`PodOnce`],\n+/// while also enforcing that their size must be equal to `usize`.\n+pub trait PodUsize: PodOnce {",
+          "body": "We can keep the trait safe and let`from_usize` still be an unsafe method? Transmuting a `PodUsize` into `usize` is always safe, but transmuting from `usize` back to that type still requires ensuring the result is valid."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-11T01:48:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 956,
+          "diff_hunk": "@@ -950,3 +950,21 @@ const fn is_pod_once<T: Pod>() -> bool {\n \n     size == 1 || size == 2 || size == 4 || size == 8\n }\n+\n+/// A marker trait for POD types that incorporates the functionality of [`PodOnce`],\n+/// while also enforcing that their size must be equal to `usize`.\n+pub trait PodUsize: PodOnce {",
+          "body": "I bet not. Assume that an OSTD user writes `impl PodUsize for u32;`, then the user can transmute an `u32` to `usize` with `as_usize` which is UB. We use `transmute_unchecked` instead of `transmute` here to bypass the size check which makes it even more dangerous.\r\n\r\nSo the best way should be marking the trait `unsafe` and add a safety condition that the type must have the same size as `usize`."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-11T02:25:53Z",
+      "body": "LGTM! Thanks for contribution.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-14T01:47:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 960,
+          "diff_hunk": "@@ -950,3 +950,28 @@ const fn is_pod_once<T: Pod>() -> bool {\n \n     size == 1 || size == 2 || size == 4 || size == 8\n }\n+\n+/// A marker trait for POD types that incorporates the functionality of [`PodOnce`],\n+/// while also enforcing that their size must be equal to `usize`.\n+///\n+/// # Safety\n+///\n+/// Types that implement this trait must have the same size as `usize`.\n+pub unsafe trait PodUsize: PodOnce {",
+          "body": "I don't think that introducing this trait is well justified. Our problem at hand is to convert PTE types to/from usize. But this trait aims at solving a broader problem: any `T` whose size is 8 bytes. If this broader problem is truly worthy, why don't we introduce `PodU32` or `PodU8` as well?\r\n\r\nThe bottom line is that if I were an OSTD user, seeing this trait in the Rust docs, I would scratch my heads, wondering the purpose of this trait. Because it does not seem to be useful.\r\n\r\nThis blanket implementation highlights why covering more types would be a bad idea.\r\n\r\n```rust\r\nunsafe impl<T: PodOnce> PodUsize for T where Assert<{ size_of::<T>() == size_of::<usize>() }>: IsTrue\r\n{}\r\n```\r\n\r\nConsider that an OSTD user defines a `Foo` type of 8 bytes.\r\n\r\n```rust\r\n#[derive(Pod)]\r\npub struct Foo {\r\n    a: u32,\r\n    b: u32,\r\n}\r\n```\r\n\r\nBecause of the `PodUsize` trait and its blanket implementation, the user finds out that its struct is automatically given `as_usize` and `from_usize` methods, which is totally unexpected.\r\n\r\nIn summary, we should focus on tackling the problem at hand (converting PTE types to/from usize), not a bigger problem.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-20T12:33:00Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

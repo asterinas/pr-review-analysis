@@ -1,0 +1,311 @@
+{
+  "number": 3153,
+  "title": "Fix VFS permission checks and `unlink` path resolution",
+  "url": "https://github.com/asterinas/asterinas/pull/3153",
+  "author": "cqs21",
+  "state": "OPEN",
+  "created_at": "2026-04-17T10:58:30Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "PENDING",
+      "submitted_at": "",
+      "body": "",
+      "comments": []
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-15T11:17:54Z",
+      "body": "Thanks for Strengthening the relevant checks in the VFS layer!",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 46,
+          "diff_hunk": "@@ -26,17 +26,24 @@ pub fn sys_unlinkat(\n     debug!(\"dirfd = {}, path = {:?}\", dirfd, path_name);\n \n     let path_name = path_name.to_string_lossy();\n+    if path_name.starts_with('/') && path_name.trim_end_matches('/').is_empty() {\n+        return_errno_with_message!(Errno::EISDIR, \"unlink on root directory\");\n+    }\n+\n     let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n-        let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n-        (\n-            ctx.thread_local\n-                .borrow_fs()\n-                .resolver()\n-                .read()\n-                .lookup(&fs_path)?,\n-            target_name,\n-        )\n+        let fs_path = FsPath::from_fd_at(dirfd, &path_name, EmptyPathStr::Reject)?;\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        // Linux resolves the full unlink path before invoking the directory operation.\n+        // This preserves path-walk errors for trailing slash and dot components, such as\n+        // `file/`, `file/.`, and `file/..`, which should fail with `ENOTDIR` instead of\n+        // being reduced to unlinking the parent directory entry.\n+        path_resolver.lookup_unresolved_no_follow(&fs_path)?;\n+\n+        let (parent_path_name, target_name) = path_name.split_dirname_and_basename()?;\n+        let parent_fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n+        (path_resolver.lookup(&parent_fs_path)?, target_name)",
+          "body": "This approach here may have some issues:\n1. We currently perform two lookups: one full lookup and one lookup to the parent, which is somewhat redundant.\n2. The early full lookup still cannot guarantee the deletion semantics in the presence of races, because after the full lookup, a directory could have been replaced with a file of the same name.\n\nI think we may need to perform the `ENOTDIR` check while holding the lock in `Dentry`, or change `unlink` so that it takes a `Path` rather than a name as its argument. How does Linux handle this? Does it rely on locking at some other layer?\n\nBesides, this can be a separate commit."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 259,
+          "diff_hunk": "@@ -266,6 +254,50 @@ impl Path {\n     fn this(&self) -> Self {\n         self.clone()\n     }\n+\n+    /// Checks whether a directory entry may be modified in this directory.\n+    fn check_dir_entry_modify_permission(&self) -> Result<()> {",
+          "body": "I don't think it's necessary to mention `dir_entry`. `check_modify_permission` should be enough."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 274,
+          "diff_hunk": "@@ -266,6 +254,50 @@ impl Path {\n     fn this(&self) -> Self {\n         self.clone()\n     }\n+\n+    /// Checks whether a directory entry may be modified in this directory.\n+    fn check_dir_entry_modify_permission(&self) -> Result<()> {\n+        if self.mount.flags().contains(PerMountFlags::RDONLY)\n+            || self.fs().flags().contains(FsFlags::RDONLY)\n+        {\n+            return_errno_with_message!(\n+                Errno::EROFS,\n+                \"a directory entry cannot be modified on a read-only mount or filesystem\"\n+            );\n+        }\n+\n+        self.inode()\n+            .check_permission(Permission::MAY_WRITE | Permission::MAY_EXEC)\n+    }\n+\n+    /// Checks whether an inode may be used as the source of a hard link.\n+    fn check_hardlink_source(inode: &Arc<dyn Inode>) -> Result<()> {",
+          "body": "I think this can be a method of `Path`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T02:59:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 43,
+          "diff_hunk": "@@ -26,20 +26,24 @@ pub fn sys_unlinkat(\n     debug!(\"dirfd = {}, path = {:?}\", dirfd, path_name);\n \n     let path_name = path_name.to_string_lossy();\n+    if path_name.starts_with('/') && path_name.trim_end_matches('/').is_empty() {\n+        return_errno_with_message!(Errno::EISDIR, \"unlink on root directory\");\n+    }\n+\n     let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n-        let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n-        (\n-            ctx.thread_local\n-                .borrow_fs()\n-                .resolver()\n-                .read()\n-                .lookup(&fs_path)?,\n-            target_name,\n-        )\n+        let fs_path = FsPath::from_fd_at(dirfd, &path_name, EmptyPathStr::Reject)?;\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        let result = path_resolver.lookup_parentat(&fs_path)?;\n+        if result.target_is_dir() {\n+            return_errno_with_message!(Errno::ENOTDIR, \"the path refers to a directory\");\n+        }\n+\n+        result.into_parent_and_basename()",
+          "body": "After this change, it seems the target dentry can no longer be resolved, so it’s impossible to report `ENOENT` early (`ENOENT` on Linux seems to have higher priority?). I think we could keep some of the original logic and do something similar instead: \n```rust\n    let fs_path = FsPath::from_fd_at(dirfd, &path_name, EmptyPathStr::Reject)?;\n    let fs_ref = ctx.thread_local.borrow_fs();\n    let path_resolver = fs_ref.resolver().read();\n\n    let (dir_path, name) = {\n        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n        let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n        (path_resolver.lookup(&fs_path)?, target_name)\n    };\n    path_resolver.lookup_at_path(&dir_path, name)?;\n    drop(path_resolver);\n    \n    let target_is_dir = path_name.end_with('/');\n    if target_is_dir { ... }\n```\n\nIn this way, it seems that we don't have to add additional logics in the `lookup` operation."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-22T03:33:34Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T05:49:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 262,
+          "diff_hunk": "@@ -266,6 +257,74 @@ impl Path {\n     fn this(&self) -> Self {\n         self.clone()\n     }\n+\n+    /// Checks whether a directory entry may be modified in this directory.\n+    fn check_modify_permission(&self) -> Result<()> {",
+          "body": "Someone will want to call this at `resize()`, `set_atime()`, e.t.c. if you name this method `check_modify_permission`.\n\nThis method should be renamed to something like `check_dir_modification`?\n\n---\n\nAnd we should have `check_file_modification` in the future? Though it's outside the scope of this PR.\n\nIn addition, `open(O_WRONLY)` and `open(O_RDWR)` should also report `EROFS`..."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 286,
+          "diff_hunk": "@@ -266,6 +257,74 @@ impl Path {\n     fn this(&self) -> Self {\n         self.clone()\n     }\n+\n+    /// Checks whether a directory entry may be modified in this directory.\n+    fn check_modify_permission(&self) -> Result<()> {\n+        if self.mount.flags().contains(PerMountFlags::RDONLY)\n+            || self.fs().flags().contains(FsFlags::RDONLY)\n+        {\n+            return_errno_with_message!(\n+                Errno::EROFS,\n+                \"a directory entry cannot be modified on a read-only mount or filesystem\"\n+            );\n+        }\n+\n+        self.inode()\n+            .check_permission(Permission::MAY_WRITE | Permission::MAY_EXEC)\n+    }\n+\n+    /// Checks whether an inode may be used as the source of a hard link.\n+    fn check_hardlink_source(&self) -> Result<()> {\n+        let current_thread = current_thread!();\n+        let Some(posix_thread) = current_thread.as_posix_thread() else {\n+            return Ok(());\n+        };\n+\n+        let metadata = self.metadata();\n+        let fsuid = posix_thread.credentials().fsuid();\n+\n+        // Source inode owner can hardlink all they like.",
+          "body": "```suggestion\n        // The source inode owner can hardlink all they like.\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T13:57:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 31,
+          "diff_hunk": "@@ -26,19 +26,31 @@ pub fn sys_unlinkat(\n     debug!(\"dirfd = {}, path = {:?}\", dirfd, path_name);\n \n     let path_name = path_name.to_string_lossy();\n-    let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n+    if path_name.starts_with('/') && path_name.trim_end_matches('/').is_empty() {\n+        return_errno_with_message!(Errno::EISDIR, \"unlink on root directory\");\n+    }",
+          "body": "This is also a bit odd. I questioned myself several times about the necessity of this, and later figured out that it's to avoid the wrong error code in `split_dirname_and_basename`.\n\nShould we fix `split_dirname_and_basename` instead? `EBUSY` isn't a natural error code from a string splitting method, but it was previously chosen for simplicity. However, it will cause more confusion now.\n\n```patch\ndiff --git a/kernel/src/fs/vfs/path/resolver.rs b/kernel/src/fs/vfs/path/resolver.rs\nindex 68ed1dc93..394aa556c 100644\n--- a/kernel/src/fs/vfs/path/resolver.rs\n+++ b/kernel/src/fs/vfs/path/resolver.rs\n@@ -930,8 +930,8 @@ pub trait SplitPath {\n     /// If the original path is an empty string, an error will be returned.\n     ///\n     /// If the original path directly points to the root directory (e.g., `/` or `//`, but not `/.`\n-    /// or `/./`), an error will be returned.\n-    fn split_dirname_and_basename(&self) -> Result<(&Self, &Self)>;\n+    /// or `/./`), `None` will be returned.\n+    fn split_dirname_and_basename(&self) -> Result<Option<(&Self, &Self)>>;\n }\n \n impl SplitPath for str {\ndiff --git a/kernel/src/syscall/rename.rs b/kernel/src/syscall/rename.rs\nindex b1b134b15..5f1b13e28 100644\n--- a/kernel/src/syscall/rename.rs\n+++ b/kernel/src/syscall/rename.rs\n@@ -39,7 +39,9 @@ pub fn sys_renameat2(\n \n     let old_path_name = old_path_name.to_string_lossy();\n     let (old_parent_path, old_name) = {\n-        let (old_parent_path_name, old_name) = old_path_name.split_dirname_and_basename()?;\n+        let Some((old_parent_path_name, old_name)) = old_path_name.split_dirname_and_basename()? else {\n+            return_errno_with_message!(Errno::EBUSY, \"the root directory cannot be renamed from\");\n+        };\n         let old_fs_path =\n             FsPath::from_fd_at(old_dirfd, old_parent_path_name, EmptyPathStr::Reject)?;\n         (path_resolver.lookup(&old_fs_path)?, old_name)\n@@ -54,7 +56,9 @@ pub fn sys_renameat2(\n         if old_path.type_() != InodeType::Dir && new_path_name.ends_with('/') {\n             return_errno_with_message!(Errno::EISDIR, \"the new path is a directory\");\n         }\n-        let (new_parent_path_name, new_name) = new_path_name.split_dirname_and_basename()?;\n+        let Some((new_parent_path_name, new_name)) = new_path_name.split_dirname_and_basename()? else {\n+            return_errno_with_message!(Errno::EBUSY, \"the root directory cannot be renamed to\");\n+        };\n         let new_parent_fs_path =\n             FsPath::from_fd_at(new_dirfd, new_parent_path_name, EmptyPathStr::Reject)?;\n         (\ndiff --git a/kernel/src/syscall/rmdir.rs b/kernel/src/syscall/rmdir.rs\nindex a55b66f52..d7156fd18 100644\n--- a/kernel/src/syscall/rmdir.rs\n+++ b/kernel/src/syscall/rmdir.rs\n@@ -24,7 +24,9 @@ pub(super) fn sys_rmdirat(\n \n     let path_name = path_name.to_string_lossy();\n     let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_basename()?;\n+        let Some((parent_path_name, target_name)) = path_name.split_dirname_and_basename()? else {\n+            return_errno_with_message!(Errno::EBUSY, \"the root directory cannot be removed\");\n+        };\n         let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n         (\n             ctx.thread_local\ndiff --git a/kernel/src/syscall/unlink.rs b/kernel/src/syscall/unlink.rs\nindex c3ab68f32..76dc03340 100644\n--- a/kernel/src/syscall/unlink.rs\n+++ b/kernel/src/syscall/unlink.rs\n@@ -27,7 +27,9 @@ pub fn sys_unlinkat(\n \n     let path_name = path_name.to_string_lossy();\n     let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n+        let Some((parent_path_name, target_name)) = path_name.split_dirname_and_base()? else {\n+            return_errno_with_message!(Errno::EISDIR, \"the root directory cannot be unlinked\");\n+        };\n         let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n         (\n             ctx.thread_local\n\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-23T02:48:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 31,
+          "diff_hunk": "@@ -26,19 +26,31 @@ pub fn sys_unlinkat(\n     debug!(\"dirfd = {}, path = {:?}\", dirfd, path_name);\n \n     let path_name = path_name.to_string_lossy();\n-    let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n+    if path_name.starts_with('/') && path_name.trim_end_matches('/').is_empty() {\n+        return_errno_with_message!(Errno::EISDIR, \"unlink on root directory\");\n+    }",
+          "body": "Yes, I agree with @lrh2000 that special handling for `/` or `////` should be removed as `split_dirname_and_filename` already takes care of this edge case and that returning `EBUSY` is silly.\n\nBut personally, I always frown upon returning `Result<Option<T>>`. For this specific case, I think `split_dirname_and_basename` should return `Result<(&Self, &Self), SplitPathError>`, where `SplitPathError` is defined as:\n\n```rust\npub enum SplitPathError {\n    /// The path to be split is empty (``).\n    PathIsEmpty,\n    /// The path to be split is root\n    /// (any number of consecutive slashes such `/` or `////`).\n    PathIsRoot,\n}\n```\n\nLet the caller to decide how to map a `SplitPathError` to `Errno`. "
+        },
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 47,
+          "diff_hunk": "@@ -26,19 +26,31 @@ pub fn sys_unlinkat(\n     debug!(\"dirfd = {}, path = {:?}\", dirfd, path_name);\n \n     let path_name = path_name.to_string_lossy();\n-    let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n+    if path_name.starts_with('/') && path_name.trim_end_matches('/').is_empty() {\n+        return_errno_with_message!(Errno::EISDIR, \"unlink on root directory\");\n+    }\n+\n+    let (dir_path, target, name) = {\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        let (parent_path_name, target_name) = path_name.split_dirname_and_basename()?;\n         let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n-        (\n-            ctx.thread_local\n-                .borrow_fs()\n-                .resolver()\n-                .read()\n-                .lookup(&fs_path)?,\n-            target_name,\n-        )\n+        let dir = path_resolver.lookup(&fs_path)?;\n+        let target = path_resolver.lookup_at_path(&dir, target_name)?;\n+        (dir, target, target_name)\n     };\n \n+    if target.type_() == InodeType::Dir {\n+        return_errno_with_message!(Errno::EISDIR, \"the path is a directory\");\n+    }\n+    if path_name.ends_with('/') {",
+          "body": "I am surprised to see this check is placed after doing the path split and resolution. This check can be done upfront at the beginning of this function. If this is done on purpose, add a comment as it is worthy explaining."
+        },
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 38,
+          "diff_hunk": "@@ -26,19 +26,31 @@ pub fn sys_unlinkat(\n     debug!(\"dirfd = {}, path = {:?}\", dirfd, path_name);\n \n     let path_name = path_name.to_string_lossy();\n-    let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n+    if path_name.starts_with('/') && path_name.trim_end_matches('/').is_empty() {\n+        return_errno_with_message!(Errno::EISDIR, \"unlink on root directory\");\n+    }\n+\n+    let (dir_path, target, name) = {\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        let (parent_path_name, target_name) = path_name.split_dirname_and_basename()?;\n         let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;",
+          "body": "Both `sys_unlinkat` and `sys_rmdirat` syscall adopt the following pattern of `split_dirname_and_filename` + `from_fd_at`:\n\n```rust\n        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n        let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n```\n\nBut `mkdirat` adopts the pattern of `from_fd_at` + `into_parent_and_basename`:\n\nhttps://github.com/asterinas/asterinas/blob/42d38f9af388c28c2dda8cb4d6e62de465f23e8e/kernel/src/syscall/mkdir.rs#L24-L32\n\nThat the latter one is the recommended pattern since `EmptyPathStr` is designed to tell if the empty path is allowed at the _syscall_ level. But in the `split_dirname_and_filename` + `from_fd_at` pattern, the empty path is rejected by `split_dirname_and_filename`, not by `from_fd_at`. This causes some confusion."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 262,
+          "diff_hunk": "@@ -266,6 +257,74 @@ impl Path {\n     fn this(&self) -> Self {\n         self.clone()\n     }\n+\n+    /// Checks whether a directory entry may be modified in this directory.\n+    fn check_modify_permission(&self) -> Result<()> {",
+          "body": "I have a similar concern. I thought `check_modify_permission` applies to other setter methods inherited from `Inode` as well:\n\n```\n#[inherit_methods(from = \"self.inode()\")]\nimpl Path {\n    pub fn sync_all(&self) -> Result<()>;\n    pub fn sync_data(&self) -> Result<()>;\n    pub fn set_mode(&self, mode: InodeMode) -> Result<()>;\n    pub fn resize(&self, size: usize) -> Result<()>;\n    ...\n}\n```\n\nAnd the following checks\n\n\n```rust\n        if self.mount.flags().contains(PerMountFlags::RDONLY)\n            || self.fs().flags().contains(FsFlags::RDONLY)\n```\n\nappear to be applicable to regular files as well."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-24T09:31:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 262,
+          "diff_hunk": "@@ -266,6 +257,74 @@ impl Path {\n     fn this(&self) -> Self {\n         self.clone()\n     }\n+\n+    /// Checks whether a directory entry may be modified in this directory.\n+    fn check_modify_permission(&self) -> Result<()> {",
+          "body": "I split the `EROFS` check out into a `check_mount_writable` helper, `check_dir_entry_mutation` then builds on top of it and adds the directory-specific `W|X` permission check that is required for mutating directory entries.\r\n\r\nFor file-side mutations, the situation is more complicated.\r\n\r\nOperations such as `open(O_WRONLY)`, `open(O_RDWR)`, truncation, xattr updates, and metadata changes should also reject read-only mounts with `EROFS`, so they should eventually reuse `check_mount_writable`. However, beyond the `EROFS` part, their permission and policy checks are not uniform: some are about file data writes, some are about inode metadata, some have xattr-specific rules, and some also depend on DAC/capability/LSM checks. Because of that, I did not introduce a generic `check_file_data_mutation` helper in this PR..."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-24T09:46:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 38,
+          "diff_hunk": "@@ -26,19 +26,31 @@ pub fn sys_unlinkat(\n     debug!(\"dirfd = {}, path = {:?}\", dirfd, path_name);\n \n     let path_name = path_name.to_string_lossy();\n-    let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n+    if path_name.starts_with('/') && path_name.trim_end_matches('/').is_empty() {\n+        return_errno_with_message!(Errno::EISDIR, \"unlink on root directory\");\n+    }\n+\n+    let (dir_path, target, name) = {\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        let (parent_path_name, target_name) = path_name.split_dirname_and_basename()?;\n         let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;",
+          "body": "The `unlinkat` / `rmdirat` cannot directly reuse `mkdirat`'s `lookup_unresolved_no_follow` + `into_parent_and_basename` chain. That chain is suitable for creation syscalls because it expects the final component to be absent and returns `AtParent` in that case. By contrast, `unlinkat` / `rmdirat` normally operate on an existing final component, so the same lookup would often return `Resolved(target)` instead of a parent+basename pair.\r\n\r\nI agree with the direction here. In an earlier version of this PR, I tried adding a `LookupFlags::Parent`-style mode, similar to Linux `LOOKUP_PARENT` (<https://elixir.bootlin.com/linux/v6.17.4/source/include/linux/namei.h#L31>), so the caller could first resolve the path and then convert the lookup result into a parent+basename pair.\r\n\r\n That approach can make the pattern closer to `mkdirat`, but it also requires restructuring the lookup flow. For this fix PR, that refactor felt larger than necessary, since the main goal here is to correct the `unlinkat` behavior. I think it makes sense to revisit this if we later want broader support for more `LookupFlags`-style semantics. At that point, a dedicated resolver refactor would be more justified."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-26T06:31:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/resolver.rs",
+          "line": 939,
+          "diff_hunk": "@@ -913,44 +913,41 @@ impl<'a> TryFrom<&'a str> for FsPath<'a> {\n \n /// Utilities to split a string into its path components.\n pub trait SplitPath {\n-    /// Splits a path into the parent directory name and the final component name, which is\n-    /// expected to be a file (not a directory).\n-    ///\n-    /// If the final component refers to a directory, an error will be returned. Aside from the\n-    /// constraint on the final component, this is similar to [`Self::split_dirname_and_basename`].\n-    fn split_dirname_and_filename(&self) -> Result<(&Self, &Self)>;\n-\n     /// Splits a path into the parent directory name and the final component name.\n     ///\n     /// This behaves in a similar way to the POSIX C functions [`dirname()` and\n     /// `basename()`](https://man7.org/linux/man-pages/man3/basename.3.html). Trailing slashes\n-    /// (`/`) are trimmed from returned names unless the name refers to the root directory. In that\n-    /// case, the name contains a single slash.\n-    ///\n-    /// If the original path is an empty string, an error will be returned.\n+    /// (`/`) are trimmed from returned names unless the name refers to the root directory.\n     ///\n     /// If the original path directly points to the root directory (e.g., `/` or `//`, but not `/.`\n-    /// or `/./`), an error will be returned.\n-    fn split_dirname_and_basename(&self) -> Result<(&Self, &Self)>;\n+    /// or `/./`), [`SplitPathError::PathIsRoot`] will be returned.\n+    ///\n+    /// If the original path is an empty string, [`SplitPathError::PathIsEmpty`] will be returned.\n+    fn split_dirname_and_basename(&self) -> core::result::Result<(&Self, &Self), SplitPathError>;\n }\n \n-impl SplitPath for str {\n-    fn split_dirname_and_filename(&self) -> Result<(&Self, &Self)> {\n-        if self.ends_with('/') {\n-            return_errno_with_message!(Errno::EISDIR, \"the path is a directory\");\n-        }\n-\n-        self.split_dirname_and_basename()\n-    }\n+/// Lexical path-splitting errors reported by [`SplitPath`].\n+///\n+/// These errors intentionally describe only what the path string looks like.\n+/// Callers are responsible for translating them into syscall- or subsystem-specific `Errno`s.\n+#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n+pub enum SplitPathError {\n+    /// The path to be split is empty (``).\n+    PathIsEmpty,\n+    /// The path to be split is root\n+    /// (any number of consecutive slashes such `/` or `////`).\n+    PathIsRoot,",
+          "body": "```suggestion\n    /// The path to be split is empty (``).\n    Empty,\n    /// The path to be split is root\n    /// (any number of consecutive slashes such `/` or `////`).\n    Root,\n```"
+        },
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 53,
+          "diff_hunk": "@@ -39,7 +39,18 @@ pub fn sys_renameat2(\n \n     let old_path_name = old_path_name.to_string_lossy();\n     let (old_parent_path, old_name) = {\n-        let (old_parent_path_name, old_name) = old_path_name.split_dirname_and_basename()?;\n+        let (old_parent_path_name, old_name) =\n+            old_path_name\n+                .split_dirname_and_basename()\n+                .map_err(|error| match error {\n+                    SplitPathError::PathIsEmpty => {\n+                        Error::with_message(Errno::ENOENT, \"the old path is empty\")\n+                    }\n+                    SplitPathError::PathIsRoot => Error::with_message(\n+                        Errno::EBUSY,\n+                        \"the root directory cannot be renamed from\",\n+                    ),\n+                })?;",
+          "body": "```suggestion\r\n                .map_err(SplitPathError::reject_root_as_busy)?;\r\n```\r\n\r\nI am not sure whether this is the best naming. Do you have a better suggestion?\r\n```rust\r\nimpl SplitPathError {\r\n    pub fn reject_root_as_busy(self) -> Error;\r\n    pub fn reject_root_as_invalid(self) -> Error;\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 54,
+          "diff_hunk": "@@ -27,16 +27,39 @@ pub fn sys_unlinkat(\n \n     let path_name = path_name.to_string_lossy();\n     let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n-        let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n-        (\n-            ctx.thread_local\n-                .borrow_fs()\n-                .resolver()\n-                .read()\n-                .lookup(&fs_path)?,\n-            target_name,\n-        )\n+        let (parent_path_name, target_name) =\n+            path_name\n+                .split_dirname_and_basename()\n+                .map_err(|error| match error {\n+                    SplitPathError::PathIsEmpty => {\n+                        Error::with_message(Errno::ENOENT, \"the path is empty\")\n+                    }\n+                    SplitPathError::PathIsRoot => {\n+                        Error::with_message(Errno::EISDIR, \"the root directory cannot be unlinked\")\n+                    }\n+                })?;\n+\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        let parent_fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n+        let dir_path = path_resolver.lookup(&parent_fs_path)?;\n+\n+        // Linux resolves the full unlink path before removing the parent directory entry.\n+        // This preserves path-walk `ENOTDIR` errors for trailing slashes and dot components,\n+        // such as `file/`, `file/.`, and `file/..`, instead of collapsing the request into\n+        // unlinking an entry in the parent directory.\n+        let target = path_resolver.lookup_at_path(&dir_path, target_name)?;\n+        if target.type_() == InodeType::Dir {\n+            return_errno_with_message!(Errno::EISDIR, \"cannot unlink a directory\");",
+          "body": "```rust\r\n        // Linux resolves the full unlink path before removing the parent directory entry.\r\n        // This preserves path-walk `ENOTDIR` errors for trailing slashes and dot components,\r\n        // such as `file/`, `file/.`, and `file/..`, instead of collapsing the request into\r\n        // unlinking an entry in the parent directory.\r\n```\r\n\r\nI found this comment is quite confusing in several ways. Please try to rewrite it.\r\n\r\n> removing the parent directory entry\r\n\r\nWhat does it want to mean? \"parent\"? Why should we remove the parent directory?\r\n\r\n> `file/.`, and `file/..`\r\n\r\nAre they related here?\r\n\r\n---\r\n\r\nThe code is also racy and involves unnecessary checks for the common case. I think you want to mean:\r\n```rust\r\nif path_name.ends_with('/') {\r\n    let target = path_resolver.lookup_at_path(&dir_path, target_name)?;\r\n    if target.type_() == InodeType::Dir {\r\n        return_errno_with_message!(Errno::EISDIR, \"a directory cannot be unlinked\");\r\n    } else {\r\n        return_errno_with_message!(\r\n            Errno::ENOTDIR,\r\n            \"the path ends with a slash but is not a directory\"\r\n        );\r\n    }\r\n}\r\n```\r\n\r\nNote that this logic should not be executed if the path name does not end with \"/\". Conversely, if the path name does end in \"/\", it should always fail early and return immediately to avoid racing with a latter `dir_path.unlink()`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-26T10:02:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 54,
+          "diff_hunk": "@@ -27,16 +27,39 @@ pub fn sys_unlinkat(\n \n     let path_name = path_name.to_string_lossy();\n     let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n-        let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n-        (\n-            ctx.thread_local\n-                .borrow_fs()\n-                .resolver()\n-                .read()\n-                .lookup(&fs_path)?,\n-            target_name,\n-        )\n+        let (parent_path_name, target_name) =\n+            path_name\n+                .split_dirname_and_basename()\n+                .map_err(|error| match error {\n+                    SplitPathError::PathIsEmpty => {\n+                        Error::with_message(Errno::ENOENT, \"the path is empty\")\n+                    }\n+                    SplitPathError::PathIsRoot => {\n+                        Error::with_message(Errno::EISDIR, \"the root directory cannot be unlinked\")\n+                    }\n+                })?;\n+\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        let parent_fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n+        let dir_path = path_resolver.lookup(&parent_fs_path)?;\n+\n+        // Linux resolves the full unlink path before removing the parent directory entry.\n+        // This preserves path-walk `ENOTDIR` errors for trailing slashes and dot components,\n+        // such as `file/`, `file/.`, and `file/..`, instead of collapsing the request into\n+        // unlinking an entry in the parent directory.\n+        let target = path_resolver.lookup_at_path(&dir_path, target_name)?;\n+        if target.type_() == InodeType::Dir {\n+            return_errno_with_message!(Errno::EISDIR, \"cannot unlink a directory\");",
+          "body": "> Note that this logic should not be executed if the path name does not end with \"/\". \r\n\r\nThanks for the suggestion! \r\n\r\nYou're right that this `lookup_at_path` is mainly here to handle the trailing-`/` case. However, it also covers `file/.` and `file/..`, which do not end with `/`. If we gate the whole block behind `if path_name.ends_with('/')`, these cases fall through to the `dir_path.unlink` call below. There, `check_dir_entry_mutation`  returns `EACCES` instead of the expected `ENOTDIR`:\r\n\r\n```\r\n[ RUN      ] UnlinkTest.CannotRemoveDots\r\ntest/syscalls/linux/unlink.cc:195: Failure\r\nValue of: unlink(self.c_str())\r\nExpected: -1 (failure), with errno PosixError(errno=20 Not a directory)\r\n  Actual: -1 (of type int), with errno PosixError(errno=13 Permission denied)\r\n```\r\n\r\nBut this can also be fixed by:\r\n\r\n```rust\r\npub fn unlink(&self, name: &str) -> Result<()> {\r\n    let dir_dentry = self.dentry.as_dir_dentry_or_err()?;\r\n    self.check_dir_entry_mutation()?;\r\n    dir_dentry.unlink(name)\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-29T02:57:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 54,
+          "diff_hunk": "@@ -27,16 +27,39 @@ pub fn sys_unlinkat(\n \n     let path_name = path_name.to_string_lossy();\n     let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n-        let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n-        (\n-            ctx.thread_local\n-                .borrow_fs()\n-                .resolver()\n-                .read()\n-                .lookup(&fs_path)?,\n-            target_name,\n-        )\n+        let (parent_path_name, target_name) =\n+            path_name\n+                .split_dirname_and_basename()\n+                .map_err(|error| match error {\n+                    SplitPathError::PathIsEmpty => {\n+                        Error::with_message(Errno::ENOENT, \"the path is empty\")\n+                    }\n+                    SplitPathError::PathIsRoot => {\n+                        Error::with_message(Errno::EISDIR, \"the root directory cannot be unlinked\")\n+                    }\n+                })?;\n+\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        let parent_fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n+        let dir_path = path_resolver.lookup(&parent_fs_path)?;\n+\n+        // Linux resolves the full unlink path before removing the parent directory entry.\n+        // This preserves path-walk `ENOTDIR` errors for trailing slashes and dot components,\n+        // such as `file/`, `file/.`, and `file/..`, instead of collapsing the request into\n+        // unlinking an entry in the parent directory.\n+        let target = path_resolver.lookup_at_path(&dir_path, target_name)?;\n+        if target.type_() == InodeType::Dir {\n+            return_errno_with_message!(Errno::EISDIR, \"cannot unlink a directory\");",
+          "body": "> ```rust\r\n> pub fn unlink(&self, name: &str) -> Result<()> {\r\n>     let dir_dentry = self.dentry.as_dir_dentry_or_err()?;\r\n>     self.check_dir_entry_mutation()?;\r\n>     dir_dentry.unlink(name)\r\n> }\r\n> ```\r\n\r\nTo be honest, I think all `check_dir_entry_mutation` should be called after `as_dir_dentry_or_err`...\r\n\r\nLogically, if you haven't checked whether the path is a directory, why can you check whether the directory can be mutated?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-29T03:01:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/unix/ns/path.rs",
+          "line": 52,
+          "diff_hunk": "@@ -38,23 +38,24 @@ pub fn lookup_socket_file(path: &str) -> Result<Path> {\n }\n \n pub fn create_socket_file(path_name: &str) -> Result<Path> {\n-    let (parent_path_name, file_name) = path_name.split_dirname_and_filename()?;\n-\n-    let parent = {\n+    let result = (|| {\n         let current = Task::current().unwrap();\n         let fs_ref = current.as_thread_local().unwrap().borrow_fs();\n         let path_resolver = fs_ref.resolver().read();\n-        let parent_path = FsPath::try_from(parent_path_name)?;\n-        path_resolver.lookup(&parent_path)?\n-    };\n \n-    parent\n-        .new_fs_child(file_name, InodeType::Socket, mkmod!(u+rw))\n-        .map_err(|err| {\n-            if err.error() == Errno::EEXIST {\n-                Error::with_message(Errno::EADDRINUSE, \"the socket file already exists\")\n-            } else {\n-                err\n-            }\n-        })\n+        let fs_path = FsPath::try_from(path_name)?;\n+        let (parent, file_name) = path_resolver\n+            .lookup_unresolved_no_follow(&fs_path)?\n+            .into_parent_and_filename()?;\n+\n+        parent.new_fs_child(&file_name, InodeType::Socket, mkmod!(u+rw))\n+    })();",
+          "body": "Why is this a closure?\n\nAlso, it does not seem to preserve the original errno if the path ends with `/`. Is the new errno correct?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-29T05:28:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/unix/ns/path.rs",
+          "line": 52,
+          "diff_hunk": "@@ -38,23 +38,24 @@ pub fn lookup_socket_file(path: &str) -> Result<Path> {\n }\n \n pub fn create_socket_file(path_name: &str) -> Result<Path> {\n-    let (parent_path_name, file_name) = path_name.split_dirname_and_filename()?;\n-\n-    let parent = {\n+    let result = (|| {\n         let current = Task::current().unwrap();\n         let fs_ref = current.as_thread_local().unwrap().borrow_fs();\n         let path_resolver = fs_ref.resolver().read();\n-        let parent_path = FsPath::try_from(parent_path_name)?;\n-        path_resolver.lookup(&parent_path)?\n-    };\n \n-    parent\n-        .new_fs_child(file_name, InodeType::Socket, mkmod!(u+rw))\n-        .map_err(|err| {\n-            if err.error() == Errno::EEXIST {\n-                Error::with_message(Errno::EADDRINUSE, \"the socket file already exists\")\n-            } else {\n-                err\n-            }\n-        })\n+        let fs_path = FsPath::try_from(path_name)?;\n+        let (parent, file_name) = path_resolver\n+            .lookup_unresolved_no_follow(&fs_path)?\n+            .into_parent_and_filename()?;\n+\n+        parent.new_fs_child(&file_name, InodeType::Socket, mkmod!(u+rw))\n+    })();",
+          "body": "Both good points, thanks.\n\n> Why is this a closure?\n\nIt lets the `EEXIST → EADDRINUSE` mapping apply to the whole operation rather than just `new_fs_child`. After the refactor, `EEXIST` can come from `into_parent_and_filename()` too. Mapping just `new_fs_child` would leak a raw `EEXIST` for the common already-exists case.\n\n> Also, it does not seem to preserve the original errno if the path ends with /. Is the new errno correct?\n\nYou're right that the errno changed: the old `split_dirname_and_filename` returned `EISDIR` for any trailing slash, whereas the new path returns `ENOENT` / `EADDRINUSE`. I verified the behavior against Linux 6.8:\n\n```\nbind(\"nonexist_dir/\")  -> ENOENT\nbind(\"nonexist_file/\") -> ENOENT\nbind(\"existing_dir/\")  -> EADDRINUSE\n```\n\nThe new code matches Linux for these: `ENOENT` from `into_parent_and_filename`, and `EADDRINUSE` from the mapped `EEXIST`. So the old `EISDIR` was incorrect.\n\nThere is one remaining edge case that still diverges from Linux:\n\n```\nbind(\"existing_file/\") -> Linux: EADDRINUSE,  Asterinas: ENOTDIR\n```\n\nLinux lets \"the path already exists\" (`EEXIST`) win over the trailing-slash directory requirement, so it reports `EADDRINUSE` regardless of whether the existing entry is a directory or a regular file. Our shared `lookup_from_parent` instead enforces the trailing-slash \"must be a directory\" check on the resolved tail and returns `ENOTDIR`.\n\nFixing it cleanly means letting create-style lookups defer the tail directory check to the consumer (so existence maps to `EEXIST`) while keeping `ENOTDIR` for pure lookups like `open(\"file/\")`; that touches the shared resolver and is orthogonal to this PR, so I'd prefer to fix it as a follow-up.\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-29T06:19:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/unix/ns/path.rs",
+          "line": 52,
+          "diff_hunk": "@@ -38,23 +38,24 @@ pub fn lookup_socket_file(path: &str) -> Result<Path> {\n }\n \n pub fn create_socket_file(path_name: &str) -> Result<Path> {\n-    let (parent_path_name, file_name) = path_name.split_dirname_and_filename()?;\n-\n-    let parent = {\n+    let result = (|| {\n         let current = Task::current().unwrap();\n         let fs_ref = current.as_thread_local().unwrap().borrow_fs();\n         let path_resolver = fs_ref.resolver().read();\n-        let parent_path = FsPath::try_from(parent_path_name)?;\n-        path_resolver.lookup(&parent_path)?\n-    };\n \n-    parent\n-        .new_fs_child(file_name, InodeType::Socket, mkmod!(u+rw))\n-        .map_err(|err| {\n-            if err.error() == Errno::EEXIST {\n-                Error::with_message(Errno::EADDRINUSE, \"the socket file already exists\")\n-            } else {\n-                err\n-            }\n-        })\n+        let fs_path = FsPath::try_from(path_name)?;\n+        let (parent, file_name) = path_resolver\n+            .lookup_unresolved_no_follow(&fs_path)?\n+            .into_parent_and_filename()?;\n+\n+        parent.new_fs_child(&file_name, InodeType::Socket, mkmod!(u+rw))\n+    })();",
+          "body": "Thanks for your detailed explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-29T11:06:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/unlink.rs",
+          "line": 54,
+          "diff_hunk": "@@ -27,16 +27,39 @@ pub fn sys_unlinkat(\n \n     let path_name = path_name.to_string_lossy();\n     let (dir_path, name) = {\n-        let (parent_path_name, target_name) = path_name.split_dirname_and_filename()?;\n-        let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n-        (\n-            ctx.thread_local\n-                .borrow_fs()\n-                .resolver()\n-                .read()\n-                .lookup(&fs_path)?,\n-            target_name,\n-        )\n+        let (parent_path_name, target_name) =\n+            path_name\n+                .split_dirname_and_basename()\n+                .map_err(|error| match error {\n+                    SplitPathError::PathIsEmpty => {\n+                        Error::with_message(Errno::ENOENT, \"the path is empty\")\n+                    }\n+                    SplitPathError::PathIsRoot => {\n+                        Error::with_message(Errno::EISDIR, \"the root directory cannot be unlinked\")\n+                    }\n+                })?;\n+\n+        let fs_ref = ctx.thread_local.borrow_fs();\n+        let path_resolver = fs_ref.resolver().read();\n+\n+        let parent_fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;\n+        let dir_path = path_resolver.lookup(&parent_fs_path)?;\n+\n+        // Linux resolves the full unlink path before removing the parent directory entry.\n+        // This preserves path-walk `ENOTDIR` errors for trailing slashes and dot components,\n+        // such as `file/`, `file/.`, and `file/..`, instead of collapsing the request into\n+        // unlinking an entry in the parent directory.\n+        let target = path_resolver.lookup_at_path(&dir_path, target_name)?;\n+        if target.type_() == InodeType::Dir {\n+            return_errno_with_message!(Errno::EISDIR, \"cannot unlink a directory\");",
+          "body": "Just to be clear. In case that you miss what I mean here.\r\n\r\nWhat I mean here is that we may also try to fix other methods:\r\nhttps://github.com/asterinas/asterinas/blob/9eb51bc53265d92c00181f43057b78396c03ae70/kernel/src/fs/vfs/path/mod.rs#L587-L633\r\n\r\nInstead of only addressing the `unlink` method.\r\n\r\n> To be honest, I think all check_dir_entry_mutation should be called after as_dir_dentry_or_err...\r\n\r\n(Unless, of course, you can show that we shouldn't fix them because doing so would produce incorrect error codes for corner cases.)\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-29T15:03:41Z",
+      "body": "Otherwise LGTM. Thanks for your continuous efforts.\n\nSee if @tatetian has more comments?",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 85,
+          "diff_hunk": "@@ -86,13 +80,7 @@ impl Path {\n         mode: InodeMode,\n         hard_linkability: HardLinkability,\n     ) -> Result<Self> {\n-        if self\n-            .inode()\n-            .check_permission(Permission::MAY_WRITE)\n-            .is_err()\n-        {\n-            return_errno!(Errno::EACCES);\n-        }\n+        self.check_dir_entry_mutation()?;\n         let tmp_inode = self.inode().create_tmpfile(mode, hard_linkability)?;\n         let tmp_dentry = Dentry::new_anonymous(tmp_inode, self.dentry.clone());",
+          "body": "This should accept `dir_dentry` as well. Right?\n```rust\n        let dir_dentry = self.as_dir_dentry_or_err()?;\n        self.check_dir_entry_mutation()?;\n        let tmp_inode = self.inode().create_tmpfile(mode, hard_linkability)?;\n        let tmp_dentry = Dentry::new_anonymous(tmp_inode, &dir_dentry);\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-30T02:08:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 85,
+          "diff_hunk": "@@ -86,13 +80,7 @@ impl Path {\n         mode: InodeMode,\n         hard_linkability: HardLinkability,\n     ) -> Result<Self> {\n-        if self\n-            .inode()\n-            .check_permission(Permission::MAY_WRITE)\n-            .is_err()\n-        {\n-            return_errno!(Errno::EACCES);\n-        }\n+        self.check_dir_entry_mutation()?;\n         let tmp_inode = self.inode().create_tmpfile(mode, hard_linkability)?;\n         let tmp_dentry = Dentry::new_anonymous(tmp_inode, self.dentry.clone());",
+          "body": "The caller already rejects non-directories before calling it, so `as_dir_dentry_or_err` is not required for correctness.\r\nhttps://github.com/asterinas/asterinas/blob/56bf21533b4278663e817b124f4dc9f4afcdc7d5/kernel/src/syscall/open.rs#L140-L145"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-30T02:51:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 85,
+          "diff_hunk": "@@ -86,13 +80,7 @@ impl Path {\n         mode: InodeMode,\n         hard_linkability: HardLinkability,\n     ) -> Result<Self> {\n-        if self\n-            .inode()\n-            .check_permission(Permission::MAY_WRITE)\n-            .is_err()\n-        {\n-            return_errno!(Errno::EACCES);\n-        }\n+        self.check_dir_entry_mutation()?;\n         let tmp_inode = self.inode().create_tmpfile(mode, hard_linkability)?;\n         let tmp_dentry = Dentry::new_anonymous(tmp_inode, self.dentry.clone());",
+          "body": "Yes. On the other hand, from an API design perspective, it would be better to:\r\n 1. have the `Path::create_tmpfile` function check if the path refers to a directory instead of relying on the system call layer. I don't foresee any problems arising if we remove the (redundant) system call layer.\r\n 2. have the `Dentry::new_anonymous` function accept a `DirDentry` so that it ensures the directory check has been performed by the caller. It does not make sense to create a (anonymous) dentry under a normal file.\r\n\r\nHowever, this is mostly an existing problem. Feel free to close this thread if you think that adjusting the API is outside the scope of this PR."
+        }
+      ]
+    }
+  ]
+}

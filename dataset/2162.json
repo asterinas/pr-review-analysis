@@ -1,0 +1,571 @@
+{
+  "number": 2162,
+  "title": "Add the `mremap` system call",
+  "url": "https://github.com/asterinas/asterinas/pull/2162",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-06-12T16:07:30Z",
+  "merged_at": "2025-06-21T08:18:10Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-15T03:09:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "docs/src/kernel/linux-compatibility.md",
+          "line": 48,
+          "diff_hunk": "@@ -45,7 +45,7 @@ provided by Linux on x86-64 architecture.\n | 22      | pipe             | ✅              |\n | 23      | select           | ✅              |\n | 24      | sched_yield      | ✅              |\n-| 25      | mremap           | ❌              |\n+| 25      | mremap           | ✅              |",
+          "body": "In this file, you can also update the total count of syscalls implemented. Just search for `✅` occurrences."
+        },
+        {
+          "path": "kernel/src/syscall/mremap.rs",
+          "line": 59,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+\n+use super::SyscallReturn;\n+use crate::{\n+    prelude::*,\n+    vm::vmar::{is_intersected, is_userspace_vaddr, MremapFlags},\n+};\n+\n+pub fn sys_mremap(\n+    old_addr: Vaddr,\n+    old_size: usize,\n+    new_size: usize,\n+    flags: i32,\n+    new_addr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let flags = MremapFlags::from_bits(flags).ok_or(Errno::EINVAL)?;\n+    debug!(\n+        \"mremap: old_addr = 0x{:x}, old_size = {}, new_size = {}, flags = {:?}, new_addr = 0x{:x}\",\n+        old_addr, old_size, new_size, flags, new_addr,\n+    );\n+\n+    if old_addr % PAGE_SIZE != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `old_addr` must be page-aligned\");\n+    }\n+    if new_size == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `new_size` cannot be zero\");\n+    }\n+\n+    let old_size = old_size.align_up(PAGE_SIZE);\n+    let old_range = old_addr..old_addr.checked_add(old_size).ok_or(Errno::EINVAL)?;\n+    let new_size = new_size.align_up(PAGE_SIZE);\n+    if flags.contains(MremapFlags::MREMAP_FIXED) {\n+        let new_range = new_addr..new_addr.checked_add(new_size).ok_or(Errno::EINVAL)?;\n+        if new_addr % PAGE_SIZE != 0\n+            || !is_userspace_vaddr(new_addr)\n+            || !is_userspace_vaddr(new_range.end)\n+        {\n+            return_errno_with_message!(Errno::EINVAL, \"mremap: invalid fixed addr\");\n+        }\n+        if is_intersected(&old_range, &new_range) {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"mremap: the new range overlaps with the old one\"\n+            );\n+        }\n+        if !flags.contains(MremapFlags::MREMAP_MAYMOVE) {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"mremap: `MREMAP_FIXED` specified without also specifying `MREMAP_MAYMOVE`\"\n+            );\n+        }\n+    }\n+\n+    // TODO: Add support for `MREMAP_DONTUNMAP` when we need to support `userfaultfd`.\n+    if flags.contains(MremapFlags::MREMAP_DONTUNMAP) {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `MREMAP_DONTUNMAP` is not supported\");",
+          "body": "`ENOSYS` may be better?"
+        },
+        {
+          "path": "kernel/src/syscall/mremap.rs",
+          "line": 47,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+\n+use super::SyscallReturn;\n+use crate::{\n+    prelude::*,\n+    vm::vmar::{is_intersected, is_userspace_vaddr, MremapFlags},\n+};\n+\n+pub fn sys_mremap(\n+    old_addr: Vaddr,\n+    old_size: usize,\n+    new_size: usize,\n+    flags: i32,\n+    new_addr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let flags = MremapFlags::from_bits(flags).ok_or(Errno::EINVAL)?;\n+    debug!(\n+        \"mremap: old_addr = 0x{:x}, old_size = {}, new_size = {}, flags = {:?}, new_addr = 0x{:x}\",\n+        old_addr, old_size, new_size, flags, new_addr,\n+    );\n+\n+    if old_addr % PAGE_SIZE != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `old_addr` must be page-aligned\");\n+    }\n+    if new_size == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `new_size` cannot be zero\");\n+    }\n+\n+    let old_size = old_size.align_up(PAGE_SIZE);",
+          "body": "https://man7.org/linux/man-pages/man2/mremap.2.html\r\n\r\nWe should return `EINVAL` if the old size is not aligned.\r\n\r\nAlso, check if the [gvisor test](https://github.com/asterinas/asterinas/blob/b605bed5764ec21ec847f0357ed564329f165762/test/syscall_test/gvisor/Makefile#L8) is available for testing such things."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 505,
+          "diff_hunk": "@@ -410,9 +411,122 @@ impl Vmar_ {\n         Ok(())\n     }\n \n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)",
+          "body": "Have we handled the case where `old_mapping_addr` < `old_range.start`? I don't see the specification of such a case. Should we\r\n - split the mapping to move only the covered range (I guess this is the right way);\r\n - or `EINVAL`;\r\n - or move the entire mapping?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-15T03:53:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mremap.rs",
+          "line": 47,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+\n+use super::SyscallReturn;\n+use crate::{\n+    prelude::*,\n+    vm::vmar::{is_intersected, is_userspace_vaddr, MremapFlags},\n+};\n+\n+pub fn sys_mremap(\n+    old_addr: Vaddr,\n+    old_size: usize,\n+    new_size: usize,\n+    flags: i32,\n+    new_addr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let flags = MremapFlags::from_bits(flags).ok_or(Errno::EINVAL)?;\n+    debug!(\n+        \"mremap: old_addr = 0x{:x}, old_size = {}, new_size = {}, flags = {:?}, new_addr = 0x{:x}\",\n+        old_addr, old_size, new_size, flags, new_addr,\n+    );\n+\n+    if old_addr % PAGE_SIZE != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `old_addr` must be page-aligned\");\n+    }\n+    if new_size == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `new_size` cannot be zero\");\n+    }\n+\n+    let old_size = old_size.align_up(PAGE_SIZE);",
+          "body": "> We should return `EINVAL` if the old size is not aligned.\r\n\r\nI did not find this requirement in the specification. It only states that `old_address` has to be page aligned.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-15T04:00:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 505,
+          "diff_hunk": "@@ -410,9 +411,122 @@ impl Vmar_ {\n         Ok(())\n     }\n \n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)",
+          "body": "The case dose not appear in the specification. However, it appears in the LTP test `mremap06`:\r\n\r\nhttps://github.com/linux-test-project/ltp/blob/bf9589d5bdeef15b3dbb03f896793306552d0d0f/testcases/kernel/syscalls/mremap/mremap06.c#L70-L75\r\n\r\nWe should \r\n\r\n> split the mapping to move only the covered range (I guess this is the right way);\r\n\r\nto pass this test."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-16T03:10:42Z",
+      "body": "Good job!",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 514,
+          "diff_hunk": "@@ -410,9 +411,122 @@ impl Vmar_ {\n         Ok(())\n     }\n \n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"",
+          "body": "> You can also get EFAULT even if there exist mappings that cover the whole address space requested, but those mappings are of different types. \r\n\r\nBased on the manual page, I think it is OK that the range includes several mappings which have the same type. e.g., several mappings that be split from a single mapping due to `protect` instruction."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 528,
+          "diff_hunk": "@@ -410,9 +411,122 @@ impl Vmar_ {\n         Ok(())\n     }\n \n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"\n+            );\n+        };\n+\n+        if !flags.contains(MremapFlags::MREMAP_FIXED) {\n+            if new_size == old_size {\n+                return Ok(old_range.start);\n+            }\n+            if !flags.contains(MremapFlags::MREMAP_MAYMOVE) || new_size < old_size {\n+                // FIXME: According to <https://man7.org/linux/man-pages/man2/mremap.2.html>,\n+                // if the `MREMAP_MAYMOVE` flag is not set, and the mapping cannot\n+                // be expanded at the current `Vaddr`, we should return an `ENOMEM`.\n+                // However, `resize_mapping` returns a `EACCES` in this case.\n+                self.resize_mapping(old_range.start, old_size, new_size, Some(inner))?;\n+                return Ok(old_range.start);\n+            }\n+        }\n+\n+        let vmspace = self.vm_space();\n+\n+        // Create a new `VmMapping` that does not overlap with the old one.\n+        let mut rss_delta = RssDelta::new();\n+        let new_range = {\n+            if flags.contains(MremapFlags::MREMAP_FIXED) {\n+                inner.alloc_free_region_exact_truncate(\n+                    vmspace,\n+                    new_addr,\n+                    new_size,\n+                    &mut rss_delta,\n+                )?\n+            } else {\n+                inner.alloc_free_region(new_size, PAGE_SIZE)?\n+            }\n+        };\n+        let old_mapping = {\n+            let vm_mapping = inner.remove(&old_mapping_addr).unwrap();\n+            let (left, old_mapping, right) = vm_mapping.split_range(&old_range)?;\n+            if let Some(left) = left {\n+                inner.insert(left);\n+            }\n+            if let Some(right) = right {\n+                inner.insert(right);\n+            }\n+            if new_size < old_size {\n+                let (old_mapping, taken) = old_mapping.split(old_range.start + new_size)?;\n+                rss_delta.add(taken.rss_type(), -(taken.unmap(vmspace)? as isize));\n+                old_size = new_size;\n+                old_range = old_range.start..(old_range.start + old_size);\n+                old_mapping\n+            } else {\n+                old_mapping\n+            }\n+        };\n+        self.add_rss_delta(rss_delta);\n+        // Now we can ensure that `new_size >= old_size`.\n+        let new_mapping = old_mapping.new_fork_at(new_range.start)?;\n+        inner.insert(new_mapping.enlarge(new_size - old_size));\n+\n+        // Move the mapping.\n+        let preempt_guard = disable_preempt();\n+        let total_range = old_range.start.min(new_range.start)..old_range.end.max(new_range.end);\n+        let mut cursor = vmspace.cursor_mut(&preempt_guard, &total_range).unwrap();\n+        let mut current_offset = 0;\n+        cursor.jump(old_range.start).unwrap();\n+        while let Some(mapped_va) = cursor.find_next(old_size - current_offset) {\n+            let (va, Some((frame, prop))) = cursor.query().unwrap() else {\n+                panic!(\"Found mapped page but query failed\");\n+            };\n+            debug_assert_eq!(mapped_va, va.start);\n+            cursor.unmap(PAGE_SIZE);\n+\n+            let offset = mapped_va - old_range.start;\n+            cursor.jump(new_range.start + offset).unwrap();\n+            cursor.map(frame, prop);\n+\n+            current_offset = offset + PAGE_SIZE;\n+            cursor.jump(old_range.start + current_offset).unwrap();\n+        }\n+        cursor.flusher().dispatch_tlb_flush();\n+        cursor.flusher().sync_tlb_flush();\n+\n+        Ok(new_range.start)\n+    }\n+\n     // Split and unmap the found mapping if resize smaller.\n     // Enlarge the last mapping if resize larger.\n-    fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n+    fn resize_mapping(\n+        &self,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        inner_guard: Option<RwMutexWriteGuard<VmarInner>>,",
+          "body": "It feels a bit ugly. I think we can extract the operations on inner and move them into `VmarInner`, accepting `&mut self` to avoid parameter passing like this."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-16T03:36:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mremap.rs",
+          "line": 47,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+\n+use super::SyscallReturn;\n+use crate::{\n+    prelude::*,\n+    vm::vmar::{is_intersected, is_userspace_vaddr, MremapFlags},\n+};\n+\n+pub fn sys_mremap(\n+    old_addr: Vaddr,\n+    old_size: usize,\n+    new_size: usize,\n+    flags: i32,\n+    new_addr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let flags = MremapFlags::from_bits(flags).ok_or(Errno::EINVAL)?;\n+    debug!(\n+        \"mremap: old_addr = 0x{:x}, old_size = {}, new_size = {}, flags = {:?}, new_addr = 0x{:x}\",\n+        old_addr, old_size, new_size, flags, new_addr,\n+    );\n+\n+    if old_addr % PAGE_SIZE != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `old_addr` must be page-aligned\");\n+    }\n+    if new_size == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `new_size` cannot be zero\");\n+    }\n+\n+    let old_size = old_size.align_up(PAGE_SIZE);",
+          "body": "Oh sorry. My mistake."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-16T04:02:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 514,
+          "diff_hunk": "@@ -410,9 +411,122 @@ impl Vmar_ {\n         Ok(())\n     }\n \n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"",
+          "body": "I think this “type” includes properties such as permissions. In Linux, if we `mmap` two pages as read-write, then `mprotect` the second page to be read-only, and later `mremap` the entire two-page region, we will get an `EFAULT`.\r\n\r\n\r\ne.g., the following code\r\n```c\r\nint main() {\r\n    const size_t PAGE_SIZE = sysconf(_SC_PAGESIZE);\r\n    const size_t LENGTH = 2 * PAGE_SIZE;\r\n\r\n    void *addr = mmap(NULL, LENGTH, PROT_READ | PROT_WRITE,\r\n                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\r\n    if (addr == MAP_FAILED) {\r\n        perror(\"mmap\");\r\n        exit(1);\r\n    }\r\n    printf(\"Original address: %p\\n\", addr);\r\n\r\n    strcpy((char *)addr, \"Hello on page 1\");\r\n    strcpy((char *)addr + PAGE_SIZE, \"Hello on page 2\");\r\n\r\n    if (mprotect((char *)addr + PAGE_SIZE, PAGE_SIZE, PROT_READ) != 0) {\r\n        perror(\"mprotect\");\r\n        exit(1);\r\n    }\r\n    printf(\"Second page set to read-only.\\n\");\r\n\r\n    void *new_addr = mmap(NULL, LENGTH, PROT_NONE,\r\n                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\r\n    if (new_addr == MAP_FAILED) {\r\n        perror(\"mmap new_addr\");\r\n        exit(1);\r\n    }\r\n    printf(\"New fixed target address: %p\\n\", new_addr);\r\n\r\n    void *remapped = mremap(addr, LENGTH, LENGTH,\r\n                            MREMAP_MAYMOVE | MREMAP_FIXED, new_addr);\r\n    if (remapped == MAP_FAILED) {\r\n        perror(\"mremap\");\r\n        exit(1);\r\n    }\r\n    printf(\"Remapped to: %p\\n\", remapped);\r\n\r\n    printf(\"Page 1 content: %s\\n\", (char *)remapped);\r\n    printf(\"Page 2 content: %s\\n\", (char *)remapped + PAGE_SIZE);\r\n\r\n    munmap(remapped, LENGTH);\r\n    return 0;\r\n}\r\n```\r\ngets \r\n```bash\r\nvvsv@vvsv-XiaoXin:~/TMP$ ./tmp\r\nOriginal address: 0x7d9038cb4000\r\nSecond page set to read-only.\r\nNew fixed target address: 0x7d9038cb2000\r\nmremap: Bad address\r\n```\r\non Linux.\r\n\r\nSince we do not split `VmMapping`s for no reason, I think it’s sufficient to directly check whether the given range lies within a single `VmMapping`.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-16T06:55:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 514,
+          "diff_hunk": "@@ -410,9 +411,122 @@ impl Vmar_ {\n         Ok(())\n     }\n \n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"",
+          "body": "> I think this “type” includes properties such as permissions.\r\n\r\nThanks for your example! This makes sense.\r\n\r\n> Since we do not split VmMappings for no reason, I think it’s sufficient to directly check whether the given range lies within a single VmMapping.\r\n\r\nHowever, we can map two mappings with the same \"type\" continuously, right? e.g.\r\n```c\r\n   addr0 = mmap(NULL, 2 * page_size, PROT_READ | PROT_WRITE,\r\n                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\r\n   munmap(addr0, 2 * size);\r\n\r\n   addr1 = mmap(addr0, page_size, PROT_READ | PROT_WRITE,\r\n\t\tMAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\r\n\r\n   addr2 = mmap(addr1 + page_size, page_size, PROT_READ | PROT_WRITE,\r\n                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);\r\n```\r\n\r\nI tried this in Linux, and `mremap` can work successfully. \r\n\r\nI do not sure whether there is an auto-merge mechanism in Linux for two continuous mappings, but for now we do not have such mechanism, so I think we should handle this situation.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-16T07:39:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 514,
+          "diff_hunk": "@@ -410,9 +411,122 @@ impl Vmar_ {\n         Ok(())\n     }\n \n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"",
+          "body": "> I do not sure whether there is an auto-merge mechanism in Linux for two continuous mappings\r\n\r\nLinux does have such a mechanism:\r\n\r\nhttps://github.com/torvalds/linux/blob/e04c78d86a9699d136910cfc0bdcf01087e3267e/mm/vma.c#L775-L806\r\n\r\nHow about adding a `FIXME` here, and add this auto-merge mechanism for Asterinas in a new PR? I will take this job."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-16T08:01:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 514,
+          "diff_hunk": "@@ -410,9 +411,122 @@ impl Vmar_ {\n         Ok(())\n     }\n \n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"",
+          "body": "> How about adding a FIXME here, and add this auto-merge mechanism for Asterinas in a new PR? I will take this job.\r\n\r\nI think it is acceptable since this is a corner case in a sense."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-17T08:51:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 332,
+          "diff_hunk": "@@ -277,6 +277,54 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    // Split and unmap the found mapping if resize smaller.\n+    // Enlarge the last mapping if resize larger.\n+    fn resize_mapping(",
+          "body": "Suggest:\r\n```rust \r\n/// Splits and unmaps...\r\n/// Enlarges...\r\n```\r\n\r\nor remove this document directly since this is an private method and we have a detailed one in `Vmar::resize_mapping`\r\n\r\nThe same suggestion to `resize_mapping` in `Vmar_`\r\n"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 517,
+          "diff_hunk": "@@ -427,38 +475,131 @@ impl Vmar_ {\n     // Split and unmap the found mapping if resize smaller.\n     // Enlarge the last mapping if resize larger.\n     fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n+        let mut rss_delta = RssDelta::new();\n+        self.inner.write().resize_mapping(\n+            &self.vm_space,\n+            map_addr,\n+            old_size,\n+            new_size,\n+            &mut rss_delta,\n+        )?;\n+        self.add_rss_delta(rss_delta);\n+        Ok(())\n+    }\n \n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n-        }\n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+        let mut rss_delta = RssDelta::new();\n \n-        if new_size == old_size {\n-            return Ok(());\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            // FIXME: In Linux, two adjacent mappings created by `mmap` with\n+            // identical properties can be `mremap`ed together. Fix this by\n+            // adding an auto-merge mechanism for adjacent `VmMapping`s.\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"\n+            );\n+        };\n+\n+        if !flags.contains(MremapFlags::MREMAP_FIXED) {\n+            if new_size == old_size {\n+                return Ok(old_range.start);\n+            }\n+            if !flags.contains(MremapFlags::MREMAP_MAYMOVE) || new_size < old_size {\n+                // FIXME: According to <https://man7.org/linux/man-pages/man2/mremap.2.html>,\n+                // if the `MREMAP_MAYMOVE` flag is not set, and the mapping cannot\n+                // be expanded at the current `Vaddr`, we should return an `ENOMEM`.\n+                // However, `resize_mapping` returns a `EACCES` in this case.\n+                inner.resize_mapping(\n+                    &self.vm_space,\n+                    old_range.start,\n+                    old_size,\n+                    new_size,\n+                    &mut rss_delta,\n+                )?;",
+          "body": "call `self.add_rss_delta(rss_delta);` here?\r\n\r\n---\r\nThe following is out of the scope of this PR, and we can improve it in the future:\r\n\r\nI think we should find a better place to put `add_rss_delta` instruction, or users may easily forget to do this.\r\n\r\nI think we can do this:\r\n```rust \r\nstruct RssDelta<'a> {\r\n    inner: [isize; NUM_RSS_COUNTERS],\r\n    operated_vmar: &'a Vmar_,\r\n}\r\n\r\nimpl<'a> Drop for RssDelta<'a> {\r\n    fn drop(&mut self) {\r\n        operated_vmar.add_rss_delta(&self);\r\n    }\r\n}\r\n```\r\n\r\nand we had better to align the lifetime of `RssDelta` with that of `RwLockWriteGuard<VmarInner>` to maintain atomicity of modifications. One solution I've considered is introducing a `VmarInnerHandler`\r\n```rust\r\nstruct VmarInnerHandler<'a> {\r\n    inner: RwLockWriteGuard<VmarInner, 'a>,\r\n    rss_delta: RssDelta<'a>,\r\n}\r\n```\r\nWhat do you think? Is it necessary?\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-17T09:17:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 517,
+          "diff_hunk": "@@ -427,38 +475,131 @@ impl Vmar_ {\n     // Split and unmap the found mapping if resize smaller.\n     // Enlarge the last mapping if resize larger.\n     fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n+        let mut rss_delta = RssDelta::new();\n+        self.inner.write().resize_mapping(\n+            &self.vm_space,\n+            map_addr,\n+            old_size,\n+            new_size,\n+            &mut rss_delta,\n+        )?;\n+        self.add_rss_delta(rss_delta);\n+        Ok(())\n+    }\n \n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n-        }\n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+        let mut rss_delta = RssDelta::new();\n \n-        if new_size == old_size {\n-            return Ok(());\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            // FIXME: In Linux, two adjacent mappings created by `mmap` with\n+            // identical properties can be `mremap`ed together. Fix this by\n+            // adding an auto-merge mechanism for adjacent `VmMapping`s.\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"\n+            );\n+        };\n+\n+        if !flags.contains(MremapFlags::MREMAP_FIXED) {\n+            if new_size == old_size {\n+                return Ok(old_range.start);\n+            }\n+            if !flags.contains(MremapFlags::MREMAP_MAYMOVE) || new_size < old_size {\n+                // FIXME: According to <https://man7.org/linux/man-pages/man2/mremap.2.html>,\n+                // if the `MREMAP_MAYMOVE` flag is not set, and the mapping cannot\n+                // be expanded at the current `Vaddr`, we should return an `ENOMEM`.\n+                // However, `resize_mapping` returns a `EACCES` in this case.\n+                inner.resize_mapping(\n+                    &self.vm_space,\n+                    old_range.start,\n+                    old_size,\n+                    new_size,\n+                    &mut rss_delta,\n+                )?;",
+          "body": "> call `self.add_rss_delta(rss_delta);` here?\r\n\r\nThe following operations (allocating a free region and unmapping part of the old mapping) will also change the RSS. The RSS delta will be added to self after all these operations are done.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/39c6f3b0b6357775bde180a47f2388864f00c2c6/kernel/src/vm/vmar/mod.rs#L563-L573\r\n\r\n---\r\n\r\n> I think we should find a better place to put `add_rss_delta` instruction, or users may easily forget to do this.\r\n\r\nActually, I’ve also noticed this issue and fixed it. I will open a new PR after this one is merged. Currently, I’m using the following implementation:\r\n\r\n```rust\r\npub struct RssDelta<'a> {\r\n    delta: [isize; NUM_RSS_COUNTERS],\r\n    drop_callback: Box<dyn Fn(RssType, isize) + 'a>,\r\n}\r\n\r\nimpl<'a> RssDelta<'a> {\r\n    pub(self) fn new<F>(drop_callback: F) -> Self\r\n    where\r\n        F: Fn(RssType, isize) + 'a,\r\n    {\r\n        Self {\r\n            delta: [0; NUM_RSS_COUNTERS],\r\n            drop_callback: Box::new(drop_callback),\r\n        }\r\n    }\r\n\r\n    pub(super) fn add(&mut self, rss_type: RssType, increment: isize) {\r\n        self.delta[rss_type as usize] += increment;\r\n    }\r\n\r\n    fn get(&self, rss_type: RssType) -> isize {\r\n        self.delta[rss_type as usize]\r\n    }\r\n}\r\n\r\nimpl<'a> Drop for RssDelta<'a> {\r\n    fn drop(&mut self) {\r\n        for i in 0..NUM_RSS_COUNTERS {\r\n            let rss_type = RssType::try_from(i as u32).unwrap();\r\n            let delta = self.get(rss_type);\r\n            (self.drop_callback)(rss_type, delta);\r\n        }\r\n    }\r\n}\r\n```\r\nThe `Vmar`s can create a `RssDelta` like this:\r\n\r\n```rust\r\nlet mut rss_delta = RssDelta::new(|rss_type, val| self.add_rss_counter(rss_type, val));\r\n```\r\n\r\nDo you think this implementation is appropriate?\r\n\r\n---\r\n\r\n\r\n> and we had better to align the lifetime of `RssDelta` with that of `RwLockWriteGuard<VmarInner>` to maintain atomicity of modifications.\r\n\r\nI don't think that's necessary, because the RSS count is indeed an imprecise CPU-local counter. I think we don't need to ensure strict synchronization between updating RSS count and `VmarInner`. Additionally, updating the RSS count doesn't necessarily require holding a `RwLockWriteGuard<VmarInner>` —— for example, during page fault handling, we only hold a `RwLockReadGuard<VmarInner>`.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-17T09:37:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 517,
+          "diff_hunk": "@@ -427,38 +475,131 @@ impl Vmar_ {\n     // Split and unmap the found mapping if resize smaller.\n     // Enlarge the last mapping if resize larger.\n     fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n+        let mut rss_delta = RssDelta::new();\n+        self.inner.write().resize_mapping(\n+            &self.vm_space,\n+            map_addr,\n+            old_size,\n+            new_size,\n+            &mut rss_delta,\n+        )?;\n+        self.add_rss_delta(rss_delta);\n+        Ok(())\n+    }\n \n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n-        }\n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+        let mut rss_delta = RssDelta::new();\n \n-        if new_size == old_size {\n-            return Ok(());\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            // FIXME: In Linux, two adjacent mappings created by `mmap` with\n+            // identical properties can be `mremap`ed together. Fix this by\n+            // adding an auto-merge mechanism for adjacent `VmMapping`s.\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"\n+            );\n+        };\n+\n+        if !flags.contains(MremapFlags::MREMAP_FIXED) {\n+            if new_size == old_size {\n+                return Ok(old_range.start);\n+            }\n+            if !flags.contains(MremapFlags::MREMAP_MAYMOVE) || new_size < old_size {\n+                // FIXME: According to <https://man7.org/linux/man-pages/man2/mremap.2.html>,\n+                // if the `MREMAP_MAYMOVE` flag is not set, and the mapping cannot\n+                // be expanded at the current `Vaddr`, we should return an `ENOMEM`.\n+                // However, `resize_mapping` returns a `EACCES` in this case.\n+                inner.resize_mapping(\n+                    &self.vm_space,\n+                    old_range.start,\n+                    old_size,\n+                    new_size,\n+                    &mut rss_delta,\n+                )?;",
+          "body": "> The following operations (allocating a free region and unmapping part of the old mapping) will also change the RSS. The RSS delta will be added to self after all these operations are done.\r\n\r\nBut the method will return at line 537 and cannot reach line 573?\r\n\r\n> Do you think this implementation is appropriate?\r\n\r\nThis method aligns with mine. I think it's right to handle it using the RAII mechanism. \r\n\r\nIf passing a reference like I did, would that work? Could there be different operations needed during `drop`? It feels like it could save some overhead from `Box::new` if only storing a `&'a Vmar_`.\r\n\r\n> I don't think that's necessary, because the RSS count is indeed an imprecise CPU-local counter. I think we don't need to ensure strict synchronization between updating RSS count and VmarInner. Additionally, updating the RSS count doesn't necessarily require holding a RwLockWriteGuard<VmarInner> —— for example, during page fault handling, we only hold a RwLockReadGuard<VmarInner>.\r\n\r\nThanks for your explanation! This makes sense to me."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-17T09:59:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 517,
+          "diff_hunk": "@@ -427,38 +475,131 @@ impl Vmar_ {\n     // Split and unmap the found mapping if resize smaller.\n     // Enlarge the last mapping if resize larger.\n     fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n+        let mut rss_delta = RssDelta::new();\n+        self.inner.write().resize_mapping(\n+            &self.vm_space,\n+            map_addr,\n+            old_size,\n+            new_size,\n+            &mut rss_delta,\n+        )?;\n+        self.add_rss_delta(rss_delta);\n+        Ok(())\n+    }\n \n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n-        }\n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+        let mut rss_delta = RssDelta::new();\n \n-        if new_size == old_size {\n-            return Ok(());\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            // FIXME: In Linux, two adjacent mappings created by `mmap` with\n+            // identical properties can be `mremap`ed together. Fix this by\n+            // adding an auto-merge mechanism for adjacent `VmMapping`s.\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"\n+            );\n+        };\n+\n+        if !flags.contains(MremapFlags::MREMAP_FIXED) {\n+            if new_size == old_size {\n+                return Ok(old_range.start);\n+            }\n+            if !flags.contains(MremapFlags::MREMAP_MAYMOVE) || new_size < old_size {\n+                // FIXME: According to <https://man7.org/linux/man-pages/man2/mremap.2.html>,\n+                // if the `MREMAP_MAYMOVE` flag is not set, and the mapping cannot\n+                // be expanded at the current `Vaddr`, we should return an `ENOMEM`.\n+                // However, `resize_mapping` returns a `EACCES` in this case.\n+                inner.resize_mapping(\n+                    &self.vm_space,\n+                    old_range.start,\n+                    old_size,\n+                    new_size,\n+                    &mut rss_delta,\n+                )?;",
+          "body": "> But the method will return at line 537 and cannot reach line 573?\r\n\r\nYes, it is a problem. Other methods have the same issue, e.g., `remove_mapping` might return early due to an `Err` without calling `add_rss_delta`. We can fix this by updating the RSS when dropping `RssDelta`. How about directly `impl Drop for RssDelta` in this PR to fix this issue?\r\n\r\n\r\n```rust\r\n    pub fn remove_mapping(&self, range: Range<usize>) -> Result<()> {\r\n        let mut inner = self.inner.write();\r\n        let mut rss_delta = RssDelta::new();\r\n        inner.alloc_free_region_exact_truncate(\r\n            &self.vm_space,\r\n            range.start,\r\n            range.len(),\r\n            &mut rss_delta,\r\n        )?;\r\n        self.add_rss_delta(rss_delta);\r\n        Ok(())\r\n    }\r\n```\r\n\r\n> If passing a reference like I did, would that work?  \r\n\r\nThanks for your advice! It works. I will use this implementation to save the overhead."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-17T10:03:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 517,
+          "diff_hunk": "@@ -427,38 +475,131 @@ impl Vmar_ {\n     // Split and unmap the found mapping if resize smaller.\n     // Enlarge the last mapping if resize larger.\n     fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n+        let mut rss_delta = RssDelta::new();\n+        self.inner.write().resize_mapping(\n+            &self.vm_space,\n+            map_addr,\n+            old_size,\n+            new_size,\n+            &mut rss_delta,\n+        )?;\n+        self.add_rss_delta(rss_delta);\n+        Ok(())\n+    }\n \n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n-        }\n+    /// Remaps a mapping from `old_range` to a new size.\n+    ///\n+    /// Returns the address of the new mapping.\n+    pub fn remap(\n+        &self,\n+        old_range: Range<usize>,\n+        new_size: usize,\n+        flags: MremapFlags,\n+        new_addr: Vaddr,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_range;\n+        let mut old_size = old_range.end - old_range.start;\n+        let mut inner = self.inner.write();\n+        let mut rss_delta = RssDelta::new();\n \n-        if new_size == old_size {\n-            return Ok(());\n+        let old_mapping_addr = if let Some(vm_mapping) = inner\n+            .vm_mappings\n+            .find_one(&old_range.start)\n+            .filter(|vm_mapping| vm_mapping.map_end() >= old_range.end)\n+        {\n+            vm_mapping.map_to_addr()\n+        } else {\n+            // FIXME: In Linux, two adjacent mappings created by `mmap` with\n+            // identical properties can be `mremap`ed together. Fix this by\n+            // adding an auto-merge mechanism for adjacent `VmMapping`s.\n+            return_errno_with_message!(\n+                Errno::EFAULT,\n+                \"remap: the old range must lie in a single mapping\"\n+            );\n+        };\n+\n+        if !flags.contains(MremapFlags::MREMAP_FIXED) {\n+            if new_size == old_size {\n+                return Ok(old_range.start);\n+            }\n+            if !flags.contains(MremapFlags::MREMAP_MAYMOVE) || new_size < old_size {\n+                // FIXME: According to <https://man7.org/linux/man-pages/man2/mremap.2.html>,\n+                // if the `MREMAP_MAYMOVE` flag is not set, and the mapping cannot\n+                // be expanded at the current `Vaddr`, we should return an `ENOMEM`.\n+                // However, `resize_mapping` returns a `EACCES` in this case.\n+                inner.resize_mapping(\n+                    &self.vm_space,\n+                    old_range.start,\n+                    old_size,\n+                    new_size,\n+                    &mut rss_delta,\n+                )?;",
+          "body": "> How about directly impl Drop for RssDelta in this PR to fix this issue?\r\n\r\nI agree, it would be appropriate to address this in the current PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-17T11:10:19Z",
+      "body": "LGTM! Thanks for your contribution. Let's wait for @junyang-zh to see if he has other comments.",
+      "comments": []
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-18T02:53:06Z",
+      "body": "LGTM! Just a few minor issues.\r\n\r\nI'm not familiar with the details of mremap, so let @junyang-zh or @cchanging perform the final check.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 281,
+          "diff_hunk": "@@ -277,6 +277,54 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if resize smaller.",
+          "body": "if resize smaller -> if the new size is smaller."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 1100,
+          "diff_hunk": "@@ -928,19 +1055,43 @@ pub enum RssType {\n \n const NUM_RSS_COUNTERS: usize = 2;\n \n-struct RssDelta([isize; NUM_RSS_COUNTERS]);\n+pub struct RssDelta<'a> {\n+    delta: [isize; NUM_RSS_COUNTERS],\n+    operated_vmar: &'a Vmar_,\n+}\n+\n+impl<'a> RssDelta<'a> {\n+    pub(self) fn new(operated_vmar: &'a Vmar_) -> Self {",
+          "body": "Removes the unused `pub(self)` visibility, as it appears that `pub(self)` functions identically to its absence.\r\n\r\nCan the visibility of the `struct RssDelta` also be changed from `pub` to `pub(super)`?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 487,
+          "diff_hunk": "@@ -413,52 +460,142 @@ impl Vmar_ {\n \n     pub fn remove_mapping(&self, range: Range<usize>) -> Result<()> {\n         let mut inner = self.inner.write();\n-        let mut rss_delta = RssDelta::new();\n+        let mut rss_delta = RssDelta::new(self);\n         inner.alloc_free_region_exact_truncate(\n             &self.vm_space,\n             range.start,\n             range.len(),\n             &mut rss_delta,\n         )?;\n-        self.add_rss_delta(rss_delta);\n         Ok(())\n     }\n \n-    // Split and unmap the found mapping if resize smaller.\n-    // Enlarge the last mapping if resize larger.\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n     fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n+        let mut rss_delta = RssDelta::new(self);\n+        self.inner.write().resize_mapping(\n+            &self.vm_space,\n+            map_addr,\n+            old_size,\n+            new_size,\n+            &mut rss_delta,\n+        )?;\n+        Ok(())\n+    }\n \n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n-        }\n+    /// Remaps a mapping from `old_range` to a new size.",
+          "body": "The phrase \"from A to B\" implies that A and B should refer to the same type of entity; if A is a range, then B should also be a range.\r\n\r\nI suggest refactoring it to \"from `old_range` to `old_range.start..old_range.start+new_size`.\"\r\n "
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 344,
+          "diff_hunk": "@@ -332,19 +336,18 @@ impl VmMapping {\n         );\n \n         let vm_perms = self.perms - VmPerms::WRITE;\n-        let mut rss_increment: usize = 0;\n \n         'retry: loop {\n             let preempt_guard = disable_preempt();\n \n             let mut cursor = match vm_space.cursor_mut(&preempt_guard, &(start_addr..end_addr)) {\n                 Ok(cursor) => cursor,\n                 Err(e) => {\n-                    return (rss_increment, Err(e.into()));\n+                    return Err(e.into());\n                 }\n             };\n \n-            let rss_increment_ref = &mut rss_increment;\n+            let rss_delta_ref = &mut rss_delta;",
+          "body": "Since `rss_delta` is already behind a mutable reference, there is no need to create another mutable reference.\r\n\r\nTherefore, you can simply remove line 350 and change line 323 to `rss_delta: &mut RssDelta`."
+        },
+        {
+          "path": "test/apps/mmap/mmap_and_mremap.c",
+          "line": 2,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+",
+          "body": "This test does not appear to be currently included in the CI. You should also add this test to `test/apps/scripts/process.sh` to enable it to run in the CI."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T02:53:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 116,
+          "diff_hunk": "@@ -113,6 +113,12 @@ impl VmMapping {\n         })\n     }\n \n+    pub(super) fn new_fork_at(&self, va: Vaddr) -> Result<VmMapping> {",
+          "body": "Perhaps rename it as `clone_for_remap_at`? That makes the purpose clear. Although it uses `.new_fork` for `vm_mapping`, it has nothing to do with `fork`."
+        },
+        {
+          "path": "test/apps/mmap/mmap_and_mremap.c",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <sys/mman.h>\n+#include <unistd.h>\n+#include <string.h>\n+#include <errno.h>\n+#include \"../network/test.h\"\n+\n+#define PAGE_SIZE 4096\n+\n+const char *content = \"kjfkljk*wigo&h\";\n+\n+FN_TEST(mmap_and_mremap)\n+{\n+\tchar *addr = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,\n+\t\t\t  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n+\tif (addr == MAP_FAILED) {\n+\t\tperror(\"mmap\");\n+\t\texit(EXIT_FAILURE);\n+\t}\n+\n+\tstrcpy(addr, content);\n+\n+\tchar *addr2 = mmap(addr + PAGE_SIZE, PAGE_SIZE, PROT_READ | PROT_WRITE,\n+\t\t\t   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);\n+\tif (addr2 == MAP_FAILED) {\n+\t\tperror(\"mmap (MAP_FIXED)\");\n+\t\texit(EXIT_FAILURE);\n+\t}\n+\n+\tchar *new_addr = mremap(addr, PAGE_SIZE, 3 * PAGE_SIZE, MREMAP_MAYMOVE);\n+\tif (new_addr == MAP_FAILED) {\n+\t\tperror(\"mremap\");\n+\t\texit(EXIT_FAILURE);\n+\t}\n+\n+\t// The following operation (if uncommented) would cause a segmentation fault.\n+\t// strcpy(addr, \"Writing to old address\");",
+          "body": "I don't know if https://gist.github.com/fairlight1337/55978671ace2c75020eddbfbdd670221 works on Asterinas. If it works, we can actually test if a segfault happens. You can even add a `TEST_SEG` macro in `test.h`.\r\n\r\nThis is not a strong comment. Not doing it in this PR is fine."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 320,
+          "diff_hunk": "@@ -277,6 +277,54 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(\n+                vm_space,\n+                new_map_end,\n+                old_map_end - new_map_end,\n+                rss_delta,\n+            )?;\n+            return Ok(());\n+        }\n+\n+        let last_mapping = self.vm_mappings.find_one(&(old_map_end - 1)).unwrap();\n+        let last_mapping_addr = last_mapping.map_to_addr();\n+        let extra_mapping_start = last_mapping.map_end();\n+\n+        self.check_expand_size(new_map_end - extra_mapping_start)?;",
+          "body": "Ah, the name `check_expand_size` is too misleading. I thought it might modify the tree, but it just does checks. Not your fault. I guess `check_extra_size_fits_rlimit` makes the purpose clear."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 323,
+          "diff_hunk": "@@ -277,6 +277,54 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(\n+                vm_space,\n+                new_map_end,\n+                old_map_end - new_map_end,\n+                rss_delta,\n+            )?;\n+            return Ok(());\n+        }\n+\n+        let last_mapping = self.vm_mappings.find_one(&(old_map_end - 1)).unwrap();\n+        let last_mapping_addr = last_mapping.map_to_addr();\n+        let extra_mapping_start = last_mapping.map_end();\n+\n+        self.check_expand_size(new_map_end - extra_mapping_start)?;\n+\n+        let last_mapping = self.remove(&last_mapping_addr).unwrap();\n+        self.alloc_free_region_exact(extra_mapping_start, new_map_end - extra_mapping_start)?;",
+          "body": "This can fail if the extended region overlaps with another existing region. The function, in this case, returns an error here. And the last mapping was removed from the tree without clearing the page table mappings. This isn't good.\r\n\r\nPlease check Linux for what happens when remap cannot succeed. I guess the old mapping should stay intact. Then insert the last mapping back if the allocation fails."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T03:05:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 1100,
+          "diff_hunk": "@@ -928,19 +1055,43 @@ pub enum RssType {\n \n const NUM_RSS_COUNTERS: usize = 2;\n \n-struct RssDelta([isize; NUM_RSS_COUNTERS]);\n+pub struct RssDelta<'a> {\n+    delta: [isize; NUM_RSS_COUNTERS],\n+    operated_vmar: &'a Vmar_,\n+}\n+\n+impl<'a> RssDelta<'a> {\n+    pub(self) fn new(operated_vmar: &'a Vmar_) -> Self {",
+          "body": "See the lengthy discussion at https://github.com/asterinas/asterinas/pull/2036#discussion_r2097071853.\r\n\r\nThe `pub(self)` approach resolves many issues in https://github.com/asterinas/asterinas/pull/2036#discussion_r2113879318, except for the maintenance problem. Maybe we can have a compiler pass in the future, but now it can only be enforced manually so it's something that is hard to apply to all existing code."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T03:22:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 1100,
+          "diff_hunk": "@@ -928,19 +1055,43 @@ pub enum RssType {\n \n const NUM_RSS_COUNTERS: usize = 2;\n \n-struct RssDelta([isize; NUM_RSS_COUNTERS]);\n+pub struct RssDelta<'a> {\n+    delta: [isize; NUM_RSS_COUNTERS],\n+    operated_vmar: &'a Vmar_,\n+}\n+\n+impl<'a> RssDelta<'a> {\n+    pub(self) fn new(operated_vmar: &'a Vmar_) -> Self {",
+          "body": "> Can the visibility of the `struct RssDelta` also be changed from `pub` to `pub(super)`?\r\n\r\nYes, I will also change the visibility of `VmMapping::handle_page_fault` to `pub(super)`.\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T03:22:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 1100,
+          "diff_hunk": "@@ -928,19 +1055,43 @@ pub enum RssType {\n \n const NUM_RSS_COUNTERS: usize = 2;\n \n-struct RssDelta([isize; NUM_RSS_COUNTERS]);\n+pub struct RssDelta<'a> {\n+    delta: [isize; NUM_RSS_COUNTERS],\n+    operated_vmar: &'a Vmar_,\n+}\n+\n+impl<'a> RssDelta<'a> {\n+    pub(self) fn new(operated_vmar: &'a Vmar_) -> Self {",
+          "body": "> The `pub(self)` approach resolves many issues in https://github.com/asterinas/asterinas/pull/2036#discussion_r2113879318, except for the maintenance problem. Maybe we can have a compiler pass in the future, but now it can only be enforced manually so it's something that is hard to apply to all existing code.\r\n\r\nThank you for your explanation! I hadn't noticed the discussion until now.\r\n\r\nTo summarize simply: `pub(self) fn` means the function can be used by other code within the same module, while `fn` indicates that the function is meant to be an internal helper and can only be called by other methods of the same struct. Did I get that right?\r\n\r\nIf so, should we also add `pub(self)` to `RssDelta::add` for consistency? Since the method isn't entirely an internal helper, it might make sense to do so."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T03:28:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 344,
+          "diff_hunk": "@@ -332,19 +336,18 @@ impl VmMapping {\n         );\n \n         let vm_perms = self.perms - VmPerms::WRITE;\n-        let mut rss_increment: usize = 0;\n \n         'retry: loop {\n             let preempt_guard = disable_preempt();\n \n             let mut cursor = match vm_space.cursor_mut(&preempt_guard, &(start_addr..end_addr)) {\n                 Ok(cursor) => cursor,\n                 Err(e) => {\n-                    return (rss_increment, Err(e.into()));\n+                    return Err(e.into());\n                 }\n             };\n \n-            let rss_increment_ref = &mut rss_increment;\n+            let rss_delta_ref = &mut rss_delta;",
+          "body": "If so, the following `operate` closure would move `rss_delta` into the it. This `operate` closure can be called more than once, so the compiler would report an error.\r\n\r\n```\r\nerror[E0382]: use of moved value: `rss_delta`\r\n   --> /root/asterinas/kernel/src/vm/vmar/vm_mapping.rs:351:17\r\n    |\r\n323 |           rss_delta: &mut RssDelta,\r\n    |           --------- move occurs because `rss_delta` has type `&mut RssDelta<'_>`, which does not implement the `Copy` trait\r\n...\r\n340 |           'retry: loop {\r\n    |                   ---- inside of this loop\r\n...\r\n351 | /                 move |commit_fn: &mut dyn FnMut()\r\n352 | |                     -> core::result::Result<UFrame, VmoCommitError>| {\r\n    | |____________________________________________________________________^ value moved into closure here, in previous iteration of loop\r\n...\r\n361 |                           rss_delta.add(self.rss_type(), 1);\r\n    |                           --------- use occurs due to use in closure\r\n\r\nFor more information about this error, try `rustc --explain E0382`.\r\n```\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T03:31:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 487,
+          "diff_hunk": "@@ -413,52 +460,142 @@ impl Vmar_ {\n \n     pub fn remove_mapping(&self, range: Range<usize>) -> Result<()> {\n         let mut inner = self.inner.write();\n-        let mut rss_delta = RssDelta::new();\n+        let mut rss_delta = RssDelta::new(self);\n         inner.alloc_free_region_exact_truncate(\n             &self.vm_space,\n             range.start,\n             range.len(),\n             &mut rss_delta,\n         )?;\n-        self.add_rss_delta(rss_delta);\n         Ok(())\n     }\n \n-    // Split and unmap the found mapping if resize smaller.\n-    // Enlarge the last mapping if resize larger.\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n     fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n+        let mut rss_delta = RssDelta::new(self);\n+        self.inner.write().resize_mapping(\n+            &self.vm_space,\n+            map_addr,\n+            old_size,\n+            new_size,\n+            &mut rss_delta,\n+        )?;\n+        Ok(())\n+    }\n \n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n-        }\n+    /// Remaps a mapping from `old_range` to a new size.",
+          "body": "Since `mremap` may move the mapping, it’s not guaranteed that the new range will be at `old_range.start..old_range.start+new_size`. In fact, it might not even be at `new_addr..new_addr+new_size`. The final location depends on the flags and the current `Vmar`.\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T03:41:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mremap.rs",
+          "line": 59,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+\n+use super::SyscallReturn;\n+use crate::{\n+    prelude::*,\n+    vm::vmar::{is_intersected, is_userspace_vaddr, MremapFlags},\n+};\n+\n+pub fn sys_mremap(\n+    old_addr: Vaddr,\n+    old_size: usize,\n+    new_size: usize,\n+    flags: i32,\n+    new_addr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let flags = MremapFlags::from_bits(flags).ok_or(Errno::EINVAL)?;\n+    debug!(\n+        \"mremap: old_addr = 0x{:x}, old_size = {}, new_size = {}, flags = {:?}, new_addr = 0x{:x}\",\n+        old_addr, old_size, new_size, flags, new_addr,\n+    );\n+\n+    if old_addr % PAGE_SIZE != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `old_addr` must be page-aligned\");\n+    }\n+    if new_size == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `new_size` cannot be zero\");\n+    }\n+\n+    let old_size = old_size.align_up(PAGE_SIZE);\n+    let old_range = old_addr..old_addr.checked_add(old_size).ok_or(Errno::EINVAL)?;\n+    let new_size = new_size.align_up(PAGE_SIZE);\n+    if flags.contains(MremapFlags::MREMAP_FIXED) {\n+        let new_range = new_addr..new_addr.checked_add(new_size).ok_or(Errno::EINVAL)?;\n+        if new_addr % PAGE_SIZE != 0\n+            || !is_userspace_vaddr(new_addr)\n+            || !is_userspace_vaddr(new_range.end)\n+        {\n+            return_errno_with_message!(Errno::EINVAL, \"mremap: invalid fixed addr\");\n+        }\n+        if is_intersected(&old_range, &new_range) {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"mremap: the new range overlaps with the old one\"\n+            );\n+        }\n+        if !flags.contains(MremapFlags::MREMAP_MAYMOVE) {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"mremap: `MREMAP_FIXED` specified without also specifying `MREMAP_MAYMOVE`\"\n+            );\n+        }\n+    }\n+\n+    // TODO: Add support for `MREMAP_DONTUNMAP` when we need to support `userfaultfd`.\n+    if flags.contains(MremapFlags::MREMAP_DONTUNMAP) {\n+        return_errno_with_message!(Errno::ENOSYS, \"mremap: `MREMAP_DONTUNMAP` is not supported\");",
+          "body": "As far as I know, ENOSYS is only used to indicate that a specific system call is not supported. I could be wrong, but using it here is almost certainly incorrect.\r\n\r\n>        MREMAP_DONTUNMAP (since Linux 5.7)\r\n\r\nWhy? Consider that you're running the Linux kernel version 5.6. The kernel won't know that the `MREMAP_DONTUNMAP` flag will be used in the future. All the kernel knows is that it's an invalid, unknown, or unrecognized flag. The kernel cannot distinguish between invalid flags and flags that may be used in the future.\r\n\r\nSo, we should just say the flag is invalid, or maybe just remove the flag from the _bitflags_ collection:\r\n\r\n```rust\r\nbitflags! {\r\n    pub struct MremapFlags: i32 {\r\n        const MREMAP_MAYMOVE = 1 << 0;\r\n        const MREMAP_FIXED = 1 << 1;\r\n        // TOOD: Add support for this flag, which exists since Linux 5.7.\r\n        // const MREMAP_DONTUNMAP = 1 << 2;\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/mremap.rs",
+          "line": 70,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+\n+use super::SyscallReturn;\n+use crate::{\n+    prelude::*,\n+    vm::vmar::{is_intersected, is_userspace_vaddr, MremapFlags},\n+};\n+\n+pub fn sys_mremap(\n+    old_addr: Vaddr,\n+    old_size: usize,\n+    new_size: usize,\n+    flags: i32,\n+    new_addr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let flags = MremapFlags::from_bits(flags).ok_or(Errno::EINVAL)?;\n+    debug!(\n+        \"mremap: old_addr = 0x{:x}, old_size = {}, new_size = {}, flags = {:?}, new_addr = 0x{:x}\",\n+        old_addr, old_size, new_size, flags, new_addr,\n+    );\n+\n+    if old_addr % PAGE_SIZE != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `old_addr` must be page-aligned\");\n+    }\n+    if new_size == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"mremap: `new_size` cannot be zero\");\n+    }\n+\n+    let old_size = old_size.align_up(PAGE_SIZE);\n+    let old_range = old_addr..old_addr.checked_add(old_size).ok_or(Errno::EINVAL)?;\n+    let new_size = new_size.align_up(PAGE_SIZE);\n+    if flags.contains(MremapFlags::MREMAP_FIXED) {\n+        let new_range = new_addr..new_addr.checked_add(new_size).ok_or(Errno::EINVAL)?;\n+        if new_addr % PAGE_SIZE != 0\n+            || !is_userspace_vaddr(new_addr)\n+            || !is_userspace_vaddr(new_range.end)\n+        {\n+            return_errno_with_message!(Errno::EINVAL, \"mremap: invalid fixed addr\");\n+        }\n+        if is_intersected(&old_range, &new_range) {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"mremap: the new range overlaps with the old one\"\n+            );\n+        }\n+        if !flags.contains(MremapFlags::MREMAP_MAYMOVE) {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"mremap: `MREMAP_FIXED` specified without also specifying `MREMAP_MAYMOVE`\"\n+            );\n+        }\n+    }\n+\n+    // TODO: Add support for `MREMAP_DONTUNMAP` when we need to support `userfaultfd`.\n+    if flags.contains(MremapFlags::MREMAP_DONTUNMAP) {\n+        return_errno_with_message!(Errno::ENOSYS, \"mremap: `MREMAP_DONTUNMAP` is not supported\");\n+    }\n+    if old_size == 0 {\n+        return_errno_with_message!(\n+            Errno::ENOSYS,\n+            \"mremap: copying shareable mapping is not supported\"\n+        );\n+    }\n+\n+    let user_space = ctx.user_space();\n+    let root_vmar = user_space.root_vmar();\n+    let new_addr = root_vmar.remap(old_range, new_size, flags, new_addr)?;",
+          "body": "The current separation of functionality in `sys_mremap`, `Vmar::remap`, and `Vmar::resize_mapping` is quite messy.\r\n - I'm not sure why you check `is_userspace_vaddr`/`is_intersected` in `sys_remap` instead of in `Vmar` methods. Maybe it is some existing practice?\r\n - Checking some flags in `sys_remap` and other flags in `Vmar` methods also makes the code more difficult to reason about.\r\n\r\nI skimmed the logic. Will this work? It can be implemented in `syscall/mremap.rs`, and the semantics of `Vmar::remap` and `Vmar::resize_mapping` can be updated accordingly. It seems that the `Vmar` methods don't need to take a flag, resulting in a cleaner API.\r\n```rust\r\nif MREMAP_MAYMOVE {\r\n    if MREMAP_FIXED {\r\n        root_vmar.remap(old_addr, old_size, Some(new_addr), new_size)\r\n    } else {\r\n        root_vmar.remap(old_addr, old_size, None, new_size)\r\n    }\r\n} else {\r\n    if MREMAP_FIXED {\r\n        return EINVAL;\r\n    }\r\n    root_vmar.resize_mapping(old_addr, old_size, new_size)\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 363,
+          "diff_hunk": "@@ -277,6 +277,54 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(",
+          "body": "I think this method needs to check if the old range is covered by one `VmMappings` as well. It seems neither the `new_size < old_size` nor the `new_size > old_size` branches check the condition.\r\n\r\n```rust\r\n            // FIXME: In Linux, two adjacent mappings created by `mmap` with\r\n            // identical properties can be `mremap`ed together. Fix this by\r\n            // adding an auto-merge mechanism for adjacent `VmMapping`s.\r\n            return_errno_with_message!(\r\n                Errno::EFAULT,\r\n                \"remap: the old range must lie in a single mapping\"\r\n            );\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T03:51:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 487,
+          "diff_hunk": "@@ -413,52 +460,142 @@ impl Vmar_ {\n \n     pub fn remove_mapping(&self, range: Range<usize>) -> Result<()> {\n         let mut inner = self.inner.write();\n-        let mut rss_delta = RssDelta::new();\n+        let mut rss_delta = RssDelta::new(self);\n         inner.alloc_free_region_exact_truncate(\n             &self.vm_space,\n             range.start,\n             range.len(),\n             &mut rss_delta,\n         )?;\n-        self.add_rss_delta(rss_delta);\n         Ok(())\n     }\n \n-    // Split and unmap the found mapping if resize smaller.\n-    // Enlarge the last mapping if resize larger.\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n     fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n+        let mut rss_delta = RssDelta::new(self);\n+        self.inner.write().resize_mapping(\n+            &self.vm_space,\n+            map_addr,\n+            old_size,\n+            new_size,\n+            &mut rss_delta,\n+        )?;\n+        Ok(())\n+    }\n \n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n-        }\n+    /// Remaps a mapping from `old_range` to a new size.",
+          "body": "Okay, it would be better to refactor the comment to accurately reflect the logic you described. The current comment makes it seem like it merely expands or shrinks the mapping at the original location, which is similar to a `resize` operation."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T04:00:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 344,
+          "diff_hunk": "@@ -332,19 +336,18 @@ impl VmMapping {\n         );\n \n         let vm_perms = self.perms - VmPerms::WRITE;\n-        let mut rss_increment: usize = 0;\n \n         'retry: loop {\n             let preempt_guard = disable_preempt();\n \n             let mut cursor = match vm_space.cursor_mut(&preempt_guard, &(start_addr..end_addr)) {\n                 Ok(cursor) => cursor,\n                 Err(e) => {\n-                    return (rss_increment, Err(e.into()));\n+                    return Err(e.into());\n                 }\n             };\n \n-            let rss_increment_ref = &mut rss_increment;\n+            let rss_delta_ref = &mut rss_delta;",
+          "body": "Sorry, I hadn't noticed the closure that captures `rss_delta`.\r\n\r\nAnother option is to add a `get_mut` method to `RssDelta`:\r\n\r\n```rust\r\nimpl RssDelta {\r\n    fn get_mut(&mut self, rss_type: RssType) -> &mut isize {\r\n        &mut self.0[rss_type]\r\n    }\r\n}\r\n```\r\n\r\nThis way, you can change line 350 to `let rss_delta_ref = rss_delta.get_mut(self.rss_type())` and remove the mut `tag` from line 323.\r\n\r\nYou can choose to use either the current approach (using `RssDelta::add`) or the new `RssDelta::get_mut` method. I don't have a strong preference either way."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T04:05:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 363,
+          "diff_hunk": "@@ -277,6 +277,54 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(",
+          "body": "> I think this method needs to check if the old range is covered by one `VmMappings` as well.\r\n\r\nThe `resize_mapping` method is already used in places other than `remap`, and it is designed to work even when the range `map_addr..map_addr + old_size` is not covered by a single `VmMapping`. I think it's better not to change its semantics.\r\n\r\nMoreover, in Linux, when `mremap()` is called without `MREMAP_MAYMOVE`, and we're shrinking the mapping, it just works even if the old range spans multiple VMAs. See:\r\n\r\nhttps://github.com/google/gvisor/blob/95d875276806484f974ce9e95556a561331f8e22/test/syscalls/linux/mremap.cc#L99-L117"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T06:51:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 363,
+          "diff_hunk": "@@ -277,6 +277,54 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(",
+          "body": "OK. Thanks for your explanation! Maybe add some comments here?\r\n\r\n> The `resize_mapping` method is already used in places other than `remap`, and it is designed to work even when the range `map_addr..map_addr + old_size` is not covered by a single `VmMapping`. I think it's better not to change its semantics.\r\n\r\nIt seems to only be used for expanding or shrinking the heap. I'm not sure what would happen if the heap contained multiple VM mappings with different properties.\r\n\r\nWhat's the Linux behavior for `mremap` in this case? I guess `mremap` will fail.\r\n\r\n> Moreover, in Linux, when `mremap()` is called without `MREMAP_MAYMOVE`, and we're shrinking the mapping, it just works even if the old range spans multiple VMAs. See:\r\n\r\nGood to know this. I thought the Linux system call would check the range spanning only a single VMA, but I was wrong."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T06:56:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 363,
+          "diff_hunk": "@@ -277,6 +277,54 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if resize smaller.\n+    /// Enlarges the last mapping if resize larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(",
+          "body": "Please review the latest commits. I think it's OK to add a parameter for `resize_mapping` to control whether the range should be checked for spanning on only one single VMA.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T08:53:40Z",
+      "body": "Thanks for the refactoring. I have only a few minor comments for the latest changes.\r\n\r\nSome of them are still related to overflow and `is_userspace_vaddr` checks. Shouldn't we already have utilities methods to support `mmap()`? I cannot find any such methods, which seems strange.\r\n\r\nSo I have some doubts about whether the `mmap()` system call is implemented correctly with regard to illegal addresses, but that's outside the scope of this PR.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 348,
+          "diff_hunk": "@@ -332,19 +330,18 @@ impl VmMapping {\n         );\n \n         let vm_perms = self.perms - VmPerms::WRITE;\n-        let mut rss_increment: usize = 0;\n \n         'retry: loop {\n             let preempt_guard = disable_preempt();\n \n             let mut cursor = match vm_space.cursor_mut(&preempt_guard, &(start_addr..end_addr)) {\n                 Ok(cursor) => cursor,\n                 Err(e) => {\n-                    return (rss_increment, Err(e.into()));\n+                    return Err(e.into());\n                 }\n             };",
+          "body": "![image](https://github.com/user-attachments/assets/61af601b-32a9-4430-b55c-07dbd5d9db21)\r\n\r\nI think it's possible to revert changes here to the form before #2036.\r\n\r\n```rust\r\n            let preempt_guard = disable_preempt();\r\n            let mut cursor = vm_space.cursor_mut(&preempt_guard, &(start_addr..end_addr))?;\r\n\r\n            let rss_delta_ref = &mut rss_delta;\r\n            // ...\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 188,
+          "diff_hunk": "@@ -151,6 +183,23 @@ impl VmarInner {\n         Ok(())\n     }\n \n+    /// Checks whether the given `range` is covered by a single `VmMapping`,\n+    /// and returns the address of the single `VmMapping` if successful.\n+    fn check_lies_in_single_mapping(&self, range: &Range<Vaddr>) -> Result<Vaddr> {",
+          "body": "This should accept `addr` and `size`.\r\n```rust\r\n            .find_one(&addr)\r\n            .filter(|vm_mapping| vm_mapping.map_end() - addr >= size)\r\n```\r\n\r\nThis is a zero-cost check to ensure:\r\n - `addr + size` won't overflow, and\r\n - `addr..addr + size` is a user-space address range.\r\n\r\nOtherwise the mapping won't exist in the first place."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 563,
+          "diff_hunk": "@@ -422,41 +530,114 @@ impl Vmar_ {\n         Ok(())\n     }\n \n-    // Split and unmap the found mapping if resize smaller.\n-    // Enlarge the last mapping if resize larger.\n-    fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n-\n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+    /// Splits and unmaps the found mapping if the new size is smaller.\n+    /// Enlarges the last mapping if the new size is larger.\n+    fn resize_mapping(\n+        &self,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        check_single_mapping: bool,\n+    ) -> Result<()> {\n+        let mut rss_delta = RssDelta::new(self);\n+        let mut inner = self.inner.write();\n+        if check_single_mapping {\n+            inner.check_lies_in_single_mapping(&(map_addr..map_addr + old_size))?;\n         }\n+        inner.resize_mapping(&self.vm_space, map_addr, old_size, new_size, &mut rss_delta)?;\n+        Ok(())\n+    }\n \n-        if new_size == old_size {\n-            return Ok(());\n-        }\n+    fn remap(\n+        &self,\n+        old_addr: Vaddr,\n+        old_size: usize,\n+        new_addr: Option<Vaddr>,\n+        new_size: usize,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_addr..old_addr.checked_add(old_size).ok_or(Errno::EINVAL)?;\n+        let mut old_size = old_size;\n+        let mut inner = self.inner.write();\n+        let mut rss_delta = RssDelta::new(self);\n \n-        let old_map_end = map_addr + old_size;\n-        let new_map_end = map_addr + new_size;\n+        let old_mapping_addr = inner.check_lies_in_single_mapping(&old_range)?;",
+          "body": "Following the above comment, this should live in the beginning of the method, so we can later use:\r\n```rust\r\nlet old_range = old_addr..old_addr + old_size\r\n```\r\nwithout the overflowing check."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 373,
+          "diff_hunk": "@@ -277,6 +326,65 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if the new size is smaller.\n+    /// Enlarges the last mapping if the new size is larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        // FIXME: We should check whether all existing ranges in\n+        // `map_addr..map_addr + old_size` have a mapping. If not,\n+        // we should return a `Err`.\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(\n+                vm_space,\n+                new_map_end,\n+                old_map_end - new_map_end,\n+                rss_delta,\n+            )?;\n+            return Ok(());\n+        }\n+\n+        let last_mapping = self.vm_mappings.find_one(&(old_map_end - 1)).unwrap();\n+        let last_mapping_addr = last_mapping.map_to_addr();\n+        let extra_mapping_start = last_mapping.map_end();\n+\n+        self.check_extra_size_fits_rlimit(new_map_end - extra_mapping_start)?;",
+          "body": "What happens if `new_map_end` < `extra_mapping_start`?\r\n\r\nCan the code handle the following two cases correctly?\r\n - `last_mapping_addr < map_addr < old_map_end < new_map_end < extra_mapping_start`\r\n - `last_mapping_addr < map_addr < old_map_end < extra_mapping_start < new_map_end`\r\n\r\nI think we should fail with errors if `old_map_end < extra_mapping_start`, which covers the above two cases."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 357,
+          "diff_hunk": "@@ -277,6 +326,65 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if the new size is smaller.\n+    /// Enlarges the last mapping if the new size is larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        // FIXME: We should check whether all existing ranges in\n+        // `map_addr..map_addr + old_size` have a mapping. If not,\n+        // we should return a `Err`.\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;",
+          "body": " - For the old mappings, it shouldn't overflow as it's something that the caller guarantees (e.g., via `check_lies_in_single_mapping`). So I think the current implementation is just right.\r\n - For the new mappings, maybe we need to add some checks (`checked_add` & `is_userspace_vaddr`) similar to `fn remap`. The user program may pass a surprisingly large new size, which we should reject and report as an error."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 378,
+          "diff_hunk": "@@ -277,6 +326,65 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if the new size is smaller.\n+    /// Enlarges the last mapping if the new size is larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        // FIXME: We should check whether all existing ranges in\n+        // `map_addr..map_addr + old_size` have a mapping. If not,\n+        // we should return a `Err`.\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(\n+                vm_space,\n+                new_map_end,\n+                old_map_end - new_map_end,\n+                rss_delta,\n+            )?;\n+            return Ok(());\n+        }\n+\n+        let last_mapping = self.vm_mappings.find_one(&(old_map_end - 1)).unwrap();\n+        let last_mapping_addr = last_mapping.map_to_addr();\n+        let extra_mapping_start = last_mapping.map_end();\n+\n+        self.check_extra_size_fits_rlimit(new_map_end - extra_mapping_start)?;\n+\n+        let last_mapping = self.remove(&last_mapping_addr).unwrap();\n+\n+        if let Err(e) =\n+            self.alloc_free_region_exact(extra_mapping_start, new_map_end - extra_mapping_start)",
+          "body": "Following the above comments, to fail with errors for the case where `old_map_end < extra_mapping_start`, I think `alloc_free_region_exact` should\r\n - be changed to `alloc_free_region_exact(old_map_end, new_map_end - old_map_end)`, and\r\n - happen before `self.remove(&last_mapping_addr)`."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 566,
+          "diff_hunk": "@@ -422,41 +530,114 @@ impl Vmar_ {\n         Ok(())\n     }\n \n-    // Split and unmap the found mapping if resize smaller.\n-    // Enlarge the last mapping if resize larger.\n-    fn resize_mapping(&self, map_addr: Vaddr, old_size: usize, new_size: usize) -> Result<()> {\n-        debug_assert!(map_addr % PAGE_SIZE == 0);\n-        debug_assert!(old_size % PAGE_SIZE == 0);\n-        debug_assert!(new_size % PAGE_SIZE == 0);\n-\n-        if new_size == 0 {\n-            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+    /// Splits and unmaps the found mapping if the new size is smaller.\n+    /// Enlarges the last mapping if the new size is larger.\n+    fn resize_mapping(\n+        &self,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        check_single_mapping: bool,\n+    ) -> Result<()> {\n+        let mut rss_delta = RssDelta::new(self);\n+        let mut inner = self.inner.write();\n+        if check_single_mapping {\n+            inner.check_lies_in_single_mapping(&(map_addr..map_addr + old_size))?;\n         }\n+        inner.resize_mapping(&self.vm_space, map_addr, old_size, new_size, &mut rss_delta)?;\n+        Ok(())\n+    }\n \n-        if new_size == old_size {\n-            return Ok(());\n-        }\n+    fn remap(\n+        &self,\n+        old_addr: Vaddr,\n+        old_size: usize,\n+        new_addr: Option<Vaddr>,\n+        new_size: usize,\n+    ) -> Result<Vaddr> {\n+        let mut old_range = old_addr..old_addr.checked_add(old_size).ok_or(Errno::EINVAL)?;\n+        let mut old_size = old_size;\n+        let mut inner = self.inner.write();\n+        let mut rss_delta = RssDelta::new(self);\n \n-        let old_map_end = map_addr + old_size;\n-        let new_map_end = map_addr + new_size;\n+        let old_mapping_addr = inner.check_lies_in_single_mapping(&old_range)?;\n+\n+        // Allocate a new free region that does not overlap with the old range.\n+        let new_range = {",
+          "body": "I don't think you need this bracket? \r\n```rust\r\nlet new_range = if Some(new_addr) = new_addr {\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-18T09:47:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 373,
+          "diff_hunk": "@@ -277,6 +326,65 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if the new size is smaller.\n+    /// Enlarges the last mapping if the new size is larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        // FIXME: We should check whether all existing ranges in\n+        // `map_addr..map_addr + old_size` have a mapping. If not,\n+        // we should return a `Err`.\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr + new_size;\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(\n+                vm_space,\n+                new_map_end,\n+                old_map_end - new_map_end,\n+                rss_delta,\n+            )?;\n+            return Ok(());\n+        }\n+\n+        let last_mapping = self.vm_mappings.find_one(&(old_map_end - 1)).unwrap();\n+        let last_mapping_addr = last_mapping.map_to_addr();\n+        let extra_mapping_start = last_mapping.map_end();\n+\n+        self.check_extra_size_fits_rlimit(new_map_end - extra_mapping_start)?;",
+          "body": "> I think we should fail with errors if `old_map_end < extra_mapping_start`, which covers the above two cases.\r\n\r\nI agree. Since `last_mapping` must contains `old_map_end - 1`, actually we have `last_mapping.map_end() == old_map_end` here. For its usage in `mremap`, our behavior is consistent with Linux."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-18T15:55:03Z",
+      "body": "The changes look nice! Let @junyang-zh perform some final checks?",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 342,
+          "diff_hunk": "@@ -277,6 +326,61 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if the new size is smaller.\n+    /// Enlarges the last mapping if the new size is larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);",
+          "body": "```suggestion\r\n        debug_assert_eq!(new_size % PAGE_SIZE, 0);\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 376,
+          "diff_hunk": "@@ -277,6 +326,61 @@ impl VmarInner {\n \n         return_errno_with_message!(Errno::ENOMEM, \"Cannot find free region for mapping\");\n     }\n+\n+    /// Splits and unmaps the found mapping if the new size is smaller.\n+    /// Enlarges the last mapping if the new size is larger.\n+    fn resize_mapping(\n+        &mut self,\n+        vm_space: &VmSpace,\n+        map_addr: Vaddr,\n+        old_size: usize,\n+        new_size: usize,\n+        rss_delta: &mut RssDelta,\n+    ) -> Result<()> {\n+        debug_assert!(map_addr % PAGE_SIZE == 0);\n+        debug_assert!(old_size % PAGE_SIZE == 0);\n+        debug_assert!(new_size % PAGE_SIZE == 0);\n+\n+        // FIXME: We should check whether all existing ranges in\n+        // `map_addr..map_addr + old_size` have a mapping. If not,\n+        // we should return a `Err`.\n+\n+        if new_size == 0 {\n+            return_errno_with_message!(Errno::EINVAL, \"can not resize a mapping to 0 size\");\n+        }\n+\n+        if new_size == old_size {\n+            return Ok(());\n+        }\n+\n+        let old_map_end = map_addr + old_size;\n+        let new_map_end = map_addr.checked_add(new_size).ok_or(Errno::EINVAL)?;\n+        if !is_userspace_vaddr(new_map_end) {\n+            return_errno_with_message!(Errno::EINVAL, \"resize to a invalid new size\");\n+        }\n+\n+        if new_size < old_size {\n+            self.alloc_free_region_exact_truncate(\n+                vm_space,\n+                new_map_end,\n+                old_map_end - new_map_end,\n+                rss_delta,\n+            )?;\n+            return Ok(());\n+        }\n+\n+        self.alloc_free_region_exact(old_map_end, new_map_end - old_map_end)?;\n+\n+        let last_mapping = self.vm_mappings.find_one(&(old_map_end - 1)).unwrap();\n+        let last_mapping_addr = last_mapping.map_to_addr();\n+        debug_assert!(last_mapping.map_end() == old_map_end);",
+          "body": "```suggestion\r\n        debug_assert_eq!(last_mapping.map_end(), old_map_end);\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-19T07:00:29Z",
+      "body": "LGTM! Thanks for your contribution.",
+      "comments": []
+    }
+  ]
+}

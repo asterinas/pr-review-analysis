@@ -1,0 +1,178 @@
+{
+  "number": 2124,
+  "title": "Add Out-Of-Memory mechanism",
+  "url": "https://github.com/asterinas/asterinas/pull/2124",
+  "author": "vvvvsv",
+  "state": "CLOSED",
+  "created_at": "2025-06-05T14:19:23Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T02:43:07Z",
+      "body": "Good job to introduce the OOM killer mechanism!",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 378,
+          "diff_hunk": "@@ -369,9 +370,14 @@ impl Vmar_ {\n         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {\n             debug_assert!(vm_mapping.range().contains(&address));\n \n-            let rss_increment = vm_mapping.handle_page_fault(&self.vm_space, page_fault_info)?;\n-            self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n-            return Ok(());\n+            return match vm_mapping.handle_page_fault(&self.vm_space, page_fault_info) {\n+                Ok(rss_increment) => {\n+                    self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n+                    Ok(())\n+                }\n+                Err(e) if e.error() == Errno::ENOMEM => oom::out_of_memory(),",
+          "body": "Should an `Errno::ENOMEM` still be returned here even if the OOM killer operates successfully?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 513,
+          "diff_hunk": "@@ -503,7 +509,11 @@ impl Vmar_ {\n         Ok(new_vmar_)\n     }\n \n-    pub fn get_rss_counter(&self, rss_type: RssType) -> usize {\n+    fn get_rss(&self) -> usize {\n+        self.get_rss_counter(RssType::RSS_ANONPAGES) + self.get_rss_counter(RssType::RSS_ANONPAGES)",
+          "body": "Change a `RSS_ANONPAGES` to `RSS_FILEPAGES`?\r\n\r\nThis inner function may not be necessary since we can using `Vmar::get_rss_counter` to implement `Vmar::get_rss`"
+        },
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 33,
+          "diff_hunk": "@@ -0,0 +1,68 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {\n+    if process.is_init_process() {\n+        return None;\n+    }\n+    Some(process.lock_root_vmar().unwrap().get_rss())\n+}\n+\n+/// Handles an Out-Of-Memory condition by selecting and terminating\n+/// the process with the highest memory usage.",
+          "body": "`highest memory usage` -> `highest badness score`. There may be more factors in badness score calculation in the future."
+        },
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,68 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {\n+    if process.is_init_process() {\n+        return None;\n+    }\n+    Some(process.lock_root_vmar().unwrap().get_rss())\n+}\n+\n+/// Handles an Out-Of-Memory condition by selecting and terminating\n+/// the process with the highest memory usage.\n+pub(super) fn out_of_memory() -> Result<()> {\n+    if let Some(_gurad) = OOM_LOCK.try_lock() {\n+        let mut worst_process: Option<&Arc<Process>> = None;\n+        let mut highest_score = usize::MIN;\n+\n+        let process_table_mut = process_table::process_table_mut();\n+\n+        for process in process_table_mut.iter() {\n+            if let Some(score) = oom_badness(process)\n+                && score > highest_score\n+            {\n+                highest_score = score;\n+                worst_process = Some(process);",
+          "body": "I think this code block probably can be simplified by the API in `iterator`? like:\r\n```rust\r\nlet worst_process = process_table::process_table_mut()\r\n        .iter()\r\n        .filter_map(|process| oom_badness(process).map(|score| (score, process)))\r\n        .max_by_key(|&(score, _)| score)\r\n        .map(|(_, process)| process);\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T05:03:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 378,
+          "diff_hunk": "@@ -369,9 +370,14 @@ impl Vmar_ {\n         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {\n             debug_assert!(vm_mapping.range().contains(&address));\n \n-            let rss_increment = vm_mapping.handle_page_fault(&self.vm_space, page_fault_info)?;\n-            self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n-            return Ok(());\n+            return match vm_mapping.handle_page_fault(&self.vm_space, page_fault_info) {\n+                Ok(rss_increment) => {\n+                    self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n+                    Ok(())\n+                }\n+                Err(e) if e.error() == Errno::ENOMEM => oom::out_of_memory(),",
+          "body": "If we do so, the exception handler will catch the `ENOMEM` and trigger a segmentation fault.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/38c9ab06150e2fc322357705f8c40c13b1915648/kernel/src/thread/exception.rs#L29-L43\r\n\r\nAlso, if the OOM killer operates successfully, I think returning `Ok(())` here would be more appropriate to the semantics. At this point, we should treat the pagefault as successful and let the user retry, expecting that by the time of the next access to the address, the resources occupied by the OOM victim will be released. This is also how Linux handles it:\r\n\r\nhttps://github.com/torvalds/linux/blob/e271ed52b344ac02d4581286961d0c40acc54c03/arch/riscv/mm/fault.c#L121-L127"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T07:48:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 378,
+          "diff_hunk": "@@ -369,9 +370,14 @@ impl Vmar_ {\n         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {\n             debug_assert!(vm_mapping.range().contains(&address));\n \n-            let rss_increment = vm_mapping.handle_page_fault(&self.vm_space, page_fault_info)?;\n-            self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n-            return Ok(());\n+            return match vm_mapping.handle_page_fault(&self.vm_space, page_fault_info) {\n+                Ok(rss_increment) => {\n+                    self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n+                    Ok(())\n+                }\n+                Err(e) if e.error() == Errno::ENOMEM => oom::out_of_memory(),",
+          "body": "OK, I get it. So the logic is: when handle page fault encounters OOM, and if OOM handling succeeds, handle page fault returns OK. Then, when accessing that address again, it triggers another page fault and gets handled, right? \r\n\r\nI originally thought that handle page fault could be directly re-invoked after handling OOM, but that might lead to recursion issues. Current implementation makes sense to me."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T07:58:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 378,
+          "diff_hunk": "@@ -369,9 +370,14 @@ impl Vmar_ {\n         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {\n             debug_assert!(vm_mapping.range().contains(&address));\n \n-            let rss_increment = vm_mapping.handle_page_fault(&self.vm_space, page_fault_info)?;\n-            self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n-            return Ok(());\n+            return match vm_mapping.handle_page_fault(&self.vm_space, page_fault_info) {\n+                Ok(rss_increment) => {\n+                    self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n+                    Ok(())\n+                }\n+                Err(e) if e.error() == Errno::ENOMEM => oom::out_of_memory(),",
+          "body": "> So the logic is: when handle page fault encounters OOM, and if OOM handling succeeds, handle page fault returns OK. Then, when accessing that address again, it triggers another page fault and gets handled, right?\r\n\r\nYes. :)"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-06T09:18:41Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T10:19:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 50,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use super::RssType;\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {\n+    if process.is_init_process() {\n+        return None;\n+    }\n+    let vmar = process.lock_root_vmar();\n+    let rss = vmar.unwrap().get_rss_counter(RssType::RSS_ANONPAGES)\n+        + vmar.unwrap().get_rss_counter(RssType::RSS_FILEPAGES);\n+\n+    Some(rss)\n+}\n+\n+/// Handles an Out-Of-Memory condition by selecting and terminating\n+/// the process with the highest OOM badness score.\n+pub(super) fn out_of_memory() -> Result<()> {\n+    if let Some(_gurad) = OOM_LOCK.try_lock() {\n+        let process_table_mut = process_table::process_table_mut();\n+        let worst_process = process_table_mut\n+            .iter()\n+            .filter_map(|process| oom_badness(process).map(|score| (score, process)))\n+            .max_by_key(|&(score, _)| score)\n+            .map(|(_, process)| process);\n+\n+        if let Some(process) = worst_process {\n+            warn!(\"OOM: killing process pid = {}\", process.pid(),);\n+            process.enqueue_signal(KernelSignal::new(SIGKILL));",
+          "body": "Sending a `SIGKILL` won't immediately kill the worst process. After doing `out_of_memory` and letting the user retry another page fault, it may still be unsuccessful, so you kill again, until you kill the current process. It seems that if the most friendly process triggers an OOM, all processes will be killed if we do not reschedule in between.\r\n\r\nI bet some rescheduling is needed here. Please see how Linux handles it? Or if I understand it totally wrong?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T12:18:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 50,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use super::RssType;\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {\n+    if process.is_init_process() {\n+        return None;\n+    }\n+    let vmar = process.lock_root_vmar();\n+    let rss = vmar.unwrap().get_rss_counter(RssType::RSS_ANONPAGES)\n+        + vmar.unwrap().get_rss_counter(RssType::RSS_FILEPAGES);\n+\n+    Some(rss)\n+}\n+\n+/// Handles an Out-Of-Memory condition by selecting and terminating\n+/// the process with the highest OOM badness score.\n+pub(super) fn out_of_memory() -> Result<()> {\n+    if let Some(_gurad) = OOM_LOCK.try_lock() {\n+        let process_table_mut = process_table::process_table_mut();\n+        let worst_process = process_table_mut\n+            .iter()\n+            .filter_map(|process| oom_badness(process).map(|score| (score, process)))\n+            .max_by_key(|&(score, _)| score)\n+            .map(|(_, process)| process);\n+\n+        if let Some(process) = worst_process {\n+            warn!(\"OOM: killing process pid = {}\", process.pid(),);\n+            process.enqueue_signal(KernelSignal::new(SIGKILL));",
+          "body": "> After doing `out_of_memory` and letting the user retry another page fault, it may still be unsuccessful, so you kill again, until you kill the current process.\r\n\r\nWhen the OOM killer is triggered again, if the previously selected victim process hasn't handled the `SIGKILL` yet, it will be selected again and another `SIGKILL` will be sent to it. In the following example, `./test/mmap/oom <size_in_GB>` will allocate `<size_in_GB>` GB of memory and then enter an infinite loop.\r\n\r\n```\r\n~ # ./test/mmap/oom 6&\r\n~ # [    46.875] WARN : Unimplemented syscall number: 334\r\nPID: 2. mmap 6 GB done. Triggering page faults...\r\nTriggered page faults for 1 GB\r\nTriggered page faults for 2 GB\r\nTriggered page faults for 3 GB\r\nTriggered page faults for 4 GB\r\nTriggered page faults for 5 GB\r\nTriggered page faults for 6 GB\r\nDone triggering page faults for 6 GB.\r\n\r\n~ # ./test/mmap/oom 6&\r\n~ # [    60.739] WARN : Unimplemented syscall number: 334\r\nPID: 3. mmap 6 GB done. Triggering page faults...\r\nTriggered page faults for 1 GB\r\n[    65.064] WARN : OOM: killing process pid = 2\r\n[    65.065] WARN : OOM: killing process pid = 2\r\n[    65.065] WARN : OOM: killing process pid = 2 // send multiple `SIGKILL`s\r\n[    65.066] WARN : \"/test/mmap/oom\": terminating on signal SIGKILL\r\nTriggered page faults for 2 GB\r\nTriggered page faults for 3 GB\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T12:29:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 50,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use super::RssType;\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {\n+    if process.is_init_process() {\n+        return None;\n+    }\n+    let vmar = process.lock_root_vmar();\n+    let rss = vmar.unwrap().get_rss_counter(RssType::RSS_ANONPAGES)\n+        + vmar.unwrap().get_rss_counter(RssType::RSS_FILEPAGES);\n+\n+    Some(rss)\n+}\n+\n+/// Handles an Out-Of-Memory condition by selecting and terminating\n+/// the process with the highest OOM badness score.\n+pub(super) fn out_of_memory() -> Result<()> {\n+    if let Some(_gurad) = OOM_LOCK.try_lock() {\n+        let process_table_mut = process_table::process_table_mut();\n+        let worst_process = process_table_mut\n+            .iter()\n+            .filter_map(|process| oom_badness(process).map(|score| (score, process)))\n+            .max_by_key(|&(score, _)| score)\n+            .map(|(_, process)| process);\n+\n+        if let Some(process) = worst_process {\n+            warn!(\"OOM: killing process pid = {}\", process.pid(),);\n+            process.enqueue_signal(KernelSignal::new(SIGKILL));",
+          "body": "Sorry, I seem to meet some async issues on SMP machines. Please wait a while :("
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-09T02:47:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 378,
+          "diff_hunk": "@@ -369,9 +370,14 @@ impl Vmar_ {\n         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {\n             debug_assert!(vm_mapping.range().contains(&address));\n \n-            let rss_increment = vm_mapping.handle_page_fault(&self.vm_space, page_fault_info)?;\n-            self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n-            return Ok(());\n+            return match vm_mapping.handle_page_fault(&self.vm_space, page_fault_info) {\n+                Ok(rss_increment) => {\n+                    self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n+                    Ok(())\n+                }\n+                Err(e) if e.error() == Errno::ENOMEM => oom::out_of_memory(),",
+          "body": "There is so many places other than page fault handling that might encounter the OOM situation. Why not handle them?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 50,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use super::RssType;\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {\n+    if process.is_init_process() {\n+        return None;\n+    }\n+    let vmar = process.lock_root_vmar();\n+    let rss = vmar.unwrap().get_rss_counter(RssType::RSS_ANONPAGES)\n+        + vmar.unwrap().get_rss_counter(RssType::RSS_FILEPAGES);\n+\n+    Some(rss)\n+}\n+\n+/// Handles an Out-Of-Memory condition by selecting and terminating\n+/// the process with the highest OOM badness score.\n+pub(super) fn out_of_memory() -> Result<()> {\n+    if let Some(_gurad) = OOM_LOCK.try_lock() {\n+        let process_table_mut = process_table::process_table_mut();\n+        let worst_process = process_table_mut\n+            .iter()\n+            .filter_map(|process| oom_badness(process).map(|score| (score, process)))\n+            .max_by_key(|&(score, _)| score)\n+            .map(|(_, process)| process);\n+\n+        if let Some(process) = worst_process {\n+            warn!(\"OOM: killing process pid = {}\", process.pid(),);\n+            process.enqueue_signal(KernelSignal::new(SIGKILL));",
+          "body": "> After doing `out_of_memory` and letting the user retry another page fault, it may still be unsuccessful, so you kill again, until you kill the current process. It seems that if the most friendly process triggers an OOM, all processes will be killed if we do not reschedule in between.\r\n\r\nSame concern. If an OOM process does not yield the CPU, it will send SIGKILL to the single \"worst\" process repeatedly or send SIGKILL to multiple \"worst\" processes if their badness scores change when the current process triggers OOM repeatedly.\r\n\r\nI think a basic strategy is for the `out_of_memory ` function to yield the CPU if the victim process (to be killed) is not the current one. If what should be killed if the current process, then the `out_of_memory ` function should return to the task main loop where the signals are processed."
+        },
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 37,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use super::RssType;\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {\n+    if process.is_init_process() {\n+        return None;\n+    }\n+    let vmar = process.lock_root_vmar();\n+    let rss = vmar.unwrap().get_rss_counter(RssType::RSS_ANONPAGES)\n+        + vmar.unwrap().get_rss_counter(RssType::RSS_FILEPAGES);\n+\n+    Some(rss)\n+}\n+\n+/// Handles an Out-Of-Memory condition by selecting and terminating",
+          "body": "Out-Of-Memory --> out-of-memory"
+        },
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use super::RssType;\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {",
+          "body": "For readability, keep public functions at the beginning of the file, while moving private, helper functions to the end of the file."
+        },
+        {
+          "path": "kernel/src/vm/vmar/oom.rs",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Out-Of-Memory (OOM) Controller.\n+\n+use ostd::sync::Mutex;\n+\n+use super::RssType;\n+use crate::{\n+    prelude::*,\n+    process::{\n+        process_table,\n+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},\n+        Process,\n+    },\n+};\n+\n+static OOM_LOCK: Mutex<()> = Mutex::new(());\n+\n+/// Computes the OOM badness score for a given process, in order to\n+/// heuristically determine which candidate to kill.\n+///\n+/// Higher score indicates higher memory usage and higher probability\n+/// of being killed when we run out of memory.\n+///\n+/// Returns `None` for unkillable processes.\n+fn oom_badness(process: &Arc<Process>) -> Option<usize> {\n+    if process.is_init_process() {\n+        return None;\n+    }\n+    let vmar = process.lock_root_vmar();\n+    let rss = vmar.unwrap().get_rss_counter(RssType::RSS_ANONPAGES)\n+        + vmar.unwrap().get_rss_counter(RssType::RSS_FILEPAGES);\n+\n+    Some(rss)\n+}\n+\n+/// Handles an Out-Of-Memory condition by selecting and terminating\n+/// the process with the highest OOM badness score.\n+pub(super) fn out_of_memory() -> Result<()> {\n+    if let Some(_gurad) = OOM_LOCK.try_lock() {\n+        let process_table_mut = process_table::process_table_mut();\n+        let worst_process = process_table_mut\n+            .iter()\n+            .filter_map(|process| oom_badness(process).map(|score| (score, process)))\n+            .max_by_key(|&(score, _)| score)\n+            .map(|(_, process)| process);\n+\n+        if let Some(process) = worst_process {\n+            warn!(\"OOM: killing process pid = {}\", process.pid(),);\n+            process.enqueue_signal(KernelSignal::new(SIGKILL));\n+            Ok(())\n+        } else {\n+            return_errno_with_message!(\n+                Errno::ENOMEM,\n+                \"The Out-Of-Memory controller failed to select a killable process.\"\n+            );\n+        }\n+    } else {\n+        // Someone is already handling the OOM condition.\n+        Ok(())",
+          "body": "For readability, rewrite the function this way.\r\n\r\n```rust\r\npub(super) fn out_of_memory() -> Result<()> {\r\n    let Some(_gurad) = OOM_LOCK.try_lock() else {\r\n        return Ok(());\r\n    }\r\n\r\n    // The main path...\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 379,
+          "diff_hunk": "@@ -369,9 +370,14 @@ impl Vmar_ {\n         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {\n             debug_assert!(vm_mapping.range().contains(&address));\n \n-            let rss_increment = vm_mapping.handle_page_fault(&self.vm_space, page_fault_info)?;\n-            self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n-            return Ok(());\n+            return match vm_mapping.handle_page_fault(&self.vm_space, page_fault_info) {\n+                Ok(rss_increment) => {\n+                    self.add_rss_counter(vm_mapping.rss_type(), rss_increment as isize);\n+                    Ok(())\n+                }\n+                Err(e) if e.error() == Errno::ENOMEM => oom::out_of_memory(),\n+                Err(e) => Err(e),",
+          "body": "The error handling logic is flawed: this error case is simply ignored."
+        }
+      ]
+    }
+  ]
+}

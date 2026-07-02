@@ -1,0 +1,428 @@
+{
+  "number": 2877,
+  "title": "Refactor `PidFile` and add `pidfd_getfd` syscall",
+  "url": "https://github.com/asterinas/asterinas/pull/2877",
+  "author": "li041",
+  "state": "MERGED",
+  "created_at": "2026-01-13T09:26:40Z",
+  "merged_at": "2026-01-18T22:58:19Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-13T09:52:46Z",
+      "body": "Copilot encountered an error and was unable to review this pull request. You can try again by re-requesting a review.",
+      "comments": []
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-13T11:15:52Z",
+      "body": "Thanks for your contribution! The PR is in great shape. I've left a few comments, most of which are minor style issues that should be easy to fix.\r\n\r\nPlease also update the Linux capability documentation for pidfd_getfd under `book/src/kernel/linux-capability`.\r\n\r\nFinally, please squash the last two commits into one. We prefer each commit to be atomic, so the license addition should be part of the commit that adds the pidfd_getfd syscall. And the first letter of commit message should also be capitalized.",
+      "comments": [
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 3,
+          "diff_hunk": "@@ -1,5 +1,6 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use alloc::sync::Weak;",
+          "body": "This import is useless. `Weak` is already included by `crate::prelude::*`."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(",
+          "body": "Usually, when you adding a new syscall, you should also enable some test about it. Currently we have LTP and gVisor as two syscall test suites. For example, LTP has some test cases about `pidfd_getfd`, then you can enable them by uncommeting the corresponding test cases:\r\n\r\nhttps://github.com/asterinas/asterinas/blob/3d27b376d7e9780aa2f8c75b0c472409b4cf529d/test/src/syscall/ltp/testcases/all.txt#L1014-L1015"
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 24,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // Todo: check permissions\n+    // The calling process should PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    if let Some(pid_file) = get_file_fast!(&mut file_table, pidfd).downcast_ref::<PidFile>() {",
+          "body": "Excessive indentation for large code segments makes them hard to read. Use `let-else` instead to reduce nesting and keep the flow clear.\r\n\r\n```rust\r\nlet Some(pid_file) = get_file_fast!(&mut file_table, pidfd).downcast_ref::<PidFile>() else {\r\n    return_errno_with_message!(Errno::EINVAL, \"not a pid file\");\r\n};\r\n\r\nlet target_file = {\r\n       let process = pid_file.process_opt().ok_or_else(|| {\r\n            Error::with_message(Errno::ESRCH, \"the target process has been reaped\")\r\n        })?;\r\n        // ......\r\n```\r\n\r\n"
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // Todo: check permissions\n+    // The calling process should PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    if let Some(pid_file) = get_file_fast!(&mut file_table, pidfd).downcast_ref::<PidFile>() {\n+        // get an existing file descriptor, targetfd,\n+        // in the process referred to by the PID file descriptor pidfd.\n+        let target_file = {\n+            let process = pid_file.process_opt().ok_or_else(|| {\n+                Error::with_message(Errno::ESRCH, \"the target process has been reaped\")\n+            })?;\n+            let main_thread = process.main_thread();\n+            let file_table = main_thread\n+                .as_posix_thread()\n+                .ok_or(Errno::EBADF)?",
+          "body": "Using `unwrap` here. The main thread is always posix thread."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // Todo: check permissions",
+          "body": "```suggestion\r\n    // TODO: Check permissions\r\n```\r\n\r\nBoth TODO and FIXME must be uppercase, and the first letter following them should also be capitalized."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 21,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // Todo: check permissions\n+    // The calling process should PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))",
+          "body": "```suggestion\r\n    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // Todo: check permissions\n+    // The calling process should PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    if let Some(pid_file) = get_file_fast!(&mut file_table, pidfd).downcast_ref::<PidFile>() {\n+        // get an existing file descriptor, targetfd,\n+        // in the process referred to by the PID file descriptor pidfd.\n+        let target_file = {\n+            let process = pid_file.process_opt().ok_or_else(|| {\n+                Error::with_message(Errno::ESRCH, \"the target process has been reaped\")\n+            })?;\n+            let main_thread = process.main_thread();\n+            let file_table = main_thread\n+                .as_posix_thread()\n+                .ok_or(Errno::EBADF)?\n+                .file_table();\n+            file_table\n+                .lock()\n+                .as_ref()\n+                .ok_or(Errno::EBADF)?",
+          "body": "```suggestion\r\n                .ok_or_else(|| return_errno_with_message!(Errno::EBADF, \"the target process has exited\"))?\r\n```\r\n\r\nWe'd prefer to include a descriptive error message instead of only return an error numer.\r\n\r\nHave you verified the error code here? I'm not sure whether this value is correct if the process referenced by the pidfd has exited but hasn't been waited for (reaped) yet. Could you please write a test case to double-check this case?"
+        },
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 151,
+          "diff_hunk": "@@ -125,18 +135,22 @@ impl FileLike for PidFile {\n         if fd_flags.contains(FdFlags::CLOEXEC) {\n             flags |= CreationFlags::O_CLOEXEC.bits();\n         }\n+        let pid = self.process.upgrade().map_or(u32::MAX, |p| p.pid());\n \n-        Box::new(FdInfo {\n-            flags,\n-            pid: self.process.pid(),\n-        })\n+        Box::new(FdInfo { flags, pid })\n     }\n }\n \n impl Pollable for PidFile {\n     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n-        self.process\n-            .pidfile_pollee\n-            .poll_with(mask, poller, || self.check_io_events())\n+        match self.process.upgrade() {\n+            Some(process) => process\n+                .pidfile_pollee\n+                .poll_with(mask, poller, || self.check_io_events()),\n+            None => {\n+                // target process has been reaped",
+          "body": "```suggestion\r\n                // The target process has been reaped.\r\n```\r\n\r\nAll comments should be written in grammatically correct English and start with a capital letter. Please review other comments as well."
+        },
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 133,
+          "diff_hunk": "@@ -125,18 +135,22 @@ impl FileLike for PidFile {\n         if fd_flags.contains(FdFlags::CLOEXEC) {\n             flags |= CreationFlags::O_CLOEXEC.bits();\n         }\n+        let pid = self.process.upgrade().map_or(u32::MAX, |p| p.pid());",
+          "body": "Could you confirm if `u32::MAX` is indeed the correct default when the process has already been reaped? You can verify this by either referring to the Linux implementation or writing a test case."
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-14T02:02:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 133,
+          "diff_hunk": "@@ -125,18 +135,22 @@ impl FileLike for PidFile {\n         if fd_flags.contains(FdFlags::CLOEXEC) {\n             flags |= CreationFlags::O_CLOEXEC.bits();\n         }\n+        let pid = self.process.upgrade().map_or(u32::MAX, |p| p.pid());",
+          "body": "- linux use -1 to dump info for pidfd whose process has been reaped \r\n<img width=\"391\" height=\"233\" alt=\"image\" src=\"https://github.com/user-attachments/assets/9a801c99-c91e-4831-bfe6-ed6376b5f809\" />\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-14T02:37:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 133,
+          "diff_hunk": "@@ -125,18 +135,22 @@ impl FileLike for PidFile {\n         if fd_flags.contains(FdFlags::CLOEXEC) {\n             flags |= CreationFlags::O_CLOEXEC.bits();\n         }\n+        let pid = self.process.upgrade().map_or(u32::MAX, |p| p.pid());",
+          "body": "Thanks for your investigation! Then it will also be better to include this hand-writing test under `test/src/apps`(perhaps `test/src/apps/process/pidfd.c`), if possible."
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-14T07:21:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // Todo: check permissions\n+    // The calling process should PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    if let Some(pid_file) = get_file_fast!(&mut file_table, pidfd).downcast_ref::<PidFile>() {\n+        // get an existing file descriptor, targetfd,\n+        // in the process referred to by the PID file descriptor pidfd.\n+        let target_file = {\n+            let process = pid_file.process_opt().ok_or_else(|| {\n+                Error::with_message(Errno::ESRCH, \"the target process has been reaped\")\n+            })?;\n+            let main_thread = process.main_thread();\n+            let file_table = main_thread\n+                .as_posix_thread()\n+                .ok_or(Errno::EBADF)?\n+                .file_table();\n+            file_table\n+                .lock()\n+                .as_ref()\n+                .ok_or(Errno::EBADF)?",
+          "body": "The file table exists as long as the process isn't reaped, so `unwarp()` here is okk."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-14T11:18:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "book/src/kernel/linux-compatibility/README.md",
+          "line": 349,
+          "diff_hunk": "@@ -346,6 +346,7 @@ which are summarized in the table below.\n | 434     | pidfd_open             | ✅             | 💯 |\n | 435     | clone3                 | ✅             | [⚠️](syscall-flag-coverage/process-and-thread-management/#clone-and-clone3) |\n | 436     | close_range            | ✅             | 💯 |\n+| 438     | pidfd_getfd            | ✅             | 💯 |",
+          "body": "You also need to update `book/src/kernel/linux-compatibility/syscall-flag-coverage/file-descriptor-and-io-control/fully_covered.scml` to include `pidfd_getfd`."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 37,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, pidfd);\n+    let Some(pid_file) = file.downcast_ref::<PidFile>() else {\n+        return_errno_with_message!(Errno::EINVAL, \"not a pid file\");\n+    };\n+\n+    // Get an existing file descriptor, targetfd, in the process referred to by the PID file descriptor pidfd.\n+    let process = pid_file\n+        .process_opt()\n+        .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the target process has been reaped\"))?;\n+    let main_thread = process.main_thread();\n+\n+    let target_file_table = main_thread\n+        .as_posix_thread()\n+        .ok_or(Errno::EBADF)?",
+          "body": "Using `unwrap` here. `as_posix_thread` can never fail in this syscall."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 43,
+          "diff_hunk": "@@ -0,0 +1,55 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, pidfd);\n+    let Some(pid_file) = file.downcast_ref::<PidFile>() else {\n+        return_errno_with_message!(Errno::EINVAL, \"not a pid file\");\n+    };\n+\n+    // Get an existing file descriptor, targetfd, in the process referred to by the PID file descriptor pidfd.\n+    let process = pid_file\n+        .process_opt()\n+        .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the target process has been reaped\"))?;\n+    let main_thread = process.main_thread();\n+\n+    let target_file_table = main_thread\n+        .as_posix_thread()\n+        .ok_or(Errno::EBADF)?\n+        .file_table();\n+\n+    let target_file = target_file_table\n+        .lock()\n+        .as_ref()\n+        .ok_or(Errno::EBADF)?",
+          "body": "As you explained in https://github.com/asterinas/asterinas/pull/2877#discussion_r2689262133, here we should use unwrap? \r\n\r\nBut I think you may want to double check the bahavior here, it may fail the test case I wrote below."
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 36,
+          "diff_hunk": "@@ -0,0 +1,69 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = CHECK(mmap(NULL, size, PROT_READ | PROT_WRITE,",
+          "body": "Use TEST_SUCC instead of CHECK. TEST_SUCC is always preferred over CHECK.\r\nHowever, in certain cases—such as within a child process or inside FN_SETUP—TEST_SUCC may not correctly report results. In those situations only should CHECK be used.\r\n\r\nPlease fix other CHECK usages as well."
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 72,
+          "diff_hunk": "@@ -0,0 +1,69 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = CHECK(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t    MAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = CHECK(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tCHECK(munmap(shared_fd, size));\n+}\n+END_TEST()",
+          "body": "Add more test here to check the result after child exits.\r\n\r\n```C\r\n    // Kill the child process and wait until it exits.\r\n\tTEST_SUCC(kill(pid, SIGKILL));\r\n\tusleep(100);\r\n\r\n\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), ESRCH);\r\n#define P_PIDFD 3\r\n\tTEST_SUCC(waitid(P_PIDFD, pidfd, NULL, WEXITED));\r\n\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), ESRCH);\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-15T01:46:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 72,
+          "diff_hunk": "@@ -0,0 +1,69 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = CHECK(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t    MAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = CHECK(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tCHECK(munmap(shared_fd, size));\n+}\n+END_TEST()",
+          "body": "In Linux, the fd_table is released when `do_exit` calls `exit_files`. When calling `pidfd_getfd` for a process that has exited but has not yet called that function, the operation can still succeed.\r\n\r\n```c\r\n// Ref: linux/kernel/pid.c::__pidfd_fget()\r\n\t\t * It is possible that the target thread is exiting; it can be\r\n\t\t * either:\r\n\t\t * 1. before exit_signals(), which gives a real fd\r\n\t\t * 2. before exit_files() takes the task_lock() gives a real fd\r\n\t\t * 3. after exit_files() releases task_lock(), ->files is NULL;\r\n\t\t *    this has PF_EXITING, since it was set in exit_signals(),\r\n\t\t *    __pidfd_fget() returns EBADF.\r\n\t\t * In case 3 we get EBADF, but that really means ESRCH, since\r\n\t\t * the task is currently exiting and has freed its files\r\n\t\t * struct, so we fix it up.\r\n\t\t */\r\n```\r\n\r\n> ESRCH The process referred to by pidfd does not exist (i.e., it has terminated and has been waited on).\r\n\r\nThe second condition in the parentheses must also be met for ESRCH to be returned."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-15T08:17:47Z",
+      "body": "Looks fine to me! Just a small issue left. \r\n\r\nCould you also check why the [flock gVisor test](https://github.com/asterinas/asterinas/actions/runs/21018249190/job/60427608524?pr=2877) fails? Is it related to this PR? I haven't seen this error recently.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 82,
+          "diff_hunk": "@@ -0,0 +1,97 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap(shared_fd, size));\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_after_child_exits)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));",
+          "body": "Add a `usleep(100)` or `sleep(1)` to wait for the child process to exit. The current implementation is racy—on some runs, line 78 may even execute before the child process has started. The test case below suffers from the same issue."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-15T10:32:44Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-15T12:07:18Z",
+      "body": "Thank you for adding the `pidfd_getfd` system call! A few more style-related comments.",
+      "comments": [
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 69,
+          "diff_hunk": "@@ -56,19 +57,27 @@ impl PidFile {\n         // and epoll(7).  When the process that it refers to terminates, these\n         // interfaces indicate the file descriptor as readable.\"\n         // Reference: <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>.\n-        if self.process.status().is_zombie() {\n-            IoEvents::IN\n-        } else {\n-            IoEvents::empty()\n+        match self.process.upgrade() {\n+            Some(process) => {\n+                if process.status().is_zombie() {\n+                    IoEvents::IN\n+                } else {\n+                    IoEvents::empty()\n+                }\n+            }\n+            None => {\n+                // The target process has been reaped.",
+          "body": "In `pid_file.rs`, I don't think we have a process as a \"target\". There is no target process when someone calls `self.check_io_events()`, it's just the process associated with the PID file (i.e., `self`).\n\nIt perhaps makes some sense to say \"the target process\" in the system call files because a system call is a concrete action that has a target (i.e., its arguments).\n\n---\n\nAlso prefer to early return. I believe it's clear for two reasons:\n 1. The error (`None`) case is closer to the operation (`upgrade()`).\n 2. We can avoid nested indentation.\n```rust\nlet Some(process) = self.process.upgrade() else {\n    // The process has been reaped.\n    return IoEvents::IN;\n};\nif process.status().is_zombie() {\n    IoEvents::IN\n} else {\n    IoEvents::empty()\n}\n```"
+        },
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 150,
+          "diff_hunk": "@@ -125,18 +134,22 @@ impl FileLike for PidFile {\n         if fd_flags.contains(FdFlags::CLOEXEC) {\n             flags |= CreationFlags::O_CLOEXEC.bits();\n         }\n+        let pid = self.process.upgrade().map_or(u32::MAX, |p| p.pid());\n \n-        Box::new(FdInfo {\n-            flags,\n-            pid: self.process.pid(),\n-        })\n+        Box::new(FdInfo { flags, pid })\n     }\n }\n \n impl Pollable for PidFile {\n     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n-        self.process\n-            .pidfile_pollee\n-            .poll_with(mask, poller, || self.check_io_events())\n+        match self.process.upgrade() {\n+            Some(process) => process\n+                .pidfile_pollee\n+                .poll_with(mask, poller, || self.check_io_events()),\n+            None => {\n+                // The target process has been reaped.",
+          "body": "Same. And also use early return here, mostly for consistency with the previous code."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 22,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.",
+          "body": "Don't group unrelated items together. Blank lines are a good tool to group related items together.\n\nBesides. please quote variable names inside `` ` ` ``, like `` `flags` ``, `` `targetfd` ``, e.t.c.\n\nI hope this helps to understand:\n```patch\ndiff --git a/kernel/src/syscall/pidfd_getfd.rs b/kernel/src/syscall/pidfd_getfd.rs\nindex bd61a148b..2ea698113 100644\n--- a/kernel/src/syscall/pidfd_getfd.rs\n+++ b/kernel/src/syscall/pidfd_getfd.rs\n@@ -13,27 +13,29 @@ pub fn sys_pidfd_getfd(\n     flags: u32,\n     ctx: &Context,\n ) -> Result<SyscallReturn> {\n-    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    // The `flags` argument is reserved for future use. Currently, it must be specified as 0.\n     if flags != 0 {\n         return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n     }\n-    // TODO: Check permissions\n+\n+    // TODO: Check permissions.\n     // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n-    // over the process referred to by pidfd.\n+    // over the process referred to by `pidfd`.\n+\n     let mut file_table = ctx.thread_local.borrow_file_table_mut();\n     let file = get_file_fast!(&mut file_table, pidfd);\n     let Some(pid_file) = file.downcast_ref::<PidFile>() else {\n         return_errno_with_message!(Errno::EINVAL, \"not a pid file\");\n     };\n \n-    // Get an existing file descriptor, targetfd, in the process referred to by the PID file descriptor pidfd.\n     let process = pid_file\n         .process_opt()\n         .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the target process has been reaped\"))?;\n     let main_thread = process.main_thread();\n \n+    // Get the file description corresponding to the file descriptor `targetfd` in the process\n+    // referred to by the PID file.\n     let target_file_table = main_thread.as_posix_thread().unwrap().file_table();\n-\n     let target_file = target_file_table\n         .lock()\n         .as_ref()\n```\n\nAlso note `target_file` is a file **description**. It is not a file **descriptor**. So I rewrite some comments to correct the concept."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, pidfd);\n+    let Some(pid_file) = file.downcast_ref::<PidFile>() else {\n+        return_errno_with_message!(Errno::EINVAL, \"not a pid file\");",
+          "body": "```suggestion\n        return_errno_with_message!(Errno::EINVAL, \"the file is not a PID file\");\n```\n\nFollowing the existing wording:\nhttps://github.com/asterinas/asterinas/blob/815cbf061b6d8ef0871f47f6237dda4eb32fe0d6/kernel/src/process/process_filter.rs#L40-L42"
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 43,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, pidfd);\n+    let Some(pid_file) = file.downcast_ref::<PidFile>() else {\n+        return_errno_with_message!(Errno::EINVAL, \"not a pid file\");\n+    };\n+\n+    // Get an existing file descriptor, targetfd, in the process referred to by the PID file descriptor pidfd.\n+    let process = pid_file\n+        .process_opt()\n+        .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the target process has been reaped\"))?;\n+    let main_thread = process.main_thread();\n+\n+    let target_file_table = main_thread.as_posix_thread().unwrap().file_table();\n+\n+    let target_file = target_file_table\n+        .lock()\n+        .as_ref()\n+        .ok_or_else(|| {\n+            Error::with_message(\n+                Errno::EBADF,\n+                \"the target process has no file descriptor table\",",
+          "body": "```suggestion\n                \"the target process has exited\",\n```\n\nFollowing the existing wording:\nhttps://github.com/asterinas/asterinas/blob/815cbf061b6d8ef0871f47f6237dda4eb32fe0d6/kernel/src/fs/procfs/pid/task/fd.rs#L226-L228"
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 93,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap(shared_fd, size));\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_after_child_exits)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), EBADF);\n+\tTEST_SUCC(waitpid(pid, NULL, 0));\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), ESRCH);\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_errnos)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited",
+          "body": "```suggestion\n\tTEST_SUCC(waitpid(pid, NULL, WNOWAIT)); // Ensure the child has exited\n```\n\nI think we support `WNOWAIT` now so it's more reliable, efficient, and elegant than `sleep()`?"
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 102,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap(shared_fd, size));\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_after_child_exits)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), EBADF);\n+\tTEST_SUCC(waitpid(pid, NULL, 0));\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), ESRCH);\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_errnos)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\tTEST_ERRNO(pidfd_getfd(invalid_pidfd, fd, 0), EBADF);",
+          "body": "Insert a blank line after line 94.\n\nThere is a blank line after line 79 in `pidfd_getfd_after_child_exits`. Why is there no such blank line in `pidfd_getfd_errnos`? We should be consistent, which would be helpful since the first code blocks in the two functions are identical."
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 108,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap(shared_fd, size));\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_after_child_exits)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), EBADF);\n+\tTEST_SUCC(waitpid(pid, NULL, 0));\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), ESRCH);\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_errnos)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\tTEST_ERRNO(pidfd_getfd(invalid_pidfd, fd, 0), EBADF);\n+\tTEST_ERRNO(pidfd_getfd(pidfd, -1, 0), EBADF);\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 1), EINVAL);\n+}",
+          "body": "Always perform the cleanup. In a separate code block:\n```c\n    TEST_SUCC(waitpid(pid, NULL, 0));\n    TEST_SUCC(close(pidfd));\n```\n\nThe same applies for `pidfd_getfd_after_child_exits`:\n```c\n    TEST_SUCC(close(pidfd));\n```\n\nAnd also for `pidfd_getfd_valid`."
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 56,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+",
+          "body": " - Group related items to one code block.\n - Use `volatile int *` as `shared_fd`.\n - Clean up after everything is done.\n```patch\ndiff --git a/test/initramfs/src/apps/process/pidfd_getfd.c b/test/initramfs/src/apps/process/pidfd_getfd.c\nindex 95015cb5b..0f1233135 100644\n--- a/test/initramfs/src/apps/process/pidfd_getfd.c\n+++ b/test/initramfs/src/apps/process/pidfd_getfd.c\n@@ -34,16 +34,14 @@ static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n FN_TEST(pidfd_getfd_valid)\n {\n \tsize_t size = sizeof(int);\n-\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\tvolatile int *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n \t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n \n \tpid = TEST_SUCC(fork());\n-\n \tif (pid == 0) {\n \t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n \n \t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n-\n \t\t*shared_fd = fd;\n \n \t\tpause();\n@@ -51,21 +49,24 @@ FN_TEST(pidfd_getfd_valid)\n \t}\n \n \twhile (*shared_fd == 0) {\n-\t\tusleep(100);\n+\t\tsched_yield();\n \t}\n-\n \tfd = *shared_fd;\n \n \tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n-\n \ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n \n \tchar buffer[128] = { 0 };\n-\n \tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n \t\t strcmp(buffer, \"Test content\\n\") == 0);\n \n \tTEST_SUCC(munmap(shared_fd, size));\n+\tTEST_SUCC(close(pidfd));\n+\tTEST_SUCC(close(target_fd));\n+\n+\tTEST_SUCC(kill(pid, SIGKILL));\n+\tTEST_SUCC(waitpid(pid, NULL, 0));\n+\n }\n END_TEST()\n \n@@ -96,4 +97,4 @@ FN_TEST(pidfd_getfd_errnos)\n \tTEST_ERRNO(pidfd_getfd(pidfd, -1, 0), EBADF);\n \tTEST_ERRNO(pidfd_getfd(pidfd, fd, 1), EINVAL);\n }\n-END_TEST()\n\\ No newline at end of file\n+END_TEST()\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-15T12:19:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 35,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))",
+          "body": "For the permission check, I think a better strategy than \"leaving a TODO and doing nothing\" is to \"perform the strictest check and leave a TODO that says it can be relaxed in the future\".\n\nPlease read the \"/proc/sys/kernel/yama/ptrace_scope\" section in \"https://man7.org/linux/man-pages/man2/ptrace.2.html\".\n\nThe easiest (but still reasonable) option for us to implement is the following:\n>       2 (\"admin-only attach\")\n>              Only processes with the CAP_SYS_PTRACE capability in the\n>              user namespace of the target process may perform\n>              PTRACE_MODE_ATTACH operations or trace children that employ\n>              PTRACE_TRACEME.\n\nAn example of performing the capability check within the target process's user namespace can be found here:\nhttps://github.com/asterinas/asterinas/blob/815cbf061b6d8ef0871f47f6237dda4eb32fe0d6/kernel/src/process/kill.rs#L163-L170\n\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T01:36:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 93,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap(shared_fd, size));\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_after_child_exits)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), EBADF);\n+\tTEST_SUCC(waitpid(pid, NULL, 0));\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), ESRCH);\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_errnos)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited",
+          "body": "See https://github.com/asterinas/asterinas/pull/2877#discussion_r2692659199 for detalis. In this testcase, we should ensure that the process has exited and not yet reaped."
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T01:37:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 43,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, pidfd);\n+    let Some(pid_file) = file.downcast_ref::<PidFile>() else {\n+        return_errno_with_message!(Errno::EINVAL, \"not a pid file\");\n+    };\n+\n+    // Get an existing file descriptor, targetfd, in the process referred to by the PID file descriptor pidfd.\n+    let process = pid_file\n+        .process_opt()\n+        .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the target process has been reaped\"))?;\n+    let main_thread = process.main_thread();\n+\n+    let target_file_table = main_thread.as_posix_thread().unwrap().file_table();\n+\n+    let target_file = target_file_table\n+        .lock()\n+        .as_ref()\n+        .ok_or_else(|| {\n+            Error::with_message(\n+                Errno::EBADF,\n+                \"the target process has no file descriptor table\",",
+          "body": "See https://github.com/asterinas/asterinas/pull/2877#discussion_r2692659199 for detalis. Maybe `has no file descritor table` is more precise."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T01:50:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 93,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap(shared_fd, size));\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_after_child_exits)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), EBADF);\n+\tTEST_SUCC(waitpid(pid, NULL, 0));\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), ESRCH);\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_errnos)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tsleep(1); // Ensure child has exited",
+          "body": "https://man7.org/linux/man-pages/man2/wait.2.html\r\n\r\n>       WNOWAIT\r\n>              Leave the child in a waitable state; a later wait call can\r\n>              be used to again retrieve the child status information.\r\n\r\nI think WNOHWAIT means to wait for the child process but not to reap it. It seems to do what you want here.\r\n\r\nHowever, it appears that it can only be used with `waitid` (instead of `waitpid`). Therefore, it's `waitid(P_PID, pid, NULL, WNOWAIT)`.\r\n\r\nSee also the implementation in our kernel:\r\nhttps://github.com/asterinas/asterinas/blob/815cbf061b6d8ef0871f47f6237dda4eb32fe0d6/kernel/src/process/wait.rs#L106-L107\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T02:05:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 43,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by pidfd.\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, pidfd);\n+    let Some(pid_file) = file.downcast_ref::<PidFile>() else {\n+        return_errno_with_message!(Errno::EINVAL, \"not a pid file\");\n+    };\n+\n+    // Get an existing file descriptor, targetfd, in the process referred to by the PID file descriptor pidfd.\n+    let process = pid_file\n+        .process_opt()\n+        .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the target process has been reaped\"))?;\n+    let main_thread = process.main_thread();\n+\n+    let target_file_table = main_thread.as_posix_thread().unwrap().file_table();\n+\n+    let target_file = target_file_table\n+        .lock()\n+        .as_ref()\n+        .ok_or_else(|| {\n+            Error::with_message(\n+                Errno::EBADF,\n+                \"the target process has no file descriptor table\",",
+          "body": "https://github.com/asterinas/asterinas/pull/2877#discussion_r2692659199 also states that we encounter the \"no file table\" case for an exiting or exited process?\r\n\r\nCurrently, we need to access the remote file table or the remote VMAR (i.e., Linux's MM structure) in various procfs files. If we find that the struct does not exist, we conclude that the process has exited.\r\nhttps://github.com/asterinas/asterinas/blob/815cbf061b6d8ef0871f47f6237dda4eb32fe0d6/kernel/src/fs/procfs/pid/task/maps.rs#L35-L37\r\nhttps://github.com/asterinas/asterinas/blob/815cbf061b6d8ef0871f47f6237dda4eb32fe0d6/kernel/src/fs/procfs/pid/task/fd.rs#L226-L228\r\nhttps://github.com/asterinas/asterinas/blob/815cbf061b6d8ef0871f47f6237dda4eb32fe0d6/kernel/src/syscall/setns.rs#L74-L76\r\n\r\nI think \"has no file descriptor file\" refers to the kernel's implementation details. However, the real cause of a process having no file table is the user exiting the process. The latter seems more meaningful here and is consistent with the existing code. As long as no other cause can make a POSIX process have no file table, they are equally precise.\r\n\r\n(For the MM case, \"the process has no MM structure\" or \"the process has no VMAR\" sound even more odd to me because \"MM structure\" and \"VMAR\" are kernel-internal concepts.)"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T02:07:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 35,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The flags argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+    // TODO: Check permissions\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))",
+          "body": "> For the permission check, I think a better strategy than \"leaving a TODO and doing nothing\" is to \"perform the strictest check and leave a TODO that says it can be relaxed in the future\".\r\n\r\nThis is reasonable. I think we can enforce this rule—especially if a stricter check is feasible."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T02:13:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 56,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tint *shared_fd = TEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+",
+          "body": "Sorry, ignore the `usleep(100)` -> `sched_yield()` change here. There are some known issues with CFS schedulers where `sched_yield()` may not actually release the CPU. I forgot about this issue when writing this..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T03:56:03Z",
+      "body": "Thanks for the revision!",
+      "comments": [
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 69,
+          "diff_hunk": "@@ -56,19 +57,27 @@ impl PidFile {\n         // and epoll(7).  When the process that it refers to terminates, these\n         // interfaces indicate the file descriptor as readable.\"\n         // Reference: <https://man7.org/linux/man-pages/man2/pidfd_open.2.html>.\n-        if self.process.status().is_zombie() {\n-            IoEvents::IN\n-        } else {\n-            IoEvents::empty()\n+        match self.process.upgrade() {\n+            Some(process) => {\n+                if process.status().is_zombie() {\n+                    IoEvents::IN\n+                } else {\n+                    IoEvents::empty()\n+                }\n+            }\n+            None => {\n+                // The target process has been reaped.",
+          "body": "Please fix https://github.com/asterinas/asterinas/pull/2877#discussion_r2693978913 and https://github.com/asterinas/asterinas/pull/2877#discussion_r2693984955 in the correct commit, i.e, `` Refactor `PidFile` to use `Weak<Process>` ``. We should use `git rebase` to edit the right commit instead of squashing all new changes to the latest commit, which will keep the commit logs clean."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,68 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, credentials::capabilities::CapSet, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The `flags` argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }\n+\n+    // The calling process should have PTRACE_MODE_ATTACH_REALCREDS permissions (see ptrace(2))\n+    // over the process referred to by `pidfd`.\n+    // Currently, this is implemented as requiring the calling process to have the\n+    // CAP_SYS_PTRACE capability, which is stricter.\n+    // TODO: Implement appropriate PTRACE_MODE_ATTACH_REALCREDS permission check.\n+    if ctx\n+        .process",
+          "body": "`process.user_ns().check_cap(..., posix_thread)` means `posix_thread` to have the required capability in the `process`'s user namespace.\r\n\r\nBut read this again:\r\n> Only processes with the CAP_SYS_PTRACE capability in the\r\n> **user namespace of the target process** may perform\r\n> PTRACE_MODE_ATTACH operations or trace children that employ\r\n> PTRACE_TRACEME.\r\n\r\n\r\nThis needs to be moved below. Before line 50:\r\n```c\r\nprocess.user_ns().lock().check_cap(CapSet::SYS_PTRACE, ctx.posix_thread)?;\r\n```\r\n\r\n\"process\" is the PID file's associated process."
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 65,
+          "diff_hunk": "@@ -0,0 +1,105 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tvolatile int *shared_fd =\n+\t\tTEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t       MAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap((void *)shared_fd, size));\n+\tTEST_SUCC(close(target_fd));",
+          "body": "```suggestion\n\tTEST_SUCC(close(pidfd));\n\tTEST_SUCC(close(target_fd));\n\tTEST_SUCC(unlink(TESTFILE));\n```"
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 78,
+          "diff_hunk": "@@ -0,0 +1,105 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tvolatile int *shared_fd =\n+\t\tTEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t       MAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap((void *)shared_fd, size));\n+\tTEST_SUCC(close(target_fd));\n+\n+\tTEST_SUCC(kill(pid, SIGKILL));\n+\tTEST_SUCC(waitpid(pid, NULL, 0));\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_after_child_exits)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tTEST_SUCC(waitpid(pid, NULL, WNOWAIT)); // Ensure the child has exited",
+          "body": "https://github.com/asterinas/asterinas/pull/2877#discussion_r2696570152:\n> However, it appears that it can only be used with `waitid` (instead of `waitpid`). Therefore, it's `waitid(P_PID, pid, NULL, WNOWAIT)`.\n\nI'm surprised that this succeeds in our kernel. It seems to be a bug. In Linux, this won't succeed:\n```\ntest_pidfd_getfd_after_child_exits: `waitpid(pid, ((void *)0), 0x01000000)` failed [got Invalid argument, but expected Success]\n```\n\nSomething like this is needed instead:\n```c\nTEST_SUCC(waitid(P_PID, pid, NULL, WEXITED | WNOWAIT)); // Ensure the child has exited\n```"
+        },
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 81,
+          "diff_hunk": "@@ -0,0 +1,105 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tvolatile int *shared_fd =\n+\t\tTEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t       MAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap((void *)shared_fd, size));\n+\tTEST_SUCC(close(target_fd));\n+\n+\tTEST_SUCC(kill(pid, SIGKILL));\n+\tTEST_SUCC(waitpid(pid, NULL, 0));\n+}\n+END_TEST()\n+\n+FN_TEST(pidfd_getfd_after_child_exits)\n+{\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\texit(0);\n+\t}\n+\tTEST_SUCC(waitpid(pid, NULL, WNOWAIT)); // Ensure the child has exited\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\n+\tTEST_ERRNO(pidfd_getfd(pidfd, fd, 0), EBADF);",
+          "body": "Did you really try to run the test in Linux yourself? This won't pass:\n```\ntest_pidfd_getfd_after_child_exits: `pidfd_getfd(pidfd, fd, 0)` failed [got No such process, but expected Bad file descriptor]\n```\n\nIt seems to be related to the case where the file table is missing. Following the code you quoted below, we should return `ESRCH`.\n```c\n\t\t /*\n\t\t * [ .. ]\n\t\t * In case 3 we get EBADF, but that really means ESRCH, since\n\t\t * the task is currently exiting and has freed its files\n\t\t * struct, so we fix it up.\n\t\t */\n\t\tif (task->flags & PF_EXITING)\n\t\t\tfile = ERR_PTR(-ESRCH);\n\t\telse\n\t\t\tfile = ERR_PTR(-EBADF);\n```\n\nThe \"else\" branch (the `EBADF` case) is likely for kernel threads. Currently, all our system calls do not work well with kernel threads (because we manage a table for all POSIX processes, and kernel threads do not exist in the table at all), so it's a separate issue anyway."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T04:46:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_getfd.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,68 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::file_table::{FdFlags, FileDesc, get_file_fast},\n+    prelude::*,\n+    process::{PidFile, credentials::capabilities::CapSet, posix_thread::AsPosixThread},\n+    syscall::SyscallReturn,\n+};\n+\n+pub fn sys_pidfd_getfd(\n+    pidfd: FileDesc,\n+    targetfd: FileDesc,\n+    flags: u32,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    // The `flags` argument is reserved for future use. Currently, it must be specified as 0.\n+    if flags != 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+    }",
+          "body": "Also most system calls have a `debug!` statement after some basic flag parse/check. Add it here as well.\n\n`pidfd_open`:\nhttps://github.com/asterinas/asterinas/blob/8e6406ae352c402ea4f65517bdb7d290d6c09b2f/kernel/src/syscall/pidfd_open.rs#L12-L15"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-16T06:32:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/apps/process/pidfd_getfd.c",
+          "line": 66,
+          "diff_hunk": "@@ -0,0 +1,108 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include <string.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <errno.h>\n+#include <sys/mman.h>\n+#include <sys/syscall.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+static int pidfd;\n+static pid_t pid;\n+static int fd;\n+static int target_fd;\n+static const char *TESTFILE = \"/tmp/pidfd_getfd_testfile\";\n+static int invalid_pidfd = -1;\n+\n+static int pidfd_open(pid_t pid, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_open, pid, flags);\n+}\n+\n+static int pidfd_getfd(int pidfd, int targetfd, unsigned int flags)\n+{\n+\treturn syscall(SYS_pidfd_getfd, pidfd, targetfd, flags);\n+}\n+\n+FN_TEST(pidfd_getfd_valid)\n+{\n+\tsize_t size = sizeof(int);\n+\tvolatile int *shared_fd =\n+\t\tTEST_SUCC(mmap(NULL, size, PROT_READ | PROT_WRITE,\n+\t\t\t       MAP_SHARED | MAP_ANONYMOUS, -1, 0));\n+\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tfd = CHECK(open(TESTFILE, O_CREAT | O_RDWR | O_TRUNC, 0644));\n+\n+\t\tCHECK_WITH(write(fd, \"Test content\\n\", 13), _ret == 13);\n+\t\t*shared_fd = fd;\n+\n+\t\tpause();\n+\t\texit(0);\n+\t}\n+\n+\twhile (*shared_fd == 0) {\n+\t\tusleep(100);\n+\t}\n+\tfd = *shared_fd;\n+\n+\tpidfd = TEST_SUCC(pidfd_open(pid, 0));\n+\ttarget_fd = TEST_SUCC(pidfd_getfd(pidfd, fd, 0));\n+\n+\tchar buffer[128] = { 0 };\n+\tTEST_RES(pread(target_fd, buffer, sizeof(buffer), 0),\n+\t\t strcmp(buffer, \"Test content\\n\") == 0);\n+\n+\tTEST_SUCC(munmap((void *)shared_fd, size));\n+\tTEST_SUCC(close(target_fd));\n+\tTEST_SUCC(close(pidfd));",
+          "body": "https://github.com/asterinas/asterinas/pull/2877#discussion_r2696737889:\n```c\n\tTEST_SUCC(unlink(TESTFILE));\n```\n\nDelete the test file."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-16T09:36:30Z",
+      "body": "LGTM. Thanks for implementing the new system call and addressing the comments!",
+      "comments": []
+    }
+  ]
+}

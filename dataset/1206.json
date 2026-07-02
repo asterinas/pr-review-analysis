@@ -1,0 +1,38 @@
+{
+  "number": 1206,
+  "title": "New `this_cpu` APIs",
+  "url": "https://github.com/asterinas/asterinas/pull/1206",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-08-19T13:19:29Z",
+  "merged_at": "2024-08-25T12:14:06Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-23T12:29:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 88,
+          "diff_hunk": "@@ -11,43 +11,106 @@ cfg_if::cfg_if! {\n }\n \n use alloc::vec::Vec;\n-use core::sync::atomic::{AtomicU32, Ordering};\n+use core::ops::Deref;\n \n use bitvec::{\n     prelude::{BitVec, Lsb0},\n     slice::IterOnes,\n };\n+use local::cpu_local_cell;\n+use spin::Once;\n \n-use crate::arch::{self, boot::smp::get_num_processors};\n+use crate::{\n+    arch::boot::smp::get_num_processors,\n+    task::{disable_preempt, DisablePreemptGuard},\n+};\n \n-/// The number of CPUs. Zero means uninitialized.\n-static NUM_CPUS: AtomicU32 = AtomicU32::new(0);\n+/// The number of CPUs.\n+static NUM_CPUS: Once<u32> = Once::new();\n \n /// Initializes the number of CPUs.\n ///\n /// # Safety\n ///\n-/// The caller must ensure that this function is called only once at the\n-/// correct time when the number of CPUs is available from the platform.\n-pub unsafe fn init() {\n+/// The caller must ensure that this function is called only once on the BSP\n+/// at the correct time when the number of CPUs is available from the platform.\n+pub(crate) unsafe fn init_num_cpus() {\n     let num_processors = get_num_processors().unwrap_or(1);\n-    NUM_CPUS.store(num_processors, Ordering::Release)\n+    NUM_CPUS.call_once(|| num_processors);\n+}\n+\n+/// Initializes the number of the current CPU.\n+///\n+/// # Safety\n+///\n+/// The caller must ensure that this function is called only once on the\n+/// correct CPU with the correct CPU ID.\n+pub(crate) unsafe fn set_this_cpu_id(id: u32) {\n+    THIS_CPU.store(id);\n }\n \n /// Returns the number of CPUs.\n pub fn num_cpus() -> u32 {\n-    let num = NUM_CPUS.load(Ordering::Acquire);\n-    debug_assert_ne!(num, 0, \"The number of CPUs is not initialized\");\n-    num\n+    debug_assert!(\n+        NUM_CPUS.get().is_some(),\n+        \"The number of CPUs is not initialized\"\n+    );\n+    // SAFETY: The number of CPUs is initialized. The unsafe version is used\n+    // to avoid the overhead of the check.\n+    unsafe { *NUM_CPUS.get_unchecked() }\n }\n \n-/// Returns the ID of this CPU.\n+cpu_local_cell! {\n+    /// The number of the current CPU.\n+    static THIS_CPU: u32 = u32::MAX;\n+}\n+\n+/// The number of the current CPU.\n ///\n-/// The CPU ID is strategically placed at the beginning of the CPU local storage area.\n-pub fn this_cpu() -> u32 {\n-    // SAFETY: the cpu ID is stored at the beginning of the cpu local area, provided\n-    // by the linker script.\n-    unsafe { (arch::cpu::local::get_base() as usize as *mut u32).read() }\n+/// This structure, as long as it lives, disables preemption. Do not hold\n+/// it for a long time.\n+#[must_use]\n+pub struct ThisCpu<'a> {\n+    id: u32,\n+    #[allow(dead_code)]\n+    preempt_guard: ThisCpuGuard<'a>,\n+}\n+\n+impl Deref for ThisCpu<'_> {\n+    type Target = u32;\n+\n+    fn deref(&self) -> &Self::Target {\n+        &self.id\n+    }\n+}\n+\n+enum ThisCpuGuard<'a> {\n+    Owning(DisablePreemptGuard),",
+          "body": "The word `Owned` is better as it is consistent with Rust std's `Cow`."
+        },
+        {
+          "path": "kernel/aster-nix/src/sched/priority_scheduler.rs",
+          "line": 77,
+          "diff_hunk": "@@ -71,13 +72,19 @@ impl<T: Sync + Send + PreemptSchedInfo> Scheduler<T> for PreemptScheduler<T> {\n     }\n \n     fn local_rq_with(&self, f: &mut dyn FnMut(&dyn LocalRunQueue<T>)) {\n-        let local_rq: &PreemptRunQueue<T> = &self.rq[this_cpu() as usize].disable_irq().lock();\n+        let preempt_guard = disable_preempt();\n+        let local_rq: &PreemptRunQueue<T> = &self.rq[*this_cpu_with(&preempt_guard) as usize]\n+            .disable_irq()",
+          "body": "The preemption guard is redundant to the subsequent IRQ guard. If `this_cpu_with` can be implemented as a generic function over `G`, which can be either `PreemptGuard` or `IrqDisalbedGuard`, then the user code here avoids taking the preemption guard.\r\n\r\n```rust\r\nlet irq_disabled_guard = disable_irq();\r\nlet this_cpu = this_cpu_with(&irq_disabled_guard);\r\nlet local_rq = &self.rq[*this_cpu].lock();\r\nf(local_rq)\r\n```\r\n\r\nSimilarly, the `CpuLocal::borrow_with` can also benefit from being generic over `G`, which represents the guard type.\r\n\r\nAll we have to do is to introduce a new marker trait and use it in the two functions.\r\n\r\n```rust\r\n// file: cpu/local.rs\r\n\r\n/// A marker trait for guard types that can \"pin\" the current task to the current CPU.\r\n///\r\n/// Such guard types include `DisabledLocalIrqGuard` and `DisablePreemptGuard`.\r\n/// Only when the current task is being pinned can CPU-local variables be stable.\r\npub unsafe trait PinCurrentTask {}\r\n\r\nunsafe impl PinCurrentTask for DisabledLocalIrqGuard {}\r\nunsafe impl PinCurrentTask for DisablePreemptGuard {}\r\n```\r\n\r\nBy the way, I think `DisablePreemptGuard` should be renamed to `DisabledPreemptGuard`. Could you do that? Thanks in advance."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-25T12:13:57Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

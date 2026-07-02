@@ -1,0 +1,94 @@
+{
+  "number": 1414,
+  "title": "Don't lock `Mutex` in `EpollEntry::on_events`",
+  "url": "https://github.com/asterinas/asterinas/pull/1414",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-10-05T03:25:00Z",
+  "merged_at": "2024-10-10T11:23:09Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T12:52:51Z",
+      "body": "Good job!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 224,
+          "diff_hunk": "@@ -215,6 +221,47 @@ impl EpollFile {\n         }\n     }\n \n+    fn collect_ready(&self, max_events: usize, ep_events: &mut Vec<EpollEvent>) {",
+          "body": "Why spilting the original `pop_ready` as the new `collect_ready` and `pop_ready`? I scan the code, the new `pop_ready` is only used in `collect_ready` now. \r\n\r\nThe parameter `limit` of `pop_ready` makes me feel strange. If these two methods are merged in one, we do not need this parameter. The new `pop_ready` actually pops at most one ready entry now.\r\n\r\nIf you think spliting is better, the methods `collect_ready` and `pop_ready` may be better named as `pop_all_ready` and `pop_one_ready` to show their relationship."
+        },
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 236,
+          "diff_hunk": "@@ -215,6 +221,47 @@ impl EpollFile {\n         }\n     }\n \n+    fn collect_ready(&self, max_events: usize, ep_events: &mut Vec<EpollEvent>) {\n+        let pop_guard = self.pop_guard.lock();\n+\n+        let mut limit = None;\n+\n+        loop {\n+            if ep_events.len() >= max_events {\n+                break;\n+            }\n+\n+            // Since we're holding `pop_guard`, no one else can pop the entries from the ready\n+            // list. This guarantees that `pop_ready` will pop the ready entries we see when\n+            // `collect_ready` starts executing, so that such entries are never duplicated.",
+          "body": "Sorry, I can't get the comment why entries will be duplicated. If without `pop_guard`, are the dupliacated entries added by line 260?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-09T10:06:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 224,
+          "diff_hunk": "@@ -215,6 +221,47 @@ impl EpollFile {\n         }\n     }\n \n+    fn collect_ready(&self, max_events: usize, ep_events: &mut Vec<EpollEvent>) {",
+          "body": "Well, I think there are some reasons to justify splitting them:\r\n\r\n- Code length: `pop_ready` and `collect_ready` are both >40 lines. It will be about ~100 lines. This is a bit longer, and if it can be split, I would prefer to leave it split.\r\n- Code complexity: As you can see, both `pop_ready` and `collect_ready` now have a loop. If we merge them, there will be nested loops. Again, if it can be avoided, I would rather avoid it.\r\n- Consistency: Since `push_ready` pushes exactly _one_ ready event, it makes a lot of sense to have a `pop_ready` method that pops exactly _one_ ready event.\r\n- Modularization: `push_ready`/`pop_ready` keeps the synchronization of the `is_ready` flag and whether the item in the list is ready or not. This seems better than having the logic mixed into another complicated logic.\r\n\r\n> If you think spliting is better, the methods `collect_ready` and `pop_ready` may be better named as `pop_all_ready` and `pop_one_ready` to show their relationship.\r\n\r\n`collect` may be confusing. Perhaps renaming `collect_ready` to `pop_multi_ready`? It's not \"all\" in fact, as it accepts a `max_events` parameter."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-09T10:17:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 236,
+          "diff_hunk": "@@ -215,6 +221,47 @@ impl EpollFile {\n         }\n     }\n \n+    fn collect_ready(&self, max_events: usize, ep_events: &mut Vec<EpollEvent>) {\n+        let pop_guard = self.pop_guard.lock();\n+\n+        let mut limit = None;\n+\n+        loop {\n+            if ep_events.len() >= max_events {\n+                break;\n+            }\n+\n+            // Since we're holding `pop_guard`, no one else can pop the entries from the ready\n+            // list. This guarantees that `pop_ready` will pop the ready entries we see when\n+            // `collect_ready` starts executing, so that such entries are never duplicated.",
+          "body": "Yes. Race conditions. If we remove `pop_guard` and two programs do `pop_ready` concurrently, there will be race conditions.\r\n\r\nFor example,\r\n```\r\n<Thread 1>                <Thread 2>\r\n\r\nlimit = None              limit = None\r\n\r\npop_ready()\r\n[ Entry X, Y are ready ]\r\nentry = X\r\nlimit = Some(2)\r\n\r\n                          pop_ready()\r\n\t\t\t  [ Entry Y is ready ]\r\n\t\t\t  entry = Y\r\n\t\t\t  limit = Some(1)\r\n\r\n------- Now Entry X becomes ready again ------\r\n\r\npop_ready()\r\n[ Entry X is ready ]\r\nentry = X\r\nlimit = Some(0)\r\n```\r\n\r\nAs emphasized in the original comments, the important fact is: This guarantees that `pop_ready` will **pop the ready entries we see when `collect_ready` starts executing**. These entries are never duplicated."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-10T02:09:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 236,
+          "diff_hunk": "@@ -215,6 +221,47 @@ impl EpollFile {\n         }\n     }\n \n+    fn collect_ready(&self, max_events: usize, ep_events: &mut Vec<EpollEvent>) {\n+        let pop_guard = self.pop_guard.lock();\n+\n+        let mut limit = None;\n+\n+        loop {\n+            if ep_events.len() >= max_events {\n+                break;\n+            }\n+\n+            // Since we're holding `pop_guard`, no one else can pop the entries from the ready\n+            // list. This guarantees that `pop_ready` will pop the ready entries we see when\n+            // `collect_ready` starts executing, so that such entries are never duplicated.",
+          "body": "Thanks for your explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-10T02:14:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 224,
+          "diff_hunk": "@@ -215,6 +221,47 @@ impl EpollFile {\n         }\n     }\n \n+    fn collect_ready(&self, max_events: usize, ep_events: &mut Vec<EpollEvent>) {",
+          "body": "You words make sense to me! I also feel spliting these two methods is better now.\r\n\r\n> collect may be confusing. Perhaps renaming collect_ready to pop_multi_ready?\r\n\r\n`pop_multi_ready` looks fine to me."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-10T11:22:58Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

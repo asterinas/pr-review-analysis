@@ -1,0 +1,43 @@
+{
+  "number": 3381,
+  "title": "Implement readahead mechanism",
+  "url": "https://github.com/asterinas/asterinas/pull/3381",
+  "author": "cchanging",
+  "state": "OPEN",
+  "created_at": "2026-06-11T09:54:33Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-12T08:28:31Z",
+      "body": "## Pull request overview\n\nThis PR restores a read-ahead (prefetch) mechanism for the new page cache by adding a best-effort `readahead()` API down to the backed-VMO layer, wiring it into inode-backed file reads via a per-open-file heuristic state, and adding targeted tests to validate page-cache behavior around readahead.\n\n**Changes:**\n- Add `PageCache::readahead()` and plumb it through `Vmo`/`BackedVmo` to submit async read I/O for missing pages.\n- Introduce per-open-file sequential-read heuristic state in `InodeHandle` and trigger readahead after successful reads (excluding `O_DIRECT` and special per-open file ops).\n- Add page-cache tests covering readahead cache hits, resident-page skipping, range clamping, and failure retry behavior.\n\n### Reviewed changes\n\nCopilot reviewed 7 out of 7 changed files in this pull request and generated 4 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| kernel/src/vm/page_cache/vmo/mod.rs | Add backed-VMO readahead submission that allocates/cache-inserts missing pages and submits async backend reads. |\r\n| kernel/src/vm/page_cache/mod.rs | Expose `PageCache::readahead()` and remove now-unnecessary `dead_code` suppression on eviction API. |\r\n| kernel/src/vm/page_cache/tests/mod.rs | Add tests validating readahead interaction with demand reads, residency checks, clamping, and I/O failure retry. |\r\n| kernel/src/vm/page_cache/cache_page.rs | Remove `dead_code` suppression on `CachePageExt::try_lock` now used by readahead. |\r\n| kernel/src/fs/file/inode_handle.rs | Add per-open readahead heuristic state and trigger readahead after reads. |\r\n| kernel/src/fs/fs_impls/ext2/inode/file.rs | Evict potentially prefetched pages after direct writes to avoid stale cache due to concurrent readahead. |\r\n| kernel/src/fs/fs_impls/exfat/inode.rs | Evict potentially prefetched pages after direct writes to avoid stale cache due to concurrent readahead. |\n</details>\n\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 69,
+          "diff_hunk": "@@ -34,10 +34,148 @@ pub struct InodeHandle {\n     /// and `ioctl` will be provided by the per-open file object instead of `path`.\n     open_file: Option<Box<dyn PerOpenFileOps>>,\n     offset: Mutex<usize>,\n+    readahead: Mutex<ReadaheadState>,\n     status_flags: AtomicStatusFlags,\n     rights: Rights,\n }\n \n+/// Maximum readahead window in pages.\n+const MAX_READAHEAD_PAGES: usize = 32;\n+\n+/// Per-open-file readahead heuristic state.\n+#[derive(Debug, Default)]\n+struct ReadaheadState {\n+    /// Byte offset immediately after the most recent read.\n+    prev_pos: Option<usize>,\n+    /// Page index where the most recent readahead window started.\n+    start_page_idx: usize,\n+    /// Total size of the most recent readahead window in pages.\n+    nr_window_pages: usize,\n+    /// Page index where the next readahead window should be submitted.\n+    trigger_page_idx: usize,\n+}\n+\n+impl ReadaheadState {\n+    /// Records a completed read.\n+    ///\n+    /// Returns the page-index range to prefetch.\n+    ///\n+    /// Reads are treated as sequential when their first page is the same as or\n+    /// immediately after the page containing the end of the previous read.\n+    fn on_read(&mut self, offset: usize, read_len: usize) -> Option<Range<usize>> {\n+        let read_end = offset + read_len;\n+        let read_start_idx = offset / PAGE_SIZE;\n+        let read_end_idx = read_end.div_ceil(PAGE_SIZE);\n+",
+          "body": "`ReadaheadState::on_read` computes `read_end` with `offset + read_len`, which can overflow `usize` and silently wrap in release builds, breaking sequential detection and producing incorrect page indices. Use `checked_add` and treat overflow as a non-sequential read (clear the window)."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 449,
+          "diff_hunk": "@@ -267,10 +437,14 @@ impl FileLike for InodeHandle {\n             return file_ops.read_at(0, writer, status_flags);\n         }\n \n-        let mut offset = self.offset.lock();\n-\n-        let len = file_ops.read_at(*offset, writer, status_flags)?;\n-        *offset += len;\n+        let (old_offset, len) = {\n+            let mut offset = self.offset.lock();\n+            let old_offset = *offset;\n+            let len = file_ops.read_at(old_offset, writer, status_flags)?;\n+            *offset += len;\n+            (old_offset, len)\n+        };\n+        self.maybe_readahead(old_offset, len, status_flags);\n \n         Ok(len)",
+          "body": "In `read()`, `maybe_readahead` is invoked after releasing the `offset` mutex, so concurrent readers of the same handle can update the readahead heuristic out of order (e.g., a later read updates state before an earlier one), which can reset `prev_pos` backwards and disrupt sequential detection. Consider calling `maybe_readahead` while still holding the offset lock (or otherwise serializing the heuristic update) to preserve read-order semantics."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/file.rs",
+          "line": 376,
+          "diff_hunk": "@@ -370,6 +370,10 @@ impl InodeInner {\n             return Err(err);\n         }\n \n+        // Evict pages that may have been brought in by concurrent readahead.\n+        self.page_cache()\n+            .evict_range(discard_start_bytes..discard_end_bytes)\n+            .unwrap();",
+          "body": "Calling `unwrap()` on `evict_range(...)` can panic the kernel if eviction ever starts returning an error (e.g., once mapped-page eviction checks are implemented). Propagate the error instead so direct I/O can fail gracefully rather than crashing."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/exfat/inode.rs",
+          "line": 815,
+          "diff_hunk": "@@ -809,6 +809,8 @@ impl ExfatInode {\n \n         {\n             let mut inner = inner.upgrade();\n+            // Evict pages that may have been brought in by concurrent readahead.\n+            inner.page_cache.evict_range(start..end).unwrap();\n             inner.update_atime_and_mtime()?;\n             inner.size = new_size;",
+          "body": "Calling `unwrap()` on `evict_range(...)` can panic the kernel if eviction ever starts returning an error (e.g., once mapped-page eviction checks are implemented). Propagate the error instead so direct writes can fail gracefully rather than crashing."
+        }
+      ]
+    }
+  ]
+}

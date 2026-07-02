@@ -1,0 +1,218 @@
+{
+  "number": 3074,
+  "title": "Avoid assigning the init process to any process group or session",
+  "url": "https://github.com/asterinas/asterinas/pull/3074",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2026-03-31T03:13:58Z",
+  "merged_at": "2026-04-03T10:03:25Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-31T03:42:52Z",
+      "body": "## Pull request overview\n\nThis PR adjusts the init (first userspace) process’ session/process-group initialization so that `setsid()` can succeed, enabling kata-agent’s two-phase startup flow.\n\n**Changes:**\n- Introduces a “bootstrap” session/process-group pairing for the init process.\n- Adds APIs to create sessions/groups with explicit SID/PGID values.\n- Updates first-process initialization to associate the system console with the bootstrap session for early `/dev/tty` support.\n\n### Reviewed changes\n\nCopilot reviewed 4 out of 4 changed files in this pull request and generated 4 comments.\n\n| File | Description |\n| ---- | ----------- |\n| kernel/src/process/process/session.rs | Adds bootstrap pair constructor and refactors session/group creation to support custom SID/PGID. |\n| kernel/src/process/process/process_group.rs | Adds `new_with_pgid` to allow creating a process group with a specified PGID. |\n| kernel/src/process/process/mod.rs | Defines bootstrap SID/PGID constants and changes first-process console job-control/session wiring. |\n| kernel/src/process/process/init_proc.rs | Switches init-process setup to use the bootstrap session/process-group pair. |\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 68,
+          "diff_hunk": "@@ -62,6 +62,10 @@ define_atomic_version_of_integer_like_type!(Pid, {\n pub type Pgid = u32;\n /// Session Id.\n pub type Sid = u32;\n+/// The process group ID inherited by the first userspace process.\n+pub const BOOTSTRAP_PGID: Pgid = 0;\n+/// The session ID inherited by the first userspace process.\n+pub const BOOTSTRAP_SID: Sid = 0;",
+          "body": "`BOOTSTRAP_PGID`/`BOOTSTRAP_SID` are set to 0, which is treated as a special value by several POSIX APIs in this codebase (e.g. `sys_getpgid(0)`/`sys_getsid(0)` return the current IDs, and `setpgid(..., 0)` means “use pid”). With the init process placed into PGID/SID 0, `getpgid()`/`getsid()` for the init process will return 0, which is not a valid observable PGID/SID and can break userspace expectations and ioctl semantics (e.g. `TIOCGPGRP` uses 0 to mean “no foreground group”). Consider using reserved *non-zero* bootstrap IDs that can never collide with real PIDs (or translating internal bootstrap IDs to valid values at the syscall boundary).\n```suggestion\npub const BOOTSTRAP_PGID: Pgid = 1;\n/// The session ID inherited by the first userspace process.\npub const BOOTSTRAP_SID: Sid = 1;\n```"
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 90,
+          "diff_hunk": "@@ -70,12 +74,27 @@ pub(super) fn init_on_each_cpu() {\n }\n \n pub(super) fn init_in_first_process(ctx: &Context) {\n-    // FIXME: This should be done by the userspace init process.\n-    (crate::device::tty::SystemConsole::singleton()\n+    // Linux starts the first userspace process in the bootstrap session/group\n+    // rather than as a fresh session leader. We still associate the system\n+    // console with that bootstrap session so `/dev/tty` works before userspace\n+    // explicitly calls `setsid()` and `TIOCSCTTY`.\n+    let terminal = crate::device::tty::SystemConsole::singleton()\n         .terminal()\n-        .clone() as Arc<dyn Terminal>)\n-        .set_control(ctx.process.as_ref())\n+        .clone() as Arc<dyn Terminal>;\n+\n+    let process_group_mut = ctx.process.process_group.lock();\n+    let process_group = process_group_mut.as_ref().unwrap();\n+    debug_assert_eq!(process_group.pgid(), BOOTSTRAP_PGID);\n+\n+    let session = process_group.session();\n+    debug_assert_eq!(session.sid(), BOOTSTRAP_SID);",
+          "body": "The comment/PR description indicates a bootstrap PGID distinct from normal process groups, but `BOOTSTRAP_PGID` is currently 0 and later code asserts the init process is in that group. Since `0` is already used as a sentinel (“no group” / “use current”), this makes it hard to distinguish a real bootstrap group from “no group” and can cause confusing behavior (e.g. `Process::pgid()` returns 0 both for `None` and for an actual PGID 0). Prefer a non-zero bootstrap PGID and keep `0` reserved purely for syscall/sentinel semantics."
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 68,
+          "diff_hunk": "@@ -62,6 +62,10 @@ define_atomic_version_of_integer_like_type!(Pid, {\n pub type Pgid = u32;\n /// Session Id.\n pub type Sid = u32;\n+/// The process group ID inherited by the first userspace process.\n+pub const BOOTSTRAP_PGID: Pgid = 0;\n+/// The session ID inherited by the first userspace process.\n+pub const BOOTSTRAP_SID: Sid = 0;",
+          "body": "PR description says the init process should be placed into a dedicated bootstrap process group with PGID=1 and session SID=0, but the implementation defines both `BOOTSTRAP_PGID` and `BOOTSTRAP_SID` as 0. Please either update the constants to match the intended design or adjust the PR description/comments to reflect the chosen identifiers (and explain why 0 is safe/desired)."
+        },
+        {
+          "path": "kernel/src/process/process/session.rs",
+          "line": 44,
+          "diff_hunk": "@@ -33,15 +33,31 @@ impl Session {\n     /// The caller needs to ensure that the process does not belong to other process group or other\n     /// session.\n     pub(in crate::process) fn new_pair(process: &Arc<Process>) -> (Arc<Self>, Arc<ProcessGroup>) {\n+        Self::new_pair_with(process.pid(), process.pid(), process)\n+    }\n+\n+    /// Creates the bootstrap session/process-group pair for the first userspace process.\n+    pub(in crate::process) fn new_bootstrap_pair(\n+        process: &Arc<Process>,\n+    ) -> (Arc<Self>, Arc<ProcessGroup>) {\n+        Self::new_pair_with(BOOTSTRAP_SID, BOOTSTRAP_PGID, process)\n+    }",
+          "body": "`new_bootstrap_pair()` creates a `Session` whose `sid` may not match any process PID (and therefore has no session leader per the definition in the module docs). Since `Session::is_leader()` and controlling-terminal operations depend on `sid == pid`, it would help to explicitly document this non-standard invariant here (and why it’s safe) to avoid future code assuming every session has a leader."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-31T10:32:30Z",
+      "body": "Thanks for fixing this behavior!\n\nSo what will `getsid`/`getpgrp` return before the init process belongs to a process group / session? I guess it will return zeros?\n\n`setsid`/`setpgid` cannot join the bootstrap process group / session, right?\n\nThere is perhaps no need to leave FIXME for implementation details. Instead, let's focus on whether doing so will result in differences visible to users.",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 42,
+          "diff_hunk": "@@ -39,7 +39,11 @@ pub fn spawn_init_process(\n         create_default_init_process(argv, envp)?\n     };\n \n-    set_session_and_group(&process);\n+    // FIXME: Linux starts the first userspace process without session/group.",
+          "body": "Will this cause a difference that users will notice? If not, then I don't think it's a FIXME or workaround. It's just an implementation detail of Asterinas and Linux. As long as the user space doesn't complain, it doesn't matter whether the init process belongs to a bootstrap session or no session."
+        },
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 45,
+          "diff_hunk": "@@ -39,7 +39,11 @@ pub fn spawn_init_process(\n         create_default_init_process(argv, envp)?\n     };\n \n-    set_session_and_group(&process);\n+    // FIXME: Linux starts the first userspace process without session/group.\n+    // The process will join a process group/session until the user first time calls setsid.\n+    // However, this will break many existing code that assumes a live process always belongs\n+    // to a process group/session. So we currently add the init process to a special boot strap process group session.",
+          "body": "Break long lines.\n\n`setsid` -> `` `setsid` ``"
+        },
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 127,
+          "diff_hunk": "@@ -111,12 +115,15 @@ fn create_init_process(\n     Ok(init_proc)\n }\n \n-fn set_session_and_group(process: &Arc<Process>) {\n+fn set_bootstrap_session_and_group(process: &Arc<Process>) {\n     // Locking order: PID table -> process group\n     let mut pid_table = pid_table::pid_table_mut();\n \n-    // Create a new process group and session for the process\n-    process.set_new_session(&mut process.process_group.lock(), &mut pid_table);\n+    let (session, process_group) = Session::new_bootstrap_pair(process);\n+\n+    pid_table.insert_session(session.sid(), &session);",
+          "body": "```rust\n    // Add the process to the bootstrap process group and session\n```"
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 67,
+          "diff_hunk": "@@ -62,6 +62,10 @@ define_atomic_version_of_integer_like_type!(Pid, {\n pub type Pgid = u32;\n /// Session Id.\n pub type Sid = u32;\n+/// The process group ID inherited by the first userspace process.\n+pub const BOOTSTRAP_PGID: Pgid = 0;\n+/// The session ID inherited by the first userspace process.",
+          "body": "```\n> grep -R \"first userspace\" kernel | wc -l\n0\n> grep -R \"init process\" kernel | wc -l\n25\n```\n\nI am not sure why we want to introduce a new concept, i.e., `the first userspace process`.\n\n---\n\nAlso, I'm not sure why the ID is inherited. Inherited from what? In Asterinas, I don't think the init process inherits from anything. It's simply set when the init process spawns. There is nothing for the process to inherit."
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 77,
+          "diff_hunk": "@@ -71,11 +75,29 @@ pub(super) fn init_on_each_cpu() {\n \n pub(super) fn init_in_first_process(ctx: &Context) {\n     // FIXME: This should be done by the userspace init process.",
+          "body": "Is this FIXME still correct?\n\nActually, if the init process in Linux does not have a session, the logic of this method seems meaningless. How can a session that doesn't exist become the controlling session of a terminal?"
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 83,
+          "diff_hunk": "@@ -71,11 +75,29 @@ pub(super) fn init_on_each_cpu() {\n \n pub(super) fn init_in_first_process(ctx: &Context) {\n     // FIXME: This should be done by the userspace init process.\n-    (crate::device::tty::SystemConsole::singleton()\n+    // The pattern used here is a workaround and is generally discouraged.\n+    // We should call `Terminal::set_control()` instead,\n+    // but that method requires the process to be the session leader.\n+    // The init process, however, is not the leader of the bootstrap session,\n+    // so we directly modify the internal state of the session and terminal here\n+    // as a temporary workaround.",
+          "body": "Introduce a new method in `Terminal` to bypass the check instead?"
+        },
+        {
+          "path": "kernel/src/process/process/process_group.rs",
+          "line": 38,
+          "diff_hunk": "@@ -27,16 +30,31 @@ impl ProcessGroup {\n     ///\n     /// The caller needs to ensure that the process does not belong to other process group.\n     pub(super) fn new(process: &Arc<Process>, session: Arc<Session>) -> Arc<Self> {\n-        let pid = process.pid();\n+        Self::new_with(process.pid(), process, session)\n+    }\n+\n+    /// Creates the bootstrap process group for the first userspace process.\n+    ///\n+    /// The caller needs to ensure that the process does not belong to other process group.",
+          "body": "\"the process is the init process and does not ...\""
+        },
+        {
+          "path": "kernel/src/process/process/session.rs",
+          "line": 43,
+          "diff_hunk": "@@ -33,20 +33,36 @@ impl Session {\n     /// The caller needs to ensure that the process does not belong to other process group or other\n     /// session.\n     pub(in crate::process) fn new_pair(process: &Arc<Process>) -> (Arc<Self>, Arc<ProcessGroup>) {\n-        let session = Arc::new(Self {\n-            sid: process.pid(),\n-            inner: Mutex::new(Inner {\n-                process_groups: BTreeMap::new(),\n-                terminal: None,\n-            }),\n-        });\n-\n+        let session = Self::new_empty(process.pid());\n         let process_group = ProcessGroup::new(process, session.clone());\n         session.lock().insert_process_group(&process_group);\n \n         (session, process_group)\n     }\n \n+    /// Creates the bootstrap session/process-group pair for the first userspace process.",
+          "body": "Keep `new_pair`'s comments? \"ensure that the process is the init process and ...\""
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 66,
+          "diff_hunk": "@@ -62,6 +62,10 @@ define_atomic_version_of_integer_like_type!(Pid, {\n pub type Pgid = u32;\n /// Session Id.\n pub type Sid = u32;",
+          "body": "Could you fix these comments as well?\r\n```rust\r\n/// Process ID.\r\npub type Pid = u32;\r\n\r\ndefine_atomic_version_of_integer_like_type!(Pid, {\r\n    #[derive(Debug)]\r\n    pub struct AtomicPid(AtomicU32);\r\n});\r\n\r\n/// Process group ID.\r\npub type Pgid = u32;\r\n/// Session ID.\r\npub type Sid = u32;\r\n\r\n/// The process group ID inherited by the first userspace process.\r\npub const BOOTSTRAP_PGID: Pgid = 0;\r\n/// The session ID inherited by the first userspace process. \r\npub const BOOTSTRAP_SID: Sid = 0;Expand comment\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-01T03:56:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 77,
+          "diff_hunk": "@@ -71,11 +75,29 @@ pub(super) fn init_on_each_cpu() {\n \n pub(super) fn init_in_first_process(ctx: &Context) {\n     // FIXME: This should be done by the userspace init process.",
+          "body": "Yes, in theory we should remove it.\r\n\r\nHowever, our current init process (`/bin/sh`) never calls `setsid()`, but does call `ioctl(TIOCGPGRP)` to query the foreground process group directly. If the init process has no controlling terminal, this ioctl will fail, resulting in the message `sh: can't access tty; job control turned off` when running `make run_kernel`. While this error does not appear to affect subsequent program execution, I am inclined to keep the current logic for now to avoid the noise."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-01T03:57:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 42,
+          "diff_hunk": "@@ -39,7 +39,11 @@ pub fn spawn_init_process(\n         create_default_init_process(argv, envp)?\n     };\n \n-    set_session_and_group(&process);\n+    // FIXME: Linux starts the first userspace process without session/group.",
+          "body": "I cannot think up of the differences yet. So I reword the comment here to avoid FIXME and workaround."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-01T05:56:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 77,
+          "diff_hunk": "@@ -71,11 +75,29 @@ pub(super) fn init_on_each_cpu() {\n \n pub(super) fn init_in_first_process(ctx: &Context) {\n     // FIXME: This should be done by the userspace init process.",
+          "body": "> sh: can't access tty; job control turned off\r\n\r\nLinux has exactly the same thing. So it should be expected.\r\n\r\n> While this error does not appear to affect subsequent program execution,\r\n\r\nThis is not true. It means Ctrl+C won't work.\r\n\r\n> I am inclined to keep the current logic for now to avoid the noise.\r\n\r\nLet's see if https://github.com/asterinas/asterinas/pull/3077 works."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-02T16:44:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 46,
+          "diff_hunk": "@@ -39,7 +39,12 @@ pub fn spawn_init_process(\n         create_default_init_process(argv, envp)?\n     };\n \n-    set_session_and_group(&process);\n+    // Linux starts the init process without assigning it to a process group or session.\n+    // It joins a process group and session only when userspace first calls `setsid()`.\n+    // That behavior breaks existing code that assumes every live process always belongs\n+    // to both a process group and a session.\n+    // For now, we place the init process in a special bootstrap process group and session.",
+          "body": "```rust\n  // Linux starts the init process without placing it in a process group or session.\n  // It joins one only after userspace first calls `setsid()`.\n  //\n  // Asterinas instead requires every process to belong to both a process group and\n  // a session. The init process is therefore placed in a bootstrap process group\n  // and session with PGID and SID set to zero. This preserves the same user-visible\n  // behavior.\n```"
+        },
+        {
+          "path": "kernel/src/process/process/process_group.rs",
+          "line": 8,
+          "diff_hunk": "@@ -2,8 +2,11 @@\n \n use alloc::collections::btree_map::Values;\n \n-use super::{Pgid, Pid, Process, Session};\n-use crate::{prelude::*, process::signal::signals::Signal};\n+use super::{BOOTSTRAP_PGID, Pgid, Pid, Process, Session};\n+use crate::{\n+    prelude::*,\n+    process::{process::BOOTSTRAP_SID, signal::signals::Signal},",
+          "body": "I am not sure why you import `BOOTSTRAP_SID` and `BOOTSTRAP_PGID` in different ways. They locate in the same module. Use `super::BOOTSTRAP_SID` instead."
+        },
+        {
+          "path": "kernel/src/process/process/process_group.rs",
+          "line": 36,
+          "diff_hunk": "@@ -27,16 +30,32 @@ impl ProcessGroup {\n     ///\n     /// The caller needs to ensure that the process does not belong to other process group.\n     pub(super) fn new(process: &Arc<Process>, session: Arc<Session>) -> Arc<Self> {\n-        let pid = process.pid();\n+        Self::new_with(process.pid(), process, session)\n+    }\n+\n+    /// Creates the bootstrap process group for the first userspace process.",
+          "body": "```suggestion\n    /// Creates the bootstrap process group for the init process.\n```"
+        },
+        {
+          "path": "kernel/src/process/process/process_group.rs",
+          "line": 40,
+          "diff_hunk": "@@ -27,16 +30,32 @@ impl ProcessGroup {\n     ///\n     /// The caller needs to ensure that the process does not belong to other process group.\n     pub(super) fn new(process: &Arc<Process>, session: Arc<Session>) -> Arc<Self> {\n-        let pid = process.pid();\n+        Self::new_with(process.pid(), process, session)\n+    }\n+\n+    /// Creates the bootstrap process group for the first userspace process.\n+    ///\n+    /// The caller needs to ensure that the process is the init process\n+    /// and does not belong to other process group.\n+    pub(in crate::process) fn new_bootstrap(",
+          "body": "`pub(super)` should be enough?"
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 65,
+          "diff_hunk": "@@ -52,17 +52,24 @@ pub use process_group::ProcessGroup;\n pub use session::Session;\n pub use terminal::Terminal;\n \n-/// Process id.\n+/// Process ID.\n pub type Pid = u32;\n+\n define_atomic_version_of_integer_like_type!(Pid, {\n     #[derive(Debug)]\n     pub struct AtomicPid(AtomicU32);\n });\n-/// Process group id.\n+\n+/// Process group ID.\n pub type Pgid = u32;\n /// Session Id.",
+          "body": "```suggestion\n/// Session ID.\n```"
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 71,
+          "diff_hunk": "@@ -52,17 +52,24 @@ pub use process_group::ProcessGroup;\n pub use session::Session;\n pub use terminal::Terminal;\n \n-/// Process id.\n+/// Process ID.\n pub type Pid = u32;\n+\n define_atomic_version_of_integer_like_type!(Pid, {\n     #[derive(Debug)]\n     pub struct AtomicPid(AtomicU32);\n });\n-/// Process group id.\n+\n+/// Process group ID.\n pub type Pgid = u32;\n /// Session Id.\n pub type Sid = u32;\n \n+/// The process group ID for the bootstrap process group.\n+pub const BOOTSTRAP_PGID: Pgid = 0;\n+/// The session ID for the bootstrap session.\n+pub const BOOTSTRAP_SID: Sid = 0;",
+          "body": "No need to be `pub`.\n\nAlso it is somehow confusing because there is no explanation of what a bootstrap process group is when a reader first encounters these lines... Will `` for the session created by [`Session::new_bootstrap`] `` sightly better?"
+        },
+        {
+          "path": "kernel/src/process/process/process_group.rs",
+          "line": 44,
+          "diff_hunk": "@@ -27,16 +30,32 @@ impl ProcessGroup {\n     ///\n     /// The caller needs to ensure that the process does not belong to other process group.\n     pub(super) fn new(process: &Arc<Process>, session: Arc<Session>) -> Arc<Self> {\n-        let pid = process.pid();\n+        Self::new_with(process.pid(), process, session)\n+    }\n+\n+    /// Creates the bootstrap process group for the first userspace process.\n+    ///\n+    /// The caller needs to ensure that the process is the init process\n+    /// and does not belong to other process group.\n+    pub(in crate::process) fn new_bootstrap(\n+        process: &Arc<Process>,\n+        session: Arc<Session>,\n+    ) -> Arc<Self> {\n+        debug_assert_eq!(process.pid(), 1);",
+          "body": "I assume similar assertions should use `process.is_init_process()` now."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-03T08:20:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/process_group.rs",
+          "line": 36,
+          "diff_hunk": "@@ -27,16 +27,29 @@ impl ProcessGroup {\n     ///\n     /// The caller needs to ensure that the process does not belong to other process group.\n     pub(super) fn new(process: &Arc<Process>, session: Arc<Session>) -> Arc<Self> {\n-        let pid = process.pid();\n+        Self::new_with(process.pid(), process, session)\n+    }\n+\n+    /// Creates the bootstrap process group for the init process.\n+    ///\n+    /// The caller needs to ensure that the process is the init process\n+    /// and does not belong to other process group.",
+          "body": "Find a way to add \"the session is the bootstrap session\". For example,\r\n```rust\r\n    /// The caller needs to ensure that the process is the init process,\r\n    /// the process does not belong to other process group, and\r\n    /// the session is the bootstrap session.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-03T10:03:12Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

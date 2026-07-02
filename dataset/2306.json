@@ -1,0 +1,222 @@
+{
+  "number": 2306,
+  "title": "Implement fallible atomics and fix atomic mode breaks for futex operations (e.g., `FUTEX_WAKE_OP`)",
+  "url": "https://github.com/asterinas/asterinas/pull/2306",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-08-05T04:28:36Z",
+  "merged_at": "2025-08-14T03:59:06Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-06T02:47:13Z",
+      "body": "Thanks for your contribution! I only review the last two commits. Other changes may be reviewed seperately in #2289.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/mm/mod.rs",
+          "line": 57,
+          "diff_hunk": "@@ -54,7 +54,7 @@ bitflags::bitflags! {\n         // Second bit ignored by MMU.\n         const RSV2 =            1 << 9;\n \n-        // PBMT: Non-cacheable, idempotent, weakly-ordered (RVWMO), main memory\n+        // PBMT: Non-cacheable, idempotent, ly-ordered (RVWMO), main memory",
+          "body": "Is the change intended?"
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/util.rs",
+          "line": 22,
+          "diff_hunk": "@@ -12,4 +15,13 @@ extern \"C\" {\n     /// This function works with exception handling and can recover from page fault.\n     /// Returns number of bytes that failed to set.\n     pub(crate) fn __memset_fallible(dst: *mut u8, value: u8, size: usize) -> usize;\n+\n+    /// Atomically loads a 32-bit integer value. This function works with exception handling\n+    /// and can recover from page fault.\n+    /// Returns the loaded value or `!0` if failed to load.\n+    pub(crate) fn __atomic_load_fallible(ptr: *const u32) -> u64;",
+          "body": "Why this function loads a u32 but returns a u64?"
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 288,
+          "diff_hunk": "@@ -274,6 +276,45 @@ unsafe fn memset_fallible(dst: *mut u8, value: u8, len: usize) -> usize {\n     len - failed_bytes\n }\n \n+/// Atomically loads a 32-bit integer value.\n+/// This function will return errors if encountering an unresolvable page fault.\n+///\n+/// Returns the loaded value.\n+///\n+/// # Safety\n+///\n+/// - `ptr` must either be [valid] for writes of 4 bytes or be in user space for 4 bytes.\n+/// - `ptr` must be aligned on a 4-byte boundary.\n+unsafe fn atomic_load_fallible(ptr: *const u32) -> Result<u32> {",
+          "body": "Add `/// [valid]: crate::mm::io#safety` so that `[valid]` provides the correct link?"
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 633,
+          "diff_hunk": "@@ -562,6 +606,32 @@ impl VmReader<'_, Fallible> {\n         let val_inited = unsafe { val.assume_init() };\n         Ok(val_inited)\n     }\n+\n+    /// Atomically loads a 32-bit integer value.\n+    ///\n+    /// Regardless of whether it is successful, the cursor of the reader and writer will not move.\n+    ///\n+    /// This method will fail with errors if\n+    ///  1. the remaining space of the reader is less than 4 bytes (`size_of::<u32>()`), or\n+    ///  2. the memory operation fails due to an unresolvable page fault.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if the memory location is not aligned on a 4-byte boundary\n+    /// (`align_of::<u32>()`).\n+    pub fn atomic_load(&self) -> Result<u32> {\n+        if self.remain() < core::mem::size_of::<u32>() {\n+            return Err(Error::InvalidArgs);\n+        }\n+\n+        let cursor = self.cursor.cast::<u32>();\n+        assert!(cursor.is_aligned());\n+\n+        // SAFETY:\n+        // 1. The cursor is either valid for reading or in user space for 4 bytes.\n+        // 2. The cursor is aligned on a 4-byte boundary.\n+        unsafe { atomic_load_fallible(cursor) }\n+    }",
+          "body": "The current API makes me wonder whether we should implement `atomic_load` and `atomic_update` directly on `VmReader` and `VmWriter`.\r\n\r\nFor `VmReader` and `VmWriter`, reading or writing bytes advances the cursor accordingly. However, for `atomic_load` and `atomic_update`, the cursor does not move. One possibility is to modify the API behavior to make it consistent with other methods on `VmReader` and `VmWriter`: for atomic load, the cursor would advance just like `VmReader::read`, and for atomic update, it would move like `VmWriter::write`. This is an option worth considering.\r\n\r\nAnother approach is to avoid implementing atomic methods on `VmReader `and `VmWriter` altogether, and instead provide a separate type `Atomic<T>`, for example:\r\n```rust\r\n/// An atomic variable in user space.\r\npub struct Atomic<T: Pod> {\r\n     ptr: *mut T\r\n}\r\n\r\nimpl <T: Pod> Atomic<T> {\r\n    pub fn new(ptr: *mut T) -> Result<Self> {\r\n        todo!() \r\n    }\r\n\r\n    pub fn load(&self) -> T {\r\n        todo!()\r\n    }\r\n\r\n    pub fn update<F>(&self, f: F) where F: FnOnce(u32) -> u32 { \r\n        todo!()\r\n    }\r\n}\r\n```\r\n\r\nHowever, this approach also has drawbacks. For instance, you cannot create an Atomic<T> from a VmReader even if you only want to perform atomic load, because VmReader provides only a constant pointer (*const T), not a mutable pointer (*mut T).\r\n\r\nWhat are your thoughts on this issue?"
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 622,
+          "diff_hunk": "@@ -562,6 +606,32 @@ impl VmReader<'_, Fallible> {\n         let val_inited = unsafe { val.assume_init() };\n         Ok(val_inited)\n     }\n+\n+    /// Atomically loads a 32-bit integer value.\n+    ///\n+    /// Regardless of whether it is successful, the cursor of the reader and writer will not move.\n+    ///\n+    /// This method will fail with errors if\n+    ///  1. the remaining space of the reader is less than 4 bytes (`size_of::<u32>()`), or\n+    ///  2. the memory operation fails due to an unresolvable page fault.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if the memory location is not aligned on a 4-byte boundary\n+    /// (`align_of::<u32>()`).\n+    pub fn atomic_load(&self) -> Result<u32> {",
+          "body": "Supporting atomic load/update only for u32 is acceptable, but I think the API should consider broader possibilities. How would you envision the API if we were to add support for other types like u8, u16, u64, etc.?\r\n\r\nI think we have at least two possible approaches:\r\n1. Change the API to have specific functions such as `atomic_load_u32`. This way, we can create a family of functions like `atomic_load_u8`, `atomic_load_u16`, `atomic_load_u64`, and so on.\r\n2. Use a generic parameter for the method. Then the documentation should clearly state that this method may return an error or panic if the architecture does not support atomic operations for the size of T:\r\n```rust\r\npub fn atomic_load<T: Pod>(&self) -> Result<T>; \r\n```\r\n\r\nWhat's your opinion about this issue?"
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 70,
+          "diff_hunk": "@@ -62,8 +67,7 @@ impl<'a> CurrentUserSpace<'a> {\n     ///\n     /// Otherwise, you can use the `current_userspace` macro\n     /// to obtain an instance of `CurrentUserSpace` if it will only be used once.\n-    pub fn new(current_task: &'a CurrentTask) -> Self {\n-        let thread_local = current_task.as_thread_local().unwrap();\n+    pub fn new(thread_local: &'a ThreadLocal) -> Self {",
+          "body": "It looks like this change makes the basic test in CI fails. Needs to fix the CI failure."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 302,
+          "diff_hunk": "@@ -243,24 +279,50 @@ pub fn futex_wake_op(\n     let (index_1, futex_bucket_ref_1) = get_futex_bucket(futex_key_1);\n     let (index_2, futex_bucket_ref_2) = get_futex_bucket(futex_key_2);\n \n-    let (mut futex_bucket_1, mut futex_bucket_2) = if index_1 == index_2 {\n-        (futex_bucket_ref_1.lock(), None)\n-    } else {\n-        // Ensure that we always lock the buckets in a consistent order to avoid deadlocks.\n-        if index_1 < index_2 {\n-            let bucket_1 = futex_bucket_ref_1.lock();\n-            let bucket_2 = futex_bucket_ref_2.lock();\n-            (bucket_1, Some(bucket_2))\n+    let user_space = ctx.user_space();\n+\n+    let (mut futex_bucket_1, mut futex_bucket_2, old_val) = loop {\n+        let (futex_bucket_1, futex_bucket_2) = if index_1 == index_2 {\n+            (futex_bucket_ref_1.lock(), None)\n         } else {\n-            let bucket_2 = futex_bucket_ref_2.lock();\n-            let bucket_1 = futex_bucket_ref_1.lock();\n-            (bucket_1, Some(bucket_2))\n+            // Ensure that we always lock the buckets in a consistent order to avoid deadlocks.\n+            if index_1 < index_2 {\n+                let bucket_1 = futex_bucket_ref_1.lock();\n+                let bucket_2 = futex_bucket_ref_2.lock();\n+                (bucket_1, Some(bucket_2))\n+            } else {\n+                let bucket_2 = futex_bucket_ref_2.lock();\n+                let bucket_1 = futex_bucket_ref_1.lock();\n+                (bucket_1, Some(bucket_2))\n+            }\n+        };\n+\n+        let guard = ctx.thread_local.disable_page_fault();\n+        let result = user_space.atomic_update(futex_addr_2, |val| wake_op.calculate_new_val(val));\n+        drop(guard);",
+          "body": "How about introducing a new method to avoid manually managing the guard? For example:\r\n\r\n```rust\r\nimpl ThreadLocal {\r\n     pub fn with_page_fault_disabled<F, R>(&self, f: F) -> R where F: FnOnce() -> R {}\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-06T06:03:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/mm/mod.rs",
+          "line": 57,
+          "diff_hunk": "@@ -54,7 +54,7 @@ bitflags::bitflags! {\n         // Second bit ignored by MMU.\n         const RSV2 =            1 << 9;\n \n-        // PBMT: Non-cacheable, idempotent, weakly-ordered (RVWMO), main memory\n+        // PBMT: Non-cacheable, idempotent, ly-ordered (RVWMO), main memory",
+          "body": "Sorry, that was a mistake."
+        },
+        {
+          "path": "ostd/src/arch/x86/mm/util.rs",
+          "line": 22,
+          "diff_hunk": "@@ -12,4 +15,13 @@ extern \"C\" {\n     /// This function works with exception handling and can recover from page fault.\n     /// Returns number of bytes that failed to set.\n     pub(crate) fn __memset_fallible(dst: *mut u8, value: u8, size: usize) -> usize;\n+\n+    /// Atomically loads a 32-bit integer value. This function works with exception handling\n+    /// and can recover from page fault.\n+    /// Returns the loaded value or `!0` if failed to load.\n+    pub(crate) fn __atomic_load_fallible(ptr: *const u32) -> u64;",
+          "body": "It needs a placeholder value to represent that a page fault occurs in the middle:\r\n```rust\r\n    /// Returns the loaded value or `!0` if failed to load.\r\n```\r\n\r\nBut all `u32` values are legal, so we need a value that is greater than `u32::MAX` to represent that the operation fails. So I'm using `!0u64` here.\r\n\r\nIdeally, I think these operations should be implemented via inline assembly (instead of global assembly), so we can obtain a `(bool, u32)` and then converts it to a `Option<u32>`. However, I don't know how to do it elegantly for `extern \"C\"` methods."
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 633,
+          "diff_hunk": "@@ -562,6 +606,32 @@ impl VmReader<'_, Fallible> {\n         let val_inited = unsafe { val.assume_init() };\n         Ok(val_inited)\n     }\n+\n+    /// Atomically loads a 32-bit integer value.\n+    ///\n+    /// Regardless of whether it is successful, the cursor of the reader and writer will not move.\n+    ///\n+    /// This method will fail with errors if\n+    ///  1. the remaining space of the reader is less than 4 bytes (`size_of::<u32>()`), or\n+    ///  2. the memory operation fails due to an unresolvable page fault.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if the memory location is not aligned on a 4-byte boundary\n+    /// (`align_of::<u32>()`).\n+    pub fn atomic_load(&self) -> Result<u32> {\n+        if self.remain() < core::mem::size_of::<u32>() {\n+            return Err(Error::InvalidArgs);\n+        }\n+\n+        let cursor = self.cursor.cast::<u32>();\n+        assert!(cursor.is_aligned());\n+\n+        // SAFETY:\n+        // 1. The cursor is either valid for reading or in user space for 4 bytes.\n+        // 2. The cursor is aligned on a 4-byte boundary.\n+        unsafe { atomic_load_fallible(cursor) }\n+    }",
+          "body": "> However, for `atomic_load` and `atomic_update`, the cursor does not move.\r\n\r\nThat's why I avoided using `read` or `write` in the method names. For example, renaming the method `atomic_load` to `read_atomic` would lead to inconsistent behavior because all methods beginning with `read` should advance the cursor.\r\n\r\nHowever, since `atomic_load` does not contain the word `read`, I think it's acceptable for it to \"peek\" a value without advancing the cursor.\r\n\r\n> Another approach is to avoid implementing atomic methods on `VmReader `and `VmWriter` altogether, and instead provide a separate type `Atomic<T>`, for example:\r\n\r\nI'm okay with this approach, but we need to resolve several problems:\r\n - It cannot be named as `Atomic`. We need to figure out a better name for it. Given the existing names of `VmReader`/`VmWriter`, should it be named as `VmAtomic`? But it's rather odd.\r\n - Similarly to the existing `reader()`/`writer()` method, we need to add `atomic()` method to `VmSpace`/`Frame`/`Segment`, right? But `atomic()` is again a bad name, we need to figure out a better one.\r\n\r\nBesides, what about fallible atomics for `VmSpace` and infallible atomics for `Frame`/`Segment`? If we have volatile atomic operations, which LLVM has but Rust does not currently expose, we can implement the infallible one more efficiently. Would you like to add the `Fallible`/`Infallible` marks for the new `Atomic` types as well? At least, it could lead to some redundant code."
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 622,
+          "diff_hunk": "@@ -562,6 +606,32 @@ impl VmReader<'_, Fallible> {\n         let val_inited = unsafe { val.assume_init() };\n         Ok(val_inited)\n     }\n+\n+    /// Atomically loads a 32-bit integer value.\n+    ///\n+    /// Regardless of whether it is successful, the cursor of the reader and writer will not move.\n+    ///\n+    /// This method will fail with errors if\n+    ///  1. the remaining space of the reader is less than 4 bytes (`size_of::<u32>()`), or\n+    ///  2. the memory operation fails due to an unresolvable page fault.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if the memory location is not aligned on a 4-byte boundary\n+    /// (`align_of::<u32>()`).\n+    pub fn atomic_load(&self) -> Result<u32> {",
+          "body": "If we have to implement atomic operations for other types, I would rather do something like:\r\n```rust\r\nunsafe trait Atomicable {\r\n    unsafe fn atomic_load_fallible();\r\n    // ...\r\n}\r\n\r\nunsafe impl Atomicable for u32 {}\r\nunsafe impl Atomicable for u64 {}\r\n\r\npub fn atomic_load<T: Atomicable>(&self) -> Result<T>;\r\n```\r\n\r\nThere are some examples in the standard library:\r\n - https://doc.rust-lang.org/std/sync/atomic/type.Atomic.html\r\n - https://doc.rust-lang.org/std/num/struct.NonZero.html\r\n\r\nI'm not sure if it's valuable to implement atomic operations for non-primitive POD types. Even the standard library does not support that; for example, we cannot have an `Atomic<(u8, u8)>`."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 302,
+          "diff_hunk": "@@ -243,24 +279,50 @@ pub fn futex_wake_op(\n     let (index_1, futex_bucket_ref_1) = get_futex_bucket(futex_key_1);\n     let (index_2, futex_bucket_ref_2) = get_futex_bucket(futex_key_2);\n \n-    let (mut futex_bucket_1, mut futex_bucket_2) = if index_1 == index_2 {\n-        (futex_bucket_ref_1.lock(), None)\n-    } else {\n-        // Ensure that we always lock the buckets in a consistent order to avoid deadlocks.\n-        if index_1 < index_2 {\n-            let bucket_1 = futex_bucket_ref_1.lock();\n-            let bucket_2 = futex_bucket_ref_2.lock();\n-            (bucket_1, Some(bucket_2))\n+    let user_space = ctx.user_space();\n+\n+    let (mut futex_bucket_1, mut futex_bucket_2, old_val) = loop {\n+        let (futex_bucket_1, futex_bucket_2) = if index_1 == index_2 {\n+            (futex_bucket_ref_1.lock(), None)\n         } else {\n-            let bucket_2 = futex_bucket_ref_2.lock();\n-            let bucket_1 = futex_bucket_ref_1.lock();\n-            (bucket_1, Some(bucket_2))\n+            // Ensure that we always lock the buckets in a consistent order to avoid deadlocks.\n+            if index_1 < index_2 {\n+                let bucket_1 = futex_bucket_ref_1.lock();\n+                let bucket_2 = futex_bucket_ref_2.lock();\n+                (bucket_1, Some(bucket_2))\n+            } else {\n+                let bucket_2 = futex_bucket_ref_2.lock();\n+                let bucket_1 = futex_bucket_ref_1.lock();\n+                (bucket_1, Some(bucket_2))\n+            }\n+        };\n+\n+        let guard = ctx.thread_local.disable_page_fault();\n+        let result = user_space.atomic_update(futex_addr_2, |val| wake_op.calculate_new_val(val));\n+        drop(guard);",
+          "body": "This makes sense. I just realized that we could move common code to the `with_page_fault_disabled` method, such as checking whether the error code is `EFAULT`:\r\n```rust\r\n        match result {\r\n            Err(err) if err.error() == Errno::EFAULT => (),\r\n            _ => break (futex_bucket_1, futex_bucket_2, result?),\r\n        }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-06T06:34:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 622,
+          "diff_hunk": "@@ -562,6 +606,32 @@ impl VmReader<'_, Fallible> {\n         let val_inited = unsafe { val.assume_init() };\n         Ok(val_inited)\n     }\n+\n+    /// Atomically loads a 32-bit integer value.\n+    ///\n+    /// Regardless of whether it is successful, the cursor of the reader and writer will not move.\n+    ///\n+    /// This method will fail with errors if\n+    ///  1. the remaining space of the reader is less than 4 bytes (`size_of::<u32>()`), or\n+    ///  2. the memory operation fails due to an unresolvable page fault.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if the memory location is not aligned on a 4-byte boundary\n+    /// (`align_of::<u32>()`).\n+    pub fn atomic_load(&self) -> Result<u32> {",
+          "body": "It looks reasonable to me to introduce the `Atomicable` trait to allow the interface can be easily expanded. Would you like to introduce this change in this PR?\r\n\r\n> I'm not sure if it's valuable to implement atomic operations for non-primitive POD types.\r\n\r\nI don't see the actual usage yet. We can add the support for POD types once we really need it."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-06T06:34:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 633,
+          "diff_hunk": "@@ -562,6 +606,32 @@ impl VmReader<'_, Fallible> {\n         let val_inited = unsafe { val.assume_init() };\n         Ok(val_inited)\n     }\n+\n+    /// Atomically loads a 32-bit integer value.\n+    ///\n+    /// Regardless of whether it is successful, the cursor of the reader and writer will not move.\n+    ///\n+    /// This method will fail with errors if\n+    ///  1. the remaining space of the reader is less than 4 bytes (`size_of::<u32>()`), or\n+    ///  2. the memory operation fails due to an unresolvable page fault.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if the memory location is not aligned on a 4-byte boundary\n+    /// (`align_of::<u32>()`).\n+    pub fn atomic_load(&self) -> Result<u32> {\n+        if self.remain() < core::mem::size_of::<u32>() {\n+            return Err(Error::InvalidArgs);\n+        }\n+\n+        let cursor = self.cursor.cast::<u32>();\n+        assert!(cursor.is_aligned());\n+\n+        // SAFETY:\n+        // 1. The cursor is either valid for reading or in user space for 4 bytes.\n+        // 2. The cursor is aligned on a 4-byte boundary.\n+        unsafe { atomic_load_fallible(cursor) }\n+    }",
+          "body": "Thanks for your explanation! \r\n\r\n> Similarly to the existing reader()/writer() method, we need to add atomic() method to VmSpace/Frame/Segment, right? But atomic() is again a bad name, we need to figure out a better one.\r\n\r\nI have also considered whether we should add methods named atomic, but I feel that name doesn’t clearly convey their purpose, so actually it’s not a good choice.\r\n\r\n> Would you like to add the Fallible/Infallible marks for the new Atomic types as well?\r\n\r\nThis might be essential, since they would follow different code paths, but doing so would require significant effort.\r\n\r\nFor now, including these atomic-related methods on `VmReader` and `VmWriter` seems acceptable to me, as I currently can’t think of better API designs."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-10T09:13:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 622,
+          "diff_hunk": "@@ -562,6 +606,32 @@ impl VmReader<'_, Fallible> {\n         let val_inited = unsafe { val.assume_init() };\n         Ok(val_inited)\n     }\n+\n+    /// Atomically loads a 32-bit integer value.\n+    ///\n+    /// Regardless of whether it is successful, the cursor of the reader and writer will not move.\n+    ///\n+    /// This method will fail with errors if\n+    ///  1. the remaining space of the reader is less than 4 bytes (`size_of::<u32>()`), or\n+    ///  2. the memory operation fails due to an unresolvable page fault.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if the memory location is not aligned on a 4-byte boundary\n+    /// (`align_of::<u32>()`).\n+    pub fn atomic_load(&self) -> Result<u32> {",
+          "body": "The trait is added with the name `PodAtomic`, which is more consistent with existing `Pod` and `PodOnce` traits."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-08-11T02:55:22Z",
+      "body": "LGTM! Only two minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/thread_local.rs",
+          "line": 99,
+          "diff_hunk": "@@ -81,6 +83,45 @@ impl ThreadLocal {\n         &self.root_vmar\n     }\n \n+    /// Executes the closure with the page fault handler diasabled.\n+    ///\n+    /// When page faults occur, the handler may attempt to load the page from the disk, which can break\n+    /// the atomic mode. By using this method, the page fault handler will fail immediately, so\n+    /// fallible memory operation will return [`Errno::EFAULT`] once it triggers a page fault.\n+    ///\n+    /// Usually, we should _not_ try to access the userspace memory while being in the atomic mode\n+    /// (e.g., when holding a spin lock). If we must do so, this method is a last resort that disables\n+    /// the handler instead.\n+    ///\n+    /// Note that this guard alters the semantics of the fallible memory operation. Therefore, if\n+    /// the closure fails with a [`Errno::EFAULT`], this method will return [`None`] and it is the\n+    /// caller's responsibility to exit the atomic mode, handle the page fault, and retry . Do\n+    /// _not_ use this guard without adding code that explicitly handles the page fault!",
+          "body": "Since this method no longer returns a guard, the comment should not mention 'guard'. Replace 'this guard' with 'this method' on lines 96 and 99？"
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 165,
+          "diff_hunk": "@@ -153,6 +157,42 @@ impl<'a> CurrentUserSpace<'a> {\n         Ok(user_writer.write_val(val)?)\n     }\n \n+    /// Atomically loads a 32-bit unsigned integer.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if `vaddr` is not aligned on a 4-byte boundary.\n+    pub fn atomic_load(&self, vaddr: Vaddr) -> Result<u32> {",
+          "body": "Here we should also use `T: PodAtomic`?\r\n\r\n```rust\r\npub fn pub fn atomic_load<T: PodAtomic>(&self, vaddr: Vaddr) -> Result<T> {\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-12T06:52:51Z",
+      "body": "Good job! I raised a few issues that I hope you could address.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/atomic_cmpxchg_fallible.S",
+          "line": 6,
+          "diff_hunk": "@@ -0,0 +1,23 @@\n+/* SPDX-License-Identifier: MPL-2.0 */\n+\n+/// Atomically compares and exchanges a 32-bit integer value. This function works with\n+/// exception handling and can recover from a page fault.\n+///\n+/// Returns the previous value or `!0` if failed to update.",
+          "body": "You didn't mean to use `///`-based comments in assembly files, did you 😅 "
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 188,
+          "diff_hunk": "@@ -153,6 +153,45 @@ impl<'a> CurrentUserSpace<'a> {\n         Ok(user_writer.write_val(val)?)\n     }\n \n+    /// Atomically loads a `PodAtomic` value.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if `vaddr` is not aligned on a `core::mem::align_of::<T>()`-byte\n+    /// boundary.\n+    pub fn atomic_load<T: PodAtomic>(&self, vaddr: Vaddr) -> Result<T> {\n+        check_vaddr(vaddr)?;\n+\n+        let user_reader = self.reader(vaddr, core::mem::size_of::<T>())?;\n+        Ok(user_reader.atomic_load()?)\n+    }\n+\n+    /// Atomically updates a `PodAtomic` value.\n+    ///\n+    /// This method internally uses an atomic compare-and-exchange operation.If the value changes\n+    /// concurrently, this method will retry so the operation may be performed multiple times.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if `vaddr` is not aligned on a `core::mem::align_of::<T>()`-byte\n+    /// boundary.\n+    pub fn atomic_update<T, F>(&self, vaddr: Vaddr, op: F) -> Result<T>\n+    where\n+        T: PodAtomic + Eq,",
+          "body": "When I first saw this particular invocation of this method,\r\n\r\n```rust\r\n    let old_val = ctx\r\n        .user_space()\r\n        .atomic_update::<u32, _>(futex_addr_2, |val| wake_op.calculate_new_val(val))?;\r\n```\r\n\r\nI wondered what is the meaning of the second type parameter. To avoid this distraction in cases like this, I propose to slightly change the function signature as follows:\r\n\r\n```rust\r\n    pub fn atomic_update<T>(&mut self, reader: &VmReader, op: impl FnOnce(T) -> T) -> Result<(T, bool)>\r\n    where\r\n        T: PodAtomic + Eq\r\n    { ... }\r\n```\r\n\r\nNotice that the second type parameter has been hidden by embedding it into the function argument. The original example code can be simplified to:\r\n\r\n```rust\r\n    let old_val = ctx\r\n        .user_space()\r\n        .atomic_update::<u32>(futex_addr_2, |val| wake_op.calculate_new_val(val))?;\r\n```\r\n\r\nThe same argument applies to `VmWriter::atomic_update`."
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 168,
+          "diff_hunk": "@@ -153,6 +153,45 @@ impl<'a> CurrentUserSpace<'a> {\n         Ok(user_writer.write_val(val)?)\n     }\n \n+    /// Atomically loads a `PodAtomic` value.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if `vaddr` is not aligned on a `core::mem::align_of::<T>()`-byte\n+    /// boundary.\n+    pub fn atomic_load<T: PodAtomic>(&self, vaddr: Vaddr) -> Result<T> {",
+          "body": "The method leaves the memory model of the atomic operations _unspecified_. So is `atomic_update`. Fundamentally, it is unclear how to reason about the memory model of the `__atomic_load_fallible` and `__atomic_cmpxchg_fallible` functions. Is it possible to specify the memory model using C+11 terms (`Relaxed`, `Acquire`, `Release`, etc.)?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T08:55:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mm/atomic_cmpxchg_fallible.S",
+          "line": 6,
+          "diff_hunk": "@@ -0,0 +1,23 @@\n+/* SPDX-License-Identifier: MPL-2.0 */\n+\n+/// Atomically compares and exchanges a 32-bit integer value. This function works with\n+/// exception handling and can recover from a page fault.\n+///\n+/// Returns the previous value or `!0` if failed to update.",
+          "body": "This is a good catch :("
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-13T08:56:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/context.rs",
+          "line": 168,
+          "diff_hunk": "@@ -153,6 +153,45 @@ impl<'a> CurrentUserSpace<'a> {\n         Ok(user_writer.write_val(val)?)\n     }\n \n+    /// Atomically loads a `PodAtomic` value.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will panic if `vaddr` is not aligned on a `core::mem::align_of::<T>()`-byte\n+    /// boundary.\n+    pub fn atomic_load<T: PodAtomic>(&self, vaddr: Vaddr) -> Result<T> {",
+          "body": "This is a good question. However, it's not easy to answer.\r\n\r\nFirst, it is important to note that the same memory order can be implemented in different ways within the same architecture. For example, GCC may use the $\\color{red}g_a$ and $g_r$ instructions for load (acquire) and store (release), respectively, while LLVM may use the $c_a$ and $\\color{red}c_r$ instructions. Both implementations are correct. However, using $\\color{red}g_a$ and $\\color{red}c_r$ on the same memory location results in undefined behavior.\r\n\r\nSo, since the fallible atomics interact with the user space, we have no way of knowing what concrete implementations the user space uses to model the C11 memory order. Not to mention, the user space may not even want to use the C11 memory order.\r\n\r\nThe most relavent sentence [in the man pages](https://man7.org/linux/man-pages/man2/futex.2.html) is:\r\n> The loading of the futex word's value, the comparison of that value with the expected value, and the actual blocking will happen atomically and will be **totally ordered** with respect to concurrent operations performed by other threads **on the same futex word**.\r\n\r\nSomeone might mistakenly assume that \"totally ordered\" means [`SeqCst`](https://en.cppreference.com/w/cpp/atomic/memory_order.html#Sequentially-consistent_ordering) (e.g., [this StackOverflow answer](https://stackoverflow.com/a/56192407)). However, this is incorrect. `SeqCst` is intended to guarantee a total order on **all** atomic operations tagged with the `SeqCst` order. The man pages, however, claim that a total order exists only on the **same** futex word.\r\n\r\nWhat the man pages say is just a basic property of all atomic operations. This is defined as the [modification order](https://en.cppreference.com/w/cpp/atomic/memory_order.html#Modification_order):\r\n> All modifications to any particular atomic variable occur in a total order that is specific to this one atomic variable.\r\n\r\nSo I think the wording of the `Relaxed` memory order is exactly what we want here:\r\n - https://en.cppreference.com/w/cpp/atomic/memory_order.html#Constants\r\n> Relaxed operation: there are **no synchronization or ordering constraints** imposed on other reads or writes, only **this operation's atomicity** is guaranteed (see Relaxed ordering below).\r\n - https://llvm.org/docs/Atomics.html#monotonic\r\n> Monotonic [..] does not provide any general synchronization. **It essentially guarantees that if you take all the operations affecting a specific address, a consistent ordering exists.** [..] This corresponds to the C++/C memory_order_relaxed [..]\r\n\r\nThere are two reasons:\r\n - As I mentioned above, it is exactly what the man pages promise.\r\n - As I mentioned earlier, correctly implementing other memory orders in the kernel is impossible without knowing the **exact** compiler used to compile the user program. The way hardware instructions map to the C11 memory order can differ between compilers, or even between different versions of the same compiler, in theory.\r\n\r\nI've [revised the documentations](https://github.com/asterinas/asterinas/compare/be7a9c549f48489fc55a90c13dfa28386665796c..675d7ebb261ca40b159d62b7922f1372f15dec90) following that. Could you please check to see if they are reasonable and clear enough?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-08-14T03:58:58Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

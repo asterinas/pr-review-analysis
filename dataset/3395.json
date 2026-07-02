@@ -1,0 +1,172 @@
+{
+  "number": 3395,
+  "title": "Fix EpollTest.CycleOfOneDisallowed",
+  "url": "https://github.com/asterinas/asterinas/pull/3395",
+  "author": "co63oc",
+  "state": "CLOSED",
+  "created_at": "2026-06-15T09:58:12Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-17T12:02:02Z",
+      "body": "Thanks for fixing this problem!",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 69,
+          "diff_hunk": "@@ -64,6 +64,10 @@ pub fn sys_epoll_ctl(\n     const EPOLL_CTL_DEL: i32 = 2;\n     const EPOLL_CTL_MOD: i32 = 3;\n \n+    if epfd == fd {\n+        return_errno_with_message!(Errno::EINVAL, \"epfd and fd are the same\");\n+    }",
+          "body": "https://elixir.bootlin.com/linux/v7.0/source/fs/eventpoll.c#L2272\r\n\r\n```C\r\n    /*\r\n\t * We have to check that the file structure underneath the file descriptor\r\n\t * the user passed to us _is_ an eventpoll file. And also we do not permit\r\n\t * adding an epoll file descriptor inside itself.\r\n\t */\r\n\terror = -EINVAL;\r\n\tif (fd_file(f) == fd_file(tf) || !is_file_epoll(fd_file(f)))\r\n\t\tgoto error_tgt_fput;\r\n```\r\n\r\nLooking at the Linux implementation, it does not directly compare file descriptors for equality — instead, it checks whether both file descriptors refer to the same underlying file. We should do the same:\r\n\r\n```rust\r\n    let file = get_file_fast!(&mut file_table, epfd.try_into()?).into_owned();\r\n\r\n    let controlled_file = get_file_fast!(&mut file_table, fd.try_into()?);\r\n    if Arc::ptr_eq(&controlled_file, &file) {\r\n        return_errno_with_message!(Errno::EINVAL, \".....\");\r\n    }\r\n```\r\n\r\nIt might also be cleaner to add this check right after line 90?"
+        }
+      ]
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T14:04:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 69,
+          "diff_hunk": "@@ -64,6 +64,10 @@ pub fn sys_epoll_ctl(\n     const EPOLL_CTL_DEL: i32 = 2;\n     const EPOLL_CTL_MOD: i32 = 3;\n \n+    if epfd == fd {\n+        return_errno_with_message!(Errno::EINVAL, \"epfd and fd are the same\");\n+    }",
+          "body": "Thanks. Actually there are two tests here. The other one is EpollTest.CycleOfThreeDisallowed. I tried to modify it as such, but CycleOfThreeDisallowed still had errors. Therefore, I only modified CycleOfOneDisallowed. \r\n This modification was not very good, and I have fixed it now"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T14:27:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 69,
+          "diff_hunk": "@@ -64,6 +64,10 @@ pub fn sys_epoll_ctl(\n     const EPOLL_CTL_DEL: i32 = 2;\n     const EPOLL_CTL_MOD: i32 = 3;\n \n+    if epfd == fd {\n+        return_errno_with_message!(Errno::EINVAL, \"epfd and fd are the same\");\n+    }",
+          "body": "The new check is still racy because the file behind a FD can change concurrently. So this is a [TOCTOU problem](https://en.wikipedia.org/wiki/Time-of-check_to_time-of-use).\r\n\r\nIn other words, the file can be changed immediately after it is obtained from `get_file_fast`, so the check won't make any sense if you drop it. Take care with races in kernel programming.\r\n\r\nThis check has to be done in `Epolll::control`, e.g.,\r\n```patch\r\ndiff --git a/kernel/src/events/epoll/file.rs b/kernel/src/events/epoll/file.rs\r\nindex 5675bb3e2..db37965dc 100644\r\n--- a/kernel/src/events/epoll/file.rs\r\n+++ b/kernel/src/events/epoll/file.rs\r\n@@ -74,6 +74,14 @@ impl EpollFile {\r\n         let file = get_file_fast!(&mut file_table, fd).into_owned();\r\n         drop(file_table);\r\n \r\n+        // A deadlock can occur if an epoll file becomes ready, wakes up other epoll files, and then\r\n+        // loops back to itself. So we must reject all such loops in advance.\r\n+        //\r\n+        // FIXME: A complete loop detection mechanism needs to be implemented here.\r\n+        if core::ptr::addr_eq(self, file.as_ref()) {\r\n+            return_errno_with_message!(Errno::EINVAL, \"epoll files must not form a loop\");\r\n+        }\r\n+\r\n         match *cmd {\r\n             EpollCtl::Add(fd, ep_event, ep_flags) => {\r\n                 self.add_interest(fd, file, ep_event, ep_flags)\r\n```\r\n\r\n> CycleOfThreeDisallowed\r\n\r\nWe need to have a complete loop detection mechanism here, as you've noted and I wrote in the comment above. It is of course a hard job and the Linux implementation is also quite complex."
+        }
+      ]
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T15:37:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 69,
+          "diff_hunk": "@@ -64,6 +64,10 @@ pub fn sys_epoll_ctl(\n     const EPOLL_CTL_DEL: i32 = 2;\n     const EPOLL_CTL_MOD: i32 = 3;\n \n+    if epfd == fd {\n+        return_errno_with_message!(Errno::EINVAL, \"epfd and fd are the same\");\n+    }",
+          "body": "done, EpollTest.CycleOfThreeDisallowed can pass the test @lrh2000 "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T02:36:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 69,
+          "diff_hunk": "@@ -64,6 +64,10 @@ pub fn sys_epoll_ctl(\n     const EPOLL_CTL_DEL: i32 = 2;\n     const EPOLL_CTL_MOD: i32 = 3;\n \n+    if epfd == fd {\n+        return_errno_with_message!(Errno::EINVAL, \"epfd and fd are the same\");\n+    }",
+          "body": "Firstly, please try to be more concise when writing comments. Most of the comments you have added here are clearly generated by an LLM and have no value.\r\n\r\n\r\n - Please read my previous comments. https://github.com/asterinas/asterinas/pull/3371#discussion_r3425708960\r\n> I'm really annoyed by LLM-generated comments. Please do not mention Linux internal type and function names. Providing a reference link describing the behavior is sufficient.\r\n> \r\n>     * **Bad:** `Matches Linux xxx method, which yyy`\r\n> \r\n>     * **Good:** `Linux will yyy. Reference: <Linux source code link>`\r\n - If there is a good reason for doing something --- for instance, forming a loop would cause a deadlock --- then explaining the reason is sufficient. There is no need to mention the behavior of the Linux operating system. At least, we should not use too many words to describe the Linux implementation details, as that makes no sense. The Linux side may have a similar implementation, but that may not be the main reason why we do something.\r\n - You don't need to repeat what I said in the code comments. This is a basic error to avoid, and there is no need to include it in the code comments. Otherwise, our entire codebase would be filled with such useless comments.\r\n\r\n---\r\n\r\nCould you please read the code yourself and write some comments by hand? This will demonstrate your understanding of the code. First, you need to learn how to do things yourself so that you can fix the LLM's output. If you don't know how to do something, you won't be able to fix the LLM either.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "CHANGES_REQUESTED",
+      "submitted_at": "2026-06-18T02:39:23Z",
+      "body": "Changes generated by LLM that require further review. Please try to self-review the changes first.",
+      "comments": []
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T03:38:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 69,
+          "diff_hunk": "@@ -64,6 +64,10 @@ pub fn sys_epoll_ctl(\n     const EPOLL_CTL_DEL: i32 = 2;\n     const EPOLL_CTL_MOD: i32 = 3;\n \n+    if epfd == fd {\n+        return_errno_with_message!(Errno::EINVAL, \"epfd and fd are the same\");\n+    }",
+          "body": "So, I understand the current steps as follows:\r\nThe code and its associated tests are without issue and do not require modification\r\nThe comment needs to be corrected and modified to a link in the Linux code. It has been modified\r\nBecause LLM is currently being widely promoted, I am gradually getting familiar with it\r\nIn interactions with numerous LLMs and Agents, it seems somewhat out of place to write comments completely"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T04:12:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 69,
+          "diff_hunk": "@@ -64,6 +64,10 @@ pub fn sys_epoll_ctl(\n     const EPOLL_CTL_DEL: i32 = 2;\n     const EPOLL_CTL_MOD: i32 = 3;\n \n+    if epfd == fd {\n+        return_errno_with_message!(Errno::EINVAL, \"epfd and fd are the same\");\n+    }",
+          "body": "> The code and its associated tests are without issue and do not require modification\r\n\r\nI didn't even start checking it. I skimmed the changes and found too many comments generated by an LLM. There may be (significant) problems with the implementation as well.\r\n\r\n> Because LLM is currently being widely promoted, I am gradually getting familiar with it\r\n> In interactions with numerous LLMs and Agents, it seems somewhat out of place to write comments completely\r\n\r\nI'm not sure what you mean by that. My point is that you can't use LLMs to generate code and comments that you don't understand and can't write by hand.\r\n\r\nIt's fine if you **are able to** write some code by hand in 60 minutes but you just use LLMs to write **the same piece of code** in only 10 minutes. But if you don't know how to write the code, then you shouldn't use an LLM to generate code for you. Instead, you should learn and understand the existing code as much as possible. Only after you know exactly what you want should you start using an LLM.\r\n\r\nIn other words, you should be able to review the LLM's output. By \"being able\", you need to understand the existing code. Simply forwarding a problem, such as a failed gVisor test or a reviewer's comment, to an LLM will not help you learn."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T04:20:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/epoll/file.rs",
+          "line": 349,
+          "diff_hunk": "@@ -251,6 +273,61 @@ impl EpollFile {\n             warn!(\"{:?} contains unsupported flags\", flags);\n         }\n     }\n+\n+    /// Checks whether adding `target` as an interest of `self` would create a cycle\n+    /// in the epoll dependency graph.\n+    ///\n+    /// Linux detects such cycles in `ep_loop_check()` in `fs/eventpoll.c` and returns\n+    /// `ELOOP` (\"Too many levels of symbolic links\"). A cycle exists when `self` is\n+    /// reachable by traversing the epoll files already monitored by `target`.\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/eventpoll.c#L2132>\n+    fn check_cycle(&self, target: &EpollFile) -> Result<()> {\n+        use core::sync::atomic::AtomicUsize;\n+        // Use a static counter to generate unique IDs for cycle detection visits,\n+        // avoiding the need to allocate a visited set.\n+        static VISIT_ID: AtomicUsize = AtomicUsize::new(1);\n+        let id = VISIT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);\n+        // Check if we can reach `self` from `target` (i.e., target -> ... -> self)\n+        if target.can_reach(self, id) {\n+            return_errno_with_message!(Errno::ELOOP, \"adding this fd would create an epoll cycle\");\n+        }\n+        Ok(())\n+    }\n+\n+    /// Returns `true` if `target` is reachable by recursively traversing the epoll\n+    /// files monitored by `self`. Uses a visit ID stamped on each `EpollFile` to\n+    /// detect revisits and break potential infinite loops.\n+    fn can_reach(&self, target: &EpollFile, visit_id: usize) -> bool {\n+        if (self as *const _ as *const ()) == (target as *const _ as *const ()) {\n+            return true;\n+        }\n+\n+        // Skip already-visited epoll files.\n+        if self\n+            .visit_id\n+            .swap(visit_id, core::sync::atomic::Ordering::Relaxed)\n+            == visit_id\n+        {\n+            return false;\n+        }\n+\n+        // Collect the files in the interest list, then drop the lock before recursing.\n+        // We keep `Arc<dyn FileLike>` alive so that `downcast_ref` references remain valid.\n+        let files: Vec<Arc<dyn FileLike>> = {\n+            let interest = self.interest.lock();\n+            interest.iter().filter_map(|entry| entry.0.file()).collect()\n+        };",
+          "body": "The implementation is likely to be fundamentally wrong either. How can you prove the code to be race-free?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T04:21:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/epoll/file.rs",
+          "line": 309,
+          "diff_hunk": "@@ -251,6 +273,61 @@ impl EpollFile {\n             warn!(\"{:?} contains unsupported flags\", flags);\n         }\n     }\n+\n+    /// Checks whether adding `target` as an interest of `self` would create a cycle\n+    /// in the epoll dependency graph.\n+    ///\n+    /// Linux detects such cycles in `ep_loop_check()` in `fs/eventpoll.c` and returns\n+    /// `ELOOP` (\"Too many levels of symbolic links\"). A cycle exists when `self` is\n+    /// reachable by traversing the epoll files already monitored by `target`.\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/eventpoll.c#L2132>\n+    fn check_cycle(&self, target: &EpollFile) -> Result<()> {\n+        use core::sync::atomic::AtomicUsize;\n+        // Use a static counter to generate unique IDs for cycle detection visits,\n+        // avoiding the need to allocate a visited set.\n+        static VISIT_ID: AtomicUsize = AtomicUsize::new(1);\n+        let id = VISIT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);\n+        // Check if we can reach `self` from `target` (i.e., target -> ... -> self)\n+        if target.can_reach(self, id) {\n+            return_errno_with_message!(Errno::ELOOP, \"adding this fd would create an epoll cycle\");\n+        }\n+        Ok(())\n+    }\n+\n+    /// Returns `true` if `target` is reachable by recursively traversing the epoll\n+    /// files monitored by `self`. Uses a visit ID stamped on each `EpollFile` to\n+    /// detect revisits and break potential infinite loops.\n+    fn can_reach(&self, target: &EpollFile, visit_id: usize) -> bool {\n+        if (self as *const _ as *const ()) == (target as *const _ as *const ()) {\n+            return true;\n+        }\n+\n+        // Skip already-visited epoll files.\n+        if self\n+            .visit_id\n+            .swap(visit_id, core::sync::atomic::Ordering::Relaxed)\n+            == visit_id",
+          "body": "Fundamentally wrong. How can this code be correct if the system calls are called concurrently?"
+        }
+      ]
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T13:03:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/epoll/file.rs",
+          "line": 349,
+          "diff_hunk": "@@ -251,6 +273,61 @@ impl EpollFile {\n             warn!(\"{:?} contains unsupported flags\", flags);\n         }\n     }\n+\n+    /// Checks whether adding `target` as an interest of `self` would create a cycle\n+    /// in the epoll dependency graph.\n+    ///\n+    /// Linux detects such cycles in `ep_loop_check()` in `fs/eventpoll.c` and returns\n+    /// `ELOOP` (\"Too many levels of symbolic links\"). A cycle exists when `self` is\n+    /// reachable by traversing the epoll files already monitored by `target`.\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/eventpoll.c#L2132>\n+    fn check_cycle(&self, target: &EpollFile) -> Result<()> {\n+        use core::sync::atomic::AtomicUsize;\n+        // Use a static counter to generate unique IDs for cycle detection visits,\n+        // avoiding the need to allocate a visited set.\n+        static VISIT_ID: AtomicUsize = AtomicUsize::new(1);\n+        let id = VISIT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);\n+        // Check if we can reach `self` from `target` (i.e., target -> ... -> self)\n+        if target.can_reach(self, id) {\n+            return_errno_with_message!(Errno::ELOOP, \"adding this fd would create an epoll cycle\");\n+        }\n+        Ok(())\n+    }\n+\n+    /// Returns `true` if `target` is reachable by recursively traversing the epoll\n+    /// files monitored by `self`. Uses a visit ID stamped on each `EpollFile` to\n+    /// detect revisits and break potential infinite loops.\n+    fn can_reach(&self, target: &EpollFile, visit_id: usize) -> bool {\n+        if (self as *const _ as *const ()) == (target as *const _ as *const ()) {\n+            return true;\n+        }\n+\n+        // Skip already-visited epoll files.\n+        if self\n+            .visit_id\n+            .swap(visit_id, core::sync::atomic::Ordering::Relaxed)\n+            == visit_id\n+        {\n+            return false;\n+        }\n+\n+        // Collect the files in the interest list, then drop the lock before recursing.\n+        // We keep `Arc<dyn FileLike>` alive so that `downcast_ref` references remain valid.\n+        let files: Vec<Arc<dyn FileLike>> = {\n+            let interest = self.interest.lock();\n+            interest.iter().filter_map(|entry| entry.0.file()).collect()\n+        };",
+          "body": "Here the modification has added the use of an EpollFile mutex lock for check_cycle."
+        }
+      ]
+    },
+    {
+      "reviewer": "co63oc",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T13:03:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/events/epoll/file.rs",
+          "line": 309,
+          "diff_hunk": "@@ -251,6 +273,61 @@ impl EpollFile {\n             warn!(\"{:?} contains unsupported flags\", flags);\n         }\n     }\n+\n+    /// Checks whether adding `target` as an interest of `self` would create a cycle\n+    /// in the epoll dependency graph.\n+    ///\n+    /// Linux detects such cycles in `ep_loop_check()` in `fs/eventpoll.c` and returns\n+    /// `ELOOP` (\"Too many levels of symbolic links\"). A cycle exists when `self` is\n+    /// reachable by traversing the epoll files already monitored by `target`.\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/eventpoll.c#L2132>\n+    fn check_cycle(&self, target: &EpollFile) -> Result<()> {\n+        use core::sync::atomic::AtomicUsize;\n+        // Use a static counter to generate unique IDs for cycle detection visits,\n+        // avoiding the need to allocate a visited set.\n+        static VISIT_ID: AtomicUsize = AtomicUsize::new(1);\n+        let id = VISIT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);\n+        // Check if we can reach `self` from `target` (i.e., target -> ... -> self)\n+        if target.can_reach(self, id) {\n+            return_errno_with_message!(Errno::ELOOP, \"adding this fd would create an epoll cycle\");\n+        }\n+        Ok(())\n+    }\n+\n+    /// Returns `true` if `target` is reachable by recursively traversing the epoll\n+    /// files monitored by `self`. Uses a visit ID stamped on each `EpollFile` to\n+    /// detect revisits and break potential infinite loops.\n+    fn can_reach(&self, target: &EpollFile, visit_id: usize) -> bool {\n+        if (self as *const _ as *const ()) == (target as *const _ as *const ()) {\n+            return true;\n+        }\n+\n+        // Skip already-visited epoll files.\n+        if self\n+            .visit_id\n+            .swap(visit_id, core::sync::atomic::Ordering::Relaxed)\n+            == visit_id",
+          "body": "Here the modification has added the use of an EpollFile mutex lock"
+        }
+      ]
+    }
+  ]
+}

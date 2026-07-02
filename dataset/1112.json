@@ -1,0 +1,182 @@
+{
+  "number": 1112,
+  "title": "Ensure non-tearing memory operations on `DmaCoherent`",
+  "url": "https://github.com/asterinas/asterinas/pull/1112",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-07-30T04:20:46Z",
+  "merged_at": "2024-08-06T03:34:16Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-31T09:27:16Z",
+      "body": "This PR is acceptable for me! We may see whether the CI panic disappears after this PR is merged.\r\n\r\nOne thing that still confuses me is that we only allow writing types with less than eight bytes(like u8, u16, u32, u64) to `DmaCoherent` at a time after this PR, which may be a too strong restriction. But the PR won't make things worse, so it's acceptable for me.\r\n\r\nNeeds @tatetian for further review.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 589,
+          "diff_hunk": "@@ -553,6 +582,35 @@ impl<'a> VmWriter<'a, KernelSpace> {\n         Ok(())\n     }\n \n+    /// Writes a value of the `Pod` type using one non-tearing memory store.\n+    ///\n+    /// If the length of the `Pod` type exceeds `self.remain()`, this method will return `Err`.\n+    ///\n+    /// # Panic",
+          "body": "Panic -> Panics"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-31T10:02:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 589,
+          "diff_hunk": "@@ -553,6 +582,35 @@ impl<'a> VmWriter<'a, KernelSpace> {\n         Ok(())\n     }\n \n+    /// Writes a value of the `Pod` type using one non-tearing memory store.\n+    ///\n+    /// If the length of the `Pod` type exceeds `self.remain()`, this method will return `Err`.\n+    ///\n+    /// # Panic",
+          "body": "Oh, that's because other methods in this file use `# Panic`. But that's right, I'll fix them together soon."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-01T12:58:32Z",
+      "body": "Good job! Everyone deserves a pat on the back. Finally we are fixing this annoying bug that constantly fail our CI.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 744,
+          "diff_hunk": "@@ -672,3 +730,26 @@ impl<'a> From<&'a mut [u8]> for VmWriter<'a> {\n         unsafe { Self::from_kernel_space(slice.as_mut_ptr(), slice.len()) }\n     }\n }\n+\n+/// Asserts that reading or writing a `T` can be implemented with a single instruction.\n+///\n+/// We currently rely on this assertion to ensure that the memory operation created by\n+/// `ptr::read_volatile` and `ptr::write_volatile` doesn't tear. However, the Rust documentation\n+/// makes no such guarantee, and even the wording in the LLVM LangRef is ambiguous.\n+///\n+/// At this point, we can only _hope_ that this doesn't break in future versions of the Rust or\n+/// LLVM compilers. However, this is unlikely to happen in practice, since the Linux kernel also\n+/// uses \"volatile\" semantics to implement `READ_ONCE`/`WRITE_ONCE`.\n+#[cfg(target_arch = \"x86_64\")]\n+const fn assert_memory_access_no_tearing<T: Pod>() {",
+          "body": "Why not use `const_assert`?\r\n\r\n```rust\r\nconst_assert! {\r\n    let size = size_of::<T>();\r\n    size == 0 || size == 1 || size == 2 || size == 4 || size == 8   \r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 747,
+          "diff_hunk": "@@ -672,3 +730,26 @@ impl<'a> From<&'a mut [u8]> for VmWriter<'a> {\n         unsafe { Self::from_kernel_space(slice.as_mut_ptr(), slice.len()) }\n     }\n }\n+\n+/// Asserts that reading or writing a `T` can be implemented with a single instruction.\n+///\n+/// We currently rely on this assertion to ensure that the memory operation created by\n+/// `ptr::read_volatile` and `ptr::write_volatile` doesn't tear. However, the Rust documentation\n+/// makes no such guarantee, and even the wording in the LLVM LangRef is ambiguous.\n+///\n+/// At this point, we can only _hope_ that this doesn't break in future versions of the Rust or\n+/// LLVM compilers. However, this is unlikely to happen in practice, since the Linux kernel also\n+/// uses \"volatile\" semantics to implement `READ_ONCE`/`WRITE_ONCE`.\n+#[cfg(target_arch = \"x86_64\")]\n+const fn assert_memory_access_no_tearing<T: Pod>() {\n+    let size = size_of::<T>();\n+\n+    if size == 0 || size == 1 || size == 2 || size == 4 || size == 8 {",
+          "body": "I don't think we want to read zero-sized values with `DmaCoherent`. Such usage almost always indicates a bug."
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 604,
+          "diff_hunk": "@@ -553,11 +582,40 @@ impl<'a> VmWriter<'a, KernelSpace> {\n         Ok(())\n     }\n \n+    /// Writes a value of the `Pod` type using one non-tearing memory store.\n+    ///\n+    /// If the length of the `Pod` type exceeds `self.remain()`, this method will return `Err`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will not compile (due to failed constant assertions) if the `Pod` type is too\n+    /// large for the current architecture and the operation must be tear into multiple memory\n+    /// stores.\n+    ///\n+    /// This method will panic if the current position of the writer does not meet the alignment\n+    /// requirements of type `T`.\n+    pub fn write_val_no_tearing<T: Pod>(&mut self, new_val: &T) -> Result<()> {\n+        const { assert_memory_access_no_tearing::<T>() };\n+\n+        if self.avail() < core::mem::size_of::<T>() {\n+            return Err(Error::InvalidArgs);\n+        }\n+\n+        assert!(self.cursor.cast::<T>().is_aligned());",
+          "body": "The pointer has been constructed twice. Once here, the other time just before `write_volatile`. You may want to consider adding a temp variable."
+        },
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 407,
+          "diff_hunk": "@@ -391,6 +391,35 @@ impl<'a> VmReader<'a, KernelSpace> {\n         self.read(&mut writer);\n         Ok(val)\n     }\n+\n+    /// Reads a value of the `Pod` type using one non-tearing memory load.\n+    ///\n+    /// If the length of the `Pod` type exceeds `self.remain()`, this method will return `Err`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will not compile (due to failed constant assertions) if the `Pod` type is too\n+    /// large for the current architecture and the operation must be tear into multiple memory\n+    /// loads.\n+    ///\n+    /// This method will panic if the current position of the reader does not meet the alignment\n+    /// requirements of type `T`.\n+    pub fn read_val_no_tearing<T: Pod>(&mut self) -> Result<T> {",
+          "body": "`read_once` seems to be a better name"
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 171,
+          "diff_hunk": "@@ -160,24 +165,26 @@ impl Drop for DmaCoherentInner {\n }\n \n impl VmIo for DmaCoherent {\n-    fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::prelude::Result<()> {\n-        self.inner.vm_segment.read_bytes(offset, buf)\n+    fn read_bytes(&self, _offset: usize, _buf: &mut [u8]) -> Result<()> {\n+        panic!(concat!(\n+            \"`DmaCoherent` must be accessed with non-tearing memory operations, \",\n+            \"please consider using `read_val` instead\"",
+          "body": "Yes, we should fix `read_val` as a quick fix, but why forbid `read_bytes`? I don't think there is an architectural requirement that forbids all cache-coherent DMA areas from being read/written in a stream fashion. I think it is Virtio that demands accessing the fields of its configuration objects in single memory load/stores, not DMA.\r\n\r\nA probably-more long-term solution, I think, is to add a `read_once` method to `SafePtr`.\r\n\r\n```rust\r\nimpl<T: Pod, M: VmIo, R: TRights> SafePtr<T, M, TRightSet<R>> {\r\n    #[require(R > Read)]\r\n    pub fn read_once(&self) -> Result<T> {\r\n        self.vm_obj.read_once(self.offset)\r\n    }\r\n}\r\n```\r\n\r\nAnd refactor the virtio driver to use the `read_once` method of `SafePtr` instead."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-02T05:41:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 407,
+          "diff_hunk": "@@ -391,6 +391,35 @@ impl<'a> VmReader<'a, KernelSpace> {\n         self.read(&mut writer);\n         Ok(val)\n     }\n+\n+    /// Reads a value of the `Pod` type using one non-tearing memory load.\n+    ///\n+    /// If the length of the `Pod` type exceeds `self.remain()`, this method will return `Err`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will not compile (due to failed constant assertions) if the `Pod` type is too\n+    /// large for the current architecture and the operation must be tear into multiple memory\n+    /// loads.\n+    ///\n+    /// This method will panic if the current position of the reader does not meet the alignment\n+    /// requirements of type `T`.\n+    pub fn read_val_no_tearing<T: Pod>(&mut self) -> Result<T> {",
+          "body": "I follow the term as it is used when the Rust team discusses the concept. For example, see https://rust-lang.zulipchat.com/#narrow/stream/136281-t-opsem/topic/Non-tearing.20volatile.20accesses."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-02T06:09:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 171,
+          "diff_hunk": "@@ -160,24 +165,26 @@ impl Drop for DmaCoherentInner {\n }\n \n impl VmIo for DmaCoherent {\n-    fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::prelude::Result<()> {\n-        self.inner.vm_segment.read_bytes(offset, buf)\n+    fn read_bytes(&self, _offset: usize, _buf: &mut [u8]) -> Result<()> {\n+        panic!(concat!(\n+            \"`DmaCoherent` must be accessed with non-tearing memory operations, \",\n+            \"please consider using `read_val` instead\"",
+          "body": "> Yes, we should fix read_val as a quick fix, but why forbid read_bytes? I don't think there is an architectural requirement that forbids all cache-coherent DMA areas from being read/written in a stream fashion. I think it is Virtio that demands accessing the fields of its configuration objects in single memory load/stores, not DMA.\r\n\r\nI agree with that. But having `read_bytes` and `read_val` have different semantics is weird. As far as I am concerned, the following two should always be the same:\r\n```rust\r\n   reader.read_bytes(64, &mut buffer);\r\n   let bytes: [u8; 64] = reader.read_val();\r\n```\r\n\r\nSo since there are currently no users of `read_bytes`, changing it to just panic is acceptable to me.\r\n\r\nThe panic also serves as a note that `DmaCoherent` currently does not support reading/writing byte slices, neither with `read_bytes`/`write_bytes` nor with `read_val`/`write_val`. So future users should fix this problem first.\r\n\r\n> A probably-more long-term solution, I think, is to add a `read_once` method to `SafePtr`.\r\n> \r\n> ```rust\r\n> impl<T: Pod, M: VmIo, R: TRights> SafePtr<T, M, TRightSet<R>> {\r\n>     #[require(R > Read)]\r\n>     pub fn read_once(&self) -> Result<T> {\r\n>         self.vm_obj.read_once(self.offset)\r\n>     }\r\n> }\r\n> ```\r\n> \r\n> And refactor the virtio driver to use the `read_once` method of `SafePtr` instead.\r\n\r\nYes, I'm thinking about something like that. I can also try the solution in this PR if you like it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-02T08:14:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 171,
+          "diff_hunk": "@@ -160,24 +165,26 @@ impl Drop for DmaCoherentInner {\n }\n \n impl VmIo for DmaCoherent {\n-    fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> crate::prelude::Result<()> {\n-        self.inner.vm_segment.read_bytes(offset, buf)\n+    fn read_bytes(&self, _offset: usize, _buf: &mut [u8]) -> Result<()> {\n+        panic!(concat!(\n+            \"`DmaCoherent` must be accessed with non-tearing memory operations, \",\n+            \"please consider using `read_val` instead\"",
+          "body": "> having read_bytes and read_val have different semantics is weird.\r\n\r\nI meant that they can share (and should, as you proposed) the same semantics if we have `read_once`, which is different from `read_bytes` and `read_val`. So we can still keep the current implementation of `read_val` and `read_bytes` intact and just add `read_once` and refactor the virtio driver."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-02T08:26:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 407,
+          "diff_hunk": "@@ -391,6 +391,35 @@ impl<'a> VmReader<'a, KernelSpace> {\n         self.read(&mut writer);\n         Ok(val)\n     }\n+\n+    /// Reads a value of the `Pod` type using one non-tearing memory load.\n+    ///\n+    /// If the length of the `Pod` type exceeds `self.remain()`, this method will return `Err`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will not compile (due to failed constant assertions) if the `Pod` type is too\n+    /// large for the current architecture and the operation must be tear into multiple memory\n+    /// loads.\n+    ///\n+    /// This method will panic if the current position of the reader does not meet the alignment\n+    /// requirements of type `T`.\n+    pub fn read_val_no_tearing<T: Pod>(&mut self) -> Result<T> {",
+          "body": "Tearing means split a read/write into multiple reads/writes. So non-tearing means the same as once, but the latter is shorter. So I am ok with \"non-tearing\", but prefer \"once\""
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-02T08:46:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 407,
+          "diff_hunk": "@@ -391,6 +391,35 @@ impl<'a> VmReader<'a, KernelSpace> {\n         self.read(&mut writer);\n         Ok(val)\n     }\n+\n+    /// Reads a value of the `Pod` type using one non-tearing memory load.\n+    ///\n+    /// If the length of the `Pod` type exceeds `self.remain()`, this method will return `Err`.\n+    ///\n+    /// # Panics\n+    ///\n+    /// This method will not compile (due to failed constant assertions) if the `Pod` type is too\n+    /// large for the current architecture and the operation must be tear into multiple memory\n+    /// loads.\n+    ///\n+    /// This method will panic if the current position of the reader does not meet the alignment\n+    /// requirements of type `T`.\n+    pub fn read_val_no_tearing<T: Pod>(&mut self) -> Result<T> {",
+          "body": "OK. I also like shorter names. So I'll change it accordingly soon."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-04T21:48:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 744,
+          "diff_hunk": "@@ -672,3 +730,26 @@ impl<'a> From<&'a mut [u8]> for VmWriter<'a> {\n         unsafe { Self::from_kernel_space(slice.as_mut_ptr(), slice.len()) }\n     }\n }\n+\n+/// Asserts that reading or writing a `T` can be implemented with a single instruction.\n+///\n+/// We currently rely on this assertion to ensure that the memory operation created by\n+/// `ptr::read_volatile` and `ptr::write_volatile` doesn't tear. However, the Rust documentation\n+/// makes no such guarantee, and even the wording in the LLVM LangRef is ambiguous.\n+///\n+/// At this point, we can only _hope_ that this doesn't break in future versions of the Rust or\n+/// LLVM compilers. However, this is unlikely to happen in practice, since the Linux kernel also\n+/// uses \"volatile\" semantics to implement `READ_ONCE`/`WRITE_ONCE`.\n+#[cfg(target_arch = \"x86_64\")]\n+const fn assert_memory_access_no_tearing<T: Pod>() {",
+          "body": "I think I have tried this before. But it won't work due to a compiler error:\r\n```\r\nerror[E0401]: can't use generic parameters from outer item\r\n   --> ostd/src/mm/io.rs:748:30\r\n    |\r\n744 | const fn assert_memory_access_no_tearing<T: Pod>() {\r\n    |                                          - type parameter from outer item\r\n...\r\n748 |         let size = size_of::<T>();\r\n    |                              ^ use of generic parameter from outer item\r\n    |\r\n    = note: a `const` is a separate item from the item that contains it\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-05T02:14:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/io.rs",
+          "line": 744,
+          "diff_hunk": "@@ -672,3 +730,26 @@ impl<'a> From<&'a mut [u8]> for VmWriter<'a> {\n         unsafe { Self::from_kernel_space(slice.as_mut_ptr(), slice.len()) }\n     }\n }\n+\n+/// Asserts that reading or writing a `T` can be implemented with a single instruction.\n+///\n+/// We currently rely on this assertion to ensure that the memory operation created by\n+/// `ptr::read_volatile` and `ptr::write_volatile` doesn't tear. However, the Rust documentation\n+/// makes no such guarantee, and even the wording in the LLVM LangRef is ambiguous.\n+///\n+/// At this point, we can only _hope_ that this doesn't break in future versions of the Rust or\n+/// LLVM compilers. However, this is unlikely to happen in practice, since the Linux kernel also\n+/// uses \"volatile\" semantics to implement `READ_ONCE`/`WRITE_ONCE`.\n+#[cfg(target_arch = \"x86_64\")]\n+const fn assert_memory_access_no_tearing<T: Pod>() {",
+          "body": "I see. It seems that we have encountered a limitation of the `static_assertion` crate.\r\n\r\nThere is another crate called `const-assert` that allows us to do this (an link to [Rust playground](https://play.rust-lang.org/?version=nightly&mode=debug&edition=2021&gist=82fc2ebb4e706b33507339de991b3918)).\r\n\r\n```rust\r\npub struct VmReader {}\r\n\r\nimpl VmReader {\r\n    pub fn read_once<T>(&self, offset: usize) -> T\r\n    where\r\n        Assert<{ is_atomic_type::<T>() }>: IsTrue\r\n    {\r\n        todo!()\r\n    }\r\n}\r\n\r\npub const fn is_atomic_type<T>() -> bool {\r\n    let size = core::mem::size_of::<T>();\r\n    size == 1 || size == 2 || size == 4 || size == 8    \r\n}\r\n```\r\n\r\nNo one seems to be using this crate. But [the crate is so small and obvious](https://github.com/Bajix/const-assert/blob/main/src/lib.rs) that it can hardly do anything wrong. So I think it is ok for us to use it. This approach is more readable than our current approach."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-06T03:32:53Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

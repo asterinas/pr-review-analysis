@@ -1,0 +1,92 @@
+{
+  "number": 1410,
+  "title": "Call rescue when low memory in heap allocator",
+  "url": "https://github.com/asterinas/asterinas/pull/1410",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2024-10-04T02:07:05Z",
+  "merged_at": "2024-10-06T09:14:50Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-04T02:18:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/heap_allocator/slab_allocator/mod.rs",
+          "line": 160,
+          "diff_hunk": "@@ -152,38 +152,45 @@ impl Heap {\n     }\n \n     /// Allocates a chunk of the given size with the given alignment. Returns a pointer to the\n-    /// beginning of that chunk if it was successful. Else it returns `Err`.\n+    /// beginning of that chunk and remaining bytes in buddy system allocator if it was successful.\n+    /// Else it returns `Err`.\n+    ///\n     /// This function finds the slab of lowest size which can still accommodate the given chunk.\n     /// The runtime is in `O(1)` for chunks of size <= 4096, and `O(n)` when chunk size is > 4096,\n-    pub fn allocate(&mut self, layout: Layout) -> Result<usize, AllocError> {\n-        match Heap::layout_to_allocator(&layout) {\n+    pub fn allocate(&mut self, layout: Layout) -> Result<(usize, usize), AllocError> {",
+          "body": "Change the return type to `Result<(*mut u8, usize), AllocError>` to make it clear that the first field inside `Ok(_)` is the pointer. The current caller converts the return value from `usize` to `*mut u8` anyway.\r\n\r\nTo be consistent with `allocate`, the `deallocate` method should be modified to take `*mut u8` instead of `usize`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-04T14:08:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/heap_allocator/mod.rs",
+          "line": 70,
+          "diff_hunk": "@@ -54,25 +55,50 @@ impl LockedHeapWithRescue {\n         self.heap\n             .call_once(|| SpinLock::new(Heap::new(start as usize, size)));\n     }\n+\n+    /// SAFETY: The range [start, start + size) must be a valid memory region.\n+    unsafe fn add_to_heap(&self, start: usize, size: usize) {\n+        self.heap\n+            .get()\n+            .unwrap()\n+            .disable_irq()\n+            .lock()\n+            .add_memory(start, size);\n+    }\n+\n+    fn avoid_low_memory(&self, remain_bytes: usize, layout: Layout) {\n+        if remain_bytes <= PAGE_SIZE * 4 {",
+          "body": "The function name is inaccurate because when `remain_bytes <= PAGE_SIZE * 4`, the available memory is already low. So this function cannot _avoid_ it. I think calling it `rescue_low_memory` is fine."
+        },
+        {
+          "path": "ostd/src/mm/heap_allocator/mod.rs",
+          "line": 143,
+          "diff_hunk": "@@ -54,25 +55,50 @@ impl LockedHeapWithRescue {\n         self.heap\n             .call_once(|| SpinLock::new(Heap::new(start as usize, size)));\n     }\n+\n+    /// SAFETY: The range [start, start + size) must be a valid memory region.\n+    unsafe fn add_to_heap(&self, start: usize, size: usize) {\n+        self.heap\n+            .get()\n+            .unwrap()\n+            .disable_irq()\n+            .lock()\n+            .add_memory(start, size);\n+    }\n+\n+    fn avoid_low_memory(&self, remain_bytes: usize, layout: Layout) {\n+        if remain_bytes <= PAGE_SIZE * 4 {\n+            debug!(\n+                \"Low memory in heap allocator, try to call rescue. Remaining bytes: {:x?}\",\n+                remain_bytes\n+            );\n+            // We don't care if the rescue returns ok or not since we can still do heap allocation.\n+            let _ = rescue(self, &layout);\n+        }\n+    }\n }\n \n unsafe impl GlobalAlloc for LockedHeapWithRescue {\n     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n-        let mut heap = self.heap.get().unwrap().disable_irq().lock();\n+        let _guard = disable_local();\n \n-        if let Ok(allocation) = heap.allocate(layout) {\n-            return allocation as *mut u8;\n+        let res = self.heap.get().unwrap().lock().allocate(layout);\n+        if let Ok((allocation, remain_bytes)) = res {\n+            self.avoid_low_memory(remain_bytes, layout);\n+            return allocation;\n         }\n \n-        // Avoid locking self.heap when calling rescue.\n-        if rescue(&mut heap, &layout).is_err() {\n+        if rescue(self, &layout).is_err() {\n             return core::ptr::null_mut::<u8>();\n         }\n \n-        heap.allocate(layout)\n-            .map_or(core::ptr::null_mut::<u8>(), |allocation| {\n-                allocation as *mut u8\n-            })\n+        let res = self.heap.get().unwrap().lock().allocate(layout);\n+        if let Ok((allocation, remain_bytes)) = res {\n+            self.avoid_low_memory(remain_bytes, layout);\n+            allocation\n+        } else {\n+            core::ptr::null_mut::<u8>()",
+          "body": "When the heap allocation fails, we can have even more reasons to rescue right?"
+        },
+        {
+          "path": "ostd/src/mm/heap_allocator/mod.rs",
+          "line": 115,
+          "diff_hunk": "@@ -82,11 +108,11 @@ unsafe impl GlobalAlloc for LockedHeapWithRescue {\n             .unwrap()\n             .disable_irq()\n             .lock()\n-            .deallocate(ptr as usize, layout)\n+            .deallocate(ptr, layout)\n     }\n }\n \n-fn rescue(heap: &mut SpinLockGuard<Heap, LocalIrqDisabled>, layout: &Layout) -> Result<()> {\n+fn rescue(heap: &LockedHeapWithRescue, layout: &Layout) -> Result<()> {",
+          "body": "Now this function should be a method."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-05T07:11:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/heap_allocator/mod.rs",
+          "line": 143,
+          "diff_hunk": "@@ -54,25 +55,50 @@ impl LockedHeapWithRescue {\n         self.heap\n             .call_once(|| SpinLock::new(Heap::new(start as usize, size)));\n     }\n+\n+    /// SAFETY: The range [start, start + size) must be a valid memory region.\n+    unsafe fn add_to_heap(&self, start: usize, size: usize) {\n+        self.heap\n+            .get()\n+            .unwrap()\n+            .disable_irq()\n+            .lock()\n+            .add_memory(start, size);\n+    }\n+\n+    fn avoid_low_memory(&self, remain_bytes: usize, layout: Layout) {\n+        if remain_bytes <= PAGE_SIZE * 4 {\n+            debug!(\n+                \"Low memory in heap allocator, try to call rescue. Remaining bytes: {:x?}\",\n+                remain_bytes\n+            );\n+            // We don't care if the rescue returns ok or not since we can still do heap allocation.\n+            let _ = rescue(self, &layout);\n+        }\n+    }\n }\n \n unsafe impl GlobalAlloc for LockedHeapWithRescue {\n     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n-        let mut heap = self.heap.get().unwrap().disable_irq().lock();\n+        let _guard = disable_local();\n \n-        if let Ok(allocation) = heap.allocate(layout) {\n-            return allocation as *mut u8;\n+        let res = self.heap.get().unwrap().lock().allocate(layout);\n+        if let Ok((allocation, remain_bytes)) = res {\n+            self.avoid_low_memory(remain_bytes, layout);\n+            return allocation;\n         }\n \n-        // Avoid locking self.heap when calling rescue.\n-        if rescue(&mut heap, &layout).is_err() {\n+        if rescue(self, &layout).is_err() {\n             return core::ptr::null_mut::<u8>();\n         }\n \n-        heap.allocate(layout)\n-            .map_or(core::ptr::null_mut::<u8>(), |allocation| {\n-                allocation as *mut u8\n-            })\n+        let res = self.heap.get().unwrap().lock().allocate(layout);\n+        if let Ok((allocation, remain_bytes)) = res {\n+            self.avoid_low_memory(remain_bytes, layout);\n+            allocation\n+        } else {\n+            core::ptr::null_mut::<u8>()",
+          "body": "When the heap allocation fails, the frame allocator does not have enough memory for the heap allocator. Calling the rescue here does not help with the situation."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-06T04:18:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/heap_allocator/mod.rs",
+          "line": 70,
+          "diff_hunk": "@@ -54,25 +55,50 @@ impl LockedHeapWithRescue {\n         self.heap\n             .call_once(|| SpinLock::new(Heap::new(start as usize, size)));\n     }\n+\n+    /// SAFETY: The range [start, start + size) must be a valid memory region.\n+    unsafe fn add_to_heap(&self, start: usize, size: usize) {\n+        self.heap\n+            .get()\n+            .unwrap()\n+            .disable_irq()\n+            .lock()\n+            .add_memory(start, size);\n+    }\n+\n+    fn avoid_low_memory(&self, remain_bytes: usize, layout: Layout) {\n+        if remain_bytes <= PAGE_SIZE * 4 {",
+          "body": "Sorry, second thought. The last name proposed by me is not good because it sounds exactly like `rescue`. I suggest renaming it `rescue_if_low_memory`."
+        },
+        {
+          "path": "ostd/src/mm/heap_allocator/mod.rs",
+          "line": 143,
+          "diff_hunk": "@@ -54,25 +55,50 @@ impl LockedHeapWithRescue {\n         self.heap\n             .call_once(|| SpinLock::new(Heap::new(start as usize, size)));\n     }\n+\n+    /// SAFETY: The range [start, start + size) must be a valid memory region.\n+    unsafe fn add_to_heap(&self, start: usize, size: usize) {\n+        self.heap\n+            .get()\n+            .unwrap()\n+            .disable_irq()\n+            .lock()\n+            .add_memory(start, size);\n+    }\n+\n+    fn avoid_low_memory(&self, remain_bytes: usize, layout: Layout) {\n+        if remain_bytes <= PAGE_SIZE * 4 {\n+            debug!(\n+                \"Low memory in heap allocator, try to call rescue. Remaining bytes: {:x?}\",\n+                remain_bytes\n+            );\n+            // We don't care if the rescue returns ok or not since we can still do heap allocation.\n+            let _ = rescue(self, &layout);\n+        }\n+    }\n }\n \n unsafe impl GlobalAlloc for LockedHeapWithRescue {\n     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n-        let mut heap = self.heap.get().unwrap().disable_irq().lock();\n+        let _guard = disable_local();\n \n-        if let Ok(allocation) = heap.allocate(layout) {\n-            return allocation as *mut u8;\n+        let res = self.heap.get().unwrap().lock().allocate(layout);\n+        if let Ok((allocation, remain_bytes)) = res {\n+            self.avoid_low_memory(remain_bytes, layout);\n+            return allocation;\n         }\n \n-        // Avoid locking self.heap when calling rescue.\n-        if rescue(&mut heap, &layout).is_err() {\n+        if rescue(self, &layout).is_err() {\n             return core::ptr::null_mut::<u8>();\n         }\n \n-        heap.allocate(layout)\n-            .map_or(core::ptr::null_mut::<u8>(), |allocation| {\n-                allocation as *mut u8\n-            })\n+        let res = self.heap.get().unwrap().lock().allocate(layout);\n+        if let Ok((allocation, remain_bytes)) = res {\n+            self.avoid_low_memory(remain_bytes, layout);\n+            allocation\n+        } else {\n+            core::ptr::null_mut::<u8>()",
+          "body": "Ok. I overlooked the call to `self.rescue()` before the allocation that returns null."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-06T09:14:45Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

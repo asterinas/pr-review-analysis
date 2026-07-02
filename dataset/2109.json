@@ -1,0 +1,548 @@
+{
+  "number": 2109,
+  "title": "Add `NETLINK_KOBJECT_UEVENT` support for netlink sockets",
+  "url": "https://github.com/asterinas/asterinas/pull/2109",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2025-05-30T09:36:41Z",
+  "merged_at": "2025-06-06T03:33:10Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-03T02:58:35Z",
+      "body": "Overall, the implementation in this PR looks reasonable to me. I'm not sure what you mean by \"bugs in the sysfs,\" but I think we should address those issues first.",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/mod.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "Looks like the code in `kobject_uevent/mod.rs` and `route/mod.rs` is duplicate, too."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/mod.rs",
+          "line": 64,
+          "diff_hunk": "@@ -38,14 +38,97 @@\n //!\n \n mod addr;\n+mod common;\n+mod kobject_uevent;\n mod message;\n+mod options;\n mod route;\n mod table;\n \n+use addr::NetlinkProtocolId;\n pub use addr::{GroupIdSet, NetlinkSocketAddr};\n+pub use kobject_uevent::NetlinkUeventSocket;\n+pub use options::{AddMembership, DropMembership};\n pub use route::NetlinkRouteSocket;\n pub use table::{is_valid_protocol, StandardNetlinkProtocol};\n \n+use crate::prelude::*;\n+\n pub(in crate::net) fn init() {\n     table::init();\n }\n+\n+#[derive(Clone)]\n+enum AnyNetlinkSocket {\n+    Route(Weak<NetlinkRouteSocket>),\n+    Uevent(Weak<NetlinkUeventSocket>),",
+          "body": "It's dangerous to hold the entire socket here, and the current implementation will deadlock during race conditions.\r\n\r\nAfter being upgraded, if the `NetlinkRouteSocket` becomes the last reference to the socket (this can happen due to race conditions), dropping it will attempt to acquire the netlink table lock:\r\n```rust\r\nimpl Drop for BoundHandle {\r\n    fn drop(&mut self) {\r\n        let mut protocol_sockets = NETLINK_SOCKET_TABLE.protocols[self.protocol as usize].write();\r\n```\r\n\r\nThis will never succeed if the netlink table lock is already in use.\r\n\r\n---\r\n\r\nIn order to align with the current implementation of TCP/UDP/UNIX sockets, it is possible to hold a strong reference to the message queue (rather than the entire socket). However, this approach introduces some complexity related to the pollee."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/mod.rs",
+          "line": 67,
+          "diff_hunk": "@@ -0,0 +1,193 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use bound::BoundNetlinkUevent;\n+pub use message::UeventMessage;\n+\n+use super::{\n+    addr::NetlinkProtocolId,\n+    common::{do_set_netlink_option, UnboundNetlink},\n+    AnyNetlinkSocket, NetlinkSocketAddr, StandardNetlinkProtocol,\n+};\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        options::SocketOption,\n+        private::SocketPrivate,\n+        util::datagram_common::{select_remote_and_bind, Bound, Inner},\n+        MessageHeader, SendRecvFlags, Socket, SocketAddr,\n+    },\n+    prelude::*,\n+    process::signal::{PollHandle, Pollable, Pollee},\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+mod bound;\n+mod message;\n+\n+pub struct NetlinkUeventSocket {\n+    inner: RwMutex<Inner<UnboundNetlinkUevent, BoundNetlinkUevent>>,\n+\n+    is_nonblocking: AtomicBool,\n+    pollee: Pollee,\n+}\n+\n+const PROTOCOL: NetlinkProtocolId = StandardNetlinkProtocol::KOBJECT_UEVENT as _;\n+type UnboundNetlinkUevent = UnboundNetlink<UeventMessage, PROTOCOL>;\n+\n+impl NetlinkUeventSocket {\n+    pub fn new(is_nonblocking: bool) -> Arc<Self> {\n+        Arc::new_cyclic(|weak_ref| {\n+            let unbound = UnboundNetlinkUevent::new(AnyNetlinkSocket::Uevent(weak_ref.clone()));\n+            Self {\n+                inner: RwMutex::new(Inner::Unbound(unbound)),\n+                is_nonblocking: AtomicBool::new(is_nonblocking),\n+                pollee: Pollee::new(),\n+            }\n+        })\n+    }\n+\n+    fn try_send(\n+        &self,\n+        reader: &mut dyn MultiRead,\n+        remote: Option<&NetlinkSocketAddr>,\n+        flags: SendRecvFlags,\n+    ) -> Result<usize> {\n+        let sent_bytes = select_remote_and_bind(\n+            &self.inner,\n+            remote,\n+            || {\n+                self.inner\n+                    .write()\n+                    .bind_ephemeral(&NetlinkSocketAddr::new_unspecified(), &self.pollee)\n+            },\n+            |bound, remote_endpoint| bound.try_send(reader, remote_endpoint, flags),\n+        )?;\n+        self.pollee.notify(IoEvents::OUT | IoEvents::IN);",
+          "body": "`notify(IN)` should now be part of `enqueue_message`. This also applies to the netlink route socket."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/mod.rs",
+          "line": 92,
+          "diff_hunk": "@@ -38,14 +38,97 @@\n //!\n \n mod addr;\n+mod common;\n+mod kobject_uevent;\n mod message;\n+mod options;\n mod route;\n mod table;\n \n+use addr::NetlinkProtocolId;\n pub use addr::{GroupIdSet, NetlinkSocketAddr};\n+pub use kobject_uevent::NetlinkUeventSocket;\n+pub use options::{AddMembership, DropMembership};\n pub use route::NetlinkRouteSocket;\n pub use table::{is_valid_protocol, StandardNetlinkProtocol};\n \n+use crate::prelude::*;\n+\n pub(in crate::net) fn init() {\n     table::init();\n }\n+\n+#[derive(Clone)]\n+enum AnyNetlinkSocket {\n+    Route(Weak<NetlinkRouteSocket>),\n+    Uevent(Weak<NetlinkUeventSocket>),\n+}\n+\n+impl AnyNetlinkSocket {\n+    const fn protocol(&self) -> NetlinkProtocolId {\n+        match self {\n+            Self::Route(_) => StandardNetlinkProtocol::ROUTE as _,\n+            Self::Uevent(_) => StandardNetlinkProtocol::KOBJECT_UEVENT as _,\n+        }\n+    }\n+\n+    fn enqueue_unicast_message(&self, message: AnyUnicastMessage) -> Result<()> {\n+        assert_eq!(self.protocol(), message.protocol());\n+        match self {\n+            Self::Route(socket) => {\n+                let Some(socket) = socket.upgrade() else {\n+                    return Ok(());\n+                };\n+                let AnyUnicastMessage::Route(message) = message;\n+                socket.enqueue_message(message)\n+            }\n+            Self::Uevent(_) => todo!(),\n+        }\n+    }\n+\n+    fn enqueue_mutlicast_message(&self, message: AnyMulticastMessage) -> Result<()> {\n+        assert_eq!(self.protocol(), message.protocol());\n+        match self {\n+            Self::Route(_) => todo!(),",
+          "body": "Is this reachable? What's the Linux behavior if it's reachable?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/uevent.rs",
+          "line": 4,
+          "diff_hunk": "@@ -0,0 +1,186 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// FIXME: The code in this file is currently unused\n+// because we haven't implemented support for the uevent inode in sysfs yet.",
+          "body": "> However, due to certain bugs in sysfs, I am currently unable to add inodes related to devices in the systree.\r\n\r\nShouldn't we fix the bugs first?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/uevent.rs",
+          "line": 91,
+          "diff_hunk": "@@ -0,0 +1,186 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// FIXME: The code in this file is currently unused\n+// because we haven't implemented support for the uevent inode in sysfs yet.\n+#![cfg_attr(not(ktest), expect(dead_code))]\n+\n+use alloc::format;\n+use core::{\n+    str::FromStr,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n+\n+use super::syn_uevent::{SyntheticUevent, Uuid};\n+use crate::prelude::*;\n+\n+/// Kobject action type.\n+///\n+/// Reference: <https://elixir.bootlin.com/linux/v6.14/source/include/linux/kobject.h#L53>.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromInt)]\n+#[repr(u8)]\n+pub enum KobjectAction {\n+    /// Indicates the addition of a new kobject to the system.\n+    ///\n+    /// Triggered when a device is discovered or registered.\n+    Add = 0,\n+\n+    /// Signals the removal of a kobject from the system.\n+    ///\n+    /// Typically occurs during device disconnection or deregistration.\n+    Remove = 1,\n+\n+    /// Denotes a modification to the kobject's properties or state.\n+    ///\n+    /// Used for attribute changes that don't involve structural modifications.\n+    Change = 2,\n+\n+    /// Represents hierarchical relocation of a kobject.\n+    ///\n+    /// Occurs when a device moves within the device tree topology.\n+    Move = 3,\n+\n+    /// Marks a device returning to operational status after being offlined.\n+    ///\n+    /// Common in hot-pluggable device scenarios.\n+    Online = 4,\n+\n+    /// Indicates a device entering non-operational status.\n+    ///\n+    /// Typically precedes safe removal of hot-pluggable hardware.\n+    Offline = 5,\n+\n+    /// Signifies successful driver-device binding.\n+    ///\n+    /// Occurs after successful driver probe sequence.\n+    Bind = 6,\n+\n+    /// Indicates driver-device binding termination.\n+    ///\n+    /// Precedes driver unload or device removal.\n+    Unbind = 7,\n+}\n+\n+const KOBJECT_ACTION_STRS: [&str; KobjectAction::Unbind as usize + 1] = [\n+    \"add\", \"remove\", \"change\", \"move\", \"online\", \"offline\", \"bind\", \"unbind\",\n+];\n+\n+impl FromStr for KobjectAction {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let Some(index) = KOBJECT_ACTION_STRS\n+            .iter()\n+            .position(|action_str| s == *action_str)\n+        else {\n+            return_errno_with_message!(Errno::EINVAL, \"the string is not a valid kobject action\");\n+        };\n+\n+        Ok(KobjectAction::try_from(index as u8).unwrap())\n+    }\n+}\n+\n+impl KobjectAction {\n+    fn as_str(&self) -> &'static str {\n+        KOBJECT_ACTION_STRS[*self as usize]\n+    }\n+}\n+\n+/// Kobject userspace event.\n+pub struct Uevent {\n+    /// The kobject action.\n+    action: KobjectAction,",
+          "body": "I remembered that @tatetian mentioned that \"kobject\" is a bad name and that we shouldn't use it. I guess we end up to use `SysObj` or something similar, but I'm not sure.\r\n\r\nIn this particular case, the protocol name is \"KOBJECT_UEVENT\" and we cannot fix the protocol name, but we may want to fix some internal structure names?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/test.rs",
+          "line": 51,
+          "diff_hunk": "@@ -0,0 +1,91 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::vec;\n+use core::str::FromStr;\n+\n+use ostd::{mm::VmWriter, prelude::*};\n+\n+use crate::{\n+    net::socket::{\n+        netlink::{\n+            kobject_uevent::{\n+                message::{\n+                    syn_uevent::{SyntheticUevent, Uuid},\n+                    uevent::Uevent,\n+                },\n+                UeventMessage,\n+            },\n+            table::NETLINK_SOCKET_TABLE,\n+            AnyMulticastMessage, GroupIdSet, NetlinkSocketAddr, NetlinkUeventSocket,\n+        },\n+        SendRecvFlags, Socket, SocketAddr,\n+    },\n+    prelude::*,\n+};\n+\n+#[ktest]\n+fn test_uuid() {\n+    let uuid = Uuid::from_str(\"12345678-1234-1234-1234-123456789012\");\n+    assert!(uuid.is_ok());\n+\n+    let uuid = Uuid::from_str(\"12345678-1234-1234-1234-12345678901\");\n+    assert!(uuid.is_err());\n+\n+    let uuid = Uuid::from_str(\"12345678-1234-1234-1234-1234567890g\");\n+    assert!(uuid.is_err());\n+}\n+\n+#[ktest]\n+fn test_synthetic_uevent() {\n+    let uevent = SyntheticUevent::from_str(\"add\");\n+    assert!(uevent.is_ok());\n+\n+    let uevent = SyntheticUevent::from_str(\"add 12345678-1234-1234-1234-123456789012\");\n+    assert!(uevent.is_ok());\n+\n+    let uevent = SyntheticUevent::from_str(\"add 12345678-1234-1234-1234-123456789012 NAME=lo\");\n+    assert!(uevent.is_ok());\n+}\n+\n+#[ktest]\n+fn test_multicast_synthetic_uevent() {",
+          "body": "Remove all `test_` prefixes from unit tests?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,108 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::KobjectAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: KobjectAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let split = s.split(\" \").collect::<Vec<_>>();",
+          "body": "I guess we don't really need to collect this into a vector. We can just iterate `s.split(\" \")` directly to avoid unnecessary heap allocations."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,108 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::KobjectAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: KobjectAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let split = s.split(\" \").collect::<Vec<_>>();\n+\n+        if split.is_empty() {\n+            return_errno_with_message!(Errno::EINVAL, \"the string is empty\");\n+        }\n+\n+        let action = KobjectAction::from_str(split[0])?;\n+\n+        let uuid = if let Some(uuid_str) = split.get(1) {\n+            Some(Uuid::from_str(*uuid_str)?)\n+        } else {\n+            None\n+        };\n+\n+        let mut envs = BTreeMap::new();\n+        for env_str in split.into_iter().skip(2) {\n+            // Each string should be in the `KEY=VALUE` format.\n+            let key_value = env_str.split('=').collect::<Vec<_>>();",
+          "body": "We shouldn't need this `collect` too."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 102,
+          "diff_hunk": "@@ -0,0 +1,108 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::KobjectAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: KobjectAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let split = s.split(\" \").collect::<Vec<_>>();\n+\n+        if split.is_empty() {\n+            return_errno_with_message!(Errno::EINVAL, \"the string is empty\");\n+        }\n+\n+        let action = KobjectAction::from_str(split[0])?;\n+\n+        let uuid = if let Some(uuid_str) = split.get(1) {\n+            Some(Uuid::from_str(*uuid_str)?)\n+        } else {\n+            None\n+        };\n+\n+        let mut envs = BTreeMap::new();\n+        for env_str in split.into_iter().skip(2) {\n+            // Each string should be in the `KEY=VALUE` format.\n+            let key_value = env_str.split('=').collect::<Vec<_>>();\n+            if key_value.len() != 2 {\n+                return_errno_with_message!(Errno::EINVAL, \"invalid key value pairs\");\n+            }\n+\n+            // Both `KEY` and `VALUE` can contain alphanumeric characters only.\n+            for str in key_value.iter() {\n+                for byte in str.as_bytes() {\n+                    if !byte.is_ascii_alphanumeric() {\n+                        return_errno_with_message!(\n+                            Errno::EINVAL,\n+                            \"invalid character in key value pairs\"\n+                        );\n+                    }\n+                }\n+            }\n+\n+            // The KEY name gains ``SYNTH_ARG_`` prefix to avoid possible collisions\n+            // with existing variables.\n+            let key = format!(\"SYNTH_ARG_{}\", key_value[0]);\n+            let value = key_value[1].to_string();\n+            envs.insert(key, value);\n+        }\n+\n+        Ok(Self { action, uuid, envs })\n+    }\n+}\n+\n+pub struct Uuid(pub(super) String);\n+\n+impl FromStr for Uuid {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        // The allowed UUID pattern is:\n+        // xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx\n+        // where each `x` is a hex digit.\n+        // Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent#L19>.\n+\n+        const UUID_LEN: usize = 36; // 8+1+4+1+4+1+4+1+12\n+\n+        let bytes = s.as_bytes();\n+\n+        if bytes.len() != UUID_LEN {\n+            return_errno_with_message!(Errno::EINVAL, \"the uuid length is invalid\");\n+        }\n+\n+        const HYPHEN_INDEXES: [usize; 4] = [8, 13, 18, 23];\n+\n+        for (index, byte) in bytes.into_iter().enumerate() {\n+            if HYPHEN_INDEXES.contains(&index) {\n+                if *byte == b'-' {\n+                    continue;\n+                }\n+                return_errno_with_message!(Errno::EINVAL, \"the uuid content is invalid\");\n+            }\n+\n+            if !byte.is_ascii_hexdigit() {\n+                return_errno_with_message!(Errno::EINVAL, \"the uuid content is invalid\");",
+          "body": "In the error messages, \"uuid\" -> \"UUID\"."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-03T06:48:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/uevent.rs",
+          "line": 4,
+          "diff_hunk": "@@ -0,0 +1,186 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// FIXME: The code in this file is currently unused\n+// because we haven't implemented support for the uevent inode in sysfs yet.",
+          "body": "#2100 is addressing this problem by fixing some bugs in sysfs and adding utilities to add `SysNode` into `SysTree`. I can continue this portion of the work once #2100 is merged."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T03:18:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/mod.rs",
+          "line": 92,
+          "diff_hunk": "@@ -38,14 +38,97 @@\n //!\n \n mod addr;\n+mod common;\n+mod kobject_uevent;\n mod message;\n+mod options;\n mod route;\n mod table;\n \n+use addr::NetlinkProtocolId;\n pub use addr::{GroupIdSet, NetlinkSocketAddr};\n+pub use kobject_uevent::NetlinkUeventSocket;\n+pub use options::{AddMembership, DropMembership};\n pub use route::NetlinkRouteSocket;\n pub use table::{is_valid_protocol, StandardNetlinkProtocol};\n \n+use crate::prelude::*;\n+\n pub(in crate::net) fn init() {\n     table::init();\n }\n+\n+#[derive(Clone)]\n+enum AnyNetlinkSocket {\n+    Route(Weak<NetlinkRouteSocket>),\n+    Uevent(Weak<NetlinkUeventSocket>),\n+}\n+\n+impl AnyNetlinkSocket {\n+    const fn protocol(&self) -> NetlinkProtocolId {\n+        match self {\n+            Self::Route(_) => StandardNetlinkProtocol::ROUTE as _,\n+            Self::Uevent(_) => StandardNetlinkProtocol::KOBJECT_UEVENT as _,\n+        }\n+    }\n+\n+    fn enqueue_unicast_message(&self, message: AnyUnicastMessage) -> Result<()> {\n+        assert_eq!(self.protocol(), message.protocol());\n+        match self {\n+            Self::Route(socket) => {\n+                let Some(socket) = socket.upgrade() else {\n+                    return Ok(());\n+                };\n+                let AnyUnicastMessage::Route(message) = message;\n+                socket.enqueue_message(message)\n+            }\n+            Self::Uevent(_) => todo!(),\n+        }\n+    }\n+\n+    fn enqueue_mutlicast_message(&self, message: AnyMulticastMessage) -> Result<()> {\n+        assert_eq!(self.protocol(), message.protocol());\n+        match self {\n+            Self::Route(_) => todo!(),",
+          "body": "The Linux code remains somewhat confusing, but generally, we should allow multicasting of rtnl messages.\r\n\r\nFor common netlink sockets, the [bind function](https://elixir.bootlin.com/linux/v6.15/source/net/netlink/af_netlink.c#L972) will join the socket to a specific multicast group. In contrast, the [bind function for rtnl sockets](https://elixir.bootlin.com/linux/v6.15/source/net/core/rtnetlink.c#L6985) does not join any multicast group; it merely performs permission checks. As a result, I'm unsure when an rtnl socket joins a multicast group.\r\n\r\nHowever, we can find [code for multicasting rtnl messages to a group](https://elixir.bootlin.com/linux/v6.15/source/net/ipv4/ipmr.c#L2423), and ultimately, it will [send messages to each socket in the group](https://elixir.bootlin.com/linux/v6.15/source/net/netlink/af_netlink.c#L1521) by calling `do_one_broadcast`. The [do_one_broadcast](https://elixir.bootlin.com/linux/v6.15/source/net/netlink/af_netlink.c#L1411) function first clones a socket buffer to hold the message and then transfers the socket buffer to the destination socket.\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T06:06:44Z",
+      "body": "Thanks for the revision.",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/util/datagram_common.rs",
+          "line": 43,
+          "diff_hunk": "@@ -35,6 +35,9 @@ pub trait Unbound {\n pub trait Bound {\n     type Endpoint;\n \n+    fn bind(&mut self, _endpoint: &Self::Endpoint) -> Result<()> {\n+        return_errno_with_message!(Errno::EINVAL, \"the socket is already bound to an address\")\n+    }\n     fn local_endpoint(&self) -> Self::Endpoint;\n     fn remote_endpoint(&self) -> Option<&Self::Endpoint>;\n     fn set_remote_endpoint(&mut self, endpoint: &Self::Endpoint);",
+          "body": "Perhaps reorder the methods as:\r\n```rust\r\n    fn local_endpoint(&self) -> Self::Endpoint;\r\n    fn bind(&mut self, _endpoint: &Self::Endpoint) -> Result<()> {\r\n        return_errno_with_message!(Errno::EINVAL, \"the socket is already bound to an address\")\r\n    }\r\n\r\n    fn remote_endpoint(&self) -> Option<&Self::Endpoint>;\r\n    fn set_remote_endpoint(&mut self, endpoint: &Self::Endpoint);\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/table/multicast.rs",
+          "line": 32,
+          "diff_hunk": "@@ -26,13 +26,16 @@ impl MulticastGroup {\n \n     /// Adds a new member to the multicast group.\n     pub fn add_member(&mut self, port_num: PortNum) {\n-        debug_assert!(!self.members.contains(&port_num));\n         self.members.insert(port_num);\n     }\n \n     /// Removes a member from the multicast group.\n     pub fn remove_member(&mut self, port_num: PortNum) {\n-        debug_assert!(self.members.contains(&port_num));\n         self.members.remove(&port_num);\n     }\n+\n+    /// Returns all members in this group.\n+    pub fn members(&self) -> &BTreeSet<PortNum> {",
+          "body": "If you decide to add `members` method, I think you can remove the `contains_member` method. It is equivalent to `members().contains()`."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 195,
+          "diff_hunk": "@@ -113,14 +151,48 @@ impl ProtocolSocketTable {\n \n         Ok(BoundHandle::new(self.id, port, addr.groups()))\n     }\n+\n+    fn unicast(&self, dst_port: PortNum, message: AnyUnicastMessage) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_unicast_message(message)\n+    }\n+\n+    fn multicast(&self, message: AnyMulticastMessage) -> Result<()> {\n+        let group_id = message.src_addr().groups();\n+\n+        // FIXME: I guess a message can be sent to only one multiple group.\n+        // We need to further check the Linux behavior.\n+        assert_eq!(group_id.as_u32().count_ones(), 1);\n+\n+        for group in group_id.ids_iter() {\n+            let Some(group) = self.multicast_groups.get(group as usize) else {\n+                continue;\n+            };\n+\n+            for port_num in group.members() {\n+                let Some(receiver) = self.unicast_sockets.get(port_num) else {\n+                    continue;\n+                };\n+\n+                // FIXME: Should we slightly ignore the error if the socket's buffer has no enough space?\n+                receiver.enqueue_mutlicast_message(message.clone())?;\n+            }\n+        }\n+\n+        Ok(())\n+    }\n }\n \n /// A bound netlink socket address.\n ///\n /// When dropping a `BoundHandle`,\n /// the port will be automatically released.\n #[derive(Debug)]\n-pub(super) struct BoundHandle {\n+pub struct BoundHandle {",
+          "body": "Why is this `pub`? I don't see any new usages outside `net/socket/netlink`?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 21,
+          "diff_hunk": "@@ -2,22 +2,29 @@\n \n use multicast::MulticastGroup;\n \n-use super::addr::{GroupIdSet, NetlinkProtocolId, NetlinkSocketAddr, PortNum, MAX_GROUPS};\n-use crate::{net::socket::netlink::addr::UNSPECIFIED_PORT, prelude::*, util::random::getrandom};\n+use super::{\n+    addr::{GroupIdSet, NetlinkProtocolId, NetlinkSocketAddr, PortNum, MAX_GROUPS},\n+    AnyMulticastMessage, AnyUnicastMessage,\n+};\n+use crate::{\n+    net::socket::netlink::{addr::UNSPECIFIED_PORT, AnyNetlinkReceiver},\n+    prelude::*,\n+    util::random::getrandom,\n+};\n \n mod multicast;\n \n pub(super) static NETLINK_SOCKET_TABLE: NetlinkSocketTable = NetlinkSocketTable::new();\n \n /// All bound netlink sockets.\n pub(super) struct NetlinkSocketTable {\n-    protocols: [Mutex<Option<ProtocolSocketTable>>; MAX_ALLOWED_PROTOCOL_ID as usize],\n+    protocols: [RwMutex<Option<ProtocolSocketTable>>; MAX_ALLOWED_PROTOCOL_ID as usize],",
+          "body": "I was thinking about:\r\n```rust\r\nstruct NetlinkSocketTable {\r\n    route: RwMutex<ProtocolSocketTable<RtnlMessage>>,\r\n    uevent: RwMutex<ProtocolSocketTable<UeventMessage>>,\r\n}\r\n\r\npub(super) trait SupportedNetlinkProtocol {\r\n    const PROTOCOL_ID: NetlinkProtocolId;\r\n    type Message;\r\n\r\n    fn socket_table() -> &'static RwMutex<ProtocolSocketTable<Message>>;\r\n\r\n    fn bind() { /* ... */ }\r\n    fn unicast() { /* .. */ }\r\n    fn multicast() { /* .. */ }\r\n}\r\n\r\npub(super) enum NetlinkRouteProtocol {}\r\nimpl SupportedNetlinkProtocol for NetlinkRouteProtocol {}\r\n\r\npub(super) enum NetlinkUeventProtocol {}\r\nimpl SupportedNetlinkProtocol for NetlinkUeventProtocol {}\r\n```\r\nSo we don't really need `AnyNetlinkMessage` to erase the type information at runtime.\r\n\r\nBesides, existing code can be simplified:\r\n```rust\r\n// In `netlink/common/mod.rs`,\r\n// we previously have something like\r\n// `pub struct NetlinkSocket<Message, const PROTOCOL: NetlinkProtocolId>`,\r\n// now it becomes\r\npub struct NetlinkSocket<P: SupportedNetlinkProtocol> {}\r\n```\r\n\r\nHow do you like this approach?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/route/message/mod.rs",
+          "line": 21,
+          "diff_hunk": "@@ -18,4 +18,4 @@ pub(super) use segment::{\n use crate::net::socket::netlink::message::Message;\n \n /// A netlink route message.\n-pub(super) type RtnlMessage = Message<RtnlSegment>;\n+pub type RtnlMessage = Message<RtnlSegment>;",
+          "body": "Why is `RtnlMessage` `pub` now?\r\n\r\nAlso in `kernel/src/net/socket/netlink/route/mod.rs`:\r\n```rust\r\npub use message::RtnlMessage;\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,112 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::SysObjAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: SysObjAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let mut split = s.split(\" \");\n+\n+        let action = {\n+            let Some(action_str) = split.next() else {\n+                return_errno_with_message!(Errno::EINVAL, \"the string is empty\");\n+            };\n+            SysObjAction::from_str(action_str)?\n+        };\n+\n+        let uuid = if let Some(uuid_str) = split.next() {\n+            Some(Uuid::from_str(uuid_str)?)\n+        } else {\n+            None\n+        };\n+\n+        let mut envs = BTreeMap::new();\n+        for env_str in split.into_iter() {\n+            let (key, value) = {\n+                // Each string should be in the `KEY=VALUE` format.\n+                let mut split = env_str.split('=');",
+          "body": "Should we use `split_once` here?\r\n\r\n`ABC=BCD=EDF` can be valid in some certain scenarios with `key == \"ABC\"` and `value == \"BCD=EDF\"`.\r\n\r\nBut I don't know if it is the case for the uevent system. "
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 52,
+          "diff_hunk": "@@ -0,0 +1,112 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::SysObjAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: SysObjAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let mut split = s.split(\" \");\n+\n+        let action = {\n+            let Some(action_str) = split.next() else {\n+                return_errno_with_message!(Errno::EINVAL, \"the string is empty\");\n+            };\n+            SysObjAction::from_str(action_str)?\n+        };\n+\n+        let uuid = if let Some(uuid_str) = split.next() {\n+            Some(Uuid::from_str(uuid_str)?)\n+        } else {\n+            None\n+        };\n+\n+        let mut envs = BTreeMap::new();\n+        for env_str in split.into_iter() {\n+            let (key, value) = {\n+                // Each string should be in the `KEY=VALUE` format.\n+                let mut split = env_str.split('=');\n+\n+                let (key, value) = (split.next(), split.next());\n+                if key.is_none() || value.is_none() || split.next().is_some() {\n+                    return_errno_with_message!(Errno::EINVAL, \"invalid key value pairs\");\n+                }\n+                (key.unwrap(), value.unwrap())",
+          "body": "```rust\r\nmatch (split.next(), split.next(), split.next()) {\r\n    (Some(key), Some(value), None) => (key, value),\r\n    (_, _, _) => return_errno_with_message!(/* .. */),\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 65,
+          "diff_hunk": "@@ -0,0 +1,112 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::SysObjAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: SysObjAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let mut split = s.split(\" \");\n+\n+        let action = {\n+            let Some(action_str) = split.next() else {\n+                return_errno_with_message!(Errno::EINVAL, \"the string is empty\");\n+            };\n+            SysObjAction::from_str(action_str)?\n+        };\n+\n+        let uuid = if let Some(uuid_str) = split.next() {\n+            Some(Uuid::from_str(uuid_str)?)\n+        } else {\n+            None\n+        };\n+\n+        let mut envs = BTreeMap::new();\n+        for env_str in split.into_iter() {\n+            let (key, value) = {\n+                // Each string should be in the `KEY=VALUE` format.\n+                let mut split = env_str.split('=');\n+\n+                let (key, value) = (split.next(), split.next());\n+                if key.is_none() || value.is_none() || split.next().is_some() {\n+                    return_errno_with_message!(Errno::EINVAL, \"invalid key value pairs\");\n+                }\n+                (key.unwrap(), value.unwrap())\n+            };\n+\n+            // Both `KEY` and `VALUE` can contain alphanumeric characters only.\n+            for byte in key.as_bytes().iter().chain(value.as_bytes()) {\n+                if !byte.is_ascii_alphanumeric() {\n+                    return_errno_with_message!(\n+                        Errno::EINVAL,\n+                        \"invalid character in key value pairs\"\n+                    );\n+                }\n+            }\n+\n+            // The `KEY` name gains ``SYNTH_ARG_`` prefix to avoid possible collisions",
+          "body": "```suggestion\r\n            // The `KEY` name gains `SYNTH_ARG_` prefix to avoid possible collisions\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 95,
+          "diff_hunk": "@@ -0,0 +1,112 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::SysObjAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: SysObjAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let mut split = s.split(\" \");\n+\n+        let action = {\n+            let Some(action_str) = split.next() else {\n+                return_errno_with_message!(Errno::EINVAL, \"the string is empty\");\n+            };\n+            SysObjAction::from_str(action_str)?\n+        };\n+\n+        let uuid = if let Some(uuid_str) = split.next() {\n+            Some(Uuid::from_str(uuid_str)?)\n+        } else {\n+            None\n+        };\n+\n+        let mut envs = BTreeMap::new();\n+        for env_str in split.into_iter() {\n+            let (key, value) = {\n+                // Each string should be in the `KEY=VALUE` format.\n+                let mut split = env_str.split('=');\n+\n+                let (key, value) = (split.next(), split.next());\n+                if key.is_none() || value.is_none() || split.next().is_some() {\n+                    return_errno_with_message!(Errno::EINVAL, \"invalid key value pairs\");\n+                }\n+                (key.unwrap(), value.unwrap())\n+            };\n+\n+            // Both `KEY` and `VALUE` can contain alphanumeric characters only.\n+            for byte in key.as_bytes().iter().chain(value.as_bytes()) {\n+                if !byte.is_ascii_alphanumeric() {\n+                    return_errno_with_message!(\n+                        Errno::EINVAL,\n+                        \"invalid character in key value pairs\"\n+                    );\n+                }\n+            }\n+\n+            // The `KEY` name gains ``SYNTH_ARG_`` prefix to avoid possible collisions\n+            // with existing variables.\n+            let key = format!(\"SYNTH_ARG_{}\", key);\n+            let value = value.to_string();\n+            envs.insert(key, value);\n+        }\n+\n+        Ok(Self { action, uuid, envs })\n+    }\n+}\n+\n+pub struct Uuid(pub(super) String);\n+\n+impl FromStr for Uuid {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        // The allowed UUID pattern is:\n+        // xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx\n+        // where each `x` is a hex digit.\n+        // Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent#L19>.\n+\n+        const UUID_LEN: usize = 36; // 8+1+4+1+4+1+4+1+12\n+\n+        let bytes = s.as_bytes();\n+\n+        if bytes.len() != UUID_LEN {\n+            return_errno_with_message!(Errno::EINVAL, \"the UUID length is invalid\");\n+        }\n+\n+        const HYPHEN_INDEXES: [usize; 4] = [8, 13, 18, 23];",
+          "body": "Something like this may be better:\r\n```rust\r\n    /// The allowed UUID pattern, where each `x` is a hex digit.\r\n    ///\r\n    /// Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent#L19>.\r\n    const UUID_PATTERN: &str = \"xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx\";\r\n\r\n    if bytes.len() != UUID_PATTERN.len() {\r\n         return_errno_with_message!(Errno::EINVAL, \"the UUID length is invalid\");\r\n    }\r\n\r\n    for (byte, pattern) in bytes.iter().zip(UUID_PATTERN.iter()) {\r\n        if *byte == 'x' && pattern.is_ascii_hexdigit() {\r\n            continue;\r\n        } else if *byte == '-' && pattern == '-' {\r\n            continue;\r\n        } else {\r\n            return_errno_with_message!(Errno::EINVAL, \"the UUID content is invalid\");\r\n        }\r\n    }\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 167,
+          "diff_hunk": "@@ -113,14 +151,48 @@ impl ProtocolSocketTable {\n \n         Ok(BoundHandle::new(self.id, port, addr.groups()))\n     }\n+\n+    fn unicast(&self, dst_port: PortNum, message: AnyUnicastMessage) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_unicast_message(message)\n+    }\n+\n+    fn multicast(&self, message: AnyMulticastMessage) -> Result<()> {\n+        let group_id = message.src_addr().groups();\n+\n+        // FIXME: I guess a message can be sent to only one multiple group.",
+          "body": " - `multiple` -> `multicast`\r\n\r\nAlso, I don't understand why you want to explicitly check this. This looks very harmless, even if our behavior is inconsistent with the Linux one?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T06:10:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/mod.rs",
+          "line": 92,
+          "diff_hunk": "@@ -38,14 +38,97 @@\n //!\n \n mod addr;\n+mod common;\n+mod kobject_uevent;\n mod message;\n+mod options;\n mod route;\n mod table;\n \n+use addr::NetlinkProtocolId;\n pub use addr::{GroupIdSet, NetlinkSocketAddr};\n+pub use kobject_uevent::NetlinkUeventSocket;\n+pub use options::{AddMembership, DropMembership};\n pub use route::NetlinkRouteSocket;\n pub use table::{is_valid_protocol, StandardNetlinkProtocol};\n \n+use crate::prelude::*;\n+\n pub(in crate::net) fn init() {\n     table::init();\n }\n+\n+#[derive(Clone)]\n+enum AnyNetlinkSocket {\n+    Route(Weak<NetlinkRouteSocket>),\n+    Uevent(Weak<NetlinkUeventSocket>),\n+}\n+\n+impl AnyNetlinkSocket {\n+    const fn protocol(&self) -> NetlinkProtocolId {\n+        match self {\n+            Self::Route(_) => StandardNetlinkProtocol::ROUTE as _,\n+            Self::Uevent(_) => StandardNetlinkProtocol::KOBJECT_UEVENT as _,\n+        }\n+    }\n+\n+    fn enqueue_unicast_message(&self, message: AnyUnicastMessage) -> Result<()> {\n+        assert_eq!(self.protocol(), message.protocol());\n+        match self {\n+            Self::Route(socket) => {\n+                let Some(socket) = socket.upgrade() else {\n+                    return Ok(());\n+                };\n+                let AnyUnicastMessage::Route(message) = message;\n+                socket.enqueue_message(message)\n+            }\n+            Self::Uevent(_) => todo!(),\n+        }\n+    }\n+\n+    fn enqueue_mutlicast_message(&self, message: AnyMulticastMessage) -> Result<()> {\n+        assert_eq!(self.protocol(), message.protocol());\n+        match self {\n+            Self::Route(_) => todo!(),",
+          "body": "Thanks for the explanation. Indeed, the code here is confusing because we don't have `AnyUnicastMessage::Route`, so this is not a `todo!()`. It should be `unreachable!()`.\r\n\r\nHopefully, https://github.com/asterinas/asterinas/pull/2109#discussion_r2125697677 will resolve the confusion by having the Rust type system track the message type."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T06:38:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 21,
+          "diff_hunk": "@@ -2,22 +2,29 @@\n \n use multicast::MulticastGroup;\n \n-use super::addr::{GroupIdSet, NetlinkProtocolId, NetlinkSocketAddr, PortNum, MAX_GROUPS};\n-use crate::{net::socket::netlink::addr::UNSPECIFIED_PORT, prelude::*, util::random::getrandom};\n+use super::{\n+    addr::{GroupIdSet, NetlinkProtocolId, NetlinkSocketAddr, PortNum, MAX_GROUPS},\n+    AnyMulticastMessage, AnyUnicastMessage,\n+};\n+use crate::{\n+    net::socket::netlink::{addr::UNSPECIFIED_PORT, AnyNetlinkReceiver},\n+    prelude::*,\n+    util::random::getrandom,\n+};\n \n mod multicast;\n \n pub(super) static NETLINK_SOCKET_TABLE: NetlinkSocketTable = NetlinkSocketTable::new();\n \n /// All bound netlink sockets.\n pub(super) struct NetlinkSocketTable {\n-    protocols: [Mutex<Option<ProtocolSocketTable>>; MAX_ALLOWED_PROTOCOL_ID as usize],\n+    protocols: [RwMutex<Option<ProtocolSocketTable>>; MAX_ALLOWED_PROTOCOL_ID as usize],",
+          "body": "The code looks reasonable to me! I will refactor the code as suggested."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T08:01:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 167,
+          "diff_hunk": "@@ -113,14 +151,48 @@ impl ProtocolSocketTable {\n \n         Ok(BoundHandle::new(self.id, port, addr.groups()))\n     }\n+\n+    fn unicast(&self, dst_port: PortNum, message: AnyUnicastMessage) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_unicast_message(message)\n+    }\n+\n+    fn multicast(&self, message: AnyMulticastMessage) -> Result<()> {\n+        let group_id = message.src_addr().groups();\n+\n+        // FIXME: I guess a message can be sent to only one multiple group.",
+          "body": "The check is removed now."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T08:05:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,112 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::SysObjAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: SysObjAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let mut split = s.split(\" \");\n+\n+        let action = {\n+            let Some(action_str) = split.next() else {\n+                return_errno_with_message!(Errno::EINVAL, \"the string is empty\");\n+            };\n+            SysObjAction::from_str(action_str)?\n+        };\n+\n+        let uuid = if let Some(uuid_str) = split.next() {\n+            Some(Uuid::from_str(uuid_str)?)\n+        } else {\n+            None\n+        };\n+\n+        let mut envs = BTreeMap::new();\n+        for env_str in split.into_iter() {\n+            let (key, value) = {\n+                // Each string should be in the `KEY=VALUE` format.\n+                let mut split = env_str.split('=');",
+          "body": "The uevent requires both key and value contains only alphanumeric chars (0-9,a-z,A-Z), so the value cannot contain `=`. The check is already included:\r\n```rust\r\n// Both `KEY` and `VALUE` can contain alphanumeric characters only.\r\nfor byte in key.as_bytes().iter().chain(value.as_bytes()) {\r\n      if !byte.is_ascii_alphanumeric() {\r\n           return_errno_with_message!(\r\n                Errno::EINVAL,\r\n                     \"invalid character in key value pairs\"\r\n               );\r\n       }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-04T08:21:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 195,
+          "diff_hunk": "@@ -113,14 +151,48 @@ impl ProtocolSocketTable {\n \n         Ok(BoundHandle::new(self.id, port, addr.groups()))\n     }\n+\n+    fn unicast(&self, dst_port: PortNum, message: AnyUnicastMessage) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_unicast_message(message)\n+    }\n+\n+    fn multicast(&self, message: AnyMulticastMessage) -> Result<()> {\n+        let group_id = message.src_addr().groups();\n+\n+        // FIXME: I guess a message can be sent to only one multiple group.\n+        // We need to further check the Linux behavior.\n+        assert_eq!(group_id.as_u32().count_ones(), 1);\n+\n+        for group in group_id.ids_iter() {\n+            let Some(group) = self.multicast_groups.get(group as usize) else {\n+                continue;\n+            };\n+\n+            for port_num in group.members() {\n+                let Some(receiver) = self.unicast_sockets.get(port_num) else {\n+                    continue;\n+                };\n+\n+                // FIXME: Should we slightly ignore the error if the socket's buffer has no enough space?\n+                receiver.enqueue_mutlicast_message(message.clone())?;\n+            }\n+        }\n+\n+        Ok(())\n+    }\n }\n \n /// A bound netlink socket address.\n ///\n /// When dropping a `BoundHandle`,\n /// the port will be automatically released.\n #[derive(Debug)]\n-pub(super) struct BoundHandle {\n+pub struct BoundHandle {",
+          "body": "The issue is that Rust requires any associated trait bounds to have the same or broader visibility as the struct itself, and all types used in trait methods must share the same or broader visibility as the trait itself. Otherwise, warnings will be generated.\r\n\r\n```rust\r\n/// Given the following type alias, `NetlinkSocket` needs to be `pub`.\r\npub type NetlinkRouteSocket = NetlinkSocket<NetlinkRouteProtocol>;\r\n\r\n/// Since `SupportedNetlinkProtocol` is a bound for the generics of `NetlinkSocket`, \r\n/// `SupportedNetlinkProtocol` must be `pub`.\r\npub struct NetlinkSocket<P: SupportedNetlinkProtocol> { ... }\r\n\r\n/// Because `BoundHandle` is used in methods of `SupportedNetlinkProtocol`, it should also be `pub`.\r\npub trait SupportedNetlinkProtocol {\r\n    ...\r\n    fn bind(\r\n        addr: &NetlinkSocketAddr,\r\n        receiver: MessageReceiver<Self::Message>,\r\n    ) -> Result<BoundHandle<Self::Message>> {\r\n        let mut socket_table = Self::socket_table().write();\r\n        socket_table.bind(Self::socket_table(), addr, receiver)\r\n    }\r\n}\r\n\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T07:17:20Z",
+      "body": "Looks good to me, except for a few minor comments.\r\n\r\nHow would you like to proceed with this PR? Merge it first, then continue your work (https://github.com/asterinas/asterinas/pull/2109#discussion_r2122876686) in another PR?",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/bound.rs",
+          "line": 70,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ops::Sub;\n+\n+use super::message::UeventMessage;\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        netlink::{common::BoundNetlink, NetlinkSocketAddr},\n+        util::datagram_common,\n+        SendRecvFlags,\n+    },\n+    prelude::*,\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+pub(super) type BoundNetlinkUevent = BoundNetlink<UeventMessage>;\n+\n+impl datagram_common::Bound for BoundNetlinkUevent {\n+    type Endpoint = NetlinkSocketAddr;\n+\n+    fn local_endpoint(&self) -> Self::Endpoint {\n+        self.handle.addr()\n+    }\n+\n+    fn bind(&mut self, endpoint: &Self::Endpoint) -> Result<()> {\n+        self.bind_common(endpoint)\n+    }\n+\n+    fn remote_endpoint(&self) -> Option<&Self::Endpoint> {\n+        Some(&self.remote_addr)\n+    }\n+\n+    fn set_remote_endpoint(&mut self, endpoint: &Self::Endpoint) {\n+        self.remote_addr = *endpoint;\n+    }\n+\n+    fn try_recv(\n+        &self,\n+        writer: &mut dyn MultiWrite,\n+        flags: SendRecvFlags,\n+    ) -> Result<(usize, Self::Endpoint)> {\n+        // TODO: Deal with other flags. Only MSG_PEEK is handled here.\n+        if !flags.sub(SendRecvFlags::MSG_PEEK).is_all_supported() {\n+            warn!(\"unsupported flags: {:?}\", flags);\n+        }\n+\n+        let mut receive_queue = self.receive_queue.0.lock();\n+\n+        let Some(response) = receive_queue.front() else {\n+            return_errno_with_message!(Errno::EAGAIN, \"nothing to receive\");\n+        };\n+\n+        let len = {\n+            let max_len = writer.sum_lens();\n+            response.total_len().min(max_len)\n+        };\n+\n+        response.write_to(writer)?;\n+\n+        let remote = response.src_addr().clone();\n+\n+        if !flags.contains(SendRecvFlags::MSG_PEEK) {\n+            receive_queue.pop_front().unwrap();\n+        }\n+\n+        Ok((len, remote))\n+    }\n+\n+    fn try_send(",
+          "body": "`try_send` should appear before `try_recv`? Just for consistency with the code in `common/*.rs`."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 21,
+          "diff_hunk": "@@ -1,79 +1,97 @@\n // SPDX-License-Identifier: MPL-2.0\n \n use multicast::MulticastGroup;\n+pub use multicast::MulticastMessage;\n+use spin::Once;\n \n use super::addr::{GroupIdSet, NetlinkProtocolId, NetlinkSocketAddr, PortNum, MAX_GROUPS};\n-use crate::{net::socket::netlink::addr::UNSPECIFIED_PORT, prelude::*, util::random::getrandom};\n+use crate::{\n+    net::socket::netlink::{\n+        addr::UNSPECIFIED_PORT, kobject_uevent::UeventMessage, route::RtnlMessage, MessageReceiver,\n+    },\n+    prelude::*,\n+    util::random::getrandom,\n+};\n \n mod multicast;\n \n-pub(super) static NETLINK_SOCKET_TABLE: NetlinkSocketTable = NetlinkSocketTable::new();\n+pub(super) static NETLINK_SOCKET_TABLE: Once<NetlinkSocketTable> = Once::new();\n \n /// All bound netlink sockets.\n pub(super) struct NetlinkSocketTable {",
+          "body": "Try to remove `pub(super)` from `NetlinkSocketTable` and `NETLINK_SOCKET_TABLE`. I doubt they're useful."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 77,
+          "diff_hunk": "@@ -1,79 +1,97 @@\n // SPDX-License-Identifier: MPL-2.0\n \n use multicast::MulticastGroup;\n+pub use multicast::MulticastMessage;\n+use spin::Once;\n \n use super::addr::{GroupIdSet, NetlinkProtocolId, NetlinkSocketAddr, PortNum, MAX_GROUPS};\n-use crate::{net::socket::netlink::addr::UNSPECIFIED_PORT, prelude::*, util::random::getrandom};\n+use crate::{\n+    net::socket::netlink::{\n+        addr::UNSPECIFIED_PORT, kobject_uevent::UeventMessage, route::RtnlMessage, MessageReceiver,\n+    },\n+    prelude::*,\n+    util::random::getrandom,\n+};\n \n mod multicast;\n \n-pub(super) static NETLINK_SOCKET_TABLE: NetlinkSocketTable = NetlinkSocketTable::new();\n+pub(super) static NETLINK_SOCKET_TABLE: Once<NetlinkSocketTable> = Once::new();\n \n /// All bound netlink sockets.\n pub(super) struct NetlinkSocketTable {\n-    protocols: [Mutex<Option<ProtocolSocketTable>>; MAX_ALLOWED_PROTOCOL_ID as usize],\n+    route: RwMutex<ProtocolSocketTable<RtnlMessage>>,\n+    uevent: RwMutex<ProtocolSocketTable<UeventMessage>>,\n }\n \n impl NetlinkSocketTable {\n-    pub(super) const fn new() -> Self {\n+    fn new() -> Self {\n         Self {\n-            protocols: [const { Mutex::new(None) }; MAX_ALLOWED_PROTOCOL_ID as usize],\n+            route: RwMutex::new(ProtocolSocketTable::new()),\n+            uevent: RwMutex::new(ProtocolSocketTable::new()),\n         }\n     }\n+}\n \n-    /// Adds a new netlink protocol.\n-    fn add_new_protocol(&self, protocol_id: NetlinkProtocolId) {\n-        if protocol_id >= MAX_ALLOWED_PROTOCOL_ID {\n-            return;\n-        }\n+pub trait SupportedNetlinkProtocol {\n+    type Message: 'static + Send;\n \n-        let mut protocol = self.protocols[protocol_id as usize].lock();\n-        if protocol.is_some() {\n-            return;\n-        }\n+    fn socket_table() -> &'static RwMutex<ProtocolSocketTable<Self::Message>>;\n \n-        let new_protocol = ProtocolSocketTable::new(protocol_id);\n-        *protocol = Some(new_protocol);\n+    fn bind(\n+        addr: &NetlinkSocketAddr,\n+        receiver: MessageReceiver<Self::Message>,\n+    ) -> Result<BoundHandle<Self::Message>> {\n+        let mut socket_table = Self::socket_table().write();\n+        socket_table.bind(Self::socket_table(), addr, receiver)\n     }\n \n-    pub(super) fn bind(\n-        &self,\n-        protocol: NetlinkProtocolId,\n-        addr: &NetlinkSocketAddr,\n-    ) -> Result<BoundHandle> {\n-        if protocol >= MAX_ALLOWED_PROTOCOL_ID {\n-            return_errno_with_message!(Errno::EINVAL, \"the netlink protocol does not exist\");\n-        }\n+    fn unicast(dst_port: PortNum, message: Self::Message) -> Result<()> {\n+        let socket_table = Self::socket_table().read();\n+        socket_table.unicast(dst_port, message)\n+    }\n \n-        let mut protocol = self.protocols[protocol as usize].lock();\n+    fn multicast(message: Self::Message) -> Result<()>\n+    where\n+        Self::Message: MulticastMessage,\n+    {\n+        let socket_table = Self::socket_table().read();\n+        socket_table.multicast(message)\n+    }\n+}\n \n-        let Some(protocol_sockets) = protocol.as_mut() else {\n-            return_errno_with_message!(Errno::EINVAL, \"the netlink protocol does not exist\")\n-        };\n+pub enum NetlinkRouteProtocol {}\n+impl SupportedNetlinkProtocol for NetlinkRouteProtocol {\n+    type Message = RtnlMessage;\n \n-        protocol_sockets.bind(addr)\n+    fn socket_table() -> &'static RwMutex<ProtocolSocketTable<Self::Message>> {\n+        &NETLINK_SOCKET_TABLE.get().unwrap().route\n+    }\n+}\n+\n+pub enum NetlinkUeventProtocol {}\n+impl SupportedNetlinkProtocol for NetlinkUeventProtocol {\n+    type Message = UeventMessage;\n+",
+          "body": "I think we should either\r\n - remove blank line 74 or, \r\n - add blank line between line 71 and line 72.\r\n\r\nThe same for `NetlinkRouteProtocol`."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/mod.rs",
+          "line": 60,
+          "diff_hunk": "@@ -38,14 +38,64 @@\n //!\n \n mod addr;\n+mod common;\n+mod kobject_uevent;\n mod message;\n+mod options;\n mod route;\n mod table;\n \n pub use addr::{GroupIdSet, NetlinkSocketAddr};\n+pub use kobject_uevent::NetlinkUeventSocket;\n+pub use options::{AddMembership, DropMembership};\n pub use route::NetlinkRouteSocket;\n pub use table::{is_valid_protocol, StandardNetlinkProtocol};\n \n+use crate::{events::IoEvents, prelude::*, process::signal::Pollee};\n+\n pub(in crate::net) fn init() {\n     table::init();\n }\n+\n+pub struct MessageReceiver<Message> {",
+          "body": "It seems we cannot fix `pub` here, but can we move this to a separate file? `MessageReceiver` is now publicly accessible via `crate::net::socket::netlink::MessageReceiver`. I don't think it's necessary."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/syn_uevent.rs",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,112 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The synthetic uevent.\n+//!\n+//! The event is triggered when someone writes some content to `/sys/.../uevent` file.\n+//! It differs from the event triggers by devices.\n+//!\n+//! Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/Documentation/ABI/testing/sysfs-uevent>.\n+\n+use alloc::format;\n+use core::str::FromStr;\n+\n+use super::uevent::SysObjAction;\n+use crate::prelude::*;\n+\n+/// The synthetic uevent.\n+pub struct SyntheticUevent {\n+    pub(super) action: SysObjAction,\n+    pub(super) uuid: Option<Uuid>,\n+    pub(super) envs: BTreeMap<String, String>,\n+}\n+\n+impl FromStr for SyntheticUevent {\n+    type Err = Error;\n+\n+    fn from_str(s: &str) -> Result<Self> {\n+        let mut split = s.split(\" \");\n+\n+        let action = {\n+            let Some(action_str) = split.next() else {\n+                return_errno_with_message!(Errno::EINVAL, \"the string is empty\");\n+            };\n+            SysObjAction::from_str(action_str)?\n+        };\n+\n+        let uuid = if let Some(uuid_str) = split.next() {\n+            Some(Uuid::from_str(uuid_str)?)\n+        } else {\n+            None\n+        };\n+\n+        let mut envs = BTreeMap::new();\n+        for env_str in split.into_iter() {\n+            let (key, value) = {\n+                // Each string should be in the `KEY=VALUE` format.\n+                let mut split = env_str.split('=');",
+          "body": "So we can also use `split_once`. I'm okay with either one. You can decide whether to use `split` or `split_once` on your own."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 195,
+          "diff_hunk": "@@ -113,14 +151,48 @@ impl ProtocolSocketTable {\n \n         Ok(BoundHandle::new(self.id, port, addr.groups()))\n     }\n+\n+    fn unicast(&self, dst_port: PortNum, message: AnyUnicastMessage) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_unicast_message(message)\n+    }\n+\n+    fn multicast(&self, message: AnyMulticastMessage) -> Result<()> {\n+        let group_id = message.src_addr().groups();\n+\n+        // FIXME: I guess a message can be sent to only one multiple group.\n+        // We need to further check the Linux behavior.\n+        assert_eq!(group_id.as_u32().count_ones(), 1);\n+\n+        for group in group_id.ids_iter() {\n+            let Some(group) = self.multicast_groups.get(group as usize) else {\n+                continue;\n+            };\n+\n+            for port_num in group.members() {\n+                let Some(receiver) = self.unicast_sockets.get(port_num) else {\n+                    continue;\n+                };\n+\n+                // FIXME: Should we slightly ignore the error if the socket's buffer has no enough space?\n+                receiver.enqueue_mutlicast_message(message.clone())?;\n+            }\n+        }\n+\n+        Ok(())\n+    }\n }\n \n /// A bound netlink socket address.\n ///\n /// When dropping a `BoundHandle`,\n /// the port will be automatically released.\n #[derive(Debug)]\n-pub(super) struct BoundHandle {\n+pub struct BoundHandle {",
+          "body": "OK. This is terrible because it messes up the visibility markers. Unfortunately, I don't have a good solution. I encountered the same issue while developing `bigtcp`, and I still haven't found a way around it."
+        },
+        {
+          "path": "test/apps/network/uevent_err.c",
+          "line": 176,
+          "diff_hunk": "@@ -0,0 +1,244 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <netlink/netlink.h>\n+#include <unistd.h>\n+#include <sys/socket.h>\n+\n+#include \"test.h\"\n+\n+static struct sockaddr_nl sk_addr = { .nl_family = AF_NETLINK };\n+\n+#define C_PORT 1001\n+#define S_PORT 1002\n+\n+static int sk_unbound;\n+static int sk_bound;\n+static int sk_connected;\n+\n+FN_SETUP(unbound)\n+{\n+\tsk_unbound = CHECK(socket(PF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK,\n+\t\t\t\t  NETLINK_KOBJECT_UEVENT));\n+}\n+END_SETUP()\n+\n+FN_SETUP(bound)\n+{\n+\tsk_bound = CHECK(socket(PF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK,\n+\t\t\t\tNETLINK_KOBJECT_UEVENT));\n+\n+\tsk_addr.nl_pid = C_PORT;\n+\tCHECK(bind(sk_bound, (struct sockaddr *)&sk_addr, sizeof(sk_addr)));\n+}\n+END_SETUP()\n+\n+FN_SETUP(connected)\n+{\n+\tsk_connected = CHECK(\n+\t\tsocket(PF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK, NETLINK_ROUTE));\n+\n+\tsk_addr.nl_pid = S_PORT;\n+\tCHECK(connect(sk_connected, (struct sockaddr *)&sk_addr,\n+\t\t      sizeof(sk_addr)));\n+}\n+END_SETUP()\n+\n+FN_TEST(getsockname)\n+{\n+\tstruct sockaddr_nl saddr = { .nl_pid = 0xbeef };\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&saddr;\n+\tsocklen_t addrlen = 0;\n+\n+\tTEST_RES(getsockname(sk_unbound, psaddr, &addrlen),\n+\t\t addrlen == sizeof(saddr) && saddr.nl_pid == 0xbeef);\n+\n+\tTEST_RES(getsockname(sk_unbound, psaddr, &addrlen),\n+\t\t addrlen == sizeof(saddr) && saddr.nl_pid == 0);\n+\n+\tTEST_RES(getsockname(sk_bound, psaddr, &addrlen),\n+\t\t addrlen == sizeof(saddr) && saddr.nl_pid == C_PORT);\n+\n+\tTEST_RES(getsockname(sk_connected, psaddr, &addrlen),\n+\t\t addrlen == sizeof(saddr) && saddr.nl_pid != C_PORT);\n+}\n+END_TEST()\n+\n+FN_TEST(getpeername)\n+{\n+\tstruct sockaddr_nl saddr = { .nl_pid = 0xbeef };\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&saddr;\n+\tsocklen_t addrlen = sizeof(saddr);\n+\n+\tTEST_RES(getpeername(sk_unbound, psaddr, &addrlen),\n+\t\t addrlen == sizeof(saddr) && saddr.nl_pid == 0);\n+\n+\tTEST_RES(getpeername(sk_bound, psaddr, &addrlen),\n+\t\t addrlen == sizeof(saddr) && saddr.nl_pid == 0);\n+\n+\tTEST_RES(getpeername(sk_connected, psaddr, &addrlen),\n+\t\t addrlen == sizeof(saddr) && saddr.nl_pid == S_PORT);\n+}\n+END_TEST()\n+\n+FN_TEST(send)\n+{\n+\tchar buf[1] = { 'z' };\n+\n+\tTEST_RES(send(sk_bound, buf, 1, 0), 1);\n+\n+\tTEST_ERRNO(send(sk_connected, buf, 1, 0), ECONNREFUSED);\n+}\n+END_TEST()\n+\n+FN_TEST(recv)\n+{\n+\tchar buf[1] = { 'z' };\n+\n+\tTEST_ERRNO(recv(sk_unbound, buf, 1, 0), EAGAIN);\n+\n+\tTEST_ERRNO(recv(sk_bound, buf, 1, 0), EAGAIN);\n+\n+\tTEST_ERRNO(recv(sk_connected, buf, 1, 0), EAGAIN);\n+}\n+END_TEST()\n+\n+FN_TEST(bind)\n+{\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tTEST_ERRNO(bind(sk_unbound, psaddr, addrlen - 1), EINVAL);\n+\n+\tTEST_ERRNO(bind(sk_bound, psaddr, addrlen), EINVAL);\n+\n+\tTEST_ERRNO(bind(sk_connected, psaddr, addrlen), EINVAL);\n+}\n+END_TEST()\n+\n+FN_TEST(listen)\n+{\n+\tTEST_ERRNO(listen(sk_unbound, 2), EOPNOTSUPP);\n+\n+\tTEST_ERRNO(listen(sk_bound, 2), EOPNOTSUPP);\n+\n+\tTEST_ERRNO(listen(sk_connected, 2), EOPNOTSUPP);\n+}\n+END_TEST()\n+\n+FN_TEST(accept)\n+{\n+\tstruct sockaddr_nl saddr;\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&saddr;\n+\tsocklen_t addrlen = sizeof(saddr);\n+\n+\tTEST_ERRNO(accept(sk_unbound, psaddr, &addrlen), EOPNOTSUPP);\n+\n+\tTEST_ERRNO(accept(sk_bound, psaddr, &addrlen), EOPNOTSUPP);\n+\n+\tTEST_ERRNO(accept(sk_connected, psaddr, &addrlen), EOPNOTSUPP);\n+}\n+END_TEST()\n+\n+FN_TEST(poll)\n+{\n+\tstruct pollfd pfd = { .events = POLLIN | POLLOUT };\n+\n+\tpfd.fd = sk_unbound;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t (pfd.revents & (POLLIN | POLLOUT)) == POLLOUT);\n+\n+\tpfd.fd = sk_bound;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t (pfd.revents & (POLLIN | POLLOUT)) == POLLOUT);\n+\n+\tpfd.fd = sk_connected;\n+\tTEST_RES(poll(&pfd, 1, 0),\n+\t\t (pfd.revents & (POLLIN | POLLOUT)) == POLLOUT);\n+}\n+END_TEST()\n+\n+FN_TEST(connect)\n+{\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tTEST_SUCC(connect(sk_connected, psaddr, addrlen));\n+}\n+END_TEST()\n+\n+FN_TEST(bind_to_group)\n+{\n+\tstruct sockaddr_nl saddr = { .nl_family = AF_NETLINK };\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&saddr;\n+\tsocklen_t addrlen = sizeof(saddr);\n+\tint port = 1003;\n+\n+\tint sk_new = CHECK(socket(PF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK,",
+          "body": "If possible, I think we can use `TEST_SUCC` instead. It avoids aborting the entire test."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T07:18:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/uevent.rs",
+          "line": 4,
+          "diff_hunk": "@@ -0,0 +1,186 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// FIXME: The code in this file is currently unused\n+// because we haven't implemented support for the uevent inode in sysfs yet.",
+          "body": "Just out of curiosity, it seems that the FIXME and the following `#![expect(dead_code)]` have disappeared. What happened?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T07:45:49Z",
+      "body": "Oh, just a few more comments on visibility cleanup. They're all minor.",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/common/mod.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,241 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+pub use bound::BoundNetlink;\n+pub(super) use unbound::UnboundNetlink;\n+\n+use super::{GroupIdSet, NetlinkSocketAddr};\n+use crate::{\n+    events::IoEvents,\n+    match_sock_option_ref,\n+    net::socket::{\n+        netlink::{table::SupportedNetlinkProtocol, AddMembership, DropMembership},\n+        options::SocketOption,\n+        private::SocketPrivate,\n+        util::datagram_common::{self, select_remote_and_bind, Bound, Inner},\n+        MessageHeader, SendRecvFlags, Socket, SocketAddr,\n+    },\n+    prelude::*,\n+    process::signal::{PollHandle, Pollable, Pollee},\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+mod bound;\n+mod unbound;\n+\n+pub struct NetlinkSocket<P: SupportedNetlinkProtocol> {\n+    inner: RwMutex<Inner<UnboundNetlink<P>, BoundNetlink<P::Message>>>,\n+\n+    is_nonblocking: AtomicBool,\n+    pollee: Pollee,\n+}\n+\n+pub trait UnboundNetlinkCommon<Message: 'static> = datagram_common::Unbound<\n+    Endpoint = NetlinkSocketAddr,\n+    Bound = BoundNetlink<Message>,\n+    BindOptions = (),\n+>;\n+pub trait BoundNetlinkCommon = datagram_common::Bound<Endpoint = NetlinkSocketAddr>;",
+          "body": "`BoundNetlinkCommon` and `UnboundNetlinkCommon` are internal traits. They're only used in this single file. I don't think they need to be `pub`."
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/common/unbound.rs",
+          "line": 18,
+          "diff_hunk": "@@ -0,0 +1,86 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::marker::PhantomData;\n+\n+use crate::{\n+    events::IoEvents,\n+    net::socket::{\n+        netlink::{\n+            common::bound::BoundNetlink, table::SupportedNetlinkProtocol, GroupIdSet, MessageQueue,\n+            MessageReceiver, NetlinkSocketAddr,\n+        },\n+        util::datagram_common,\n+    },\n+    prelude::*,\n+    process::signal::Pollee,\n+};\n+\n+pub struct UnboundNetlink<P: SupportedNetlinkProtocol> {",
+          "body": "`UnboundNetlink` does not seem to be used outside `common/`. Can it be `pub(super)`?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/common/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,241 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+pub use bound::BoundNetlink;",
+          "body": "Is this possible?\r\n\r\n```rust\r\n// bound.rs\r\npub(in crate::net::socket::netlink) struct BoundNetlink<Message: 'static> {\r\n\r\n// mod.rs\r\npub(super) use bound::BoundNetlink;\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/uevent.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,176 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::format;\n+use core::{\n+    str::FromStr,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n+\n+use super::syn_uevent::{SyntheticUevent, Uuid};\n+use crate::prelude::*;\n+\n+/// `SysObj` action type.\n+///\n+/// Reference: <https://elixir.bootlin.com/linux/v6.14/source/include/linux/kobject.h#L53>.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromInt)]\n+#[repr(u8)]\n+pub enum SysObjAction {",
+          "body": "Types under `uevent/` do not have any users, so it's hard to say what's the desired visibility for them. Maybe you have an idea?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/mod.rs",
+          "line": 96,
+          "diff_hunk": "@@ -38,14 +38,64 @@\n //!\n \n mod addr;\n+mod common;\n+mod kobject_uevent;\n mod message;\n+mod options;\n mod route;\n mod table;\n \n pub use addr::{GroupIdSet, NetlinkSocketAddr};\n+pub use kobject_uevent::NetlinkUeventSocket;\n+pub use options::{AddMembership, DropMembership};\n pub use route::NetlinkRouteSocket;\n pub use table::{is_valid_protocol, StandardNetlinkProtocol};\n \n+use crate::{events::IoEvents, prelude::*, process::signal::Pollee};\n+\n pub(in crate::net) fn init() {\n     table::init();\n }\n+\n+pub struct MessageReceiver<Message> {\n+    message_queue: MessageQueue<Message>,\n+    pollee: Pollee,\n+}\n+\n+struct MessageQueue<Message>(Arc<Mutex<VecDeque<Message>>>);\n+\n+impl<Message> Clone for MessageQueue<Message> {\n+    fn clone(&self) -> Self {\n+        Self(self.0.clone())\n+    }\n+}\n+\n+impl<Message> MessageQueue<Message> {\n+    fn new() -> Self {\n+        Self(Arc::new(Mutex::new(VecDeque::new())))\n+    }\n+\n+    fn enqueue(&self, message: Message) -> Result<()> {\n+        // FIXME: We should verify the socket buffer length to ensure\n+        // that adding the message doesn't exceed the buffer capacity.\n+        self.0.lock().push_back(message);\n+        Ok(())\n+    }\n+}\n+\n+impl<Message> MessageReceiver<Message> {\n+    const fn new(message_queue: MessageQueue<Message>, pollee: Pollee) -> Self {\n+        Self {\n+            message_queue,\n+            pollee,\n+        }\n+    }\n+\n+    fn enqueue_message(&self, message: Message) -> Result<()> {\n+        self.message_queue.enqueue(message)?;\n+",
+          "body": "I think this blank line can be removed. Enqueuing the message and notifying the pollee are naturally related things. "
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T08:06:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/uevent.rs",
+          "line": 4,
+          "diff_hunk": "@@ -0,0 +1,186 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// FIXME: The code in this file is currently unused\n+// because we haven't implemented support for the uevent inode in sysfs yet.",
+          "body": "After some refactoring, the original warnings disappear. So I remove the `#![expect(dead_code)]` line and its associate comments. But TBH, I don't know what happens. The code in this file should still be dead code."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T08:11:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/uevent.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,176 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::format;\n+use core::{\n+    str::FromStr,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n+\n+use super::syn_uevent::{SyntheticUevent, Uuid};\n+use crate::prelude::*;\n+\n+/// `SysObj` action type.\n+///\n+/// Reference: <https://elixir.bootlin.com/linux/v6.14/source/include/linux/kobject.h#L53>.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromInt)]\n+#[repr(u8)]\n+pub enum SysObjAction {",
+          "body": "I haven't determined where to put these files. They may be moved to `comps/systree` in the future.\r\n\r\nIf they are put under `net/socket/netlink`, I guess most APIs need to be public. `SysNode` needs to generate uevent and multicast uevent message when some events happen."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T08:14:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/common/mod.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,241 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+pub use bound::BoundNetlink;\n+pub(super) use unbound::UnboundNetlink;\n+\n+use super::{GroupIdSet, NetlinkSocketAddr};\n+use crate::{\n+    events::IoEvents,\n+    match_sock_option_ref,\n+    net::socket::{\n+        netlink::{table::SupportedNetlinkProtocol, AddMembership, DropMembership},\n+        options::SocketOption,\n+        private::SocketPrivate,\n+        util::datagram_common::{self, select_remote_and_bind, Bound, Inner},\n+        MessageHeader, SendRecvFlags, Socket, SocketAddr,\n+    },\n+    prelude::*,\n+    process::signal::{PollHandle, Pollable, Pollee},\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+mod bound;\n+mod unbound;\n+\n+pub struct NetlinkSocket<P: SupportedNetlinkProtocol> {\n+    inner: RwMutex<Inner<UnboundNetlink<P>, BoundNetlink<P::Message>>>,\n+\n+    is_nonblocking: AtomicBool,\n+    pollee: Pollee,\n+}\n+\n+pub trait UnboundNetlinkCommon<Message: 'static> = datagram_common::Unbound<\n+    Endpoint = NetlinkSocketAddr,\n+    Bound = BoundNetlink<Message>,\n+    BindOptions = (),\n+>;\n+pub trait BoundNetlinkCommon = datagram_common::Bound<Endpoint = NetlinkSocketAddr>;",
+          "body": "Besides, `UnboundNetlink<P>: UnboundNetlinkCommon<P::Message>` seems already satisfied? Or am I missing something?\r\n\r\n```rust\r\nimpl<P: SupportedNetlinkProtocol> datagram_common::Unbound for UnboundNetlink<P> {\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T08:23:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/common/mod.rs",
+          "line": 39,
+          "diff_hunk": "@@ -0,0 +1,241 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+pub use bound::BoundNetlink;\n+pub(super) use unbound::UnboundNetlink;\n+\n+use super::{GroupIdSet, NetlinkSocketAddr};\n+use crate::{\n+    events::IoEvents,\n+    match_sock_option_ref,\n+    net::socket::{\n+        netlink::{table::SupportedNetlinkProtocol, AddMembership, DropMembership},\n+        options::SocketOption,\n+        private::SocketPrivate,\n+        util::datagram_common::{self, select_remote_and_bind, Bound, Inner},\n+        MessageHeader, SendRecvFlags, Socket, SocketAddr,\n+    },\n+    prelude::*,\n+    process::signal::{PollHandle, Pollable, Pollee},\n+    util::{MultiRead, MultiWrite},\n+};\n+\n+mod bound;\n+mod unbound;\n+\n+pub struct NetlinkSocket<P: SupportedNetlinkProtocol> {\n+    inner: RwMutex<Inner<UnboundNetlink<P>, BoundNetlink<P::Message>>>,\n+\n+    is_nonblocking: AtomicBool,\n+    pollee: Pollee,\n+}\n+\n+pub trait UnboundNetlinkCommon<Message: 'static> = datagram_common::Unbound<\n+    Endpoint = NetlinkSocketAddr,\n+    Bound = BoundNetlink<Message>,\n+    BindOptions = (),\n+>;\n+pub trait BoundNetlinkCommon = datagram_common::Bound<Endpoint = NetlinkSocketAddr>;",
+          "body": "Oh, yes. This bound `UnboundNetlink<P>: UnboundNetlinkCommon<P::Message>` can be removed. I also removed the trait alias of `BoundNetlinkCommon` now since it's short."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T08:25:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 4,
+          "diff_hunk": "@@ -1,79 +1,97 @@\n // SPDX-License-Identifier: MPL-2.0\n \n use multicast::MulticastGroup;\n+pub use multicast::MulticastMessage;",
+          "body": "`pub(super)`?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/mod.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,10 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+pub use message::UeventMessage;",
+          "body": "`pub(super)`?"
+        },
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 153,
+          "diff_hunk": "@@ -89,49 +107,91 @@ impl ProtocolSocketTable {\n     ///\n     /// Additionally, this socket can join one or more multicast groups,\n     /// as specified in `addr.groups()`.\n-    fn bind(&mut self, addr: &NetlinkSocketAddr) -> Result<BoundHandle> {\n+    fn bind(\n+        &mut self,\n+        socket_table: &'static RwMutex<ProtocolSocketTable<Message>>,\n+        addr: &NetlinkSocketAddr,\n+        receiver: MessageReceiver<Message>,\n+    ) -> Result<BoundHandle<Message>> {\n         let port = if addr.port() != UNSPECIFIED_PORT {\n             addr.port()\n         } else {\n             let mut random_port = current!().pid();\n-            while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains(&random_port) {\n+            while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains_key(&random_port)\n+            {\n                 getrandom(random_port.as_bytes_mut()).unwrap();\n             }\n             random_port\n         };\n \n-        if self.unicast_sockets.contains(&port) {\n+        if self.unicast_sockets.contains_key(&port) {\n             return_errno_with_message!(Errno::EADDRINUSE, \"the netlink port is already in use\");\n         }\n \n-        self.unicast_sockets.insert(port);\n+        self.unicast_sockets.insert(port, receiver);\n \n         for group_id in addr.groups().ids_iter() {\n             let group = &mut self.multicast_groups[group_id as usize];\n             group.add_member(port);\n         }\n \n-        Ok(BoundHandle::new(self.id, port, addr.groups()))\n+        Ok(BoundHandle::new(socket_table, port, addr.groups()))\n+    }\n+\n+    fn unicast(&self, dst_port: PortNum, message: Message) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_message(message)\n+    }\n+\n+    fn multicast(&self, message: Message) -> Result<()>",
+          "body": "Why is the destination group included in multicast messages but not unicast messages? Doesn't the netlink header also contain the port number?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T08:32:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/common/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,241 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+pub use bound::BoundNetlink;",
+          "body": "The second is fixed.\r\n\r\n>```rust\r\n>// bound.rs\r\n>pub(in crate::net::socket::netlink) struct BoundNetlink<Message: 'static> {\r\n>```\r\n`BoundNetlink` still needs to be pub because it appears in the trait bound of NetlinkSocket.\r\n\r\n```rust\r\nimpl<P: SupportedNetlinkProtocol> NetlinkSocket<P>\r\nwhere\r\n    BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr>,\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T08:45:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 153,
+          "diff_hunk": "@@ -89,49 +107,91 @@ impl ProtocolSocketTable {\n     ///\n     /// Additionally, this socket can join one or more multicast groups,\n     /// as specified in `addr.groups()`.\n-    fn bind(&mut self, addr: &NetlinkSocketAddr) -> Result<BoundHandle> {\n+    fn bind(\n+        &mut self,\n+        socket_table: &'static RwMutex<ProtocolSocketTable<Message>>,\n+        addr: &NetlinkSocketAddr,\n+        receiver: MessageReceiver<Message>,\n+    ) -> Result<BoundHandle<Message>> {\n         let port = if addr.port() != UNSPECIFIED_PORT {\n             addr.port()\n         } else {\n             let mut random_port = current!().pid();\n-            while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains(&random_port) {\n+            while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains_key(&random_port)\n+            {\n                 getrandom(random_port.as_bytes_mut()).unwrap();\n             }\n             random_port\n         };\n \n-        if self.unicast_sockets.contains(&port) {\n+        if self.unicast_sockets.contains_key(&port) {\n             return_errno_with_message!(Errno::EADDRINUSE, \"the netlink port is already in use\");\n         }\n \n-        self.unicast_sockets.insert(port);\n+        self.unicast_sockets.insert(port, receiver);\n \n         for group_id in addr.groups().ids_iter() {\n             let group = &mut self.multicast_groups[group_id as usize];\n             group.add_member(port);\n         }\n \n-        Ok(BoundHandle::new(self.id, port, addr.groups()))\n+        Ok(BoundHandle::new(socket_table, port, addr.groups()))\n+    }\n+\n+    fn unicast(&self, dst_port: PortNum, message: Message) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_message(message)\n+    }\n+\n+    fn multicast(&self, message: Message) -> Result<()>",
+          "body": "The message header includes the port number of the sending process, so the destination port number must be provided separately.\r\n\r\n```rust\r\npub struct CMsgSegHdr {\r\n    /// Length of the message, including the header\r\n    pub len: u32,\r\n    /// Type of message content\r\n    pub type_: u16,\r\n    /// Additional flags\r\n    pub flags: u16,\r\n    /// Sequence number\r\n    pub seq: u32,\r\n    /// Sending process port ID\r\n    pub pid: u32,\r\n}\r\n```\r\n\r\nIn the case of multicast messages, the source address appears to always be the group address. Therefore, we can identify the groups from the multicast message.\r\n\r\nI am unsure whether a user socket can also send multicast messages to a group. If it can, what would the source address of the message be? If the message's source address is the user socket address, then the current interface would need to be refactored. However, if the message's source address is the group address, the current interface would function well."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T09:19:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/kobject_uevent/message/uevent.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,176 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::format;\n+use core::{\n+    str::FromStr,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n+\n+use super::syn_uevent::{SyntheticUevent, Uuid};\n+use crate::prelude::*;\n+\n+/// `SysObj` action type.\n+///\n+/// Reference: <https://elixir.bootlin.com/linux/v6.14/source/include/linux/kobject.h#L53>.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromInt)]\n+#[repr(u8)]\n+pub enum SysObjAction {",
+          "body": "Would you mind giving _all the types and methods_ under `kernel/src/net/socket/netlink/kobject_uevent/message/` the _most_ restricted visibility marker?\r\n\r\nI should have gone through all `pub` items added in this PR. These types and methods are the only ones I cannot justify.\r\n\r\nWe can, of course, relax the visibility in the future. But for now, let's make it clear they're dead code."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T09:19:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 153,
+          "diff_hunk": "@@ -89,49 +107,91 @@ impl ProtocolSocketTable {\n     ///\n     /// Additionally, this socket can join one or more multicast groups,\n     /// as specified in `addr.groups()`.\n-    fn bind(&mut self, addr: &NetlinkSocketAddr) -> Result<BoundHandle> {\n+    fn bind(\n+        &mut self,\n+        socket_table: &'static RwMutex<ProtocolSocketTable<Message>>,\n+        addr: &NetlinkSocketAddr,\n+        receiver: MessageReceiver<Message>,\n+    ) -> Result<BoundHandle<Message>> {\n         let port = if addr.port() != UNSPECIFIED_PORT {\n             addr.port()\n         } else {\n             let mut random_port = current!().pid();\n-            while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains(&random_port) {\n+            while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains_key(&random_port)\n+            {\n                 getrandom(random_port.as_bytes_mut()).unwrap();\n             }\n             random_port\n         };\n \n-        if self.unicast_sockets.contains(&port) {\n+        if self.unicast_sockets.contains_key(&port) {\n             return_errno_with_message!(Errno::EADDRINUSE, \"the netlink port is already in use\");\n         }\n \n-        self.unicast_sockets.insert(port);\n+        self.unicast_sockets.insert(port, receiver);\n \n         for group_id in addr.groups().ids_iter() {\n             let group = &mut self.multicast_groups[group_id as usize];\n             group.add_member(port);\n         }\n \n-        Ok(BoundHandle::new(self.id, port, addr.groups()))\n+        Ok(BoundHandle::new(socket_table, port, addr.groups()))\n+    }\n+\n+    fn unicast(&self, dst_port: PortNum, message: Message) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_message(message)\n+    }\n+\n+    fn multicast(&self, message: Message) -> Result<()>",
+          "body": "> In the case of multicast messages, the source address appears to always be the group address.\r\n\r\nIt's unclear why we want to rely on this. If we add a `dst_group: GroupIdSet` argument for `multicast`, won't the API become clear and also more consistent with `unicast`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-05T09:35:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/table/mod.rs",
+          "line": 153,
+          "diff_hunk": "@@ -89,49 +107,91 @@ impl ProtocolSocketTable {\n     ///\n     /// Additionally, this socket can join one or more multicast groups,\n     /// as specified in `addr.groups()`.\n-    fn bind(&mut self, addr: &NetlinkSocketAddr) -> Result<BoundHandle> {\n+    fn bind(\n+        &mut self,\n+        socket_table: &'static RwMutex<ProtocolSocketTable<Message>>,\n+        addr: &NetlinkSocketAddr,\n+        receiver: MessageReceiver<Message>,\n+    ) -> Result<BoundHandle<Message>> {\n         let port = if addr.port() != UNSPECIFIED_PORT {\n             addr.port()\n         } else {\n             let mut random_port = current!().pid();\n-            while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains(&random_port) {\n+            while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains_key(&random_port)\n+            {\n                 getrandom(random_port.as_bytes_mut()).unwrap();\n             }\n             random_port\n         };\n \n-        if self.unicast_sockets.contains(&port) {\n+        if self.unicast_sockets.contains_key(&port) {\n             return_errno_with_message!(Errno::EADDRINUSE, \"the netlink port is already in use\");\n         }\n \n-        self.unicast_sockets.insert(port);\n+        self.unicast_sockets.insert(port, receiver);\n \n         for group_id in addr.groups().ids_iter() {\n             let group = &mut self.multicast_groups[group_id as usize];\n             group.add_member(port);\n         }\n \n-        Ok(BoundHandle::new(self.id, port, addr.groups()))\n+        Ok(BoundHandle::new(socket_table, port, addr.groups()))\n+    }\n+\n+    fn unicast(&self, dst_port: PortNum, message: Message) -> Result<()> {\n+        let Some(receiver) = self.unicast_sockets.get(&dst_port) else {\n+            // FIXME: Should we return error here?\n+            return Ok(());\n+        };\n+\n+        receiver.enqueue_message(message)\n+    }\n+\n+    fn multicast(&self, message: Message) -> Result<()>",
+          "body": "Sounds reasonable. Refactored now."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T01:23:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/network/uevent_err.c",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "I don't think you have made this test run in the CI?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T01:44:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/addr/mod.rs",
+          "line": 48,
+          "diff_hunk": "@@ -43,6 +43,15 @@ impl NetlinkSocketAddr {\n     pub const fn groups(&self) -> GroupIdSet {\n         self.groups\n     }\n+\n+    /// Adds specified groups and returns a new address.\n+    pub fn add_groups(&self, mut groups: GroupIdSet) -> NetlinkSocketAddr {",
+          "body": "```rust\r\n    #[must_use]\r\n    pub fn add_groups(&self, mut groups: GroupIdSet) -> NetlinkSocketAddr {\r\n```\r\n\r\nThis seems to be the only `add_groups` that takes `&self` (instead of `&mut self`) and returns the new address. It's not ideal, but I can't think of a better name."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T02:12:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/netlink/addr/mod.rs",
+          "line": 48,
+          "diff_hunk": "@@ -43,6 +43,15 @@ impl NetlinkSocketAddr {\n     pub const fn groups(&self) -> GroupIdSet {\n         self.groups\n     }\n+\n+    /// Adds specified groups and returns a new address.\n+    pub fn add_groups(&self, mut groups: GroupIdSet) -> NetlinkSocketAddr {",
+          "body": "I have change the method to accept `&mut self` instead of `&self` to keep consistent. The caller can called `addr.clone().add_groups()` instead. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-06T03:32:40Z",
+      "body": "LGTM. Thanks for your efforts in implementing and in addressing the above comments.\r\n\r\nBased on our discussion, I think it's okay to accept the changes and complete the sysfs-dependent work in a separate PR.",
+      "comments": []
+    }
+  ]
+}

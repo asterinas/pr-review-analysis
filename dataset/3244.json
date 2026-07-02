@@ -1,0 +1,374 @@
+{
+  "number": 3244,
+  "title": "Extend `InodeIo` with more file opeartions on per open data",
+  "url": "https://github.com/asterinas/asterinas/pull/3244",
+  "author": "li041",
+  "state": "MERGED",
+  "created_at": "2026-05-19T02:55:38Z",
+  "merged_at": "2026-05-21T13:07:05Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T07:22:02Z",
+      "body": "Thanks for your contribution! ",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 553,
+          "diff_hunk": "@@ -521,17 +550,17 @@ pub enum SeekFrom {\n     Current(isize),\n }\n \n-/// A trait for file-like objects that provide custom I/O operations.\n+/// A trait for file-like objects that provide custom file operations",
+          "body": "```suggestion\n/// A trait for file-like objects that provide custom file operations.\n```\n\nDon't missing the final period."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 583,
+          "diff_hunk": "@@ -542,11 +571,23 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: OpenFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Seeks the file position.\n+    ///\n+    /// `end` is the inode-provided end position used for [`SeekFrom::End`].\n+    fn seek(&self, offset: &Mutex<usize>, pos: SeekFrom, end: Option<usize>) -> Result<usize> {\n+        do_seek_util(offset, pos, end)",
+          "body": "It feels a bit odd to use `do_seek_util` as the default implementation of `seek`. The fact that `do_seek_util` does not even take `self` as a receiver suggests that it is not inherently tied to `OpenFileOps` — it simply operates on fields inside `InodeHandle`.\n\nTo be honest, without seeing an actual caller, it is hard to say whether the current form of `seek` is the most appropriate design.\n\nIdeally, I would prefer `do_seek_util` to live inside `InodeHandle`, since it exclusively operates on the `offset` field within `InodeHandle`, and `OpenFileOps::seek` should have a default no-op implementation. However, I am not sure whether that would be sufficient for virtiofs. If it works, feel free to refactor it accordingly; if not, let's remove the `seek` method from `OpenFileOps` in this PR and add it back in the virtiofs PR, where we can revisit and discuss the appropriate shape of `seek` in that context.\n"
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 587,
+          "diff_hunk": "@@ -542,11 +571,23 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: OpenFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Seeks the file position.\n+    ///\n+    /// `end` is the inode-provided end position used for [`SeekFrom::End`].\n+    fn seek(&self, offset: &Mutex<usize>, pos: SeekFrom, end: Option<usize>) -> Result<usize> {\n+        do_seek_util(offset, pos, end)\n+    }\n+\n+    /// Reads directory entries and advances the offset.\n+    fn readdir(&self, _offset: &Mutex<usize>, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "Could we adopt the same signature as `Inode::readdir_at`?\n\n```rust\nfn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {\n```\n\nOr at the very least, have this method accept `_offset: &mut usize` or `_offset: usize`, so as to avoid exposing the internal lock."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 557,
+          "diff_hunk": "@@ -521,17 +550,17 @@ pub enum SeekFrom {\n     Current(isize),\n }\n \n-/// A trait for file-like objects that provide custom I/O operations.\n+/// A trait for file-like objects that provide custom file operations\n ///\n-/// This trait is typically implemented for special files like devices or\n-/// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n-pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n+/// The trait may carry per-open backend, such as a device handle, pipe endpoint,\n+/// FUSE file handle. Inode-backed files use the inode implementation directly instead.\n+pub trait OpenFileOps: Pollable + InodeIo + Any + Send + Sync + 'static {",
+          "body": "One thing I find myself going back and forth on is what this trait should be named. In Linux, `file_private` serves a wide variety of purposes — for instance, in FUSE or NFS it holds a remote file handle, while in certain filesystems like ext4 it may cache directory metadata. This makes it difficult to establish a single, general-purpose abstraction.\n\nIn our current implementation, it looks like this trait is primarily used to short-circuit certain file operations in order to support special file types, such as devices, while regular files would not need to override it at all. With that in mind, I would suggest defining the trait as follows:\n\n```rust\n/// Defines operations for special files that need per-open state.\n///\n/// Regular files are served directly by their inode. Special files such as\n/// devices, pipes, namespace files, and procfs files may need a backend object\n/// created at `open()` time to hold file-description-specific state or to\n/// override operations whose behavior is not purely inode-backed.\npub trait SpecialFileOps {}\n```\n"
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 40,
+          "diff_hunk": "@@ -29,15 +29,37 @@ use crate::{\n \n pub struct InodeHandle {\n     path: Path,\n-    /// `file_io` is similar to the `file_private` field in Linux's `file` structure. If `file_io`\n-    /// is `Some(_)`, typical file operations including `read`, `write`, `poll`, and `ioctl` will\n-    /// be provided by `file_io`, instead of `path`.\n-    file_io: Option<Box<dyn FileIo>>,\n+    /// Backs operations attached to this opened file description.\n+    open_file_backend: OpenFileBackend,\n     offset: Mutex<usize>,\n     status_flags: AtomicStatusFlags,\n     rights: Rights,\n }\n \n+/// A backend for opened-file operations.\n+enum OpenFileBackend {",
+          "body": "Simplifying it to just `Backend` should be sufficient. Alternatively, you could name it `InodeHandleBackend`, given that `InodeHandle` carries the semantics of an opened file. Either way, please make sure the naming is kept consistent throughout the same file."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 51,
+          "diff_hunk": "@@ -29,15 +29,37 @@ use crate::{\n \n pub struct InodeHandle {\n     path: Path,\n-    /// `file_io` is similar to the `file_private` field in Linux's `file` structure. If `file_io`\n-    /// is `Some(_)`, typical file operations including `read`, `write`, `poll`, and `ioctl` will\n-    /// be provided by `file_io`, instead of `path`.\n-    file_io: Option<Box<dyn FileIo>>,\n+    /// Backs operations attached to this opened file description.\n+    open_file_backend: OpenFileBackend,\n     offset: Mutex<usize>,\n     status_flags: AtomicStatusFlags,\n     rights: Rights,\n }\n \n+/// A backend for opened-file operations.\n+enum OpenFileBackend {\n+    /// The inode-backed implementation.\n+    InodeBacked,\n+    /// The filesystem-specific opened-file implementation.\n+    ///\n+    /// This is analogous to Linux's `file->private_data`: the object can carry\n+    /// the backend created at open time.\n+    Custom(Box<dyn OpenFileOps>),\n+}\n+\n+impl OpenFileBackend {\n+    fn custom_ops(&self) -> Option<&dyn OpenFileOps> {",
+          "body": "Naming it `as_custom_ops` or `as_special_file`. Prefix it with `as` so we can know it's not a simple getter method."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 254,
+          "diff_hunk": "@@ -221,23 +251,23 @@ impl InodeHandle {\n         Ok(())\n     }\n \n-    pub fn downcast_file_io<T: 'static>(&self) -> Result<Option<&T>> {\n+    pub fn downcast_open_file_ops<T: 'static>(&self) -> Result<Option<&T>> {",
+          "body": "Name it as `downcast_special_file`. We don't need to mention the `ops` suffix, which is more clear."
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T08:16:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 583,
+          "diff_hunk": "@@ -542,11 +571,23 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: OpenFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Seeks the file position.\n+    ///\n+    /// `end` is the inode-provided end position used for [`SeekFrom::End`].\n+    fn seek(&self, offset: &Mutex<usize>, pos: SeekFrom, end: Option<usize>) -> Result<usize> {\n+        do_seek_util(offset, pos, end)",
+          "body": "The main motivation for having seek delegated to the file-private implementation is virtio-fs specific behavior around `SEEK_END`.\r\n\r\nFor virtio-fs, the cached inode size can become stale because the server-side file size may change independently. Before handling `SeekFrom::End`, we need to revalidate the inode attributes through the file handle (fh) to obtain the latest size from the server. This logic naturally belongs to the file-private side rather than a generic helper operating purely on InodeHandle state.\r\n\r\nAnyway, I will remove the `seek` method in this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-19T09:23:20Z",
+      "body": "LGTM! Thanks for your contribution! Only two small nits.\r\n\r\nThis PR will close #3071, right? I have linked this PR to #3071.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 411,
+          "diff_hunk": "@@ -404,12 +430,10 @@ impl FileLike for InodeHandle {\n             return_errno_with_message!(Errno::EBADF, \"the file is opened as a path\");\n         }\n \n-        if let Some(ref file_io) = self.file_io {\n-            file_io.check_seekable()?;\n-            if file_io.is_offset_aware() {\n-                // TODO: Figure out whether we need to add support for seeking from the end of\n-                // special files.",
+          "body": "The TODO should still be kept. Don't remove it."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 530,
+          "diff_hunk": "@@ -502,6 +526,36 @@ impl Drop for InodeHandle {\n     }\n }\n \n+impl InodeHandle {\n+    fn seek_offset(&self, pos: SeekFrom, end: Option<usize>) -> Result<usize> {",
+          "body": "I think `do_seek_util` is still a better name than `seek_offset`. I can't understand why the method contains an `offset`."
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T09:39:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 530,
+          "diff_hunk": "@@ -502,6 +526,36 @@ impl Drop for InodeHandle {\n     }\n }\n \n+impl InodeHandle {\n+    fn seek_offset(&self, pos: SeekFrom, end: Option<usize>) -> Result<usize> {",
+          "body": "It seems that `do_seek_util` takes `offset: &Mutex<usize>` from self, so why not implement as a method of InodeHandle?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T09:41:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 530,
+          "diff_hunk": "@@ -502,6 +526,36 @@ impl Drop for InodeHandle {\n     }\n }\n \n+impl InodeHandle {\n+    fn seek_offset(&self, pos: SeekFrom, end: Option<usize>) -> Result<usize> {",
+          "body": "I mean you can make it a method of `InodeHandle`, but the method name should be `do_seek_util` or `do_seek`, which is better that `seek_offset`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T11:52:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "The original design of `InodeIo` is to represent the common methods of `FileIo` and `Inode`. This PR makes `readdir_at` the common part. I wonder, therefore, if it should live in `InodeIo` instead."
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T12:14:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "I think the main issue is that `readdir` in FUSE is not purely `inode-based`.\r\n\r\nEach `READDIR` request needs [fuse_read_in](https://github.com/libfuse/libfuse/blob/d999bd63afee30949443dc237e3a1f210d0c43e0/include/fuse_kernel.h#L827) which is the same as `READ` Operation, and it carries the opened directory handle (`fh`) from the corresponding `opendir`. The inode itself does not carry this information. In Linux FUSE, the `fh` is stored in `file->private_data` rather than in the inode.\r\n\r\nSo while `readdir_at` looks conceptually similar to inode operations, the actual virtio-fs implementation depends on per-open state from the file/handle layer. That is why I currently keep it on the handle side instead of moving it into `InodeIo`.\r\n\r\nActually, most operations for virtio-fs works on `file->private_data` which is [fuse_file](https://elixir.bootlin.com/linux/v6.19.3/source/fs/fuse/fuse_i.h#L254), the reason that only added a `readdir` there is the incompletion of viriot-fs implementation.\r\n\r\n`FileIo` used to acted as I/O methods for specila files, but it can't support virtio-fs which interact with `file->private_data` closely.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T12:24:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "Sorry, I wasn't sure if we were talking about the same thing.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/0f50d8dabf4438a90853ec356bc5201f0e01face/kernel/src/fs/file/inode_handle.rs#L528\r\n\r\n`InodeIo` is a super trait of `FileIo`. If you have `InodeIo::readdir_at`, then you can provide a file-handle-based implementation.\r\n\r\n```rust\r\nimpl InodeIo for YourFuseFileHandle {\r\n    fn readdir_at(&self) {}\r\n}\r\n\r\nimpl FileIo for YourFuseFileHandle {\r\n    // ...\r\n}\r\n```\r\n\r\nMy original comment says:\r\n\r\n> The original design of `InodeIo` is to represent **the common methods of `FileIo` and `Inode`**. This PR makes `readdir_at` the common part. I wonder, therefore, if it should live in `InodeIo` instead.\r\n\r\nwhile means that we can remove `readdir_at` from `FileIo` and `Inode`. Instead we can add `readdir_at` to `InodeIo`.\r\n\r\n---\r\n\r\nTo be honest, the name `IndeIo` may be misleading as well. It was previously a combination of `Inode` and `FileIo`. However, this PR renames `FileIo`, making it even more confusing. I don't know what the proper name is.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/0f50d8dabf4438a90853ec356bc5201f0e01face/kernel/src/fs/vfs/fs_apis/inode.rs#L297-L301"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-19T12:27:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 93,
+          "diff_hunk": "@@ -81,14 +81,14 @@ impl Device for BlockFile {\n         Some(DevtmpfsInodeMeta::new(self.0.name()))\n     }\n \n-    fn open(&self) -> Result<Box<dyn FileIo>> {\n+    fn open(&self) -> Result<Box<dyn SpecialFileOps>> {\n         Ok(Box::new(OpenBlockFile(self.0.clone())))\n     }\n }\n \n /// Represents an opened block device file ready for I/O operations.\n //\n-// TODO: This type wraps an `Arc<dyn BlockDevice>` in another `Box` just to implement the `FileIo`\n+// TODO: This type wraps an `Arc<dyn BlockDevice>` in another `Box` just to implement the `SpecialFileOps`\n // trait. It leads to redundant vtable dispatch and heap allocation. We should devise a better\n // strategy to eliminate the unnecessary intermediate `Box`.",
+          "body": "```suggestion\n// TODO: This type wraps an `Arc<dyn BlockDevice>` in another `Box` just to implement the\n// `SpecialFileOps` trait. It leads to redundant vtable dispatch and heap allocation. We should\n// devise a better strategy to eliminate the unnecessary intermediate `Box`.\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-20T06:29:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "Yes, I agree that `InodeIo` should be renamed.\r\n\r\nHow about `FileBackendOps`? This PR introduces `InodeHandleBackend`, and we essentially have two types of file backends: special files and inodes. So `FileBackendOps` could serve as a common abstraction representing the shared methods of both `SpecialFileOps` and `Inode`.\r\n\r\nIf we rename InodeIo to `FileBackendOps`, then `readdir_at` could also be moved into `FileBackendOps`, rather than being defined directly on `SpecialFileOps`.\r\n\r\n@lrh2000, what do you think of this idea?\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T02:16:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "> what do you think of this idea?\n\nThank you for the suggestion. It sounds reasonable to me. I can't think of any better ones at the moment, at least."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T03:16:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "Where should we draw the line for the interface of special files? With the addition of `readdir_at`, the special file backend takes a partial role of a directory inode. But this interface does not include other directory-related operations such as `create`, `open`, `rename`, and `unlink`. It is unclear to me why `SpecialFileOps` only includes `readdir_at`, but not other directory-related operations.\n\nI want to understand whether this is a temp solution or a long-term one. Since we are rushing for the integration of virtio-fs, I am ok with adding this method as a temp solution. But I need some clarification."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 33,
+          "diff_hunk": "@@ -29,15 +29,34 @@ use crate::{\n \n pub struct InodeHandle {\n     path: Path,\n-    /// `file_io` is similar to the `file_private` field in Linux's `file` structure. If `file_io`\n-    /// is `Some(_)`, typical file operations including `read`, `write`, `poll`, and `ioctl` will\n-    /// be provided by `file_io`, instead of `path`.\n-    file_io: Option<Box<dyn FileIo>>,\n+    /// Backs operations attached to this opened file description.\n+    backend: InodeHandleBackend,",
+          "body": "Why `InodeHandleBackend` is an improvement over `Option<Box<dyn SpecialFileOps>>`?\n\n```rust\nenum InodeHandleBackend {\n    /// The inode-backed implementation.\n    InodeBacked,\n    /// The opened special-file implementation.\n    SpecialFile(Box<dyn SpecialFileOps>),\n}\n\nimpl InodeHandleBackend {\n    fn as_special_file(&self) -> Option<&dyn SpecialFileOps> {\n        match self {\n            Self::InodeBacked => None,\n            Self::SpecialFile(special_file) => Some(special_file.as_ref()),\n        }\n    }\n\n    fn is_inode_backed(&self) -> bool {\n        matches!(self, Self::InodeBacked)\n    }\n}\n```\n\nI think this backend type is misleading because when the file is inode-backed, `InodeHandleBackend` is actually not a backend as it does not provide any useful operations or keep any state. So it should be modeled with `Option<_>`. In addition, the implemented methods, `as_special_file` and `is_inode_backed`, have counterparts on `Option<_>`. So I see no real value of `InodeHandleBackend` over `Option<_>`."
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T03:35:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "> But this interface does not include other directory-related operations such as create, open, rename, and unlink. It is unclear to me why SpecialFileOps only includes readdir_at, but not other directory-related operations.\r\n\r\n`create`, `open`, `rmdir` operates on dir inode, and I haven't implement `rename`.  As far as I know, `seek`, `fallocate`, `readdir`, `read`, `write` requires `fh` which is stored in `file->private_data`, and those operations can't implements under inode level.\r\n\r\n> I want to understand whether this is a temp solution or a long-term one.\r\n\r\nA long-term  abstraction which takes `file->private_data` into account is better. However, this maybe a temp solution due to the lack of my knowledge about this region."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T03:42:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "> But this interface does not include other directory-related operations such as `create`, `open`, `rename`, and `unlink`.\r\n\r\nI think there is a key difference. `readdir` needs to be called on an opened FD. But other operations do not.\r\n\r\n```c\r\n       ssize_t getdents64(size_t count;\r\n                          int fd, void dirp[count], size_t count);\r\n```\r\n\r\n```c\r\n       int rename(const char *oldpath, const char *newpath);\r\n       int renameat(int olddirfd, const char *oldpath,\r\n                    int newdirfd, const char *newpath);\r\n       int renameat2(int olddirfd, const char *oldpath,\r\n                    int newdirfd, const char *newpath, unsigned int flags);\r\n```\r\n\r\n - For `rename`, there are no FD arguments. Therefore, we have to provide an inode-based operation.\r\n - Even for `renameat`, the file to be renamed is `olddirfd/oldpath`. I think it is usually implemented as an inode-based operation, too."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T05:08:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "It seems the naming of the `SpecialFileOps` trait is causing the confusion here. The name implies that this trait is intended exclusively for special files such as devices and named pipes, which makes it difficult to reason about whether \"special files\" encompass directories. As a result, placing `readdir_at` on `SpecialFileOps` feels out of place.\r\n\r\nIn fact, this trait is intended to correspond to Linux's `file_private` field. The field exists because each file descriptor may have its own per-fd attributes or behaviors — for example, `readdir` may need to cache some directory entries(it depends on the specific filesystem implementation), and `seek` may need to maintain an offset on the fd. Therefore, a name like `OpenFileOps`, `OpenedFileBackend`, or `PerFdOps` would better reflect the intent. Under such a name, the methods defined on this trait would naturally be understood as per-fd operations that may need to access or manipulate per-fd state.\r\n\r\nFrom a longer-term perspective, I am not yet certain what methods should live on this trait, nor whether it will end up resembling `Inode` or `FileLike` more closely. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T05:45:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "> `OpenedFileBackend`\r\n\r\nMakes me wonder:\r\n\r\n```rust\r\n/// A backend that provides basic file operations.\r\n///\r\n/// For inode-backed files without per-`open()` state, [`Inode`] implements this\r\n/// trait directly. For files whose behavior depends on state created by `open`,\r\n/// the per-`open()` backend implements this trait through [`OpenFileBackend`].\r\ntrait FileBackend {\r\n    fn read_at(...);\r\n    fn write_at(...);\r\n    fn readdir_at(...) -> Result<usize> { ENOTDIR }\r\n}\r\n\r\n/// A per-`open()` backend that provides file operations.\r\n///\r\n/// An open-file backend represents one opened file description. It can hold\r\n/// file-description-specific state and override operations that are not purely\r\n/// inode-backed, such as state and operations for devices, pipes, namespace\r\n/// files, and procfs files.\r\ntrait OpenFileBackend: FileBackend {\r\n    fn check_seekable(&self) -> Result<()>;\r\n    fn is_offset_aware(&self) -> bool;\r\n    fn check_positional_io(&self) -> Result<()> { ... }\r\n    fn mappable(&self) -> Result<Mappable> { ... }\r\n    fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> { ... }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T06:42:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "@lrh2000 and @StevenJiang1110 Thanks you! I agree that names like `PerFdOps` better describe the mental model. And have two traits, `FileBackend` and `OpenFileBackend`, make this mental model even more clear. I am not sure that `FileBackend` and `OpenFileBackend` are the best names, but they are acceptable."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T06:45:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "I think we are kind of abusing the word \"backend\". How about `FileOps` and `PerOpenFileOps`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T08:04:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "`FileOps` is going to clash with procfs though...\r\n```\r\n> grep -R \"impl FileOps\" kernel\r\nkernel/src/fs/fs_impls/procfs/pid/task/auxv.rs:impl FileOps for AuxvFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/cmdline.rs:impl FileOps for CmdlineFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/comm.rs:impl FileOps for CommFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/environ.rs:impl FileOps for EnvironFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/fd.rs:impl FileOps for FileInfoOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/gid_map.rs:impl FileOps for GidMapFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/maps.rs:impl FileOpsByHandle for MapsFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/mem.rs:impl FileOpsByHandle for MemFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/mountinfo.rs:impl FileOps for MountInfoFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/mounts.rs:impl FileOps for MountsFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/mountstats.rs:impl FileOps for MountStatsFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/oom_score_adj.rs:impl FileOps for OomScoreAdjFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/stat.rs:impl FileOps for StatFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/status.rs:impl FileOps for StatusFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/uid_map.rs:impl FileOps for UidMapFileOps {\r\nkernel/src/fs/fs_impls/procfs/pid/task/cgroup.rs:impl FileOps for CgroupFileOps {\r\nkernel/src/fs/fs_impls/procfs/sys/kernel/cap_last_cap.rs:impl FileOps for CapLastCapFileOps {\r\nkernel/src/fs/fs_impls/procfs/sys/kernel/pid_max.rs:impl FileOps for PidMaxFileOps {\r\nkernel/src/fs/fs_impls/procfs/sys/kernel/yama.rs:impl FileOps for PtraceScopeFileOps {\r\nkernel/src/fs/fs_impls/procfs/cmdline.rs:impl FileOps for CmdLineFileOps {\r\nkernel/src/fs/fs_impls/procfs/cpuinfo.rs:impl FileOps for CpuInfoFileOps {\r\nkernel/src/fs/fs_impls/procfs/loadavg.rs:impl FileOps for LoadAvgFileOps {\r\nkernel/src/fs/fs_impls/procfs/meminfo.rs:impl FileOps for MemInfoFileOps {\r\nkernel/src/fs/fs_impls/procfs/stat.rs:impl FileOps for StatFileOps {\r\nkernel/src/fs/fs_impls/procfs/uptime.rs:impl FileOps for UptimeFileOps {\r\nkernel/src/fs/fs_impls/procfs/version.rs:impl FileOps for VersionFileOps {\r\nkernel/src/fs/fs_impls/procfs/filesystems.rs:impl FileOps for FileSystemsFileOps {\r\n```\r\n\r\nIt will occur in the same file...\r\n```\r\nkernel/src/fs/fs_impls/procfs/template/file.rs:impl<F: FileOps + 'static> InodeIo for ProcFile<F> {\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T09:17:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "> FileOps is going to clash with procfs though...\r\n\r\nPerhaps we can rename `FileOps` in the procfs module to `ProcFileOps` to resolve the naming conflict. For consistency, the existing `DirOps` and `SymOps` in procfs should also be renamed to `ProcDirOps` and `ProcSymOps` respectively.\r\n\r\nIf this approach is acceptable, the renaming can be done in a separate commit within this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T09:29:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "Note that we have `FileOpsByHandle` in procfs. It may need to be renamed, too.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-21T10:13:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 609,
+          "diff_hunk": "@@ -542,11 +600,16 @@ pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n     /// most files. Override this for files that support positional I/O\n     /// but not seeking (e.g., nsfs).\n     ///\n-    /// [`check_seekable`]: FileIo::check_seekable\n+    /// [`check_seekable`]: SpecialFileOps::check_seekable\n     fn check_positional_io(&self) -> Result<()> {\n         self.check_seekable()\n     }\n \n+    /// Reads directory entries from the given offset.\n+    fn readdir_at(&self, _offset: usize, _visitor: &mut dyn DirentVisitor) -> Result<usize> {",
+          "body": "I agree. @li041 Could you make the revision as suggested above?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-21T13:06:54Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

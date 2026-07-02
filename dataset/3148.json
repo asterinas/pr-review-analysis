@@ -1,0 +1,205 @@
+{
+  "number": 3148,
+  "title": "Fix `rename`/`renameat2` and enable more LTP test cases",
+  "url": "https://github.com/asterinas/asterinas/pull/3148",
+  "author": "cqs21",
+  "state": "OPEN",
+  "created_at": "2026-04-16T10:34:01Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-17T03:26:18Z",
+      "body": "Thanks for enhancing the `rename`/`renameat2` syscalls! The new feature and error handling added in this PR both look correct. However, it also involves some logic around operations on the `DentryCache`, especially in the last commit. Personally, I think the implementation would become clearer if it were revised later based on #3048 .",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 470,
+          "diff_hunk": "@@ -466,6 +466,11 @@ impl DirDentry<'_> {\n \n         let old_dir_inode = old_dir.inode();\n         let new_dir_inode = new_dir.inode();\n+        if old_name.len() > old_dir_inode.fs().sb().namelen\n+            || new_name.len() > new_dir_inode.fs().sb().namelen",
+          "body": "`new_dir_inode` and `old_dir_inode` must be in the same file systems (having been checked in `Path::rename`), so we can obtain `old_dir_inode.fs().sb().namelen` first and reuse it."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 509,
+          "diff_hunk": "@@ -482,6 +504,15 @@ impl DirDentry<'_> {\n             let old_dentry = children.check_mountpoint_then_find(old_name)?;\n             children.check_mountpoint(new_name)?;\n \n+            let old_inode = match old_dentry.as_ref() {\n+                Some(dentry) => dentry.inode().clone(),\n+                None => old_dir_inode.lookup(old_name)?,",
+          "body": "Here misses an opportunity to synchronize the lookup result into the `DentryCache`. It may require the new API introduced in #3048 ..."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 513,
+          "diff_hunk": "@@ -482,6 +504,15 @@ impl DirDentry<'_> {\n             let old_dentry = children.check_mountpoint_then_find(old_name)?;\n             children.check_mountpoint(new_name)?;\n \n+            let old_inode = match old_dentry.as_ref() {\n+                Some(dentry) => dentry.inode().clone(),\n+                None => old_dir_inode.lookup(old_name)?,\n+            };\n+            Self::check_sticky_bit(old_dir_inode, &old_inode)?;\n+            if let Ok(Some(new_dentry)) = children.find(new_name) {\n+                Self::check_sticky_bit(old_dir_inode, new_dentry.inode())?;",
+          "body": "`check_sticky_bit` contains two pieces of logic: one checks whether the `dir` directory has the sticky bit set, and the other checks whether the target inode has the corresponding permissions. I think these two checks could be separated. Otherwise, we would end up checking whether `dir` has the sticky bit set twice here."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-18T06:45:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 495,
+          "diff_hunk": "@@ -458,6 +459,50 @@ impl DirDentry<'_> {\n         child\n     }\n \n+    fn has_sticky_bit(&self) -> bool {\n+        self.inode.metadata().mode.has_sticky_bit()\n+    }\n+\n+    fn check_sticky_bit_permission(&self, child_inode: &Arc<dyn Inode>) -> Result<()> {\n+        let dir_metadata = self.inode.metadata();\n+        let child_metadata = child_inode.metadata();\n+        let creds = current_thread!().as_posix_thread().unwrap().credentials();\n+        if creds.effective_capset().contains(CapSet::FOWNER)\n+            || creds.fsuid() == dir_metadata.uid\n+            || creds.fsuid() == child_metadata.uid\n+        {\n+            return Ok(());\n+        }\n+\n+        return_errno_with_message!(\n+            Errno::EPERM,\n+            \"sticky bit set and caller is neither file owner nor directory owner\"\n+        );\n+    }\n+\n+    /// Resolves a child dentry for a rename operation.\n+    ///\n+    /// Probes the cache with revalidation and mountpoint checks, then falls\n+    /// back to a filesystem lookup and caches the result.\n+    fn resolve_child_for_rename(\n+        &self,\n+        children: &mut DentryChildren,\n+        name: &str,\n+        parent_arc: &Arc<Dentry>,\n+    ) -> Result<Arc<Dentry>> {",
+          "body": "We do not need to have the `parent_arc` parameter. Using `self.this()` is enough."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 495,
+          "diff_hunk": "@@ -458,6 +459,50 @@ impl DirDentry<'_> {\n         child\n     }\n \n+    fn has_sticky_bit(&self) -> bool {\n+        self.inode.metadata().mode.has_sticky_bit()\n+    }\n+\n+    fn check_sticky_bit_permission(&self, child_inode: &Arc<dyn Inode>) -> Result<()> {\n+        let dir_metadata = self.inode.metadata();\n+        let child_metadata = child_inode.metadata();\n+        let creds = current_thread!().as_posix_thread().unwrap().credentials();\n+        if creds.effective_capset().contains(CapSet::FOWNER)\n+            || creds.fsuid() == dir_metadata.uid\n+            || creds.fsuid() == child_metadata.uid\n+        {\n+            return Ok(());\n+        }\n+\n+        return_errno_with_message!(\n+            Errno::EPERM,\n+            \"sticky bit set and caller is neither file owner nor directory owner\"\n+        );\n+    }\n+\n+    /// Resolves a child dentry for a rename operation.\n+    ///\n+    /// Probes the cache with revalidation and mountpoint checks, then falls\n+    /// back to a filesystem lookup and caches the result.\n+    fn resolve_child_for_rename(\n+        &self,\n+        children: &mut DentryChildren,\n+        name: &str,\n+        parent_arc: &Arc<Dentry>,\n+    ) -> Result<Arc<Dentry>> {\n+        if let Some(dentry) = children.probe_cached_child_for_rename(self, name)? {\n+            return Ok(dentry);\n+        }",
+          "body": "After removing the `parent_arc` parameter, I think `resolve_child_for_rename` and `probe_cached_child_for_rename` can be merged into a single method, or at least made methods on the same object. Their semantics are very similar; the only difference is that `resolve_child_for_rename` falls back to an FS lookup when the dentry is not present in the cache."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 752,
+          "diff_hunk": "@@ -705,44 +750,59 @@ impl DirDentry<'_> {\n \n             let mut children = old_dir.children.write();\n             children.check_mountpoint(new_name)?;",
+          "body": "I just realized it seems that all of the `check_mountpoint` operation is redundant with the logics in `resolve_child_for_rename`? We can remove `check_mountpoint` method."
+        },
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 34,
+          "diff_hunk": "@@ -28,12 +28,19 @@ pub fn sys_renameat2(\n     let Some(flags) = Flags::from_bits(flags) else {\n         return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n     };\n-    // TODO: Add support for handling the `NOREPLACE`, `EXCHANGE`, and `WHITEOUT` flags.\n-    if !flags.is_empty() {\n-        warn!(\"unsupported flags: {:?}\", flags);\n-        return_errno_with_message!(Errno::EINVAL, \"unsupported flags\");\n+    // TODO: Add support for handling the `WHITEOUT` flag.\n+    if flags.contains(Flags::WHITEOUT) || flags.contains(Flags::NOREPLACE | Flags::EXCHANGE) {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid renameat2 flag combination\");\n     }",
+          "body": "I suggest handling the error messages for `WHITEOUT`, which is \"unsupport flag\", and invalid combination separately."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 38,
+          "diff_hunk": "@@ -35,6 +35,17 @@ mod mount;\n mod mount_namespace;\n mod resolver;\n \n+/// Specifies the behavior of `renameat2()` when renaming a path.",
+          "body": "I suggest just say \"Specifies the behavior of the rename operation\"."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 811,
+          "diff_hunk": "@@ -754,59 +768,191 @@ impl DirDentry<'_> {\n             let old_dentry =\n                 old_dir.resolve_child_for_rename(&mut children, old_name, old_dir_arc)?;\n \n-            if old_dir.has_sticky_bit() {\n-                old_dir.check_sticky_bit_permission(old_dentry.inode())?;\n+            let new_dentry =\n                 match old_dir.resolve_child_for_rename(&mut children, new_name, old_dir_arc) {\n-                    Ok(new_dentry) => {\n-                        old_dir.check_sticky_bit_permission(new_dentry.inode())?;\n-                    }\n-                    Err(e) if e.error() == Errno::ENOENT => {}\n+                    Ok(dentry) => Some(dentry),\n+                    Err(e) if e.error() == Errno::ENOENT => None,\n                     Err(e) => return Err(e),\n+                };\n+\n+            Self::check_rename_mode(mode, new_dentry.as_ref())?;\n+\n+            if old_dir.has_sticky_bit() {\n+                old_dir.check_sticky_bit_permission(old_dentry.inode())?;\n+                if let Some(dentry) = new_dentry.as_ref() {\n+                    old_dir.check_sticky_bit_permission(dentry.inode())?;\n                 }\n             }\n \n-            old_dir_inode.rename(old_name, old_dir_inode, new_name)?;\n-\n-            children.delete(old_name);\n-            old_dentry\n-                .name_and_parent\n-                .set(new_name, old_dir_arc.clone())\n-                .unwrap();\n-            old_dir.insert_positive_child(&mut children, new_name, old_dentry);\n+            let temp_name = (mode == RenameMode::Exchange)\n+                .then(|| Self::generate_temp_name(&children, old_dir_inode))\n+                .transpose()?;\n+            Self::do_inode_rename(\n+                old_dir_inode,\n+                new_dir_inode,\n+                old_name,\n+                new_name,\n+                mode,\n+                temp_name.as_deref(),\n+            )?;\n+\n+            match mode {\n+                RenameMode::Replace | RenameMode::NoReplace => {\n+                    children.delete(old_name);\n+                    old_dentry\n+                        .name_and_parent\n+                        .set(new_name, old_dir_arc.clone())\n+                        .unwrap();\n+                    old_dir.insert_positive_child(&mut children, new_name, old_dentry);\n+                }\n+                RenameMode::Exchange => {\n+                    let new_dentry = new_dentry.unwrap();\n+                    children.delete(old_name);\n+                    children.delete(new_name);",
+          "body": "These delete operations can be removed."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 921,
+          "diff_hunk": "@@ -754,59 +768,191 @@ impl DirDentry<'_> {\n             let old_dentry =\n                 old_dir.resolve_child_for_rename(&mut children, old_name, old_dir_arc)?;\n \n-            if old_dir.has_sticky_bit() {\n-                old_dir.check_sticky_bit_permission(old_dentry.inode())?;\n+            let new_dentry =\n                 match old_dir.resolve_child_for_rename(&mut children, new_name, old_dir_arc) {\n-                    Ok(new_dentry) => {\n-                        old_dir.check_sticky_bit_permission(new_dentry.inode())?;\n-                    }\n-                    Err(e) if e.error() == Errno::ENOENT => {}\n+                    Ok(dentry) => Some(dentry),\n+                    Err(e) if e.error() == Errno::ENOENT => None,\n                     Err(e) => return Err(e),\n+                };\n+\n+            Self::check_rename_mode(mode, new_dentry.as_ref())?;\n+\n+            if old_dir.has_sticky_bit() {\n+                old_dir.check_sticky_bit_permission(old_dentry.inode())?;\n+                if let Some(dentry) = new_dentry.as_ref() {\n+                    old_dir.check_sticky_bit_permission(dentry.inode())?;\n                 }\n             }\n \n-            old_dir_inode.rename(old_name, old_dir_inode, new_name)?;\n-\n-            children.delete(old_name);\n-            old_dentry\n-                .name_and_parent\n-                .set(new_name, old_dir_arc.clone())\n-                .unwrap();\n-            old_dir.insert_positive_child(&mut children, new_name, old_dentry);\n+            let temp_name = (mode == RenameMode::Exchange)\n+                .then(|| Self::generate_temp_name(&children, old_dir_inode))\n+                .transpose()?;\n+            Self::do_inode_rename(\n+                old_dir_inode,\n+                new_dir_inode,\n+                old_name,\n+                new_name,\n+                mode,\n+                temp_name.as_deref(),\n+            )?;\n+\n+            match mode {\n+                RenameMode::Replace | RenameMode::NoReplace => {\n+                    children.delete(old_name);\n+                    old_dentry\n+                        .name_and_parent\n+                        .set(new_name, old_dir_arc.clone())\n+                        .unwrap();\n+                    old_dir.insert_positive_child(&mut children, new_name, old_dentry);\n+                }\n+                RenameMode::Exchange => {\n+                    let new_dentry = new_dentry.unwrap();\n+                    children.delete(old_name);\n+                    children.delete(new_name);\n+                    old_dentry\n+                        .name_and_parent\n+                        .set(new_name, old_dir_arc.clone())\n+                        .unwrap();\n+                    new_dentry\n+                        .name_and_parent\n+                        .set(old_name, old_dir_arc.clone())\n+                        .unwrap();\n+                    old_dir.insert_positive_child(&mut children, new_name, old_dentry);\n+                    old_dir.insert_positive_child(&mut children, old_name, new_dentry);\n+                }\n+            }\n         } else {\n-            // The two are different dentries\n             let (mut old_children, mut new_children) =\n                 write_lock_children_on_two_dentries(&old_dir, &new_dir);\n             new_children.check_mountpoint(new_name)?;\n \n             let old_dentry =\n                 old_dir.resolve_child_for_rename(&mut old_children, old_name, old_dir_arc)?;\n \n+            let new_dentry =\n+                match new_dir.resolve_child_for_rename(&mut new_children, new_name, new_dir_arc) {\n+                    Ok(dentry) => Some(dentry),\n+                    Err(e) if e.error() == Errno::ENOENT => None,\n+                    Err(e) => return Err(e),\n+                };\n+\n+            Self::check_rename_mode(mode, new_dentry.as_ref())?;\n+\n             if old_dir.has_sticky_bit() {\n                 old_dir.check_sticky_bit_permission(old_dentry.inode())?;\n             }\n-            if new_dir.has_sticky_bit() {\n-                match new_dir.resolve_child_for_rename(&mut new_children, new_name, new_dir_arc) {\n-                    Ok(new_dentry) => {\n-                        new_dir.check_sticky_bit_permission(new_dentry.inode())?;\n-                    }\n-                    Err(e) if e.error() == Errno::ENOENT => {}\n-                    Err(e) => return Err(e),\n+            if new_dir.has_sticky_bit()\n+                && let Some(dentry) = new_dentry.as_ref()\n+            {\n+                new_dir.check_sticky_bit_permission(dentry.inode())?;\n+            }\n+\n+            let temp_name = (mode == RenameMode::Exchange)\n+                .then(|| Self::generate_temp_name(&old_children, old_dir_inode))\n+                .transpose()?;\n+            Self::do_inode_rename(\n+                old_dir_inode,\n+                new_dir_inode,\n+                old_name,\n+                new_name,\n+                mode,\n+                temp_name.as_deref(),\n+            )?;\n+\n+            match mode {\n+                RenameMode::Replace | RenameMode::NoReplace => {\n+                    old_children.delete(old_name);\n+                    old_dentry\n+                        .name_and_parent\n+                        .set(new_name, new_dir_arc.clone())\n+                        .unwrap();\n+                    new_dir.insert_positive_child(&mut new_children, new_name, old_dentry);\n+                }\n+                RenameMode::Exchange => {\n+                    let new_dentry = new_dentry.unwrap();\n+                    old_children.delete(old_name);\n+                    new_children.delete(new_name);\n+                    old_dentry\n+                        .name_and_parent\n+                        .set(new_name, new_dir_arc.clone())\n+                        .unwrap();\n+                    new_dentry\n+                        .name_and_parent\n+                        .set(old_name, old_dir_arc.clone())\n+                        .unwrap();\n+                    new_dir.insert_positive_child(&mut new_children, new_name, old_dentry);\n+                    old_dir.insert_positive_child(&mut old_children, old_name, new_dentry);\n                 }\n             }\n+        }\n+        Ok(())\n+    }\n \n-            old_dir_inode.rename(old_name, new_dir_inode, new_name)?;\n+    fn check_rename_mode(mode: RenameMode, new_dentry: Option<&Arc<Dentry>>) -> Result<()> {\n+        match mode {\n+            RenameMode::NoReplace if new_dentry.is_some() => {\n+                return_errno_with_message!(Errno::EEXIST, \"the new path already exists\");\n+            }\n+            RenameMode::Exchange if new_dentry.is_none() => {\n+                return_errno_with_message!(Errno::ENOENT, \"the new path does not exist\");\n+            }\n+            _ => Ok(()),\n+        }\n+    }\n \n-            old_children.delete(old_name);\n-            old_dentry\n-                .name_and_parent\n-                .set(new_name, new_dir_arc.clone())\n-                .unwrap();\n-            new_dir.insert_positive_child(&mut new_children, new_name, old_dentry);\n+    fn do_inode_rename(\n+        old_dir_inode: &Arc<dyn Inode>,\n+        new_dir_inode: &Arc<dyn Inode>,\n+        old_name: &str,\n+        new_name: &str,\n+        mode: RenameMode,\n+        temp_name: Option<&str>,\n+    ) -> Result<()> {\n+        match mode {\n+            RenameMode::Replace | RenameMode::NoReplace => {\n+                old_dir_inode.rename(old_name, new_dir_inode, new_name)?;\n+            }\n+            RenameMode::Exchange => {\n+                let temp_name = temp_name.unwrap();\n+                old_dir_inode.rename(old_name, old_dir_inode, temp_name)?;\n+                new_dir_inode.rename(new_name, old_dir_inode, old_name)?;\n+                old_dir_inode.rename(temp_name, new_dir_inode, new_name)?;\n+            }\n         }",
+          "body": "I think we should add the `mode` parameter to `Inode::rename` and implement this logic in `Inode`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-23T09:53:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/dir/mod.rs",
+          "line": 323,
+          "diff_hunk": "",
+          "body": "With this PR, we have obtained the old dentry and new dentry in the VFS layer, so we can perform this check in the VFS layer.\n\nAfter that, I think we can rename the `replaced_inode` to `target_inode`, and then we can merge `validate_exchange_invariants` to `validate_rename_invariants`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-25T05:02:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 1248,
+          "diff_hunk": "@@ -1155,33 +1241,33 @@ impl Inode for RamInode {\n             let (src_idx, src_inode) = self_dir\n                 .get_entry(old_name)\n                 .ok_or(Error::new(Errno::ENOENT))?;\n-            let is_dir = src_inode.typ == InodeType::Dir;\n \n-            if let Some((dst_idx, dst_inode)) = self_dir.get_entry(new_name) {\n+            if mode == RenameMode::Exchange {\n+                let (dst_idx, dst_inode) = self_dir\n+                    .get_entry(new_name)\n+                    .ok_or(Error::new(Errno::ENOENT))?;",
+          "body": "We have checked the existence of the `new_entry` so I think we can directly unwrap here and add a comment."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 476,
+          "diff_hunk": "@@ -464,6 +464,18 @@ impl DirEntry {\n         Some(substitute)\n     }\n \n+    fn exchange_entries(&mut self, idx_a: usize, idx_b: usize) {\n+        assert!(idx_a >= NUM_SPECIAL_ENTRIES && idx_b >= NUM_SPECIAL_ENTRIES);\n+        let ca = idx_a - NUM_SPECIAL_ENTRIES;\n+        let cb = idx_b - NUM_SPECIAL_ENTRIES;\n+\n+        let inode_a = self.children.get(ca).unwrap().1.clone();\n+        let inode_b = self.children.get(cb).unwrap().1.clone();\n+\n+        self.children.get_mut(ca).unwrap().1 = inode_b;\n+        self.children.get_mut(cb).unwrap().1 = inode_a;",
+          "body": "We can use `SlotVec::remove` and `SlotVec::put_at` method to avoid additional `clone`.\n\nBesides, can we give `ca`/`cb` better names? I don't know what they mean."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 716,
+          "diff_hunk": "@@ -669,6 +681,74 @@ impl RamInode {\n             .ok_or(Error::new(Errno::ENOENT))?;\n         Ok(inode)\n     }\n+\n+    fn update_parent_metadata_for_rename(\n+        &self,\n+        now: Duration,\n+        update_meta_fn: impl FnOnce(&mut InodeMeta),\n+    ) {\n+        let mut meta = self.metadata.lock();\n+        update_meta_fn(&mut meta);\n+        meta.set_mtime(now);\n+        meta.set_ctime(now);\n+    }\n+\n+    fn touch_parent_metadata_for_rename(&self, now: Duration) {\n+        self.update_parent_metadata_for_rename(now, |_| {});\n+    }\n+\n+    fn update_parent_metadata_after_entry_removal(\n+        &self,\n+        removed_entry_type: InodeType,\n+        now: Duration,\n+    ) {\n+        self.update_parent_metadata_for_rename(now, |meta| {\n+            meta.dec_size();\n+            if removed_entry_type == InodeType::Dir {\n+                meta.dec_nlinks();\n+            }\n+        });\n+    }\n+\n+    fn update_parent_metadata_after_entry_addition(\n+        &self,\n+        added_entry_type: InodeType,\n+        now: Duration,",
+          "body": "Here introduces too many helper methods which have similar behaviors. I  think maybe we can only keep `update_parent_metadata_for_rename` and replace the `update_meta_fn` with an enum?\n\n```rust\nenum DirChange {\n    DecEntry(InodeType),\n    IncEntry(InodeType),\n    ExchangeEntry {old_type: InodeType, new_type: InodeType},\n    NoChange,\n}\n```\n\nCan this signature make the code simpler?\n\nBesides, I think we may need to add some documents to `update_parent_metadata_for_rename` or give it a better name. At the first glance, I thought it will modify the metadate for the parent of `self`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-25T08:39:16Z",
+      "body": "Just some minor issues, otherwise LGTM!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 477,
+          "diff_hunk": "@@ -464,6 +464,19 @@ impl DirEntry {\n         Some(substitute)\n     }\n \n+    fn exchange_entry_inodes(&mut self, idx_a: usize, idx_b: usize) {\n+        assert!(idx_a >= NUM_SPECIAL_ENTRIES && idx_b >= NUM_SPECIAL_ENTRIES);\n+        let child_idx_a = idx_a - NUM_SPECIAL_ENTRIES;\n+        let child_idx_b = idx_b - NUM_SPECIAL_ENTRIES;\n+\n+        let mut entry_a = self.children.remove(child_idx_a).unwrap();\n+        let mut entry_b = self.children.remove(child_idx_b).unwrap();\n+        core::mem::swap(&mut entry_a.1, &mut entry_b.1);\n+\n+        self.children.put_at(child_idx_a, entry_a);\n+        self.children.put_at(child_idx_b, entry_b);",
+          "body": "I'm not sure why `mem::swap` is used here. Can we do this:\n\n```rust\nlet (name_a, entry_a) = self.children.remove(child_idx_a).unwrap();\nlet (name_b, entry_b) = self.children.remove(child_idx_b).unwrap();\n\nself.children.put_at(child_idx_a, (name_a, entry_b));\nself.children.put_at(child_idx_b, (name_b, entry_a));\n```"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 1218,
+          "diff_hunk": "@@ -1155,33 +1213,32 @@ impl Inode for RamInode {\n             let (src_idx, src_inode) = self_dir\n                 .get_entry(old_name)\n                 .ok_or(Error::new(Errno::ENOENT))?;\n-            let is_dir = src_inode.typ == InodeType::Dir;\n \n-            if let Some((dst_idx, dst_inode)) = self_dir.get_entry(new_name) {\n+            if mode == RenameMode::Exchange {\n+                // The destination is guaranteed to exist for RENAME_EXCHANGE (checked by VFS layer).",
+          "body": "Suggest: RENAME_EXCHANGE -> `RenameMode::Exchange`"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 1178,
+          "diff_hunk": "",
+          "body": "Since you have modified this method, you could do a favor to remove these redundant checks and error handlings which have been implied in VFS layer."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-26T07:23:22Z",
+      "body": "(Only some random comments. I don't plan on checking the other details here...)",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 38,
+          "diff_hunk": "@@ -35,6 +35,8 @@ mod mount;\n mod mount_namespace;\n mod resolver;\n \n+pub use super::inode::RenameMode;",
+          "body": "What is it.... Move it to a correct location and remove `pub`.\n\n```patch\n-            inode::{HardLinkability, Inode, Metadata, MknodType},\n+            inode::{HardLinkability, Inode, Metadata, MknodType, RenameMode},\n```\n\n`inode` is already a public module I think. So there is no need to re-export it in the path module."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 708,
+          "diff_hunk": "@@ -669,6 +681,45 @@ impl RamInode {\n             .ok_or(Error::new(Errno::ENOENT))?;\n         Ok(inode)\n     }\n+\n+    /// Updates this directory's own metadata after a rename-related change to\n+    /// its entries, also bumping its mtime/ctime to `now`.\n+    fn apply_dir_change_for_rename(&self, change: DirChange, now: Duration) {\n+        let mut meta = self.metadata.lock();\n+        match change {\n+            DirChange::DecEntry(typ) => {\n+                meta.dec_size();\n+                if typ == InodeType::Dir {\n+                    meta.dec_nlinks();\n+                }\n+            }\n+            DirChange::IncEntry(typ) => {\n+                meta.inc_size();\n+                if typ == InodeType::Dir {\n+                    meta.inc_nlinks();\n+                }\n+            }\n+            DirChange::ExchangeEntry { old_type, new_type } if old_type != new_type => {\n+                if old_type == InodeType::Dir {\n+                    meta.dec_nlinks();\n+                }\n+                if new_type == InodeType::Dir {\n+                    meta.inc_nlinks();\n+                }",
+          "body": "It sounds like... Is this better?\r\n```rust\r\nstruct DirChange {\r\n    new_type: Option<InodeType>,\r\n    old_type: Option<InodeType>,\r\n}\r\n\r\nDirChange::add(src_inode).apply(self, now);\r\nDirChange::del(src_inode).apply(target, now);\r\nDirChange::exchange(src_inode, dst_inode).apply(...);\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 1260,
+          "diff_hunk": "@@ -1192,17 +1228,41 @@ impl Inode for RamInode {\n                 (target.ino, target.inner.as_direntry().unwrap()),\n             );\n             let self_inode_arc = self.this.upgrade().unwrap();\n-            let target_inode_arc = target.this.upgrade().unwrap();\n-            let (src_idx, src_inode) = self_dir\n-                .get_entry(old_name)\n-                .ok_or(Error::new(Errno::ENOENT))?;\n-            // Avoid renaming a directory to a subdirectory of itself\n-            if Arc::ptr_eq(&src_inode, &target_inode_arc) {\n-                return_errno!(Errno::EINVAL);\n-            }\n-            let is_dir = src_inode.typ == InodeType::Dir;\n+            // The source is guaranteed to exist (checked by VFS layer).\n+            let (src_idx, src_inode) = self_dir.get_entry(old_name).unwrap();\n+\n+            if mode == RenameMode::Exchange {\n+                // The destination is guaranteed to exist for `RenameMode::Exchange` (checked by VFS layer).\n+                let (dst_idx, dst_inode) = target_dir.get_entry(new_name).unwrap();\n+\n+                self_dir.remove_entry(src_idx);\n+                target_dir.remove_entry(dst_idx);\n+                self_dir.append_entry(old_name, dst_inode.clone());\n+                target_dir.append_entry(new_name, src_inode.clone());\n+                drop(self_dir);\n+                drop(target_dir);\n+\n+                let now = now();\n+                self.apply_dir_change_for_rename(\n+                    DirChange::ExchangeEntry {\n+                        old_type: src_inode.typ,\n+                        new_type: dst_inode.typ,\n+                    },\n+                    now,\n+                );\n+                target.apply_dir_change_for_rename(\n+                    DirChange::ExchangeEntry {\n+                        old_type: dst_inode.typ,\n+                        new_type: src_inode.typ,\n+                    },\n+                    now,\n+                );\n+",
+          "body": "Remove this blank line.\n\nI think all other code does not have this blank line. Be consistent:\n```rust\n                let now = now();\n                self.apply_dir_change_for_rename(DirChange::DecEntry(src_inode.typ), now);\n                target.apply_dir_change_for_rename(DirChange::IncEntry(src_inode.typ), now);\n                src_inode.set_ctime(now);\n```"
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 722,
+          "diff_hunk": "@@ -771,23 +783,41 @@ impl DirDentry<'_> {\n                 Err(e) => return Err(e),\n             };\n \n+            Self::check_rename_mode(mode, new_dentry.as_ref())?;\n+\n             if old_dir.has_sticky_bit() {\n                 old_dir.check_sticky_bit_permission(old_dentry.inode())?;\n                 if let Some(new_dentry) = new_dentry.as_ref() {\n                     old_dir.check_sticky_bit_permission(new_dentry.inode())?;\n                 }\n             }\n \n-            old_dir_inode.rename(old_name, old_dir_inode, new_name)?;\n+            old_dir_inode.rename(old_name, old_dir_inode, new_name, mode)?;\n \n-            children.delete(old_name);\n-            old_dentry\n-                .name_and_parent\n-                .set(new_name, old_dir_arc.clone())\n-                .unwrap();\n-            old_dir.insert_positive_child(&mut children, new_name, old_dentry);\n+            match mode {\n+                RenameMode::Replace | RenameMode::NoReplace => {\n+                    children.delete(old_name);\n+                    old_dentry\n+                        .name_and_parent\n+                        .set(new_name, old_dir_arc.clone())\n+                        .unwrap();\n+                    old_dir.insert_positive_child(&mut children, new_name, old_dentry);\n+                }\n+                RenameMode::Exchange => {\n+                    let new_dentry = new_dentry.unwrap();\n+                    old_dentry\n+                        .name_and_parent\n+                        .set(new_name, old_dir_arc.clone())\n+                        .unwrap();\n+                    new_dentry\n+                        .name_and_parent\n+                        .set(old_name, old_dir_arc.clone())\n+                        .unwrap();\n+                    old_dir.insert_positive_child(&mut children, new_name, old_dentry);\n+                    old_dir.insert_positive_child(&mut children, old_name, new_dentry);\n+                }\n+            }\n         } else {\n-            // The two are different dentries",
+          "body": "The original comment should be kept or revised?\n```rust\n        if Arc::ptr_eq(old_dir_arc, new_dir_arc) {\n            // The two are the same dentry, we just modify the name\n            ...\n        } else {\n            // The two are different dentries\n        }\n```"
+        },
+        {
+          "path": "kernel/src/syscall/rename.rs",
+          "line": 38,
+          "diff_hunk": "@@ -26,13 +26,26 @@ pub fn sys_renameat2(\n         old_dirfd, old_path_name, new_dirfd, new_path_name\n     );\n     let Some(flags) = Flags::from_bits(flags) else {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid flags\");\n+        return_errno_with_message!(Errno::EINVAL, \"invalid renameat2 flags\");\n     };\n-    // TODO: Add support for handling the `NOREPLACE`, `EXCHANGE`, and `WHITEOUT` flags.\n-    if !flags.is_empty() {\n-        warn!(\"unsupported flags: {:?}\", flags);\n-        return_errno_with_message!(Errno::EINVAL, \"unsupported flags\");\n+    // TODO: Add support for handling the `WHITEOUT` flag.\n+    if flags.contains(Flags::WHITEOUT) {\n+        return_errno_with_message!(Errno::EINVAL, \"unsupported flag: WHITEOUT\");\n     }\n+    if flags.contains(Flags::NOREPLACE | Flags::EXCHANGE) {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"NOREPLACE and EXCHANGE are mutually exclusive\"",
+          "body": "Just comment out the `WHITEOUT` flag.\n```diff\n-        const WHITEOUT  = 1 << 2;\n+        // TODO: Add support for handling the `WHITEOUT` flag.\n+        // const WHITEOUT  = 1 << 2;\n```\n\nAlso for consistency with existing code:\n```suggestion\n            \"NOREPLACE and EXCHANGE cannot be used together\"\n```\n```\n> grep -R \"cannot be used together\" kernel\nkernel/src/process/clone.rs:                \"`CLONE_FS` cannot be used together with `CLONE_NEWNS` or `CLONE_NEWUSER`\"\nkernel/src/process/clone.rs:                    \"`CLONE_PARENT` cannot be used together with `CLONE_NEWUSER` or `CLONE_NEWPID`\"\nkernel/src/process/clone.rs:                    \"`CLONE_THREAD` cannot be used together with `CLONE_PIDFD` or `CLONE_NEWUSER`\"\nkernel/src/syscall/fallocate.rs:                \"PUNCH_HOLE and ZERO_RANGE cannot be used together\"\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-26T08:23:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/ramfs/fs.rs",
+          "line": 1189,
+          "diff_hunk": "@@ -1145,39 +1185,39 @@ impl Inode for RamInode {\n                 Ok(())\n             };\n \n+        let target = target.downcast_ref::<RamInode>().unwrap();\n+\n         // Rename in the same directory\n         if self.ino == target.ino {\n             let mut self_dir = self.inner.as_direntry().unwrap().write();\n-            let (src_idx, src_inode) = self_dir\n-                .get_entry(old_name)\n-                .ok_or(Error::new(Errno::ENOENT))?;\n-            let is_dir = src_inode.typ == InodeType::Dir;\n+            // The source is guaranteed to exist (checked by VFS layer).\n+            let (src_idx, src_inode) = self_dir.get_entry(old_name).unwrap();\n \n-            if let Some((dst_idx, dst_inode)) = self_dir.get_entry(new_name) {\n+            if mode == RenameMode::Exchange {\n+                // The destination is guaranteed to exist for `RenameMode::Exchange` (checked by VFS layer).\n+                let (dst_idx, dst_inode) = self_dir.get_entry(new_name).unwrap();\n+                self_dir.exchange_entry_inodes(src_idx, dst_idx);\n+                drop(self_dir);\n+\n+                let now = now();\n+                self.apply_dir_change_for_rename(DirChange::NoChange, now);\n+                src_inode.set_ctime(now);\n+                dst_inode.set_ctime(now);\n+            } else if let Some((dst_idx, dst_inode)) = self_dir.get_entry(new_name) {\n                 check_replace_inode(&src_inode, &dst_inode)?;\n                 self_dir.remove_entry(dst_idx);\n                 self_dir.substitute_entry(src_idx, (CStr256::from(new_name), src_inode.clone()));\n                 drop(self_dir);\n \n                 let now = now();\n-                let mut self_meta = self.metadata.lock();\n-                self_meta.dec_size();\n-                if is_dir {\n-                    self_meta.dec_nlinks();\n-                }\n-                self_meta.set_mtime(now);\n-                self_meta.set_ctime(now);\n-                drop(self_meta);\n+                self.apply_dir_change_for_rename(DirChange::DecEntry(src_inode.typ), now);\n                 src_inode.set_ctime(now);\n                 dst_inode.set_ctime(now);\n             } else {\n                 self_dir.substitute_entry(src_idx, (CStr256::from(new_name), src_inode.clone()));\n                 drop(self_dir);\n                 let now = now();",
+          "body": "And we should have a blank line here since you have it for other places:\n```rust\n                drop(self_dir);\n\n                let now = now();\n```"
+        }
+      ]
+    }
+  ]
+}

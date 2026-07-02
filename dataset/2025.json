@@ -1,0 +1,119 @@
+{
+  "number": 2025,
+  "title": "Add syscall ppoll",
+  "url": "https://github.com/asterinas/asterinas/pull/2025",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2025-04-16T09:20:57Z",
+  "merged_at": "2025-04-21T03:19:49Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-18T06:18:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/ppoll.rs",
+          "line": 25,
+          "diff_hunk": "@@ -0,0 +1,46 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::{sync::atomic::Ordering, time::Duration};\n+\n+use super::{poll::do_sys_poll, SyscallReturn};\n+use crate::{prelude::*, process::signal::sig_mask::SigMask, time::timespec_t};\n+\n+pub fn sys_ppoll(\n+    fds: Vaddr,\n+    nfds: u32,\n+    timespec_addr: Vaddr,\n+    sigmask_addr: Vaddr,\n+    sigmask_size: usize,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let user_space = ctx.user_space();\n+\n+    let timeout = if timespec_addr != 0 {\n+        let time_spec: timespec_t = user_space.read_val(timespec_addr)?;\n+        Some(Duration::try_from(time_spec)?)\n+    } else {\n+        None\n+    };\n+\n+    let old_sigmask = if sigmask_addr != 0 {",
+          "body": "Consider to use `signal::with_signal_blocked`.\r\n\r\nLooks like `sys_pselect6` should use it as well."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-18T07:48:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/ppoll.rs",
+          "line": 25,
+          "diff_hunk": "@@ -0,0 +1,46 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::{sync::atomic::Ordering, time::Duration};\n+\n+use super::{poll::do_sys_poll, SyscallReturn};\n+use crate::{prelude::*, process::signal::sig_mask::SigMask, time::timespec_t};\n+\n+pub fn sys_ppoll(\n+    fds: Vaddr,\n+    nfds: u32,\n+    timespec_addr: Vaddr,\n+    sigmask_addr: Vaddr,\n+    sigmask_size: usize,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let user_space = ctx.user_space();\n+\n+    let timeout = if timespec_addr != 0 {\n+        let time_spec: timespec_t = user_space.read_val(timespec_addr)?;\n+        Some(Duration::try_from(time_spec)?)\n+    } else {\n+        None\n+    };\n+\n+    let old_sigmask = if sigmask_addr != 0 {",
+          "body": "The logic in pselect and ppoll is not the same as `signal::with_signal_blocked`. `with_signal_blocked` will block additional signals, but here for pselect and ppoll, it just replaces old sigmask with the new mask.\r\n\r\nFrom [the manual](https://man7.org/linux/man-pages/man2/pselect6.2.html):\r\n> sigmask is a pointer to a signal mask (see [sigprocmask(2)](https://man7.org/linux/man-pages/man2/sigprocmask.2.html)); if it\r\n       is not NULL, then pselect() first replaces the current signal mask\r\n       by the one pointed to by sigmask, then does the \"select\" function,\r\n       and then restores the original signal mask.  (If sigmask is NULL,\r\n       the signal mask is not modified during the pselect() call.)\r\n\r\nI have introduced a new method `with_sigmask_changed` for this specific behavior."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-18T08:57:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 41,
+          "diff_hunk": "@@ -10,10 +10,38 @@ use crate::{\n         file_table::{FileDesc, FileTable},\n     },\n     prelude::*,\n-    process::signal::Poller,\n+    process::{signal::Poller, ResourceType},\n };\n \n-pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<SyscallReturn> {\n+pub fn sys_poll(fds: Vaddr, nfds: u32, timeout: i32, ctx: &Context) -> Result<SyscallReturn> {\n+    let timeout = if timeout >= 0 {\n+        Some(Duration::from_millis(timeout as _))\n+    } else {\n+        None\n+    };\n+\n+    do_sys_poll(fds, nfds, timeout, ctx)\n+}\n+\n+pub fn do_sys_poll(\n+    fds: Vaddr,\n+    nfds: u32,\n+    timeout: Option<Duration>,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    if nfds as u64\n+        > ctx\n+            .process\n+            .resource_limits()\n+            .get_rlimit(ResourceType::RLIMIT_NOFILE)\n+            .get_cur()\n+    {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"nfds exceeds the RLIMIT_NOFILE resource limit value\"",
+          "body": "```suggestion\r\n            \"the `nfds` value exceeds the `RLIMIT_NOFILE` value\"\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/ppoll.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,37 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::time::Duration;\n+\n+use super::{poll::do_sys_poll, pselect6::with_sigmask_changed, SyscallReturn};\n+use crate::{prelude::*, process::signal::sig_mask::SigMask, time::timespec_t};\n+\n+pub fn sys_ppoll(\n+    fds: Vaddr,\n+    nfds: u32,\n+    timespec_addr: Vaddr,\n+    sigmask_addr: Vaddr,\n+    sigmask_size: usize,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let user_space = ctx.user_space();\n+\n+    let timeout = if timespec_addr != 0 {\n+        let time_spec: timespec_t = user_space.read_val(timespec_addr)?;",
+          "body": "Consistent.\r\n```suggestion\r\n        let time_spec = user_space.read_val::<timespec_t>(timespec_addr)?;\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/pselect6.rs",
+          "line": 29,
+          "diff_hunk": "@@ -40,22 +25,28 @@ pub fn sys_pselect6(\n         None\n     };\n \n-    let res = do_sys_select(\n-        nfds,\n-        readfds_addr,\n-        writefds_addr,\n-        exceptfds_addr,\n-        timeout,\n-        ctx,\n-    );\n+    let sigmask = if sigmask_addr != 0 {\n+        let sigmask_with_size: SigMaskWithSize = user_space.read_val(sigmask_addr)?;",
+          "body": "Consistent:\r\n```suggestion\r\n        let sigmask_with_size = user_space.read_val::<SigMaskWithSize>(sigmask_addr)?;\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/ppoll.rs",
+          "line": 25,
+          "diff_hunk": "@@ -0,0 +1,46 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::{sync::atomic::Ordering, time::Duration};\n+\n+use super::{poll::do_sys_poll, SyscallReturn};\n+use crate::{prelude::*, process::signal::sig_mask::SigMask, time::timespec_t};\n+\n+pub fn sys_ppoll(\n+    fds: Vaddr,\n+    nfds: u32,\n+    timespec_addr: Vaddr,\n+    sigmask_addr: Vaddr,\n+    sigmask_size: usize,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let user_space = ctx.user_space();\n+\n+    let timeout = if timespec_addr != 0 {\n+        let time_spec: timespec_t = user_space.read_val(timespec_addr)?;\n+        Some(Duration::try_from(time_spec)?)\n+    } else {\n+        None\n+    };\n+\n+    let old_sigmask = if sigmask_addr != 0 {",
+          "body": "Maybe just:\r\n```rust\r\npub fn with_sigmask_changed<R>(\r\n    ctx: &Context,\r\n    mask_op: impl FnOnce(SigMask) -> SigMask,\r\n    operate: impl FnOnce() -> R,\r\n)\r\n```\r\n\r\nThen retire the `with_signal_blocked` method?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-18T09:46:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/pause.rs",
+          "line": 222,
+          "diff_hunk": "@@ -206,13 +206,21 @@ impl Pause for WaitQueue {\n     }\n }\n \n-/// Executes a closure while temporarily blocking some signals for the current POSIX thread.\n-pub fn with_signal_blocked<R>(ctx: &Context, mask: SigMask, operate: impl FnOnce() -> R) -> R {\n-    let posix_thread = ctx.posix_thread;\n-    let sig_mask = posix_thread.sig_mask();\n+/// Executes a closure after temporarily adjusting the signal mask of the current POSIX thread.\n+pub fn with_sigmask_changed<R>(\n+    ctx: &Context,\n+    mask_op: impl FnOnce(SigMask) -> SigMask,\n+    operate: impl FnOnce() -> R,\n+) -> R {\n+    let sig_mask = {\n+        let posix_thread = ctx.posix_thread;\n+        posix_thread.sig_mask()\n+    };\n \n     let old_mask = sig_mask.load(Ordering::Relaxed);\n-    sig_mask.store(old_mask + mask, Ordering::Relaxed);\n+\n+    let new_mask = mask_op(old_mask);",
+          "body": "I'm not sure why you define new variables this way. If you remove the definition of `posix_thread` and `new_mask`, shouldn't the code be shorter and just as readable?\r\n\r\n```rust\r\n    let sig_mask = ctx.posix_thread.sig_mask();\r\n\r\n    // Save the original signal mask and apply the mask updates.\r\n    let old_mask = sig_mask.load(Ordering::Relaxed);\r\n    sig_mask.store(mask_op(old_mask), Ordering::Relaxed);\r\n\r\n    // Perform the operation.\r\n    let res = operate();\r\n\r\n    // Restore the original signal mask.\r\n    sig_mask.store(old_mask, Ordering::Relaxed);\r\n\r\n    res\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/pselect6.rs",
+          "line": 40,
+          "diff_hunk": "@@ -17,45 +20,35 @@ pub fn sys_pselect6(\n     ctx: &Context,\n ) -> Result<SyscallReturn> {\n     let user_space = ctx.user_space();\n-    let old_simask = if sigmask_addr != 0 {\n-        let sigmask_with_size: SigMaskWithSize = user_space.read_val(sigmask_addr)?;\n-\n-        if !sigmask_with_size.is_valid() {\n-            return_errno_with_message!(Errno::EINVAL, \"sigmask size is invalid\")\n-        }\n-        let old_sigmask = ctx\n-            .posix_thread\n-            .sig_mask()\n-            .swap(sigmask_with_size.sigmask, Ordering::Relaxed);\n-\n-        Some(old_sigmask)\n-    } else {\n-        None\n-    };\n \n     let timeout = if timespec_addr != 0 {\n-        let time_spec: timespec_t = user_space.read_val(timespec_addr)?;\n+        let time_spec = user_space.read_val::<timespec_t>(timespec_addr)?;\n         Some(Duration::try_from(time_spec)?)\n     } else {\n         None\n     };\n \n-    let res = do_sys_select(\n-        nfds,\n-        readfds_addr,\n-        writefds_addr,\n-        exceptfds_addr,\n-        timeout,\n-        ctx,\n-    );\n+    let operate = || {\n+        do_sys_select(\n+            nfds,\n+            readfds_addr,\n+            writefds_addr,\n+            exceptfds_addr,\n+            timeout,\n+            ctx,\n+        )\n+    };",
+          "body": "Insert a blank line below `operate` and remove all blank lines when dealing with `sigmask`.\r\n```rust\r\n    let operate = || {\r\n        do_sys_select(\r\n            nfds,\r\n            readfds_addr,\r\n            writefds_addr,\r\n            exceptfds_addr,\r\n            timeout,\r\n            ctx,\r\n        )\r\n    };\r\n\r\n    if sigmask_addr != 0 {\r\n        let sigmask_with_size = user_space.read_val::<SigMaskWithSize>(sigmask_addr)?;\r\n        if !sigmask_with_size.is_valid() {\r\n            return_errno_with_message!(Errno::EINVAL, \"sigmask size is invalid\")\r\n        }\r\n        with_sigmask_changed(ctx, |_: SigMask| sigmask_with_size.sigmask, operate)\r\n    } else {\r\n        operate()\r\n    }\r\n```\r\n\r\nI feel much more comfortable reading code as such. If you feel differently, please let me know."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-18T09:59:35Z",
+      "body": "Thanks! The changes LGTM.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-19T05:51:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/ppoll.rs",
+          "line": 38,
+          "diff_hunk": "@@ -0,0 +1,39 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::time::Duration;\n+\n+use super::{poll::do_sys_poll, SyscallReturn};\n+use crate::{\n+    prelude::*,\n+    process::signal::{sig_mask::SigMask, with_sigmask_changed},\n+    time::timespec_t,\n+};\n+\n+pub fn sys_ppoll(\n+    fds: Vaddr,\n+    nfds: u32,\n+    timespec_addr: Vaddr,\n+    sigmask_addr: Vaddr,\n+    sigmask_size: usize,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let user_space = ctx.user_space();\n+\n+    let timeout = if timespec_addr != 0 {\n+        let time_spec = user_space.read_val::<timespec_t>(timespec_addr)?;\n+        Some(Duration::try_from(time_spec)?)\n+    } else {\n+        None\n+    };\n+\n+    if sigmask_addr != 0 {\n+        if sigmask_size != size_of::<SigMask>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigmask size\");\n+        }\n+\n+        let sigmask = user_space.read_val::<SigMask>(sigmask_addr)?;\n+        with_sigmask_changed(ctx, |_| sigmask, || do_sys_poll(fds, nfds, timeout, ctx))\n+    } else {\n+        do_sys_poll(fds, nfds, timeout, ctx)\n+    }",
+          "body": "Add the following comment to persist our discussions and share the knowledge.\r\n\r\n```\r\n// TODO: write back the remaining time to `timespec_addr`.\r\n//\r\n// The ppoll system call should write back the remaining time,\r\n// yet the function counterpart in libc hides this behavior to\r\n// make the API more portable across different UNIX-like OSes.\r\n// For the maximized Linux compatibility, we should follow Linux's behavior.\r\n// But this cannot be readily achieved given how our internal synchronization primitives\r\n// such as `Pause` and `WaitTimeout` work.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-21T03:19:39Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

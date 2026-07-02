@@ -1,0 +1,49 @@
+{
+  "number": 2088,
+  "title": "Memory Protection Keys",
+  "url": "https://github.com/asterinas/asterinas/pull/2088",
+  "author": "junyang-zh",
+  "state": "OPEN",
+  "created_at": "2025-05-19T14:05:45Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-20T02:27:15Z",
+      "body": "Great job! It is quite interesting to see the MPK support.\r\n\r\nI am wondering if there are any existing test cases for protection key APIs. As we are [switching to LTP](#2053), you may want to take a look at LTP.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/dyn_cap.rs",
+          "line": 73,
+          "diff_hunk": "@@ -70,9 +70,9 @@ impl Vmar<Rights> {\n     ///\n     /// The VMAR must have the rights corresponding to the specified memory\n     /// permissions.\n-    pub fn protect(&self, perms: VmPerms, range: Range<usize>) -> Result<()> {\n+    pub fn protect(&self, perms: VmPerms, pkey: PKey, range: Range<usize>) -> Result<()> {",
+          "body": "I am concerned with the ergonomics of the new pkey-augmented APIs. A general principle to design any human-facing interface is to **make common cases easy, and rare cases possible**. Apparently, setting protection keys is a rare use case, but at the API level, pkey-specific arguments looks as significant as the most common arguments such as permissions and range. This is not user friendly. Even a newcomer to OSTD or Asterinas would need to know the pkey-related concepts or API because the `pkey` argument has been a mandatory argument to all memory mappings API, including `Vmar::protect` and `PageProperty::new`. It is unfortunate that the user of `PageProperty` has to repeat the following code pattern over and over.\r\n\r\n```rust\r\nPageProperty::new(flags, 0, cache)\r\n```\r\n\r\nThis highlights my point that pkey should not have been made a mandatory argument.\r\n\r\nAs to the concrete solution to make the API more friendly, my intuition is to combine `perms: VmPerms` and `pkey: PKey` into a more high-level type, in which `pkey` has an optional or default value. This way most users would not need to bother with setting values for pkeys. For example, we may define a `VmPermEx` type, which includes `pkey`, and establish a conversion function from `VmPerm` to `VmPermEx`. All `protect`-related methods accept an argument of `P: Into<VmPermEx>` so that most callers of the API only need to provide an input argument of `VmPerm`.\r\n\r\n\r\n\r\n\r\n\r\n"
+        },
+        {
+          "path": "ostd/src/arch/x86/iommu/dma_remapping/context_table.rs",
+          "line": 312,
+          "diff_hunk": "@@ -309,6 +309,7 @@ impl ContextTable {\n                 &(paddr..paddr + PAGE_SIZE),\n                 PageProperty {\n                     flags: PageFlags::RW,\n+                    pkey: 0,",
+          "body": "Does pkey make any sense for IOMMU page tables? If not, can we use some generic programming tricks to remove pkey from the `PageProperty` for x86 IOMMU?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/pkeys.rs",
+          "line": 50,
+          "diff_hunk": "@@ -0,0 +1,150 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Memory Protection Keys (MPK) support.\n+//!\n+//! Intel memory protection keys are also known as Protection Keys for User-\n+//! mode pages (PKU) in the Intel architecture. AMD processors provide the same\n+//! functionality.\n+//!\n+//! The ARM architecture provides a similar feature called Memory Tagging\n+//! Extension (MTE), which should be supported here in the future.\n+//!\n+//! This module provides architecture-agnostic support for protection keys.\n+\n+bitflags::bitflags! {\n+    pub struct PKeyAccessRights: u32 {\n+        const PKEY_DISABLE_ACCESS   = 0x1;\n+        const PKEY_DISABLE_WRITE    = 0x2;\n+    }\n+}\n+\n+/// The protection key for user pages.\n+pub type PKey = u32;\n+\n+pub fn is_pkey_supported() -> bool {\n+    cfg_if::cfg_if! {\n+        if #[cfg(target_arch = \"x86_64\")] {\n+            // Check if the processor supports MPK.\n+            let cpuid = ostd::cpu::context::cpuid::CpuId::new();\n+            let feature_info = cpuid.get_extended_feature_info().unwrap();\n+            feature_info.has_pku()\n+        } else {\n+            // Do not support MPK in other architectures currently.\n+            false\n+        }\n+    }\n+}\n+\n+const NR_PKEYS: PKey = 16;\n+type PKeyBitMap = u16;\n+const PKEY_BITMAP_MASK: PKeyBitMap = ((1_usize << NR_PKEYS as usize) - 1) as PKeyBitMap;\n+\n+/// An allocator for protection keys associated with the [`super::Vmar`].\n+#[derive(Debug, Clone)]\n+pub(super) struct PKeyAllocator {\n+    /// \"1\" bits are allocated protection keys. Bit 0 corresponds to\n+    /// protection key 0, which is the default key for all memory pages.\n+    /// This 0 bit must be set to 1.\n+    bitmap: PKeyBitMap,\n+    /// 0: unknown, 1: not supported, 2: supported\n+    is_supported: u8,",
+          "body": "Using `Option<bool>` seems to convey the intention better."
+        },
+        {
+          "path": "kernel/src/vm/vmar/pkeys.rs",
+          "line": 93,
+          "diff_hunk": "@@ -0,0 +1,150 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Memory Protection Keys (MPK) support.\n+//!\n+//! Intel memory protection keys are also known as Protection Keys for User-\n+//! mode pages (PKU) in the Intel architecture. AMD processors provide the same\n+//! functionality.\n+//!\n+//! The ARM architecture provides a similar feature called Memory Tagging\n+//! Extension (MTE), which should be supported here in the future.\n+//!\n+//! This module provides architecture-agnostic support for protection keys.\n+\n+bitflags::bitflags! {\n+    pub struct PKeyAccessRights: u32 {\n+        const PKEY_DISABLE_ACCESS   = 0x1;\n+        const PKEY_DISABLE_WRITE    = 0x2;\n+    }\n+}\n+\n+/// The protection key for user pages.\n+pub type PKey = u32;\n+\n+pub fn is_pkey_supported() -> bool {\n+    cfg_if::cfg_if! {\n+        if #[cfg(target_arch = \"x86_64\")] {\n+            // Check if the processor supports MPK.\n+            let cpuid = ostd::cpu::context::cpuid::CpuId::new();\n+            let feature_info = cpuid.get_extended_feature_info().unwrap();\n+            feature_info.has_pku()\n+        } else {\n+            // Do not support MPK in other architectures currently.\n+            false\n+        }\n+    }\n+}\n+\n+const NR_PKEYS: PKey = 16;\n+type PKeyBitMap = u16;\n+const PKEY_BITMAP_MASK: PKeyBitMap = ((1_usize << NR_PKEYS as usize) - 1) as PKeyBitMap;\n+\n+/// An allocator for protection keys associated with the [`super::Vmar`].\n+#[derive(Debug, Clone)]\n+pub(super) struct PKeyAllocator {\n+    /// \"1\" bits are allocated protection keys. Bit 0 corresponds to\n+    /// protection key 0, which is the default key for all memory pages.\n+    /// This 0 bit must be set to 1.\n+    bitmap: PKeyBitMap,\n+    /// 0: unknown, 1: not supported, 2: supported\n+    is_supported: u8,\n+}\n+\n+pub(super) enum PKeyAllocError {\n+    /// The maximum number of protection keys has been reached.\n+    MaxPKeyReached,\n+    /// The processor does not support MPK.\n+    NotSupported,\n+}\n+\n+pub(super) enum PKeyFreeError {\n+    /// The protection key is not allocated.\n+    NotAllocated,\n+    /// The provided protection key is out of range or is 0.\n+    Invalid,\n+    /// The processor does not support MPK.\n+    NotSupported,\n+}\n+\n+impl PKeyAllocator {\n+    pub(super) const fn new() -> Self {\n+        Self {\n+            bitmap: 0b1,\n+            is_supported: 0,\n+        }\n+    }\n+\n+    /// Allocates a new protection key for the given access rights.\n+    ///\n+    /// The provided access rights will be written to the current task's\n+    /// protection key register. Calling this function from another task\n+    /// leads to undefined behavior.\n+    pub(super) fn alloc(\n+        &mut self,\n+        rights: PKeyAccessRights,\n+    ) -> core::result::Result<PKey, PKeyAllocError> {\n+        if !self.is_supported() {\n+            return Err(PKeyAllocError::NotSupported);\n+        }\n+        if self.bitmap == PKEY_BITMAP_MASK {\n+            return Err(PKeyAllocError::MaxPKeyReached);\n+        }\n+\n+        let pkey = self.bitmap.trailing_ones() as PKey;",
+          "body": "Need to check if all protection bits are allocated, i.e., `pkey == u16::BITS`."
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/context/mod.rs",
+          "line": 502,
+          "diff_hunk": "@@ -480,6 +493,19 @@ impl XSaveArea {\n             xsave_area.assume_init()\n         }\n     }\n+\n+    /// Returns the byte offset of the PKRU register in the extended state area.\n+    fn ext_state_pkru_offset() -> usize {\n+        // From Intel SDM Vol. 1 Section 13.5.7, `CPUID.(EAX=0DH,ECX=9):EBX`\n+        // enumerates the offset.\n+        let cpuid = cpuid::cpuid!(0x0D, 0x9);\n+        let offset = cpuid.ebx as usize;",
+          "body": "How about saving this offset into a static atomic variable on the first call so that you don't have to call CPUID subsequently?"
+        }
+      ]
+    }
+  ]
+}

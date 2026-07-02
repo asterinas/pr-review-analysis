@@ -1,0 +1,178 @@
+{
+  "number": 1475,
+  "title": "Implementation of load average calculation and corresponding /proc entry",
+  "url": "https://github.com/asterinas/asterinas/pull/1475",
+  "author": "Champii",
+  "state": "MERGED",
+  "created_at": "2024-10-20T09:22:22Z",
+  "merged_at": "2024-11-05T03:46:23Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-22T01:09:29Z",
+      "body": "Looks promising! And thanks for your willingness to help in the Asterinas community. There are some suggestions.",
+      "comments": [
+        {
+          "path": "kernel/src/sched/priority_scheduler.rs",
+          "line": 28,
+          "diff_hunk": "@@ -13,12 +14,20 @@ use ostd::{\n     trap::disable_local,\n };\n \n-use super::priority::{Priority, PriorityRange};\n+use super::{\n+    priority::{Priority, PriorityRange},\n+    stats::{inject_scheduler_stats, SchedulerStats},\n+};\n use crate::{prelude::*, thread::Thread};\n \n pub fn init() {\n     let preempt_scheduler = Box::new(PreemptScheduler::default());\n     let scheduler = Box::<PreemptScheduler<Thread, Task>>::leak(preempt_scheduler);\n+\n+    // Inject the scheduler into the system for statistics.\n+    inject_scheduler_stats(scheduler);",
+          "body": "We have used the word \"inject\" to refer to something not implemented by OSTD but set as a system-wide singleton to make part of the OSTD's job work. In this case I think it is better phrased by \"`set_stats_from_scheduler`\"."
+        },
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,100 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/master/kernel/sched/loadavg.c>\n+\n+use lazy_static::lazy_static;\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// nr of bits of precision\n+pub const FSHIFT: u64 = 11;\n+/// 1.0 as fixed-point\n+pub const FIXED_1: u64 = 1 << FSHIFT;\n+/// 5 sec intervals\n+pub const LOAD_FREQ: u64 = 5 * TIMER_FREQ + 1;\n+/// 1/exp(5sec/1min) as fixed-point\n+pub const EXP_1: u64 = 1884;\n+/// 1/exp(5sec/5min)\n+pub const EXP_5: u64 = 2014;\n+/// 1/exp(5sec/15min)\n+pub const EXP_15: u64 = 2037;\n+\n+/// Load average of all CPU cores.\n+///\n+/// The load average is calculated as an exponential moving average of the load\n+/// over the last 1, 5, and 15 minutes.\n+#[derive(Default, Clone)]\n+pub struct LoadAverage {\n+    load: [u64; 3],\n+    last_update: u64, // jiffies\n+}\n+\n+lazy_static! {\n+    /// The global load average.\n+    pub static ref LOAD_AVG: RwLock<LoadAverage> = RwLock::new(LoadAverage::default());\n+}",
+          "body": "The general practice is not to use `lazy_static`, as it's both discouraged by the Rust community and have problems in our system due to the difference in the implementation of the synchronization.\r\n\r\nIn this case, `LoadAverage` can clearly have a `const new()` function that can serve static initialization."
+        },
+        {
+          "path": "kernel/src/sched/priority_scheduler.rs",
+          "line": 153,
+          "diff_hunk": "@@ -117,6 +126,39 @@ impl<T: Sync + Send + PreemptSchedInfo + FromTask<U>, U: Sync + Send + CommonSch\n     }\n }\n \n+impl<T: Sync + Send + PreemptSchedInfo + FromTask<U>, U: Sync + Send + CommonSchedInfo>\n+    SchedulerStats for PreemptScheduler<T, U>\n+{\n+    fn nr_queued(&self) -> u64 {\n+        let _preempt_guard = disable_preempt();\n+        let mut queued = 0;\n+\n+        for rq in self.rq.iter() {\n+            let rq = rq.lock();\n+\n+            queued +=\n+                rq.real_time_entities.len() + rq.normal_entities.len() + rq.lowest_entities.len();\n+        }\n+\n+        queued as u64\n+    }\n+\n+    fn nr_running(&self) -> u64 {\n+        let _preempt_guard = disable_preempt();\n+        let mut nr_running = 0;\n+\n+        for rq in self.rq.iter() {\n+            let rq = rq.lock();\n+\n+            if rq.current.is_some() {\n+                nr_running += 1;\n+            }\n+        }\n+\n+        nr_running\n+    }\n+}",
+          "body": "When the load average is queried through the proc file system, the two functions will be called one by one. And they will respectively lock the queues twice and unlock them twice. So there may be discrepancies if the current task is preempted in between the two calls. I think a good design of the trait won't introduce such problem. A suggestion is to return these two stats in one function.\r\n\r\nIt is a minor suggestion and feel free to argue with me."
+        }
+      ]
+    },
+    {
+      "reviewer": "Champii",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-22T11:15:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,100 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/master/kernel/sched/loadavg.c>\n+\n+use lazy_static::lazy_static;\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// nr of bits of precision\n+pub const FSHIFT: u64 = 11;\n+/// 1.0 as fixed-point\n+pub const FIXED_1: u64 = 1 << FSHIFT;\n+/// 5 sec intervals\n+pub const LOAD_FREQ: u64 = 5 * TIMER_FREQ + 1;\n+/// 1/exp(5sec/1min) as fixed-point\n+pub const EXP_1: u64 = 1884;\n+/// 1/exp(5sec/5min)\n+pub const EXP_5: u64 = 2014;\n+/// 1/exp(5sec/15min)\n+pub const EXP_15: u64 = 2037;\n+\n+/// Load average of all CPU cores.\n+///\n+/// The load average is calculated as an exponential moving average of the load\n+/// over the last 1, 5, and 15 minutes.\n+#[derive(Default, Clone)]\n+pub struct LoadAverage {\n+    load: [u64; 3],\n+    last_update: u64, // jiffies\n+}\n+\n+lazy_static! {\n+    /// The global load average.\n+    pub static ref LOAD_AVG: RwLock<LoadAverage> = RwLock::new(LoadAverage::default());\n+}",
+          "body": "It can indeed, good catch"
+        }
+      ]
+    },
+    {
+      "reviewer": "Champii",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-22T11:27:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/priority_scheduler.rs",
+          "line": 153,
+          "diff_hunk": "@@ -117,6 +126,39 @@ impl<T: Sync + Send + PreemptSchedInfo + FromTask<U>, U: Sync + Send + CommonSch\n     }\n }\n \n+impl<T: Sync + Send + PreemptSchedInfo + FromTask<U>, U: Sync + Send + CommonSchedInfo>\n+    SchedulerStats for PreemptScheduler<T, U>\n+{\n+    fn nr_queued(&self) -> u64 {\n+        let _preempt_guard = disable_preempt();\n+        let mut queued = 0;\n+\n+        for rq in self.rq.iter() {\n+            let rq = rq.lock();\n+\n+            queued +=\n+                rq.real_time_entities.len() + rq.normal_entities.len() + rq.lowest_entities.len();\n+        }\n+\n+        queued as u64\n+    }\n+\n+    fn nr_running(&self) -> u64 {\n+        let _preempt_guard = disable_preempt();\n+        let mut nr_running = 0;\n+\n+        for rq in self.rq.iter() {\n+            let rq = rq.lock();\n+\n+            if rq.current.is_some() {\n+                nr_running += 1;\n+            }\n+        }\n+\n+        nr_running\n+    }\n+}",
+          "body": "I believe you have a good point here. I'm actually thinking about what other things would need to get those statistics and if we would benefit from keeping them separated (maybe to save some precious cycles in a performance sensitive context ?)\r\n\r\nIt is to be noted that the linux kernel itself doesn't seem to care so much about the load average accuracy, and if this data is only used to actually print some stats to the user we could as well tolerate some (rare) inaccuracies.\r\n\r\nYou definitely have a better big picture of the whole system so I will rely on your expertise :)"
+        }
+      ]
+    },
+    {
+      "reviewer": "Champii",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-22T13:54:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/priority_scheduler.rs",
+          "line": 153,
+          "diff_hunk": "@@ -117,6 +126,39 @@ impl<T: Sync + Send + PreemptSchedInfo + FromTask<U>, U: Sync + Send + CommonSch\n     }\n }\n \n+impl<T: Sync + Send + PreemptSchedInfo + FromTask<U>, U: Sync + Send + CommonSchedInfo>\n+    SchedulerStats for PreemptScheduler<T, U>\n+{\n+    fn nr_queued(&self) -> u64 {\n+        let _preempt_guard = disable_preempt();\n+        let mut queued = 0;\n+\n+        for rq in self.rq.iter() {\n+            let rq = rq.lock();\n+\n+            queued +=\n+                rq.real_time_entities.len() + rq.normal_entities.len() + rq.lowest_entities.len();\n+        }\n+\n+        queued as u64\n+    }\n+\n+    fn nr_running(&self) -> u64 {\n+        let _preempt_guard = disable_preempt();\n+        let mut nr_running = 0;\n+\n+        for rq in self.rq.iter() {\n+            let rq = rq.lock();\n+\n+            if rq.current.is_some() {\n+                nr_running += 1;\n+            }\n+        }\n+\n+        nr_running\n+    }\n+}",
+          "body": "I merged those methods together. It does make more sense"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-24T02:47:23Z",
+      "body": "Good job on keeping the modifications to the `kernel` directory!",
+      "comments": [
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,107 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/master/kernel/sched/loadavg.c>\n+\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// nr of bits of precision\n+pub const FSHIFT: u64 = 11;",
+          "body": "This implementation of fixed-point numbers is in C style, without a proper abstraction. I googled \"fixed point rust crates\" and found a well-maintained crate called [`fixed`](https://docs.rs/fixed/latest/fixed/), which has `no_std` support. Could you try out the crate to avoid reinventing the wheels?"
+        },
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 57,
+          "diff_hunk": "@@ -0,0 +1,107 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/master/kernel/sched/loadavg.c>\n+\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// nr of bits of precision\n+pub const FSHIFT: u64 = 11;\n+/// 1.0 as fixed-point\n+pub const FIXED_1: u64 = 1 << FSHIFT;\n+/// 5 sec intervals\n+pub const LOAD_FREQ: u64 = 5 * TIMER_FREQ + 1;\n+/// 1/exp(5sec/1min) as fixed-point\n+pub const EXP_1: u64 = 1884;\n+/// 1/exp(5sec/5min)\n+pub const EXP_5: u64 = 2014;\n+/// 1/exp(5sec/15min)\n+pub const EXP_15: u64 = 2037;\n+\n+/// Load average of all CPU cores.\n+///\n+/// The load average is calculated as an exponential moving average of the load\n+/// over the last 1, 5, and 15 minutes.\n+#[derive(Clone)]\n+pub struct LoadAverage {\n+    load: [u64; 3],\n+    last_update: u64, // jiffies\n+}\n+\n+impl LoadAverage {\n+    /// Creates a new `LoadAverage`.\n+    pub const fn new() -> Self {\n+        Self {\n+            load: [0, 0, 0],\n+            last_update: 0,\n+        }\n+    }\n+}\n+\n+/// The global load average.\n+pub static LOAD_AVG: RwLock<LoadAverage> = RwLock::new(LoadAverage::new());\n+\n+/// Returns the calculated load average of the system.\n+pub fn get_loadavg() -> [u64; 3] {\n+    let mut load = LOAD_AVG.read().clone().load;\n+\n+    load[0] += FIXED_1 / 200;\n+    load[1] += FIXED_1 / 200;\n+    load[2] += FIXED_1 / 200;\n+\n+    load\n+}\n+\n+/// Returns the calculated load average of the system as floating point numbers.\n+pub fn get_loadavg_float() -> [f64; 3] {",
+          "body": "In kernel programming, we cannot use floating point numbers. For one thing, when doing user-kernel switching (e.g., system calls), the floating pointer portion of the CPU state is not saved for efficiency. So the kernel should NOT touch the floating pointer state by doing floating pointer arithmetic.\r\n\r\nFurthermore, after importing the `fixed` crate, the fixed point types provided by it support `Debug` and `Display` traits (I guess). So you do not have to convert fixed-point numbers to floating-point ones in order to display them as a string."
+        },
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 52,
+          "diff_hunk": "@@ -0,0 +1,107 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/master/kernel/sched/loadavg.c>\n+\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// nr of bits of precision\n+pub const FSHIFT: u64 = 11;\n+/// 1.0 as fixed-point\n+pub const FIXED_1: u64 = 1 << FSHIFT;\n+/// 5 sec intervals\n+pub const LOAD_FREQ: u64 = 5 * TIMER_FREQ + 1;\n+/// 1/exp(5sec/1min) as fixed-point\n+pub const EXP_1: u64 = 1884;\n+/// 1/exp(5sec/5min)\n+pub const EXP_5: u64 = 2014;\n+/// 1/exp(5sec/15min)\n+pub const EXP_15: u64 = 2037;\n+\n+/// Load average of all CPU cores.\n+///\n+/// The load average is calculated as an exponential moving average of the load\n+/// over the last 1, 5, and 15 minutes.\n+#[derive(Clone)]\n+pub struct LoadAverage {\n+    load: [u64; 3],\n+    last_update: u64, // jiffies\n+}\n+\n+impl LoadAverage {\n+    /// Creates a new `LoadAverage`.\n+    pub const fn new() -> Self {\n+        Self {\n+            load: [0, 0, 0],\n+            last_update: 0,\n+        }\n+    }\n+}\n+\n+/// The global load average.\n+pub static LOAD_AVG: RwLock<LoadAverage> = RwLock::new(LoadAverage::new());\n+\n+/// Returns the calculated load average of the system.\n+pub fn get_loadavg() -> [u64; 3] {\n+    let mut load = LOAD_AVG.read().clone().load;\n+\n+    load[0] += FIXED_1 / 200;\n+    load[1] += FIXED_1 / 200;\n+    load[2] += FIXED_1 / 200;\n+\n+    load\n+}\n+\n+/// Returns the calculated load average of the system as floating point numbers.\n+pub fn get_loadavg_float() -> [f64; 3] {\n+    let load = get_loadavg();\n+\n+    [\n+        load_int(load[0]) as f64 + load_frac(load[0]) as f64 / 100.0,\n+        load_int(load[1]) as f64 + load_frac(load[1]) as f64 / 100.0,\n+        load_int(load[2]) as f64 + load_frac(load[2]) as f64 / 100.0,\n+    ]\n+}\n+\n+/// Updates the load average of the system.\n+pub fn update_loadavg((newload, _): (u64, u64)) {\n+    let jiffies = timer::Jiffies::elapsed().as_u64();\n+\n+    // Return if the load average was updated less than 5 seconds ago.\n+    if jiffies < LOAD_AVG.read().last_update + LOAD_FREQ {\n+        return;",
+          "body": "Most calls to `update_loadavg` will not do any real work.\r\n\r\n```rust\r\n    timer::register_callback(|| {\r\n        loadavg::update_loadavg(nr_queued_and_running());\r\n    });\r\n```\r\n\r\nBut every call to `update_loadavg` obtains data from the scheduler, which involves locking and iterating over every runqueues. So to improve efficiency, I suggest refactoring the interface of `update_loadavg` to take a function pointer so that `nr_queued_and_running` can be called lazily.\r\n\r\n"
+        },
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 72,
+          "diff_hunk": "@@ -0,0 +1,107 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/master/kernel/sched/loadavg.c>\n+\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// nr of bits of precision\n+pub const FSHIFT: u64 = 11;\n+/// 1.0 as fixed-point\n+pub const FIXED_1: u64 = 1 << FSHIFT;\n+/// 5 sec intervals\n+pub const LOAD_FREQ: u64 = 5 * TIMER_FREQ + 1;\n+/// 1/exp(5sec/1min) as fixed-point\n+pub const EXP_1: u64 = 1884;\n+/// 1/exp(5sec/5min)\n+pub const EXP_5: u64 = 2014;\n+/// 1/exp(5sec/15min)\n+pub const EXP_15: u64 = 2037;\n+\n+/// Load average of all CPU cores.\n+///\n+/// The load average is calculated as an exponential moving average of the load\n+/// over the last 1, 5, and 15 minutes.\n+#[derive(Clone)]\n+pub struct LoadAverage {\n+    load: [u64; 3],\n+    last_update: u64, // jiffies\n+}\n+\n+impl LoadAverage {\n+    /// Creates a new `LoadAverage`.\n+    pub const fn new() -> Self {\n+        Self {\n+            load: [0, 0, 0],\n+            last_update: 0,\n+        }\n+    }\n+}\n+\n+/// The global load average.\n+pub static LOAD_AVG: RwLock<LoadAverage> = RwLock::new(LoadAverage::new());\n+\n+/// Returns the calculated load average of the system.\n+pub fn get_loadavg() -> [u64; 3] {\n+    let mut load = LOAD_AVG.read().clone().load;\n+\n+    load[0] += FIXED_1 / 200;\n+    load[1] += FIXED_1 / 200;\n+    load[2] += FIXED_1 / 200;\n+\n+    load\n+}\n+\n+/// Returns the calculated load average of the system as floating point numbers.\n+pub fn get_loadavg_float() -> [f64; 3] {\n+    let load = get_loadavg();\n+\n+    [\n+        load_int(load[0]) as f64 + load_frac(load[0]) as f64 / 100.0,\n+        load_int(load[1]) as f64 + load_frac(load[1]) as f64 / 100.0,\n+        load_int(load[2]) as f64 + load_frac(load[2]) as f64 / 100.0,\n+    ]\n+}\n+\n+/// Updates the load average of the system.\n+pub fn update_loadavg((newload, _): (u64, u64)) {\n+    let jiffies = timer::Jiffies::elapsed().as_u64();\n+\n+    // Return if the load average was updated less than 5 seconds ago.\n+    if jiffies < LOAD_AVG.read().last_update + LOAD_FREQ {",
+          "body": "To make this fast path even faster, extract the filed `last_update` out of `LOAD_AVG` as an atomic variable so that you don't have to lock `LOAD_AVG` in order to read an integer."
+        }
+      ]
+    },
+    {
+      "reviewer": "Champii",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-24T12:48:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 52,
+          "diff_hunk": "@@ -0,0 +1,107 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/master/kernel/sched/loadavg.c>\n+\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// nr of bits of precision\n+pub const FSHIFT: u64 = 11;\n+/// 1.0 as fixed-point\n+pub const FIXED_1: u64 = 1 << FSHIFT;\n+/// 5 sec intervals\n+pub const LOAD_FREQ: u64 = 5 * TIMER_FREQ + 1;\n+/// 1/exp(5sec/1min) as fixed-point\n+pub const EXP_1: u64 = 1884;\n+/// 1/exp(5sec/5min)\n+pub const EXP_5: u64 = 2014;\n+/// 1/exp(5sec/15min)\n+pub const EXP_15: u64 = 2037;\n+\n+/// Load average of all CPU cores.\n+///\n+/// The load average is calculated as an exponential moving average of the load\n+/// over the last 1, 5, and 15 minutes.\n+#[derive(Clone)]\n+pub struct LoadAverage {\n+    load: [u64; 3],\n+    last_update: u64, // jiffies\n+}\n+\n+impl LoadAverage {\n+    /// Creates a new `LoadAverage`.\n+    pub const fn new() -> Self {\n+        Self {\n+            load: [0, 0, 0],\n+            last_update: 0,\n+        }\n+    }\n+}\n+\n+/// The global load average.\n+pub static LOAD_AVG: RwLock<LoadAverage> = RwLock::new(LoadAverage::new());\n+\n+/// Returns the calculated load average of the system.\n+pub fn get_loadavg() -> [u64; 3] {\n+    let mut load = LOAD_AVG.read().clone().load;\n+\n+    load[0] += FIXED_1 / 200;\n+    load[1] += FIXED_1 / 200;\n+    load[2] += FIXED_1 / 200;\n+\n+    load\n+}\n+\n+/// Returns the calculated load average of the system as floating point numbers.\n+pub fn get_loadavg_float() -> [f64; 3] {\n+    let load = get_loadavg();\n+\n+    [\n+        load_int(load[0]) as f64 + load_frac(load[0]) as f64 / 100.0,\n+        load_int(load[1]) as f64 + load_frac(load[1]) as f64 / 100.0,\n+        load_int(load[2]) as f64 + load_frac(load[2]) as f64 / 100.0,\n+    ]\n+}\n+\n+/// Updates the load average of the system.\n+pub fn update_loadavg((newload, _): (u64, u64)) {\n+    let jiffies = timer::Jiffies::elapsed().as_u64();\n+\n+    // Return if the load average was updated less than 5 seconds ago.\n+    if jiffies < LOAD_AVG.read().last_update + LOAD_FREQ {\n+        return;",
+          "body": "This is smart, I was worried about the efficiency of my implementation. Thank you :)"
+        }
+      ]
+    },
+    {
+      "reviewer": "Champii",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-24T13:42:59Z",
+      "body": "I successfully used `fixed` instead of the custom solution I implemented, but for unknown reasons it made the compilation failed in two completely different modules. \r\n\r\nI tried to reproduce a minimal case where this could happen but without success for now. We might want to look into that because I'm not super comfortable with just changing some unrelated code without understanding why this is happening.  \r\n\r\nIf you have any ideas I'm listening :)",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/fcntl.rs",
+          "line": 49,
+          "diff_hunk": "@@ -46,7 +46,7 @@ fn handle_getfd(fd: FileDesc, ctx: &Context) -> Result<SyscallReturn> {\n }\n \n fn handle_setfd(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> {\n-    let flags = if arg > u8::MAX.into() {\n+    let flags = if arg > u64::from(u8::MAX) {",
+          "body": "I had to specify the type here"
+        },
+        {
+          "path": "kernel/src/fs/utils/page_cache.rs",
+          "line": 377,
+          "diff_hunk": "@@ -374,7 +374,7 @@ impl PageCacheManager {\n \n         for (_, page) in pages\n             .iter_mut()\n-            .filter(|(idx, _)| page_idx_range.contains(idx))\n+            .filter(|(idx, _)| page_idx_range.contains(*idx))",
+          "body": "And here I had to dereference the usize"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-01T03:48:51Z",
+      "body": "The PR looks mostly good. Just a few minor issues. After fixing them, we will be good to merge it.",
+      "comments": [
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 70,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/46132e3/kernel/sched/loadavg.c>\n+\n+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};\n+\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// Fixed-point representation of the load average.\n+///\n+/// This is an equivalent of an u32 with 21 bits for the integer part and 11 bits for the fractional part.\n+pub type FixedPoint = fixed::types::U21F11;\n+\n+/// 5 sec intervals\n+const LOAD_FREQ: u64 = 5 * TIMER_FREQ + 1;\n+/// 1/exp(5sec/1min) as fixed-point\n+const EXP_1: FixedPoint = FixedPoint::from_bits(1884);\n+/// 1/exp(5sec/5min)\n+const EXP_5: FixedPoint = FixedPoint::from_bits(2014);\n+/// 1/exp(5sec/15min)\n+const EXP_15: FixedPoint = FixedPoint::from_bits(2037);\n+\n+/// Load average of all CPU cores.\n+///\n+/// The load average is calculated as an exponential moving average of the load\n+/// over the last 1, 5, and 15 minutes.\n+static LOAD_AVG: RwLock<[FixedPoint; 3]> = RwLock::new([FixedPoint::ZERO; 3]);\n+\n+/// Next time the load average will be updated (in jiffies).\n+static LOAD_AVG_NEXT_UPDATE: AtomicU64 = AtomicU64::new(0);\n+\n+/// Returns the calculated load average of the system.\n+pub fn get_loadavg() -> [FixedPoint; 3] {\n+    *LOAD_AVG.read()\n+}\n+\n+/// Updates the load average of the system.\n+///\n+/// This function should be called periodically to update the load average.\n+/// The `get_load` function should return the load (the number of queued tasks) of the system.\n+/// See `sched::stats::scheduler_stats::set_stats_from_scheduler()` for an example.\n+pub fn update_loadavg<F>(get_load: F)\n+where\n+    F: Fn() -> u32,\n+{\n+    let jiffies = timer::Jiffies::elapsed().as_u64();\n+\n+    // Return if the load average was updated less than 5 seconds ago.\n+    if jiffies < LOAD_AVG_NEXT_UPDATE.load(Relaxed) {\n+        return;\n+    }\n+\n+    // Update the next time the load average will be updated (now + 5sec)\n+    LOAD_AVG_NEXT_UPDATE.store(jiffies + LOAD_FREQ, Relaxed);\n+\n+    // Get the fixed-point representation of the load\n+    let new_load = FixedPoint::from_num(get_load());\n+\n+    let mut load = LOAD_AVG.write();\n+\n+    // Calculate the new load average\n+    load[0] = calc_loadavg(load[0], EXP_1, new_load);\n+    load[1] = calc_loadavg(load[1], EXP_5, new_load);\n+    load[2] = calc_loadavg(load[2], EXP_15, new_load);\n+}\n+\n+// Taken from <https://github.com/torvalds/linux/blob/46132e3/include/linux/sched/loadavg.h>\n+fn calc_loadavg(actual_load: FixedPoint, exp: FixedPoint, new_load: FixedPoint) -> FixedPoint {",
+          "body": "Rename `actual_load` to `old_load`, which is aligned with the new `new_load`."
+        },
+        {
+          "path": "kernel/Cargo.toml",
+          "line": 63,
+          "diff_hunk": "@@ -58,6 +58,8 @@ inherit-methods-macro = { git = \"https://github.com/asterinas/inherit-methods-ma\n getset = \"0.1.2\"\n takeable = \"0.2.2\"\n cfg-if = \"1.0\"\n+# Fixed point numbers\n+fixed = \"1.28.0\"",
+          "body": "Add a TODO here.\r\n\r\n```rust\r\n# Fixed point numbers\r\n# TODO: fork this crate to rewrite all the (unnecessary) unsafe usage\r\nfixed = \"1.28.0\"\r\n```"
+        },
+        {
+          "path": "kernel/src/sched/stats/loadavg.rs",
+          "line": 69,
+          "diff_hunk": "@@ -0,0 +1,72 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module implements the CPU load average calculation.\n+//!\n+//! Reference: <https://github.com/torvalds/linux/blob/46132e3/kernel/sched/loadavg.c>\n+\n+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};\n+\n+use ostd::{arch::timer::TIMER_FREQ, sync::RwLock, timer};\n+\n+/// Fixed-point representation of the load average.\n+///\n+/// This is an equivalent of an u32 with 21 bits for the integer part and 11 bits for the fractional part.\n+pub type FixedPoint = fixed::types::U21F11;\n+\n+/// 5 sec intervals\n+const LOAD_FREQ: u64 = 5 * TIMER_FREQ + 1;\n+/// 1/exp(5sec/1min) as fixed-point\n+const EXP_1: FixedPoint = FixedPoint::from_bits(1884);\n+/// 1/exp(5sec/5min)\n+const EXP_5: FixedPoint = FixedPoint::from_bits(2014);\n+/// 1/exp(5sec/15min)\n+const EXP_15: FixedPoint = FixedPoint::from_bits(2037);\n+\n+/// Load average of all CPU cores.\n+///\n+/// The load average is calculated as an exponential moving average of the load\n+/// over the last 1, 5, and 15 minutes.\n+static LOAD_AVG: RwLock<[FixedPoint; 3]> = RwLock::new([FixedPoint::ZERO; 3]);\n+\n+/// Next time the load average will be updated (in jiffies).\n+static LOAD_AVG_NEXT_UPDATE: AtomicU64 = AtomicU64::new(0);\n+\n+/// Returns the calculated load average of the system.\n+pub fn get_loadavg() -> [FixedPoint; 3] {\n+    *LOAD_AVG.read()\n+}\n+\n+/// Updates the load average of the system.\n+///\n+/// This function should be called periodically to update the load average.\n+/// The `get_load` function should return the load (the number of queued tasks) of the system.\n+/// See `sched::stats::scheduler_stats::set_stats_from_scheduler()` for an example.\n+pub fn update_loadavg<F>(get_load: F)\n+where\n+    F: Fn() -> u32,\n+{\n+    let jiffies = timer::Jiffies::elapsed().as_u64();\n+\n+    // Return if the load average was updated less than 5 seconds ago.\n+    if jiffies < LOAD_AVG_NEXT_UPDATE.load(Relaxed) {\n+        return;\n+    }\n+\n+    // Update the next time the load average will be updated (now + 5sec)\n+    LOAD_AVG_NEXT_UPDATE.store(jiffies + LOAD_FREQ, Relaxed);\n+\n+    // Get the fixed-point representation of the load\n+    let new_load = FixedPoint::from_num(get_load());\n+\n+    let mut load = LOAD_AVG.write();\n+\n+    // Calculate the new load average\n+    load[0] = calc_loadavg(load[0], EXP_1, new_load);\n+    load[1] = calc_loadavg(load[1], EXP_5, new_load);\n+    load[2] = calc_loadavg(load[2], EXP_15, new_load);\n+}\n+\n+// Taken from <https://github.com/torvalds/linux/blob/46132e3/include/linux/sched/loadavg.h>",
+          "body": "Please remove this comment. The code below is to calculate the sliding window averages; it is not unique to Linux. And the code is definitely different from that of Linux. So we are not copying or taking code from Linux here.\r\n\r\nAs the GPL license of Linux is incompatible with the MPL license of Asterinas, we are not allowed to _take_ or _copy_ code from Linux. Instead we should _learn_ or _steal_ ideas from Linux."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-05T03:46:17Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

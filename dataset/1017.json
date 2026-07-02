@@ -1,0 +1,288 @@
+{
+  "number": 1017,
+  "title": "Decouple `Vmo` from `VmMapping`",
+  "url": "https://github.com/asterinas/asterinas/pull/1017",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2024-07-03T08:23:21Z",
+  "merged_at": "2024-08-16T02:45:16Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T07:31:46Z",
+      "body": "This PR is generally in good shape for me! I appreciate you splitting your PR into atomic commits！",
+      "comments": [
+        {
+          "path": "ostd/src/mm/frame/mod.rs",
+          "line": 88,
+          "diff_hunk": "@@ -79,6 +82,13 @@ impl Frame {\n             core::ptr::copy_nonoverlapping(src.as_ptr(), self.as_mut_ptr(), self.size());\n         }\n     }\n+\n+    /// Creates a new `Frame` and initializes it with the contents of the `src`.\n+    pub fn new_from(src: &Frame) -> Result<Frame> {\n+        let new_frame = FrameAllocOptions::new(1).alloc_single()?;",
+          "body": "Since the allocated frame will be initialized at once, setting the frame uninit may be more efficient. This avoids filling the new frame with zero.\r\n```rust\r\nlet new_frame = FrameAllocOptions::new(1).uninit(true).alloc_single()?\r\n```"
+        },
+        {
+          "path": "ostd/src/mm/space.rs",
+          "line": 184,
+          "diff_hunk": "@@ -158,6 +159,46 @@ impl VmSpace {\n         })\n     }\n \n+    /// Performs COW(Copy-on-Write) at the input `vaddr`.\n+    ///\n+    /// The input `vaddr` is required to be `PAGE_SIZE` aligned, and must in user space.\n+    /// If there is already a page mapped in `vaddr` with write property, this method will\n+    /// do nothing.\n+    pub fn cow_at(&self, vaddr: Vaddr) -> Result<()> {\n+        debug_assert!(vaddr % PAGE_SIZE == 0);\n+\n+        // The actual user space implementation should be responsible\n+        // for providing mechanism to treat the 0 virtual address.\n+        if !(0..MAX_USERSPACE_VADDR).contains(&vaddr) {\n+            return Err(Error::AccessDenied);\n+        }\n+\n+        let mut cursor = self.pt.cursor_mut(&(vaddr..vaddr + PAGE_SIZE))?;\n+        if let super::page_table::PageTableQueryResult::Mapped {\n+            va: _,\n+            page,\n+            mut prop,\n+        } = cursor.query().unwrap()\n+        {\n+            let new_frame = Frame::new_from(&Frame::try_from(page).unwrap())?;\n+            if prop.flags & PageFlags::W == PageFlags::W {",
+          "body": "Use `if prop.flags.contains(PageFlags::W)` instead. "
+        },
+        {
+          "path": "kernel/aster-nix/src/process/clone.rs",
+          "line": 338,
+          "diff_hunk": "@@ -336,7 +335,7 @@ fn clone_child_settid(\n     clone_flags: CloneFlags,\n ) -> Result<()> {\n     if clone_flags.contains(CloneFlags::CLONE_CHILD_SETTID) {\n-        child_root_vmar.write_val(child_tidptr, &child_tid)?;\n+        write_val_to_user(child_tidptr, &child_tid)?;",
+          "body": "This statement will write `child_tid` to the address space of child process, since the page table of child process is never activated here, how can `write_val_to_user` be used here?"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/init_stack/mod.rs",
+          "line": 146,
+          "diff_hunk": "@@ -114,25 +129,29 @@ impl InitStack {\n         };\n         let initial_top = MAX_USERSPACE_VADDR - PAGE_SIZE * nr_pages_padding;\n         let max_size = INIT_STACK_SIZE;\n+\n+        let vmo = {\n+            let vmo_options = VmoOptions::<Rights>::new(max_size);\n+            vmo_options.alloc().unwrap()\n+        };\n         Self {\n             initial_top,\n             max_size,\n             pos: Arc::new(AtomicUsize::new(initial_top)),\n+            vmo,\n         }\n     }\n \n     /// Init and map the vmo for init stack\n     pub(super) fn alloc_and_map_vmo(&self, root_vmar: &Vmar<Full>) -> Result<()> {",
+          "body": "This function need to be renamed. Since it does not alloc vmo now."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/init_stack/mod.rs",
+          "line": 225,
+          "diff_hunk": "@@ -194,10 +214,11 @@ impl InitStack {\n /// A writer to initialize the content of an `InitStack`.\n pub struct InitStackWriter<'a> {\n     pos: Arc<AtomicUsize>,\n-    vmar: &'a Vmar<Full>,\n+    vmo: &'a Vmo,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n     auxvec: AuxVec,\n+    offset: usize,\n }",
+          "body": "The offset is somewhat hard to understand, can you merge `pos` and `offset` into one field? Or add some doc to explain which is offset."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/mod.rs",
+          "line": 121,
+          "diff_hunk": "@@ -112,7 +112,12 @@ impl ProcessVm {\n     /// Returns a reader for reading contents from\n     /// the `InitStack`.\n     pub fn init_stack_reader(&self) -> InitStackReader {\n-        self.init_stack.reader(&self.root_vmar)\n+        self.init_stack.reader()\n+    }\n+\n+    /// Returns the top address of the user stack.\n+    pub fn user_stack_top(&self) -> Vaddr {\n+        self.init_stack.user_stack_top()\n     }",
+          "body": "Is this method used anywhere?"
+        },
+        {
+          "path": "kernel/aster-nix/src/vdso.rs",
+          "line": 335,
+          "diff_hunk": "@@ -329,7 +332,7 @@ pub(super) fn init() {\n     coarse_instant_timer.set_timeout(Timeout::After(Duration::from_millis(100)));\n }\n \n-/// Return the VDSO vmo.\n+/// Return the VDSO VMO.",
+          "body": "Return -> Returns"
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 89,
+          "diff_hunk": "@@ -71,46 +74,53 @@ impl Interval<usize> for Arc<VmMapping> {\n }\n \n impl VmMapping {\n+    pub fn enlarge(&self, extra_size: usize) {",
+          "body": "Is this method used in some place?"
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 231,
+          "diff_hunk": "@@ -227,31 +200,60 @@ impl VmMapping {\n         self.inner.lock().is_destroyed\n     }\n \n+    /// Returns whether the mapping is a shared mapping.\n+    pub fn is_shared(&self) -> bool {\n+        self.is_shared\n+    }\n+\n     pub fn handle_page_fault(\n         &self,\n         page_fault_addr: Vaddr,\n         not_present: bool,\n         write: bool,\n     ) -> Result<()> {\n-        let vmo_offset = self.vmo_offset() + page_fault_addr - self.map_to_addr();\n-        if vmo_offset >= self.vmo.size() {\n-            return_errno_with_message!(Errno::EACCES, \"page fault addr is not backed up by a vmo\");\n-        }\n-        let page_idx = vmo_offset / PAGE_SIZE;\n-        if write {\n-            self.vmo.check_rights(Rights::WRITE)?;\n-        } else {\n-            self.vmo.check_rights(Rights::READ)?;\n-        }\n-\n         let required_perm = if write { VmPerms::WRITE } else { VmPerms::READ };\n         self.check_perms(&required_perm)?;\n \n-        let frame = self.vmo.get_committed_frame(page_idx, write)?;\n+        if !self.is_shared && write && !not_present {\n+            // Perform COW at page table.\n+            let root_vmar = self.parent.upgrade().unwrap();\n+            root_vmar\n+                .vm_space()\n+                .cow_at(page_fault_addr.align_down(PAGE_SIZE))?;",
+          "body": "Why do cow at `VmSpace` instead of just allocating a new frame, copy content, and map it? I thought `VmSpace` should deal with the cow logic with page table in `map` and `protect` methods, instead of adding a separate `cow_at` method.\r\n\r\nBTW, since the VmSpace API is under refactoring, we can look at the new API before doing change on `cow_at`."
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 244,
+          "diff_hunk": "@@ -227,31 +200,60 @@ impl VmMapping {\n         self.inner.lock().is_destroyed\n     }\n \n+    /// Returns whether the mapping is a shared mapping.\n+    pub fn is_shared(&self) -> bool {\n+        self.is_shared\n+    }\n+\n     pub fn handle_page_fault(\n         &self,\n         page_fault_addr: Vaddr,\n         not_present: bool,\n         write: bool,\n     ) -> Result<()> {\n-        let vmo_offset = self.vmo_offset() + page_fault_addr - self.map_to_addr();\n-        if vmo_offset >= self.vmo.size() {\n-            return_errno_with_message!(Errno::EACCES, \"page fault addr is not backed up by a vmo\");\n-        }\n-        let page_idx = vmo_offset / PAGE_SIZE;\n-        if write {\n-            self.vmo.check_rights(Rights::WRITE)?;\n-        } else {\n-            self.vmo.check_rights(Rights::READ)?;\n-        }\n-\n         let required_perm = if write { VmPerms::WRITE } else { VmPerms::READ };\n         self.check_perms(&required_perm)?;\n \n-        let frame = self.vmo.get_committed_frame(page_idx, write)?;\n+        if !self.is_shared && write && !not_present {\n+            // Perform COW at page table.\n+            let root_vmar = self.parent.upgrade().unwrap();\n+            root_vmar\n+                .vm_space()\n+                .cow_at(page_fault_addr.align_down(PAGE_SIZE))?;\n+            return Ok(());\n+        }\n+\n+        let vmo_offset = self.vmo_offset() + page_fault_addr - self.map_to_addr();\n+        let page_idx = vmo_offset / PAGE_SIZE;\n \n-        // If read access to cow vmo triggers page fault, the map should be readonly.\n+        // If read access to private mapping triggers page fault, the map should be readonly.\n         // If user next tries to write to the frame, another page fault will be triggered.\n-        let is_readonly = self.vmo.is_cow_vmo() && !write;\n+        let mut is_readonly = !self.is_shared && !write;\n+\n+        let frame = if let Some(vmo) = &self.vmo {\n+            if let Ok(page) = vmo.get_committed_frame(page_idx) {\n+                if !self.is_shared && write {\n+                    // Perform COW directly.\n+                    Frame::new_from(&page)?\n+                } else {\n+                    // Need COW later if the mapping is not shared.\n+                    page\n+                }\n+            } else if !self.is_shared {\n+                // The page index is outside the VMO. This is only allowed in private mapping.\n+                is_readonly = false;",
+          "body": "Why set is_readonly as false here? This violates the above comments\r\n```rust\r\n// If read access to private mapping triggers page fault, \r\n// the map should be readonly.\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 637,
+          "diff_hunk": "@@ -677,10 +646,26 @@ impl<R1, R2> VmarMapOptions<R1, R2> {\n     ///  2. Mappings are not allowed to overlap by default. As a result,\n     ///     oversized mappings can serve as a placeholder to prevent future\n     ///     mappings from occupying some particular address ranges accidentally.\n+    pub fn vmo(mut self, vmo: Vmo<R2>) -> Self {\n+        self.vmo = Some(vmo);\n+\n+        self\n+    }\n+\n+    /// Sets the offset of the first memory page in the VMO that is to be\n+    /// mapped into the VMAR.\n     ///\n-    /// The default value is the size of the VMO.\n-    pub fn size(mut self, size: usize) -> Self {\n-        self.size = size;\n+    /// The offset must be page-aligned and within the VMO.\n+    ///\n+    /// The default value is zero.\n+    pub fn vmo_offset(mut self, offset: usize) -> Self {\n+        self.vmo_offset = offset;\n+        self\n+    }\n+\n+    /// Sets the access limit offset for the binding VMO.\n+    pub fn vmo_limit(mut self, limit: usize) -> Self {",
+          "body": "Is there any example why `vmo_limit` needs to be set? I do not see any usage in this commit."
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/dyn_cap.rs",
+          "line": 91,
+          "diff_hunk": "@@ -137,6 +79,29 @@ impl Vmo<Rights> {\n         Ok(Self(self.0.clone(), self.1))\n     }\n \n+    /// Creates a new VMO that replicates the original capability, initially representing\n+    /// the same physical pages. Subsequently.\n+    /// Changes to the permissions and commits/replacements of internal pages in the original VMO\n+    /// and the new VMO will not affect each other.\n+    ///\n+    /// # Access rights\n+    ///\n+    /// The method requires the Dup right.\n+    pub fn dup_independent(&self) -> Result<Self> {\n+        self.check_rights(Rights::DUP)?;",
+          "body": "Should this method check the `WRITE` right? Dup an independent read-only Vmo seems meaningless because `commit` and `replace` all require the WRITE right."
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 442,
+          "diff_hunk": "@@ -610,24 +436,25 @@ impl Vmo_ {\n         Ok(())\n     }\n \n-    /// Determine whether a page is committed.\n+    /// Determines whether a page is committed.\n     pub fn is_page_committed(&self, page_idx: usize) -> bool {\n-        self.pages.with(|pages, size| {\n-            pages\n-                .load((page_idx + self.page_idx_offset) as u64)\n-                .is_some()\n-        })\n+        self.pages\n+            .with(|pages, size| pages.load(page_idx as u64).is_some())",
+          "body": "If the variable `size` is never used, you can use an underscore instead, like `with(|pages, _|`. You can also check other code."
+        },
+        {
+          "path": "ostd/Cargo.toml",
+          "line": 19,
+          "diff_hunk": "@@ -16,7 +16,7 @@ buddy_system_allocator = \"0.9.0\"\n cfg-if = \"1.0\"\n gimli = { version = \"0.28\", default-features = false, features = [\"read-core\"] }\n inherit-methods-macro = { git = \"https://github.com/asterinas/inherit-methods-macro\", rev = \"98f7e3e\" }\n-xarray = { git = \"https://github.com/asterinas/xarray\", rev = \"72a4067\" }\n+xarray = { git = \"https://github.com/asterinas/xarray\", rev = \"1dad5d9\" }",
+          "body": "Remember to also upgrade new version of xarray to `crates.io`, if you do any modification on xarray, since published ostd only relies on xarray on crates.io."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/heap.rs",
+          "line": 46,
+          "diff_hunk": "@@ -40,17 +36,12 @@ impl Heap {\n \n     /// Inits and maps the heap Vmo\n     pub(super) fn alloc_and_map_vmo(&self, root_vmar: &Vmar<Full>) -> Result<()> {\n-        let heap_vmo = {\n-            let vmo_options = VmoOptions::<Rights>::new(0).flags(VmoFlags::RESIZABLE);\n-            vmo_options.alloc()?\n-        };\n         let vmar_map_options = {\n             let perms = VmPerms::READ | VmPerms::WRITE;\n             root_vmar\n-                .new_map(heap_vmo, perms)\n+                .new_map(PAGE_SIZE, perms)",
+          "body": "Why PAGE_SIZE is used here? Is it the minimal heap size used by Linux? Can a size 0 be used here? "
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/heap.rs",
+          "line": 73,
+          "diff_hunk": "@@ -72,18 +63,23 @@ impl Heap {\n                     // FIXME: should we allow shrink current user heap?\n                     return Ok(current_heap_end);\n                 }\n+                let old_size = (current_heap_end - self.base).align_up(PAGE_SIZE);\n                 let new_size = (new_heap_end - self.base).align_up(PAGE_SIZE);\n-                let heap_mapping = root_vmar.get_vm_mapping(USER_HEAP_BASE)?;\n-                let heap_vmo = heap_mapping.vmo();\n-                heap_vmo.resize(new_size)?;\n+\n+                // FIXME: Our current implementation of mapping resize cannot move\n+                // existing mappings within the new range, which may cause the resize\n+                // operation to fail. Therefore, if there are already mappings within\n+                // the heap expansion range, the brk operation will fail.\n+                root_vmar.resize_mapping(self.base, old_size, new_size)?;",
+          "body": "Why `resize_mapping` will accept a parameter as `old_size`, the vmar should stores the size of existing mappings ,right?"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/heap.rs",
+          "line": 69,
+          "diff_hunk": "@@ -72,18 +63,23 @@ impl Heap {\n                     // FIXME: should we allow shrink current user heap?\n                     return Ok(current_heap_end);\n                 }\n+                let old_size = (current_heap_end - self.base).align_up(PAGE_SIZE);\n                 let new_size = (new_heap_end - self.base).align_up(PAGE_SIZE);\n-                let heap_mapping = root_vmar.get_vm_mapping(USER_HEAP_BASE)?;\n-                let heap_vmo = heap_mapping.vmo();\n-                heap_vmo.resize(new_size)?;\n+\n+                // FIXME: Our current implementation of mapping resize cannot move",
+          "body": "Just a reminder: This problem in this FIXME is severe since our heap is in rather low address. If the user maps some big files, this heap area may be used. So it should be fixed soon."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/program_loader/elf/load_elf.rs",
+          "line": 350,
+          "diff_hunk": "@@ -342,17 +296,60 @@ fn init_segment_vmo(program_header: &ProgramHeader64, elf_file: &Dentry) -> Resu\n     // Head padding.\n     let page_offset = file_offset % PAGE_SIZE;\n     if page_offset != 0 {\n-        let buffer = vec![0u8; page_offset];\n-        segment_vmo.write_bytes(0, &buffer)?;\n+        let new_frame = {\n+            let head_frame = segment_vmo.commit_page(segment_offset)?;\n+            let new_frame = Frame::new_from(&head_frame)?;\n+\n+            let buffer = vec![0u8; page_offset];\n+            new_frame.write_bytes(0, &buffer).unwrap();\n+            new_frame\n+        };\n+        let head_idx = segment_offset / PAGE_SIZE;\n+        segment_vmo.replace(new_frame, head_idx)?;\n     }\n+\n     // Tail padding.\n-    let segment_vmo_size = segment_vmo.size();\n     let tail_padding_offset = program_header.file_size as usize + page_offset;\n-    if segment_vmo_size > tail_padding_offset {\n-        let buffer = vec![0u8; (segment_vmo_size - tail_padding_offset) % PAGE_SIZE];\n-        segment_vmo.write_bytes(tail_padding_offset, &buffer)?;\n+    if segment_size > tail_padding_offset {\n+        let new_frame = {\n+            let tail_frame = segment_vmo.commit_page(segment_offset + tail_padding_offset)?;\n+            let new_frame = Frame::new_from(&tail_frame)?;\n+\n+            let buffer = vec![0u8; (segment_size - tail_padding_offset) % PAGE_SIZE];\n+            new_frame\n+                .write_bytes(tail_padding_offset % PAGE_SIZE, &buffer)\n+                .unwrap();\n+            new_frame\n+        };\n+\n+        let tail_idx = (segment_offset + tail_padding_offset) / PAGE_SIZE;\n+        segment_vmo.replace(new_frame, tail_idx).unwrap();\n     }\n-    Ok((segment_vmo.to_dyn(), anonymous_map_size))\n+\n+    let perms = parse_segment_perm(program_header.flags);\n+    let mut vm_map_options = root_vmar\n+        .new_map(segment_size, perms)?\n+        .vmo(segment_vmo)\n+        .vmo_offset(segment_offset)\n+        .can_overwrite(true);\n+    let offset = base_addr + (program_header.virtual_addr as Vaddr).align_down(PAGE_SIZE);\n+    vm_map_options = vm_map_options.offset(offset);\n+    let map_addr = vm_map_options.build()?;\n+\n+    let anonymous_map_size: usize = if total_map_size > segment_size {\n+        total_map_size - segment_size\n+    } else {\n+        0\n+    };\n+\n+    if anonymous_map_size > 0 {\n+        let mut anonymous_map_options = root_vmar\n+            .new_map(anonymous_map_size, perms)?\n+            .can_overwrite(true);\n+        anonymous_map_options = anonymous_map_options.offset(offset + segment_size);\n+        let anonymous_map_addr = anonymous_map_options.build()?;",
+          "body": "The `anonymous_map_addr` is never used, so don't need to define the variable."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-05T08:07:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 244,
+          "diff_hunk": "@@ -227,31 +200,60 @@ impl VmMapping {\n         self.inner.lock().is_destroyed\n     }\n \n+    /// Returns whether the mapping is a shared mapping.\n+    pub fn is_shared(&self) -> bool {\n+        self.is_shared\n+    }\n+\n     pub fn handle_page_fault(\n         &self,\n         page_fault_addr: Vaddr,\n         not_present: bool,\n         write: bool,\n     ) -> Result<()> {\n-        let vmo_offset = self.vmo_offset() + page_fault_addr - self.map_to_addr();\n-        if vmo_offset >= self.vmo.size() {\n-            return_errno_with_message!(Errno::EACCES, \"page fault addr is not backed up by a vmo\");\n-        }\n-        let page_idx = vmo_offset / PAGE_SIZE;\n-        if write {\n-            self.vmo.check_rights(Rights::WRITE)?;\n-        } else {\n-            self.vmo.check_rights(Rights::READ)?;\n-        }\n-\n         let required_perm = if write { VmPerms::WRITE } else { VmPerms::READ };\n         self.check_perms(&required_perm)?;\n \n-        let frame = self.vmo.get_committed_frame(page_idx, write)?;\n+        if !self.is_shared && write && !not_present {\n+            // Perform COW at page table.\n+            let root_vmar = self.parent.upgrade().unwrap();\n+            root_vmar\n+                .vm_space()\n+                .cow_at(page_fault_addr.align_down(PAGE_SIZE))?;\n+            return Ok(());\n+        }\n+\n+        let vmo_offset = self.vmo_offset() + page_fault_addr - self.map_to_addr();\n+        let page_idx = vmo_offset / PAGE_SIZE;\n \n-        // If read access to cow vmo triggers page fault, the map should be readonly.\n+        // If read access to private mapping triggers page fault, the map should be readonly.\n         // If user next tries to write to the frame, another page fault will be triggered.\n-        let is_readonly = self.vmo.is_cow_vmo() && !write;\n+        let mut is_readonly = !self.is_shared && !write;\n+\n+        let frame = if let Some(vmo) = &self.vmo {\n+            if let Ok(page) = vmo.get_committed_frame(page_idx) {\n+                if !self.is_shared && write {\n+                    // Perform COW directly.\n+                    Frame::new_from(&page)?\n+                } else {\n+                    // Need COW later if the mapping is not shared.\n+                    page\n+                }\n+            } else if !self.is_shared {\n+                // The page index is outside the VMO. This is only allowed in private mapping.\n+                is_readonly = false;",
+          "body": "Currently, only reading the private and filebacked mapping need to map with read-only flag here. The reason is that:\r\nIf a private anonymous mapping commit a page into the page table for reading and you map it with read-only, later you write it ——\r\n- If this process does not perform `fork` between the reading and writing, then this page will actually only be used in this process (its parents will not own this page, otherwise the process does not need to map it), so why need to set the page read-only at first and do an additional copy-on-write？\r\n- If this process performs `fork` between the reading and writing, then the page will be set to read-only during `fork`, so there is also no need to set read-only at first.\r\n\r\nIf the page index is outside the VMO, we can treat it as private anounymous mapping, so here set `is_readonly` as false here.\r\n\r\nThe comments are out-of-date, I will update the comments above."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-08T02:25:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/heap.rs",
+          "line": 73,
+          "diff_hunk": "@@ -72,18 +63,23 @@ impl Heap {\n                     // FIXME: should we allow shrink current user heap?\n                     return Ok(current_heap_end);\n                 }\n+                let old_size = (current_heap_end - self.base).align_up(PAGE_SIZE);\n                 let new_size = (new_heap_end - self.base).align_up(PAGE_SIZE);\n-                let heap_mapping = root_vmar.get_vm_mapping(USER_HEAP_BASE)?;\n-                let heap_vmo = heap_mapping.vmo();\n-                heap_vmo.resize(new_size)?;\n+\n+                // FIXME: Our current implementation of mapping resize cannot move\n+                // existing mappings within the new range, which may cause the resize\n+                // operation to fail. Therefore, if there are already mappings within\n+                // the heap expansion range, the brk operation will fail.\n+                root_vmar.resize_mapping(self.base, old_size, new_size)?;",
+          "body": "Because the `map_addr` parameter may be not a `map_addr` of a `VmMapping`. \r\ne.g. We have a VmMapping 0x1000-0x3000, and then protect 0x1000-0x2000 to split this mapping into `0x1000-0x2000` and `0x2000-0x3000`. Now we can still invoke `resize_mapping` with parameters 0x1500(map_addr), 0x1500(old_size),  0x2000(new_size), which will resize the second mapping to `0x2000-0x3500`. `mremap` syscall can do this and since we may use `resize_mapping` to implement `mremap`, I think we should keep such parameters."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-22T09:55:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/init_stack/mod.rs",
+          "line": 390,
+          "diff_hunk": "@@ -349,30 +371,32 @@ fn generate_random_for_aux_vec() -> [u8; 16] {\n /// A reader to parse the content of an `InitStack`.\n pub struct InitStackReader<'a> {\n     base: Vaddr,\n-    vmar: &'a Vmar<Full>,\n+    vmo: &'a Vmo,\n+    /// The mapping address of the `InitStack`.\n+    map_addr: usize,\n }\n \n impl<'a> InitStackReader<'a> {\n     /// Read argc from the process init stack\n     pub fn argc(&self) -> Result<u64> {\n         let stack_base = self.user_stack_top();\n-        Ok(self.vmar.read_val(stack_base)?)\n+        Ok(self.vmo.read_val(stack_base - self.map_addr)?)\n     }\n \n     /// Read argv from the process init stack\n     pub fn argv(&self) -> Result<Vec<CString>> {\n         let argc = self.argc()? as usize;\n-        // base = stack bottom + the size of argc\n-        let base = self.user_stack_top() + 8;\n+        // vmo_base = stack bottom + the size of argc\n+        let vmo_base = self.user_stack_top() + 8 - self.map_addr;",
+          "body": "So the documentation of the `user_stack_top` function is truely misleading. I suggest removing it and use `self.pos()` here. It is also not \"stack bottom\". The absolutely understandable version should be:\r\n\r\n```rust\r\n// The offset of the inital stack position in Vmo is:\r\n// initial stack position + the size of `argc` in memory - Vmo mapping offset\r\nlet offset_of_pos_in_vmo = self.pos() + 8 - self.map_addr\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-23T02:12:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/init_stack/mod.rs",
+          "line": 390,
+          "diff_hunk": "@@ -349,30 +371,32 @@ fn generate_random_for_aux_vec() -> [u8; 16] {\n /// A reader to parse the content of an `InitStack`.\n pub struct InitStackReader<'a> {\n     base: Vaddr,\n-    vmar: &'a Vmar<Full>,\n+    vmo: &'a Vmo,\n+    /// The mapping address of the `InitStack`.\n+    map_addr: usize,\n }\n \n impl<'a> InitStackReader<'a> {\n     /// Read argc from the process init stack\n     pub fn argc(&self) -> Result<u64> {\n         let stack_base = self.user_stack_top();\n-        Ok(self.vmar.read_val(stack_base)?)\n+        Ok(self.vmo.read_val(stack_base - self.map_addr)?)\n     }\n \n     /// Read argv from the process init stack\n     pub fn argv(&self) -> Result<Vec<CString>> {\n         let argc = self.argc()? as usize;\n-        // base = stack bottom + the size of argc\n-        let base = self.user_stack_top() + 8;\n+        // vmo_base = stack bottom + the size of argc\n+        let vmo_base = self.user_stack_top() + 8 - self.map_addr;",
+          "body": "The `user_stack_top` here is the method in `InitStackReader` instead of the one in `InitStack`. After initialization, the bottom of the init stack is equal to the top of the user stack. Current documents are indeed ambiguous and I will refine them."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-23T02:17:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 231,
+          "diff_hunk": "@@ -227,31 +200,60 @@ impl VmMapping {\n         self.inner.lock().is_destroyed\n     }\n \n+    /// Returns whether the mapping is a shared mapping.\n+    pub fn is_shared(&self) -> bool {\n+        self.is_shared\n+    }\n+\n     pub fn handle_page_fault(\n         &self,\n         page_fault_addr: Vaddr,\n         not_present: bool,\n         write: bool,\n     ) -> Result<()> {\n-        let vmo_offset = self.vmo_offset() + page_fault_addr - self.map_to_addr();\n-        if vmo_offset >= self.vmo.size() {\n-            return_errno_with_message!(Errno::EACCES, \"page fault addr is not backed up by a vmo\");\n-        }\n-        let page_idx = vmo_offset / PAGE_SIZE;\n-        if write {\n-            self.vmo.check_rights(Rights::WRITE)?;\n-        } else {\n-            self.vmo.check_rights(Rights::READ)?;\n-        }\n-\n         let required_perm = if write { VmPerms::WRITE } else { VmPerms::READ };\n         self.check_perms(&required_perm)?;\n \n-        let frame = self.vmo.get_committed_frame(page_idx, write)?;\n+        if !self.is_shared && write && !not_present {\n+            // Perform COW at page table.\n+            let root_vmar = self.parent.upgrade().unwrap();\n+            root_vmar\n+                .vm_space()\n+                .cow_at(page_fault_addr.align_down(PAGE_SIZE))?;",
+          "body": "The current version with new API looks good to me!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-24T08:11:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/util/mod.rs",
+          "line": 108,
+          "diff_hunk": "@@ -106,39 +105,32 @@ pub fn write_val_to_user<T: Pod>(dest: Vaddr, val: &T) -> Result<()> {\n /// the `do_strncpy_from_user` function in Linux kernel.\n /// The original Linux implementation can be found at:\n /// <https://elixir.bootlin.com/linux/v6.0.9/source/lib/strncpy_from_user.c#L28>\n-pub fn read_cstring_from_user(addr: Vaddr, max_len: usize) -> Result<CString> {\n-    let current = current!();\n-    let vmar = current.root_vmar();\n-    read_cstring_from_vmar(vmar, addr, max_len)\n-}\n-\n-/// Read CString from `vmar`. If possible, use `read_cstring_from_user` instead.\n-pub fn read_cstring_from_vmar(vmar: &Vmar<Full>, addr: Vaddr, max_len: usize) -> Result<CString> {\n+pub fn read_cstring_from_user(vaddr: Vaddr, max_len: usize) -> Result<CString> {",
+          "body": "Excellent job here! All syscalls who invoke `read_cstring_from_user()` will gain great performance improvement through this revision. (Most are fs-related such as `sys_openat`, `sys_stat`, `sys_truncate`, `sys_mount`).\r\nTake our benchmarks in CI as examples, lmbench-open (~2.9ms -> ~1.6ms), lmbench-stat (~2.3ms -> ~1.0ms)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-08T16:12:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/frame/mod.rs",
+          "line": 85,
+          "diff_hunk": "@@ -77,6 +80,13 @@ impl Frame {\n             core::ptr::copy_nonoverlapping(src.as_ptr(), self.as_mut_ptr(), self.size());\n         }\n     }\n+\n+    /// Creates a new `Frame` and initializes it with the contents of the `src`.\n+    pub fn new_from(src: &Frame) -> Result<Frame> {",
+          "body": "Choose the verb in a method name carefully to indicate the cost of the method. For example, the verbs `new`, `set`, or `get` will give the user an impression that the method is light-weight or cheap. Using such methods should not lead to performance problems in general. On the other hand, if one sees the verb `build`, `fetch`, or `acquire`, these names should ring a bell to her about the performance consequence.\r\n\r\nFurthermore, this method is provided out of convenience. But we want to keep `ostd` minimal. So it is debatable whether this method should be added in the first place.\r\n\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/util/mod.rs",
+          "line": 115,
+          "diff_hunk": "@@ -106,39 +105,32 @@ pub fn write_val_to_user<T: Pod>(dest: Vaddr, val: &T) -> Result<()> {\n /// the `do_strncpy_from_user` function in Linux kernel.\n /// The original Linux implementation can be found at:\n /// <https://elixir.bootlin.com/linux/v6.0.9/source/lib/strncpy_from_user.c#L28>\n-pub fn read_cstring_from_user(addr: Vaddr, max_len: usize) -> Result<CString> {\n-    let current = current!();\n-    let vmar = current.root_vmar();\n-    read_cstring_from_vmar(vmar, addr, max_len)\n-}\n-\n-/// Read CString from `vmar`. If possible, use `read_cstring_from_user` instead.\n-pub fn read_cstring_from_vmar(vmar: &Vmar<Full>, addr: Vaddr, max_len: usize) -> Result<CString> {\n+pub fn read_cstring_from_user(vaddr: Vaddr, max_len: usize) -> Result<CString> {\n     let mut buffer: Vec<u8> = Vec::with_capacity(max_len);\n-    let mut cur_addr = addr;\n+    let mut cur_vaddr = vaddr;\n \n     macro_rules! read_one_byte_at_a_time_while {\n         ($cond:expr) => {\n             while $cond {\n-                let byte = vmar.read_val::<u8>(cur_addr)?;\n+                let byte = read_val_from_user::<u8>(cur_vaddr)?;",
+          "body": "This is an anti-pattern of using `read_val_from_user`. This function is convenient for one-off usage, but is inefficient when one reads values repeatedly. This is exactly what happens here. See the detailed comments below.\r\n\r\n```rust\r\npub fn read_val_from_user<T: Pod>(src: Vaddr) -> Result<T> {\r\n    // Pitfall 0: The address is checked repeatedly.\r\n    // The check_vaddr method only prevents the underflow.\r\n    // But `read_cstring_from_user` only increases the address.\r\n    // So there is no point in calling `check_vaddr` again and again.\r\n    if core::mem::size_of::<T>() > 0 {\r\n        check_vaddr(src)?;\r\n    }\r\n\r\n    // Pitfall 1: The current task is gotten repeatedly. For every byte!\r\n    // Junyang has just recently minimized the cost of `current_task`,\r\n    // but still calling this function is no free lunch.\r\n    // The current task does change. So calling it again and again is pointless.\r\n    let current_task = current_task().ok_or(Error::with_message(\r\n        Errno::EFAULT,\r\n        \"the current task is missing\",\r\n    ))?;\r\n    let user_space = current_task.user_space().ok_or(Error::with_message(\r\n        Errno::EFAULT,\r\n        \"the user space is missing\",\r\n    ))?;\r\n\r\n    // Pitfall 2: The reader is constructed repeatedly. For every byte!\r\n    // `VmReader` is designed for scan pattern,\r\n    // which is exactly what `read_cstring_from_user` does.\r\n    // So there is no point in constructing `VmReader` again and again.\r\n    let mut user_reader = user_space\r\n        .vm_space()\r\n        .reader(src, core::mem::size_of::<T>())?;\r\n    Ok(user_reader.read_val()?)\r\n}\r\n```\r\n\r\nSo this `read_cstring_from_user` should not use `read_val_from_user`, instead it should instantiate a single `VmReader` from `VmSpace` directly and use it throughout the function.\r\n\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/init_stack/mod.rs",
+          "line": 109,
+          "diff_hunk": "@@ -103,6 +106,18 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    vmo: Vmo,",
+          "body": "Use the static capability version so that you don't need to `unwrap` when calling `vmo.dup()` or do checks when `vmo.write_val(...)`."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process_vm/init_stack/mod.rs",
+          "line": 402,
+          "diff_hunk": "@@ -349,64 +373,69 @@ fn generate_random_for_aux_vec() -> [u8; 16] {\n /// A reader to parse the content of an `InitStack`.\n pub struct InitStackReader<'a> {\n     base: Vaddr,\n-    vmar: &'a Vmar<Full>,\n+    vmo: &'a Vmo,\n+    /// The mapping address of the `InitStack`.\n+    map_addr: usize,\n }\n \n impl<'a> InitStackReader<'a> {\n-    /// Read argc from the process init stack\n+    /// Reads argc from the process init stack\n     pub fn argc(&self) -> Result<u64> {\n-        let stack_base = self.user_stack_top();\n-        Ok(self.vmar.read_val(stack_base)?)\n+        let stack_base = self.init_stack_bottom();\n+        Ok(self.vmo.read_val(stack_base - self.map_addr)?)\n     }\n \n-    /// Read argv from the process init stack\n+    /// Reads argv from the process init stack\n     pub fn argv(&self) -> Result<Vec<CString>> {\n         let argc = self.argc()? as usize;\n-        // base = stack bottom + the size of argc\n-        let base = self.user_stack_top() + 8;\n+        // The reading offset in the VMO of the initial stack is:\n+        // the VMO offset of the initial stack bottom + the size of `argc` in memory\n+        let read_offset_in_vmo = self.init_stack_bottom() - self.map_addr + 8;\n \n         let mut argv = Vec::with_capacity(argc);\n         for i in 0..argc {\n             let arg_ptr = {\n-                let offset = base + i * 8;\n-                self.vmar.read_val::<Vaddr>(offset)?\n+                let offset = read_offset_in_vmo + i * 8;\n+                self.vmo.read_val::<Vaddr>(offset)?\n             };\n \n-            let arg = read_cstring_from_vmar(self.vmar, arg_ptr, MAX_ARG_LEN)?;\n+            let arg = read_cstring_from_user(arg_ptr, MAX_ARG_LEN)?;",
+          "body": "Similar to my comments for `read_cstring_from_user`, there are some unnecessarily redundant work being done inside `read_cstring_from_user` when it is called repeatedly in `argv`. I think the unstateful utility API such as `xxx_val_from_user`, `xxx_bytes_from_user`, and `xxx_cstring_from_user` (where `xxx` = `read` or `write) should be reconsidered. There are convenient---that's for sure. But these API are fundamentally designed to promote inefficient usage.\r\n\r\nSo I am thinking if moving these utility functions to the methods of an object would solve the problem, making the API both convenient and efficient.\r\n\r\n```rust\r\npub struct CurrentUserSpace(VmSpace)\r\n\r\nimpl !Sync for CurrentUserSpace {}\r\nimpl !Send for CurrentUserSpace {}\r\n\r\nimpl CurrentUserSpace {\r\n    pub fn get() -> Self {\r\n        let vm_space = {\r\n            let current_task = current_task().unwrap();\r\n            let user_space = current_task.user_space();\r\n            user_space.vm_space.clone()\r\n        };\r\n        Self { vm_space }\r\n    }\r\n}\r\n\r\n// Implement one-off read/write methods \r\n\r\nimpl VmIo for CurrentUserSpace {\r\n    // ...\r\n}\r\n\r\nimpl VmIoOnce for CurrentUserSpace {\r\n    // ...\r\n}\r\n\r\n// Provide the stream reader/writer\r\n\r\nimpl CurrentUserSpace {\r\n    fn reader(&self, from: usize, len: usize) -> VmReader<'_> {\r\n        self.0.read(...)\r\n    }\r\n\r\n    fn writer(&self, from: usize, len: usize) -> VmWriter<'_> { ... }\r\n}\r\n\r\n// Extend VmReader/VmWriter to read/write C strings.\r\n\r\npub trait ReadCString {\r\n    fn read_cstring(&self) -> Result<CString>;\r\n}\r\n\r\nimpl<'a> ReadCString for VmReader<'a, UserSpace> {\r\n    fn read_cstring(&self) -> Result<CString> { ... }\r\n}\r\n\r\npub trait WriteCString {\r\n    fn write_cstring(&self, cstr: &CStr) -> Result<()> { ... }\r\n}\r\n\r\nimpl<'a> WriterCString for VmWriter<'a, UserSpace> {\r\n    fn read_cstring(&self) -> Result<CString> { ... }\r\n}\r\n```\r\n\r\nThe new API is still easy to use for one-off usage.\r\n\r\n```rust\r\nlet u32_val: u32 = CurrentUserSpace::get().read_val(0xdeafbeaf).unwrap();\r\n```\r\n\r\nAnd it also allows reusing the same object to avoid duplicated work.\r\n\r\n```rust\r\nlet user_space = CurrentUserSpace::get();\r\nlet argv_reader = user_space.reader(offset, argc * size_of::<usize>());\r\n\r\nlet mut args = Vec::with_capacity(argc);\r\nfor i in 0..argc {\r\n    let arg_ptr = argv_reader.read_val()?;\r\n    let arg = user_space.reader(arg_ptr as usize, MAX_ARG_LEN).read_cstring()?;\r\n    args.push(arg);    \r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-09T02:45:25Z",
+      "body": "I am mostly satisfied with the changes in this PR on their technical merits, but not so happy with how they are organized as commits and PRs. This PR should have been submitted as two PRs. The first three have nothing to do with the last two. The second-to-last commit \"Decouple from VmMapping\" should have been broken into four commits (see my other comment below for why).",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/dyn_cap.rs",
+          "line": 83,
+          "diff_hunk": "@@ -137,6 +79,29 @@ impl Vmo<Rights> {\n         Ok(Self(self.0.clone(), self.1))\n     }\n \n+    /// Creates a new VMO that replicates the original capability, initially representing\n+    /// the same physical pages. Subsequently.",
+          "body": "Typo: \"Subsequently.\" --> \"Subsequently,\""
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/mod.rs",
+          "line": 86,
+          "diff_hunk": "@@ -64,25 +61,52 @@ use self::options::ChildType;\n ///    directly.\n ///  * The Write right allows resizing a resizable VMO.\n ///\n-/// VMOs are implemented with two flavors of capabilities:\n-/// the dynamic one (`Vmo<Rights>`) and the static one (`Vmo<R: TRights>).\n+/// VMOs are implemented with three flavors of capabilities:\n+/// the dynamic one (`Vmo<Rights>`) and the static one (`Vmo<R: TRights>),\n+/// and an additional capability for child mapped VMO (`Vmo<MapRange>`).\n ///\n /// # Examples\n ///\n-/// For creating root VMOs, see `VmoOptions`.`\n-///\n-/// For creating child VMOs, see `VmoChildOptions`.\n+/// For creating root VMOs, see [`VmoOptions`].\n ///\n /// # Implementation\n ///\n /// `Vmo` provides high-level APIs for address space management by wrapping\n-/// around its low-level counterpart `ostd::vm::VmFrames`.\n-/// Compared with `VmFrames`,\n+/// around its low-level counterpart [`ostd::mm::Frame`].\n+/// Compared with `Frame`,\n /// `Vmo` is easier to use (by offering more powerful APIs) and\n /// harder to misuse (thanks to its nature of being capability).\n ///\n pub struct Vmo<R = Rights>(pub(super) Arc<Vmo_>, R);\n \n+/// Represents the accessible range in the `Vmo` for mappings.\n+/// Should only be used as the generic parameter in `Vmo`.\n+pub type MapRange = Range<usize>;\n+\n+impl Vmo<MapRange> {",
+          "body": "```rust\r\npub struct Vmo<R = Rights>(pub(super) Arc<Vmo_>, R);\r\n\r\n/// Represents the accessible range in the `Vmo` for mappings.\r\n/// Should only be used as the generic parameter in `Vmo`.\r\npub type MapRange = Range<usize>;\r\n\r\nimpl Vmo<MapRange> {\r\n```\r\n\r\nHow can `Rights` and `MapRange` being used for the same type parameter? The former is about operation permissions, the latter is about range permissions. They are NOT logically exclusive to each other."
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 43,
+          "diff_hunk": "@@ -5,40 +5,53 @@\n \n use core::ops::Range;\n \n+use align_ext::AlignExt;\n+use aster_rights::Rights;\n use ostd::mm::{\n-    vm_space::VmQueryResult, CachePolicy, Frame, PageFlags, PageProperty, VmIo, VmSpace,\n+    vm_space::VmQueryResult, CachePolicy, Frame, FrameAllocOptions, PageFlags, PageProperty,\n+    VmSpace,\n };\n \n use super::{interval::Interval, is_intersected, Vmar, Vmar_};\n use crate::{\n     prelude::*,\n     vm::{\n         perms::VmPerms,\n-        vmar::Rights,\n-        vmo::{get_page_idx_range, Vmo, VmoChildOptions, VmoRightsOp},\n+        vmo::{MapRange, Vmo, VmoRightsOp},\n     },\n };\n \n-/// A VmMapping represents mapping a vmo into a vmar.\n-/// A vmar can has multiple VmMappings, which means multiple vmos are mapped to a vmar.\n-/// A vmo can also contain multiple VmMappings, which means a vmo can be mapped to multiple vmars.\n-/// The relationship between Vmar and Vmo is M:N.\n-pub struct VmMapping {\n+/// A `VmMapping` represents mapping a range of physical pages into a `Vmar`.\n+///\n+/// A `VmMapping` can bind with a `Vmo` which can provide physical pages for mapping.\n+/// Otherwise, it must be an anonymous mapping and will map any empty physical page.\n+/// A `VmMapping` binding with a `Vmo` is called VMO-backed mapping. Generally, a VMO-backed\n+/// mapping is a filebacked mapping. Yet there are also some situations where specific pages\n+/// that are not in a file need to be mapped. e.g:\n+/// - Mappings to the VDSO data.\n+/// - Shared anonymous mappings. because the mapped pages need to be retained and shared with\n+///   other processes.\n+///\n+/// Such mappings will also be VMO-backed mappings.\n+pub(super) struct VmMapping {\n     inner: Mutex<VmMappingInner>,\n     /// The parent vmar. The parent should always point to a valid vmar.\n     parent: Weak<Vmar_>,\n-    /// The mapped vmo. The mapped vmo is with dynamic capability.\n-    vmo: Vmo<Rights>,\n-    /// Whether the mapping is shared among processes\n-    /// TODO: support file-backed shared mappings.\n-    /// only anonyous memory can be mapped shared now.\n+    /// Specific physical pages that need to be mapped.\n+    /// If this field is `None`, it means that the mapping is\n+    /// an independent anonymous mapping.\n+    vmo: Option<Vmo<MapRange>>,",
+          "body": "It seems that only `VmMapping` is going to use the ranged `Vmo`. So why inserting the range information through the type parameter `R` of `Vmo<R>`? You could have simply created a new wrapper type or added a field to `VmMapping`. I don't think it is fun or clever to repurpose the `R` type parameter. This just makes the code confusing.\r\n\r\nLook at the methods implemented for `Vmo<MapRange>`.\r\n\r\n```rust\r\nimpl Vmo<MapRange> {\r\n    /// Returns whether a page is already committed.\r\n    pub fn is_page_committed(&self, page_idx: usize) -> bool {\r\n        debug_assert!(self.1.contains(&(page_idx * PAGE_SIZE)));\r\n\r\n        self.0.is_page_committed(page_idx)\r\n    }\r\n\r\n    /// Gets the committed frame at the input `page_idx` in the VMO.\r\n    ///\r\n    /// If the VMO has not committed a frame at this index, it will commit\r\n    /// one first and return it.\r\n    pub fn get_committed_frame(&self, page_idx: usize) -> Result<Frame> {\r\n        debug_assert!(self.1.contains(&(page_idx * PAGE_SIZE)));\r\n\r\n        self.0.commit_page(page_idx * PAGE_SIZE)\r\n    }\r\n```\r\n\r\nEssentially, replacing `R` with `MapRange` only enables some debug assertions, which are useless for release builds anyway. So I really can't see any true value in introducing `MapRange` for use as `R` of `Vmo<R>`.\r\n\r\nLet's look at another code involving `MapRange`.\r\n\r\n```rust\r\nimpl<R> Vmo<R> {    \r\n    pub(super) fn alloc_child_for_mapping(&self, range: Range<usize>) -> Result<Vmo<MapRange>> {\r\n        Ok(Vmo(self.0.clone(), MapRange::from(range)))\r\n    }\r\n}\r\n```\r\n\r\nThis is a method visible to the whole `vm` module. With this method, any code inside the `vm` module can bypass the access control enforced by `R`. If `Vmo` is to be a capability object, its permissions can only be narrowed. But this method allows the permissions to be widened arbitrarily. So this method has jeopardized the whole idea of making `Vmo` capabilities.\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 244,
+          "diff_hunk": "@@ -248,36 +201,81 @@ impl VmMapping {\n         self.inner.lock().is_destroyed\n     }\n \n+    /// Returns whether the mapping is a shared mapping.\n+    pub fn is_shared(&self) -> bool {\n+        self.is_shared\n+    }\n+\n+    pub fn enlarge(&self, extra_size: usize) {\n+        self.inner.lock().map_size += extra_size;\n+    }\n+\n     pub fn handle_page_fault(\n         &self,\n         page_fault_addr: Vaddr,\n         not_present: bool,\n         write: bool,\n     ) -> Result<()> {\n-        let vmo_offset = self.vmo_offset() + page_fault_addr - self.map_to_addr();\n-        if vmo_offset >= self.vmo.size() {\n-            return_errno_with_message!(Errno::EACCES, \"page fault addr is not backed up by a vmo\");\n-        }\n-        let page_idx = vmo_offset / PAGE_SIZE;\n-        if write {\n-            self.vmo.check_rights(Rights::WRITE)?;\n-        } else {\n-            self.vmo.check_rights(Rights::READ)?;\n-        }\n-\n         let required_perm = if write { VmPerms::WRITE } else { VmPerms::READ };\n         self.check_perms(&required_perm)?;\n+        let page_aligned_addr = page_fault_addr.align_down(PAGE_SIZE);\n+\n+        if !self.is_shared && write && !not_present {\n+            // Perform COW at page table.\n+            let root_vmar = self.parent.upgrade().unwrap();\n+            let mut cursor = root_vmar\n+                .vm_space()\n+                .cursor_mut(&(page_aligned_addr..page_aligned_addr + PAGE_SIZE))?;\n+            if let VmQueryResult::Mapped {\n+                va: _,\n+                frame,\n+                mut prop,\n+            } = cursor.query().unwrap()\n+            {\n+                let new_frame = Frame::new_from(&frame)?;\n+                prop.flags |= PageFlags::W;\n+                cursor.map(new_frame, prop);\n+            } else {\n+                return Err(Error::new(Errno::EFAULT));\n+            }",
+          "body": "Improve the readability of the if-else statement by moving the error handling logic into the branch.\r\n\r\n```rust\r\n            let VmQueryResult::Mapped {\r\n                va: _,\r\n                frame,\r\n                mut prop,\r\n            } = cursor.query().unwrap() else {\r\n                return Err(Error::new(Errno::EFAULT));\r\n            };\r\n            let new_frame = Frame::new_from(&frame)?;\r\n            prop.flags |= PageFlags::W;\r\n            cursor.map(new_frame, prop);\r\n```\r\n\r\nThis is a general pattern for improving the clarity of complex logic involving many if-else statements. Use this technique to improve other code locations."
+        },
+        {
+          "path": "kernel/aster-nix/src/vm/vmo/static_cap.rs",
+          "line": 36,
+          "diff_hunk": "@@ -6,74 +6,17 @@ use aster_rights::{Dup, Rights, TRightSet, TRights, Write};\n use aster_rights_proc::require;\n use ostd::mm::{Frame, VmIo};\n \n-use super::{\n-    options::{VmoCowChild, VmoSliceChild},\n-    CommitFlags, Vmo, VmoChildOptions, VmoRightsOp,\n-};\n+use super::{CommitFlags, Vmo, VmoRightsOp};\n use crate::prelude::*;\n \n impl<R: TRights> Vmo<TRightSet<R>> {\n-    /// Creates a new slice VMO through a set of VMO child options.\n-    ///\n-    /// # Example\n-    ///\n-    /// ```\n-    /// let parent = VmoOptions::new(PAGE_SIZE).alloc().unwrap();\n-    /// let child_size = parent.size();\n-    /// let child = parent.new_slice_child(0..child_size).alloc().unwrap();\n-    /// assert!(child.size() == child_size);\n-    /// ```\n-    ///\n-    /// For more details on the available options, see `VmoChildOptions`.\n-    ///\n-    /// # Access rights\n-    ///\n-    /// This method requires the Dup right.\n-    ///\n-    /// The new VMO child will be of the same capability flavor as the parent;\n-    /// so are the access rights.\n-    #[require(R > Dup)]\n-    pub fn new_slice_child(",
+          "body": "The commit \"Decouple Vmo from VmMapping\" should have been broken into atomic ones. It includes at least four separate atomic commits:\r\n\r\n* Do some clean-up for `vdso.rs`\r\n* Remove the concept of child VMOs\r\n* Create anonymous memory mappings without VMOs\r\n* Support shared memory mappings\r\n\r\nPutting the non-atomic problem aside, the commit message \"Decouple Vmo from VmMapping\" is very confusing. None of the above commits can be described as \"Decouple Vmo from VmMapping\". `Vmo` is still being used by `VmMapping`, just to a lesser extent. As long as `Vmo` is known and used by `VmMapping`, one cannot say that `Vmo` is decoupled from `VmMapping`.\r\n\r\nIt is important to make _commits_ atomic because each commit is supposed to make changes for one specific purpose. When I read this commit, I had no idea about the motivation of the changes. The only (and misleading) hint is to _decouple_. I have to \"decipher\" the motivation of the changes for different purposes. If this commit was broken into four atomic ones, it would have been much easier for my to grasp its intention."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-15T15:19:46Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

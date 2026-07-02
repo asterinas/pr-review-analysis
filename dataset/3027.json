@@ -1,0 +1,83 @@
+{
+  "number": 3027,
+  "title": "Fix some bugs in the VFS layer",
+  "url": "https://github.com/asterinas/asterinas/pull/3027",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2026-03-10T08:30:21Z",
+  "merged_at": "2026-03-12T02:07:48Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-10T09:54:54Z",
+      "body": "## Pull request overview\n\nThis PR fixes several Linux/POSIX semantic mismatches in the VFS layer (dup2/dup3 behavior, POSIX record locking semantics on close, and move-mount cycle prevention) and adds regression tests to cover them.\n\n**Changes:**\n- Fix `dup2`/`dup3` semantics so `new_fd` is not closed when `old_fd` is invalid, and return `EBADF` for invalid fds.\n- Fix POSIX record-lock behavior: correct range mutation and release locks on any fd close (per-process semantics).\n- Prevent `MS_MOVE` from grafting a mount into its own subtree (avoids mount-tree cycles), with new tests.\n\n### Reviewed changes\n\nCopilot reviewed 13 out of 13 changed files in this pull request and generated 1 comment.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/initramfs/src/apps/io/run_test.sh | Adds the new `fcntl_lock` regression test to the IO test runner. |\r\n| test/initramfs/src/apps/io/file_io/file_err.c | Adds dup2/dup3 regression verifying `new_fd` is preserved when `old_fd` is invalid. |\r\n| test/initramfs/src/apps/io/file_io/fcntl_lock.c | New tests for record-lock unlock behavior and lock release on closing a dup’d fd. |\r\n| test/initramfs/src/apps/fs/run_test.sh | Adds mount move regression test to the FS test runner. |\r\n| test/initramfs/src/apps/fs/mount/mount_move.c | New test ensuring `MS_MOVE` rejects moving a mount into itself/descendants. |\r\n| test/initramfs/src/apps/fs/mount/Makefile | Build integration for the new mount test subdirectory. |\r\n| test/initramfs/src/apps/fs/Makefile | Registers the new `mount` subdirectory for compilation. |\r\n| kernel/src/syscall/dup.rs | Switches dup2/dup3 to use `dup_to` to avoid prematurely closing `new_fd` on invalid `old_fd`. |\r\n| kernel/src/fs/vfs/range_lock/mod.rs | Fixes `set_end()` to mutate the actual internal range rather than a copy. |\r\n| kernel/src/fs/vfs/path/mount.rs | Adds mount ancestry check helper for cycle prevention. |\r\n| kernel/src/fs/vfs/path/mod.rs | Rejects move-mount targets within the source mount subtree (returns `ELOOP`). |\r\n| kernel/src/fs/file/inode_handle.rs | Exposes `release_range_locks` within the crate for fd-close semantics. |\r\n| kernel/src/fs/file/file_table.rs | Introduces `dup_to`, changes invalid-fd error to `EBADF`, and releases range locks on `close_file`. |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/file_table.rs",
+          "line": 77,
+          "diff_hunk": "@@ -56,18 +52,45 @@ impl FileTable {\n         };\n \n         let min_free_fd = get_min_free_fd();\n-        let entry = FileTableEntry::new(file, flags);\n         self.table.put_at(min_free_fd, entry);\n         Ok(min_free_fd as FileDesc)\n     }\n \n+    /// Duplicates `fd` onto the exact descriptor number `new_fd`.\n+    pub fn dup_to(\n+        &mut self,\n+        fd: FileDesc,\n+        new_fd: FileDesc,\n+        flags: FdFlags,\n+    ) -> Result<Option<Arc<dyn FileLike>>> {\n+        let entry = self.duplicate_entry(fd, flags)?;\n+        let replaced = self.table.put_at(new_fd as usize, entry);\n+        Ok(replaced.map(|entry| entry.file))\n+    }",
+          "body": "`FileTable::dup_to()` overwrites `new_fd` via `put_at` without going through `close_file()`. This means dup2/dup3 will not execute fd-close side effects (notably the new POSIX record-lock release added in `close_file()`), so overwriting an open `new_fd` can leave stale locks behind. Consider explicitly closing/removing `new_fd` with `close_file(new_fd)` before inserting the duplicated entry (taking care to preserve the dup2/dup3 semantics when `old_fd` is invalid, and the `old_fd == new_fd` no-op case is already handled in the syscall layer)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-11T02:46:48Z",
+      "body": "Thanks for fixing these problems!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/file_table.rs",
+          "line": 77,
+          "diff_hunk": "@@ -56,18 +52,46 @@ impl FileTable {\n         };\n \n         let min_free_fd = get_min_free_fd();\n-        let entry = FileTableEntry::new(file, flags);\n         self.table.put_at(min_free_fd, entry);\n         Ok(min_free_fd as FileDesc)\n     }\n \n+    /// Duplicates `fd` onto the exact descriptor number `new_fd`.\n+    pub fn dup_to(\n+        &mut self,\n+        fd: FileDesc,\n+        new_fd: FileDesc,\n+        flags: FdFlags,\n+    ) -> Result<Option<Arc<dyn FileLike>>> {\n+        let entry = self.duplicate_entry(fd, flags)?;\n+        let closed_file = self.close_file(new_fd);\n+        self.table.put_at(new_fd as usize, entry);\n+        Ok(closed_file)\n+    }",
+          "body": "In this PR, `dup_to` and `dup` select `new_fd` in different ways: `dup_to` picks the fd that is exactly `new_fd`, while dup picks the lowest available fd that is greater than or equal to new_fd. However, I don't see this behavior mentioned in the PR description — is this an intentional change?\n\nIf this does reflect the correct Linux behavior, I would suggest renaming the methods to make the semantics clearer: `dup_to` could be renamed to `dup_exact`, and `dup` could be renamed to `dup_ceil`, to better convey the distinction between the two. It would also be helpful to add appropriate documentation for both methods."
+        },
+        {
+          "path": "kernel/src/fs/file/file_table.rs",
+          "line": 36,
+          "diff_hunk": "@@ -34,11 +34,7 @@ impl FileTable {\n     }\n \n     pub fn dup(&mut self, fd: FileDesc, new_fd: FileDesc, flags: FdFlags) -> Result<FileDesc> {",
+          "body": "This is not an issue introduced by this PR, but I'd like to flag it here: the signature of the `dup` method is incorrect — it should return a `FileLike` along with `new_fd`. The underlying problem is that we cannot drop a `FileLike` while holding the file table's lock, since the drop implementation of `FileLike` may invoke sleeping operations, and `FileTable` is protected by a `RwLock`. Dropping inside the lock would break atomic mode.\n\nYou can refer to the implementation of `sys_close` as a correct example of how this should be handled.\n\nI'm not sure whether this PR is the right place to fix this issue, but since the semantics of `dup_to` are already being corrected here, it would be ideal to address this problem in the same PR."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 182,
+          "diff_hunk": "@@ -179,7 +179,7 @@ impl InodeHandle {\n         range_lock_list.set_lock(lock, is_nonblocking)\n     }\n \n-    fn release_range_locks(&self) {\n+    pub(crate) fn release_range_locks(&self) {",
+          "body": "`pub(crate)` does not make sense for kernel crate. Just use `pub` here."
+        },
+        {
+          "path": "kernel/src/syscall/dup.rs",
+          "line": 71,
+          "diff_hunk": "@@ -68,8 +68,7 @@ fn do_dup3(\n \n     let file_table = ctx.thread_local.borrow_file_table();\n     let mut file_table_locked = file_table.unwrap().write();\n-    let _ = file_table_locked.close_file(new_fd);\n-    let new_fd = file_table_locked.dup(old_fd, new_fd, flags)?;\n+    let _ = file_table_locked.dup_to(old_fd, new_fd, flags)?;",
+          "body": "Similar to what I said above, you should drop `FileLike` without holding the lock of `FileTable`."
+        },
+        {
+          "path": "kernel/src/fs/file/file_table.rs",
+          "line": 122,
+          "diff_hunk": "@@ -93,8 +117,9 @@ impl FileTable {\n             .collect();\n \n         for fd in closed_fds {\n-            let removed_entry = self.table.remove(fd as usize).unwrap();\n-            closed_files.push(removed_entry.file);\n+            if let Some(file) = self.close_file(fd) {\n+                closed_files.push(file);\n+            }",
+          "body": "`close_file` cannot return None here, right? If so, using `unwarp` may be the better choice."
+        },
+        {
+          "path": "test/initramfs/src/apps/io/file_io/fcntl_lock.c",
+          "line": 76,
+          "diff_hunk": "@@ -0,0 +1,97 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <errno.h>\n+#include <fcntl.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+#include \"../../common/test.h\"\n+\n+#define TEST_FILE \"/tmp/fcntl_lock_regression\"\n+\n+static int open_test_file(void)\n+{\n+\treturn open(TEST_FILE, O_CREAT | O_RDWR | O_TRUNC, 0666);\n+}\n+\n+static int try_write_lock(int fd, off_t start, off_t len)\n+{\n+\tstruct flock lock = {\n+\t\t.l_type = F_WRLCK,\n+\t\t.l_whence = SEEK_SET,\n+\t\t.l_start = start,\n+\t\t.l_len = len,\n+\t};\n+\n+\treturn fcntl(fd, F_SETLK, &lock);\n+}\n+\n+static int unlock_range(int fd, off_t start, off_t len)\n+{\n+\tstruct flock lock = {\n+\t\t.l_type = F_UNLCK,\n+\t\t.l_whence = SEEK_SET,\n+\t\t.l_start = start,\n+\t\t.l_len = len,\n+\t};\n+\n+\treturn fcntl(fd, F_SETLK, &lock);\n+}\n+\n+static int child_try_write_lock(off_t start, off_t len)\n+{\n+\tpid_t child = CHECK(fork());\n+\tif (child == 0) {\n+\t\tint fd = CHECK(open(TEST_FILE, O_RDWR));\n+\t\tint ret = try_write_lock(fd, start, len);\n+\n+\t\tif (ret == 0) {\n+\t\t\t_exit(0);\n+\t\t}\n+\n+\t\t_exit(errno);\n+\t}\n+\n+\tint status = 0;\n+\tCHECK(waitpid(child, &status, 0));\n+\tif (!WIFEXITED(status)) {\n+\t\terrno = ECHILD;\n+\t\treturn -1;\n+\t}\n+\n+\treturn WEXITSTATUS(status);\n+}\n+\n+FN_SETUP(create)\n+{\n+\tint fd = CHECK(open_test_file());\n+\tCHECK(close(fd));\n+}\n+END_SETUP()\n+\n+FN_TEST(unlock_middle_range)\n+{\n+\tint fd = CHECK(open(TEST_FILE, O_RDWR));",
+          "body": "In `FN_TEST`, use `TEST_SUCC` instead of `CHECK` if possible."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-03-11T07:07:57Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-03-12T02:06:47Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

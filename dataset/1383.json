@@ -1,0 +1,229 @@
+{
+  "number": 1383,
+  "title": "Optimize two bottlenecks in virtio-net",
+  "url": "https://github.com/asterinas/asterinas/pull/1383",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-09-26T06:37:29Z",
+  "merged_at": "2024-09-30T07:03:58Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-27T12:31:28Z",
+      "body": "There are really good improvements to our virtio-net implementation!",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/socket/buffer.rs",
+          "line": 13,
+          "diff_hunk": "@@ -1,17 +1,18 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use alloc::{collections::LinkedList, sync::Arc};\n+use alloc::{collections::linked_list::LinkedList, sync::Arc};\n \n use aster_network::dma_pool::DmaPool;\n use ostd::{\n     mm::{DmaDirection, DmaStream},\n-    sync::SpinLock,\n+    sync::{LocalIrqDisabled, SpinLock},\n };\n use spin::Once;\n \n const RX_BUFFER_LEN: usize = 4096;\n+const TX_BUFFER_SIZE: usize = 4096;",
+          "body": "Should this constant be named as `TX_BUFFER_LEN`?"
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 81,
+          "diff_hunk": "@@ -49,11 +60,28 @@ impl NetworkDevice {\n         let mac_addr = config.mac;\n         debug!(\"mac addr = {:x?}, status = {:?}\", mac_addr, config.status);\n \n-        let mut recv_queue = VirtQueue::new(QUEUE_RECV, QUEUE_SIZE, transport.as_mut())\n-            .expect(\"creating recv queue fails\");\n         let send_queue = VirtQueue::new(QUEUE_SEND, QUEUE_SIZE, transport.as_mut())\n             .expect(\"create send queue fails\");\n \n+        let mut recv_queue = VirtQueue::new(QUEUE_RECV, QUEUE_SIZE, transport.as_mut())\n+            .expect(\"creating recv queue fails\");\n+\n+        let tx_buffers = (0..QUEUE_SIZE).map(|_| None).collect();\n+        // Init tx buffer pool\n+        let mut tx_buffer_pool = TX_BUFFER_POOL.lock();\n+        let header = VirtioNetHdr::default();\n+        (0..QUEUE_SIZE).for_each(|_| {\n+            let segment = FrameAllocOptions::new(TX_BUFFER_LEN / PAGE_SIZE)\n+                .alloc_contiguous()\n+                .unwrap();\n+            let stream = DmaStream::map(segment, DmaDirection::ToDevice, false).unwrap();\n+            stream\n+                .writer()\n+                .unwrap()\n+                .write(&mut VmReader::from(header.as_bytes()));",
+          "body": "It seems that writing the header here does not help, because the header is always rewritten when `TxBuffer::new` is called."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 82,
+          "diff_hunk": "@@ -49,11 +60,28 @@ impl NetworkDevice {\n         let mac_addr = config.mac;\n         debug!(\"mac addr = {:x?}, status = {:?}\", mac_addr, config.status);\n \n-        let mut recv_queue = VirtQueue::new(QUEUE_RECV, QUEUE_SIZE, transport.as_mut())\n-            .expect(\"creating recv queue fails\");\n         let send_queue = VirtQueue::new(QUEUE_SEND, QUEUE_SIZE, transport.as_mut())\n             .expect(\"create send queue fails\");\n \n+        let mut recv_queue = VirtQueue::new(QUEUE_RECV, QUEUE_SIZE, transport.as_mut())\n+            .expect(\"creating recv queue fails\");\n+\n+        let tx_buffers = (0..QUEUE_SIZE).map(|_| None).collect();\n+        // Init tx buffer pool\n+        let mut tx_buffer_pool = TX_BUFFER_POOL.lock();\n+        let header = VirtioNetHdr::default();\n+        (0..QUEUE_SIZE).for_each(|_| {\n+            let segment = FrameAllocOptions::new(TX_BUFFER_LEN / PAGE_SIZE)\n+                .alloc_contiguous()\n+                .unwrap();\n+            let stream = DmaStream::map(segment, DmaDirection::ToDevice, false).unwrap();\n+            stream\n+                .writer()\n+                .unwrap()\n+                .write(&mut VmReader::from(header.as_bytes()));\n+            tx_buffer_pool.push_back(stream);",
+          "body": "Why does `NetworkDevice::init` change the global state (`TX_BUFFER_POOL`)? This does not seem right to me."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 219,
+          "diff_hunk": "@@ -180,9 +214,16 @@ impl AnyNetworkDevice for NetworkDevice {\n     }\n \n     fn capabilities(&self) -> DeviceCapabilities {\n+        // This setting is from Redleaf:\n+        // <https://github.com/mars-research/redleaf/blob/7194295d1968c8013ae6b3d104a9192f03516449/domains/lib/smolnet/src/lib.rs#L164>\n+        // TODO: Further check whether there are any better settings.",
+          "body": "Not sure why we are following Redleaf.\r\n\r\nFor the MTU and checksum settings, I think the virtio-net spec must have something to do with it. Maybe we can refer to the spec instead?\r\n\r\nOtherwise, we can look at the Linux kernel implementation."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 265,
+          "diff_hunk": "@@ -202,6 +243,13 @@ impl AnyNetworkDevice for NetworkDevice {\n     fn send(&mut self, packet: &[u8]) -> Result<(), VirtioNetError> {\n         self.send(packet)\n     }\n+\n+    fn free_processed_tx_buffers(&mut self) -> bool {\n+        while let Ok((token, _)) = self.send_queue.pop_used() {\n+            self.tx_buffers[token as usize] = None;",
+          "body": "Perhaps the TX buffer should be returned to the pool? Otherwise the pool is probably useless as it will soon be empty."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 251,
+          "diff_hunk": "@@ -202,6 +243,13 @@ impl AnyNetworkDevice for NetworkDevice {\n     fn send(&mut self, packet: &[u8]) -> Result<(), VirtioNetError> {\n         self.send(packet)\n     }\n+\n+    fn free_processed_tx_buffers(&mut self) -> bool {\n+        while let Ok((token, _)) = self.send_queue.pop_used() {\n+            self.tx_buffers[token as usize] = None;\n+        }\n+        self.can_send()",
+          "body": "It is not clear to me that the boolean returned by `free_processed_tx_buffers` means `can_send`. Why not let the user call it manually as there is no overhead?"
+        },
+        {
+          "path": "kernel/comps/network/src/lib.rs",
+          "line": 119,
+          "diff_hunk": "@@ -79,18 +81,47 @@ pub fn get_device(str: &str) -> Option<Arc<SpinLock<dyn AnyNetworkDevice, LocalI\n /// the callback function should NOT sleep.\n pub fn register_recv_callback(name: &str, callback: impl NetDeviceIrqHandler) {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n-    let Some((callbacks, _)) = device_table.get(name) else {\n+    let Some(callbacks) = device_table.get(name) else {\n         return;\n     };\n-    callbacks.lock().push(Arc::new(callback));\n+    callbacks.recv_callbacks.lock().push(Arc::new(callback));\n+}\n+\n+pub fn register_send_callback(name: &str, callback: impl NetDeviceIrqHandler) {\n+    let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n+    let Some(callbacks) = device_table.get(name) else {\n+        return;\n+    };\n+    callbacks.send_callbacks.lock().push(Arc::new(callback));\n }\n \n pub fn handle_recv_irq(name: &str) {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n-    let Some((callbacks, _)) = device_table.get(name) else {\n+    let Some(callbacks) = device_table.get(name) else {\n+        return;\n+    };\n+    let callbacks = callbacks.recv_callbacks.lock();\n+    for callback in callbacks.iter() {\n+        callback();\n+    }\n+}\n+\n+pub fn handle_send_irq(name: &str) {\n+    let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n+    let Some(callbacks) = device_table.get(name) else {\n         return;\n     };\n-    let callbacks = callbacks.lock();\n+\n+    let can_send = {\n+        let mut device = callbacks.device.lock();\n+        device.free_processed_tx_buffers()\n+    };\n+",
+          "body": "Remove this blank line as `can_use` won't be used later."
+        },
+        {
+          "path": "kernel/comps/network/src/lib.rs",
+          "line": 104,
+          "diff_hunk": "@@ -79,18 +81,47 @@ pub fn get_device(str: &str) -> Option<Arc<SpinLock<dyn AnyNetworkDevice, LocalI\n /// the callback function should NOT sleep.\n pub fn register_recv_callback(name: &str, callback: impl NetDeviceIrqHandler) {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n-    let Some((callbacks, _)) = device_table.get(name) else {\n+    let Some(callbacks) = device_table.get(name) else {\n         return;\n     };\n-    callbacks.lock().push(Arc::new(callback));\n+    callbacks.recv_callbacks.lock().push(Arc::new(callback));\n+}\n+\n+pub fn register_send_callback(name: &str, callback: impl NetDeviceIrqHandler) {\n+    let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n+    let Some(callbacks) = device_table.get(name) else {\n+        return;\n+    };\n+    callbacks.send_callbacks.lock().push(Arc::new(callback));\n }\n \n pub fn handle_recv_irq(name: &str) {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n-    let Some((callbacks, _)) = device_table.get(name) else {\n+    let Some(callbacks) = device_table.get(name) else {\n+        return;\n+    };\n+    let callbacks = callbacks.recv_callbacks.lock();",
+          "body": "Add a blank link before this line to be consistent with `handle_send_irq`."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 186,
+          "diff_hunk": "@@ -151,17 +192,10 @@ impl NetworkDevice {\n         if self.send_queue.should_notify() {\n             self.send_queue.notify();\n         }\n-        // Wait until the buffer is used\n-        while !self.send_queue.can_pop() {\n-            spin_loop();\n-        }\n-        // Pop out the buffer, so we can reuse the send queue further\n-        let (pop_token, _) = self.send_queue.pop_used().map_err(queue_to_network_error)?;\n-        debug_assert!(pop_token == token);\n-        if pop_token != token {\n-            return Err(VirtioNetError::WrongToken);\n-        }\n-        debug!(\"send packet succeeds\");\n+\n+        debug_assert!(self.tx_buffers[token as usize].is_none());\n+\n+        self.tx_buffers[token as usize] = Some(tx_buffer);\n         Ok(())",
+          "body": "Statements in this function can be grouped in a slightly better way. I suggest the followings:\r\n - Remove blank line 191.\r\n - Remove blank line 197.\r\n - Add a blank line before line 199."
+        },
+        {
+          "path": "kernel/comps/network/src/lib.rs",
+          "line": 36,
+          "diff_hunk": "@@ -34,6 +34,7 @@ pub enum VirtioNetError {\n     NotReady,\n     WrongToken,\n     Unknown,\n+    Busy,",
+          "body": "Better to have `Busy` before `Unknown`.\r\n\r\nAlso note that `add_dma_buf` actually returns `QueueError::BufferTooSmall` when the queue is full, but `Busy` seems a better name, especially in the vritio-net context."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-29T08:57:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 265,
+          "diff_hunk": "@@ -202,6 +243,13 @@ impl AnyNetworkDevice for NetworkDevice {\n     fn send(&mut self, packet: &[u8]) -> Result<(), VirtioNetError> {\n         self.send(packet)\n     }\n+\n+    fn free_processed_tx_buffers(&mut self) -> bool {\n+        while let Ok((token, _)) = self.send_queue.pop_used() {\n+            self.tx_buffers[token as usize] = None;",
+          "body": "Return Tx Buffer to pool is covered by the `TxBuffer::drop`, which is old code and not touched in this PR.\r\n```rust\r\nimpl Drop for TxBuffer {\r\n    fn drop(&mut self) {\r\n        self.pool.lock().push_back(self.dma_stream.clone());\r\n    }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-29T09:04:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 219,
+          "diff_hunk": "@@ -180,9 +214,16 @@ impl AnyNetworkDevice for NetworkDevice {\n     }\n \n     fn capabilities(&self) -> DeviceCapabilities {\n+        // This setting is from Redleaf:\n+        // <https://github.com/mars-research/redleaf/blob/7194295d1968c8013ae6b3d104a9192f03516449/domains/lib/smolnet/src/lib.rs#L164>\n+        // TODO: Further check whether there are any better settings.",
+          "body": "> Not sure why we are following Redleaf.\r\n\r\nI initially believed that Redlead implemented a performant virtio-net that could deliver performance comparable to Linux. However, upon reviewing their paper again, I discovered that they did not conduct such an experiment. Therefore, following their implementation may not always be reliable.\r\n\r\n> For the MTU and checksum settings, I think the virtio-net spec must have something to do with it. Maybe we can refer to the spec instead?\r\n\r\nI have examined both the virtio specification and the Linux implementation, and I have re-implemented the logic in the `init_caps` function."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-29T14:23:39Z",
+      "body": "Follow-up comments on device capabilities. All other changes look good to me, thanks!",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 216,
+          "diff_hunk": "@@ -170,29 +191,90 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)",
+          "body": "This seems pretty wired to me and I don't think this is correct.\r\n\r\nAfter checking the virtio-net spec, I've found that to use these features, we need to properly initialize the `gso_type` field in the virtio-net header:\r\n```c\r\nstruct virtio_net_hdr {\r\n#define VIRTIO_NET_HDR_F_NEEDS_CSUM 1\r\n#define VIRTIO_NET_HDR_F_DATA_VALID 2\r\n#define VIRTIO_NET_HDR_F_RSC_INFO 4\r\n    u8 flags;\r\n#define VIRTIO_NET_HDR_GSO_NONE 0\r\n#define VIRTIO_NET_HDR_GSO_TCPV4 1\r\n#define VIRTIO_NET_HDR_GSO_UDP 3\r\n#define VIRTIO_NET_HDR_GSO_TCPV6 4\r\n#define VIRTIO_NET_HDR_GSO_UDP_L4 5\r\n#define VIRTIO_NET_HDR_GSO_ECN 0x80\r\n    u8 gso_type;\r\n    // ...\r\n}\r\n```\r\nHowever, we only use `VirtioNetHdr::default()`, so the features mentioned here never work, I don't think it makes any difference to us whether these features are negotiated or not."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 222,
+          "diff_hunk": "@@ -170,29 +191,90 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)\n+        {\n+            // If any of the above features is set, the max incoming packets is 65550 bytes\n+            caps.max_transmission_unit = 65600; // 65550 align up by 100\n+        } else {\n+            // Else, the incoming packets is 1514 bytes.\n+            caps.max_transmission_unit = 1600; // 1514 align up by 100",
+          "body": "Where does \"1514\"/\"65550\"/\"align up by 100\" come from? I cannot find the sources anywhere. Could you please explain more?"
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 229,
+          "diff_hunk": "@@ -170,29 +191,90 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)\n+        {\n+            // If any of the above features is set, the max incoming packets is 65550 bytes\n+            caps.max_transmission_unit = 65600; // 65550 align up by 100\n+        } else {\n+            // Else, the incoming packets is 1514 bytes.\n+            caps.max_transmission_unit = 1600; // 1514 align up by 100\n+        }\n+    }\n+\n+    // For transmitting: If `VIRTIO_NET_F_CSUM` is _not_ negotiated,\n+    // the driver must supply a fully checksummed packet to the device.\n+    // For receiving: If `VIRTIO_NET_F_GUEST_CSUM` is negotiated,\n+    // the device has validated the packet checsum.",
+          "body": "typo: `checsum` -> `checksum`, but more importantly:\r\n\r\n> 5.1.6.2 Packet Transmission\r\n[ .. ]\r\nIf the driver negotiated VIRTIO_NET_F_CSUM, it can skip checksumming the packet:\r\n• flags has the VIRTIO_NET_HDR_F_NEEDS_CSUM set,\r\n• csum_start is set to the offset within the packet to begin checksumming, and\r\n• csum_offset indicates how many bytes after the csum_start the new (16 bit ones’ complement)\r\nchecksum is placed by the device.\r\n• The TCP checksum field in the packet is set to the sum of the TCP pseudo header, so that replacing\r\nit by the ones’ complement checksum of the TCP header and body will give the correct result.\r\n>\r\n> Note: For example, consider a partially checksummed TCP (IPv4) packet. It will have a 14 byte ethernet header and 20 byte IP header followed by the TCP header (with the TCP checksum field 16 bytes into that header). csum_start will be 14+20 = 34 (the TCP checksum includes the header), and csum_offset will be 16.\r\n\r\nWell, we do none of these matters above.\r\n\r\n> 5.1.6.4 Processing of Incoming Packets\r\n>\r\n> If the VIRTIO_NET_F_GUEST_CSUM feature was negotiated, the VIRTIO_NET_HDR_F_DATA_VALID\r\nbit in flags can be set: if so, device has validated the packet checksum\r\n\r\nWe never check this flag either.\r\n\r\nThis effectively means that checksum capabilities need to be handled on a per-packet logic. We don't have the ability to do that now, so there should just be a FIXME and take the most conservative choice.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-30T02:56:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 229,
+          "diff_hunk": "@@ -170,29 +191,90 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)\n+        {\n+            // If any of the above features is set, the max incoming packets is 65550 bytes\n+            caps.max_transmission_unit = 65600; // 65550 align up by 100\n+        } else {\n+            // Else, the incoming packets is 1514 bytes.\n+            caps.max_transmission_unit = 1600; // 1514 align up by 100\n+        }\n+    }\n+\n+    // For transmitting: If `VIRTIO_NET_F_CSUM` is _not_ negotiated,\n+    // the driver must supply a fully checksummed packet to the device.\n+    // For receiving: If `VIRTIO_NET_F_GUEST_CSUM` is negotiated,\n+    // the device has validated the packet checsum.",
+          "body": "Yes, you are right. We actually didn't support these two features so we can't offload the checksum to device. We need to check checksum for both receiving and transmission."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-30T03:11:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 222,
+          "diff_hunk": "@@ -170,29 +191,90 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)\n+        {\n+            // If any of the above features is set, the max incoming packets is 65550 bytes\n+            caps.max_transmission_unit = 65600; // 65550 align up by 100\n+        } else {\n+            // Else, the incoming packets is 1514 bytes.\n+            caps.max_transmission_unit = 1600; // 1514 align up by 100",
+          "body": "These two values are from virtio spec section 5.1.6.3 (for pakcet receiving)\r\n\r\n> If the VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6 or VIRTIO_NET_F_GUEST_UFO features are used, the maximum incoming packet will be to 65550 bytes long (the maximum size of a TCP or UDP packet, plus the 14 byte ethernet header), otherwise 1514 bytes. The 12-byte struct virtio_net_hdr is prepended to this, making for 65562 or 1526 bytes.\r\n\r\nand section 5.1.6.2(for packet sending)\r\n\r\n> If the driver negotiated VIRTIO_NET_F_HOST_TSO4, TSO6, USO or UFO, and the packet requires TCP segmentation, UDP segmentation or fragmentation, then gso_type is set to VIRTIO_NET_HDR_- GSO_TCPV4, TCPV6, UDP_L4 or UDP. (Otherwise, it is set to VIRTIO_NET_HDR_GSO_NONE). In this case, packets larger than 1514 bytes can be transmitted: the metadata indicates how to replicate the packet header to cut it into smaller packets. \r\n\r\nThe `align up by 100` is a mistake. I have removed this.\r\n\r\nBut I'm still not very sure whether this value should be the suitable MTU. It seems Linux always uses 1500 as MTU for Ethernet devices. But I can't find the setting for virtio-net on Linux."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-30T03:14:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 216,
+          "diff_hunk": "@@ -170,29 +191,90 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)",
+          "body": "Yes, actually these features are not supported and this branch will not be reached. I use a `todo!` here,"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-30T03:50:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 233,
+          "diff_hunk": "@@ -170,29 +191,68 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)\n+        {\n+            // If any of the above features is set, the max incoming packets is 65550 bytes\n+            // caps.max_transmission_unit = 65550; \n+            todo!(\"support TSO4, TSO6 or UFO features\");\n+        } else {\n+            // Else, the incoming packets is 1514 bytes.\n+            caps.max_transmission_unit = 1514; \n+        }\n+    }\n+\n+    // TODO: When we supporting more virtio-net features,\n+    // the checksum may be offloaded to device instead.\n+    // For transmitting: If `VIRTIO_NET_F_CSUM` is _not_ negotiated,\n+    // the driver must supply a fully checksummed packet to the device.\n+    // For receiving: If `VIRTIO_NET_F_GUEST_CSUM` is negotiated,\n+    // the device has validated the packet checksum.\n+    caps.checksum.tcp = Checksum::Both;\n+    caps.checksum.udp = Checksum::Both;\n+    caps.checksum.ipv4 = Checksum::Both;\n+    caps.checksum.icmpv4 = Checksum::Both;",
+          "body": "The comments are not accurate. \"must supply\" and \"has validated\" are just false claims.\r\n\r\nI would prefer something like this:\r\n```rust\r\n    // We do not support checksum offloading. So the features must not be negotiated, and we must\r\n    // deliver fully checksummed packets to the device and validate all checksums for packets from\r\n    // the device.\r\n    assert!(!features.contains(NetworkFeatures::VIRTIO_NET_F_CSUM) &&\r\n        !features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_CSUM));\r\n    /* set csum caps... */\r\n```"
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 212,
+          "diff_hunk": "@@ -170,29 +191,68 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.",
+          "body": "The comments also seem useless and misleading because the MTU values do not come from the Linux kernel. \r\n\r\nWhen I saw the comments, I tried to find the values in the Linux kernel, but failed."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 220,
+          "diff_hunk": "@@ -170,29 +191,68 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)\n+        {\n+            // If any of the above features is set, the max incoming packets is 65550 bytes\n+            // caps.max_transmission_unit = 65550; \n+            todo!(\"support TSO4, TSO6 or UFO features\");",
+          "body": "Can we have something like below? It seems cleaner and clearer for me.\r\n```rust\r\n        // We do not support these features, so this asserts that they are _not_ negotiated.\r\n        //\r\n        // Without these features, the MTU is 1514 bytes per the virtio-net specification (see\r\n        // \"5.1.6.3 Setting Up Receive Buffers\" and \"5.1.6.2 Packet Transmission\").\r\n        assert!(!features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4) && /* ... */);\r\n        caps.max_transmission_unit = 1514;\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-30T03:52:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 222,
+          "diff_hunk": "@@ -170,29 +191,90 @@ fn queue_to_network_error(err: QueueError) -> VirtioNetError {\n     match err {\n         QueueError::NotReady => VirtioNetError::NotReady,\n         QueueError::WrongToken => VirtioNetError::WrongToken,\n+        QueueError::BufferTooSmall => VirtioNetError::Busy,\n         _ => VirtioNetError::Unknown,\n     }\n }\n \n+fn init_caps(features: &NetworkFeatures, config: &VirtioNetConfig) -> DeviceCapabilities {\n+    let mut caps = DeviceCapabilities::default();\n+\n+    caps.max_burst_size = None;\n+    caps.medium = Medium::Ethernet;\n+\n+    if features.contains(NetworkFeatures::VIRTIO_NET_F_MTU) {\n+        // If `VIRTIO_NET_F_MTU` is negotiated, the MTU is decided by the device.\n+        caps.max_transmission_unit = config.mtu as usize;\n+    } else {\n+        // Linux does not has a specified MTU for virtio-net.\n+        // Linux only requires the MTU between 68-65535.\n+        // The exact value can be decided dynamically.\n+        // <https://elixir.bootlin.com/linux/v6.0.9/source/drivers/net/virtio_net.c#L3660>.\n+\n+        if features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO4)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_TSO6)\n+            || features.contains(NetworkFeatures::VIRTIO_NET_F_GUEST_UFO)\n+        {\n+            // If any of the above features is set, the max incoming packets is 65550 bytes\n+            caps.max_transmission_unit = 65600; // 65550 align up by 100\n+        } else {\n+            // Else, the incoming packets is 1514 bytes.\n+            caps.max_transmission_unit = 1600; // 1514 align up by 100",
+          "body": "OK, thanks for your explanation. I just have a few minor comments as submitted below."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-30T06:48:34Z",
+      "body": "Thanks! The changes look good to me now.\r\n\r\nAlso, I'm not sure if you checked the performance after changing the device capabilities. Does it have any noticeable impact?",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-30T07:03:39Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

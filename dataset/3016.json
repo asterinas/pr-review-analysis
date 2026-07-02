@@ -1,0 +1,58 @@
+{
+  "number": 3016,
+  "title": "Fix dentry cache inconsistency on failed `rmdir`",
+  "url": "https://github.com/asterinas/asterinas/pull/3016",
+  "author": "li041",
+  "state": "MERGED",
+  "created_at": "2026-03-06T09:27:37Z",
+  "merged_at": "2026-03-19T05:47:56Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-06T09:31:58Z",
+      "body": "## Pull request overview\n\nFixes a dentry cache inconsistency in `DirDentry::{unlink,rmdir}` where the child entry was removed from the `children` cache before the underlying inode operation, causing stale negative dentries when the operation fails (e.g., `rmdir` on a non-empty directory).\n\n**Changes:**\n- Restore the cached child dentry on `unlink` failure when the entry was present in the cache.\n- Restore the cached child dentry on `rmdir` failure when the entry was present in the cache.\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 375,
+          "diff_hunk": "@@ -357,19 +357,23 @@ impl DirDentry<'_> {\n         let cached_child = children.delete(name);\n \n         let dir_inode = &self.inode;\n-        let child_inode = match cached_child {\n-            Some(child) => {\n-                // Cache hit: use the cached dentry\n-                child.inode().clone()\n-            }\n-            None => {\n-                // Cache miss: need to lookup from the underlying filesystem\n-                drop(children);\n-                dir_inode.lookup(name)?\n+        let child_inode = if let Some(child) = cached_child {\n+            let child_inode = child.inode().clone();\n+\n+            if let Err(err) = dir_inode.unlink(name) {\n+                children.insert(name.to_string(), child);\n+                return Err(err);\n             }\n-        };\n \n-        dir_inode.unlink(name)?;\n+            child_inode\n+        } else {\n+            // Cache miss: need to lookup from the underlying filesystem\n+            let child_inode = dir_inode.lookup(name)?;\n+\n+            dir_inode.unlink(name)?;\n+\n+            child_inode",
+          "body": "In the cache-miss branch, `dir_inode.lookup(name)` and `dir_inode.unlink(name)` are now executed while holding the `children` write lock (`let mut children = children.upgrade()`). Previously this lock was explicitly dropped before doing filesystem/inode operations, which keeps the lock’s critical section small and avoids lock-ordering/latency issues. Consider restoring the prior behavior by dropping the write guard before calling into `dir_inode.*` (and reacquiring only if you need to mutate the cache)."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 428,
+          "diff_hunk": "@@ -408,19 +412,23 @@ impl DirDentry<'_> {\n         let cached_child = children.delete(name);\n \n         let dir_inode = &self.inode;\n-        let child_inode = match cached_child {\n-            Some(child) => {\n-                // Cache hit: use the cached dentry\n-                child.inode().clone()\n-            }\n-            None => {\n-                // Cache miss: need to lookup from the underlying filesystem\n-                drop(children);\n-                dir_inode.lookup(name)?\n+        let child_inode = if let Some(child) = cached_child {\n+            let child_inode = child.inode().clone();\n+\n+            if let Err(err) = dir_inode.rmdir(name) {\n+                children.insert(name.to_string(), child);\n+                return Err(err);\n             }\n-        };\n \n-        dir_inode.rmdir(name)?;\n+            child_inode\n+        } else {\n+            // Cache miss: need to lookup from the underlying filesystem\n+            let child_inode = dir_inode.lookup(name)?;\n+\n+            dir_inode.rmdir(name)?;\n+\n+            child_inode",
+          "body": "Same as `unlink`: the cache-miss path now performs `dir_inode.lookup(name)` / `dir_inode.rmdir(name)` while holding the `children` write lock. The previous implementation dropped this lock before filesystem operations; reintroducing that drop would reduce contention and avoid potential lock-inversion issues."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-08T00:09:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/dentry.rs",
+          "line": 365,
+          "diff_hunk": "@@ -357,19 +357,24 @@ impl DirDentry<'_> {\n         let cached_child = children.delete(name);\n \n         let dir_inode = &self.inode;\n-        let child_inode = match cached_child {\n-            Some(child) => {\n-                // Cache hit: use the cached dentry\n-                child.inode().clone()\n-            }\n-            None => {\n-                // Cache miss: need to lookup from the underlying filesystem\n-                drop(children);\n-                dir_inode.lookup(name)?\n+        let child_inode = if let Some(child) = cached_child {\n+            let child_inode = child.inode().clone();\n+\n+            if let Err(err) = dir_inode.unlink(name) {\n+                children.insert(name.to_string(), child);\n+                return Err(err);",
+          "body": "Consider adding an `entry`-style API to `DentryChildren` that would let you probe for the child, obtain a reference, and only remove it from the table if the FS operation succeeds. This would avoid the inefficient delete-then-reinsert pattern entirely, simplifies the logic (just delete, not re-inset), and eliminate a redundant allocation (`name.to_string()`)."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 377,
+          "diff_hunk": "@@ -357,19 +357,24 @@ impl DirDentry<'_> {\n         let cached_child = children.delete(name);\n \n         let dir_inode = &self.inode;\n-        let child_inode = match cached_child {\n-            Some(child) => {\n-                // Cache hit: use the cached dentry\n-                child.inode().clone()\n-            }\n-            None => {\n-                // Cache miss: need to lookup from the underlying filesystem\n-                drop(children);\n-                dir_inode.lookup(name)?\n+        let child_inode = if let Some(child) = cached_child {\n+            let child_inode = child.inode().clone();\n+\n+            if let Err(err) = dir_inode.unlink(name) {\n+                children.insert(name.to_string(), child);\n+                return Err(err);\n             }\n-        };\n \n-        dir_inode.unlink(name)?;\n+            child_inode\n+        } else {\n+            // Cache miss: need to lookup from the underlying filesystem\n+            drop(children);\n+            let child_inode = dir_inode.lookup(name)?;\n+\n+            dir_inode.unlink(name)?;\n+\n+            child_inode\n+        };\n ",
+          "body": "Pre-existing issue (not introduced by this PR, but worth noting since the surrounding code is being modified): the cache-miss path drops the write lock before performing `lookup` + `unlink`/`rmdir` as two separate filesystem operations. This creates a TOCTOU window where a concurrent `rename` can change what the name refers to between the two calls.\r\n\r\n**Example — two threads, same directory, `rename` racing with `unlink`:**\r\n\r\n| Step | Thread A: `unlink(\"foo\")` (cache miss) | Thread B: `rename(\"bar\", \"foo\")` |\r\n|------|----------------------------------------|----------------------------------|\r\n| 1 | Acquires write lock | |\r\n| 2 | `delete(\"foo\")` → `None` (miss) | |\r\n| 3 | **Drops write lock** | |\r\n| 4 | `lookup(\"foo\")` → inode X | |\r\n| 5 | | Acquires write lock |\r\n| 6 | | `rename(\"bar\", \"foo\")` — atomically replaces inode X with inode Y under \"foo\" |\r\n| 7 | | Releases write lock |\r\n| 8 | `unlink(\"foo\")` → **removes inode Y** | |\r\n\r\nThread A intended to unlink inode X but ended up removing inode Y (the file that was just renamed into place). The returned `child_inode` is still X, so all subsequent notifications reference the wrong inode.\r\n\r\nThis is a pre-existing design issue in the cache-miss path. The fix would be to keep the write lock held across both `lookup` and `unlink`/`rmdir`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-03-19T05:47:49Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

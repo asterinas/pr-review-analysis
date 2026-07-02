@@ -1,0 +1,201 @@
+{
+  "number": 3086,
+  "title": "Fix positional I/O error handling for `pread`/`pwrite`",
+  "url": "https://github.com/asterinas/asterinas/pull/3086",
+  "author": "BattiestStone4",
+  "state": "MERGED",
+  "created_at": "2026-04-02T12:21:54Z",
+  "merged_at": "2026-04-09T06:04:47Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-03T04:46:03Z",
+      "body": "Thanks for your contribution to Asterinas! \n\n> Incorrect errno on pipes.\n> Incorrect errno on nsfs files.\n\nThe issues you identified are real, and the analysis is valuable. However, the current fix significantly impacts the code structure and doesn't fully align with our existing design. I'd suggest an alternative approach instead — please see my comments below for details.\n\n> FileLike::read_at_array()/write_at_array() default methods added to the trait\n\nThis change has fairly broad implications, so I'd recommend addressing it in a separate PR. I've also noted this at the relevant locations in the code.\n\nSince this appears to be your first contribution to Asterinas, there are a few community guidelines worth keeping in mind. Please pay attention to the CI results, as some checks still seem to be failing. Also, please try to keep your commits atomic — if you've made multiple logically unrelated changes, they should be split into separate commits rather than bundled into one large commit, as that also makes the review process harder. Thanks again for contributing to the Asterinas community!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/file_attr/file_mode.rs",
+          "line": 47,
+          "diff_hunk": "@@ -0,0 +1,65 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! File mode flags describing I/O capabilities of an opened file.\n+//!\n+//! These flags encode whether a file supports seeking, positional I/O\n+//! (`pread`/`pwrite`), stream semantics (no offset tracking), and other\n+//! properties. They are returned by [`FileIo::mode`] and [`FileLike::mode`].\n+\n+use bitflags::bitflags;\n+\n+use crate::fs::file::AccessMode;\n+\n+bitflags! {\n+    /// Capability flags for an opened file.\n+    ///\n+    /// Each flag corresponds to a specific I/O capability.\n+    /// File implementations return the appropriate combination\n+    /// to describe which operations they support.\n+    pub struct FileMode: u32 {\n+        /// The file was opened for reading.\n+        const READ         = 1 << 0;\n+        /// The file was opened for writing.\n+        const WRITE        = 1 << 1;\n+        /// The file supports `lseek`.\n+        const LSEEK        = 1 << 2;\n+        /// The file supports `pread` / `preadv`.\n+        const PREAD        = 1 << 3;\n+        /// The file supports `pwrite` / `pwritev`.\n+        const PWRITE       = 1 << 4;\n+        /// The file was opened with `O_PATH` (no I/O permitted).\n+        const PATH         = 1 << 14;\n+        /// The file uses atomic shared file offset.\n+        const ATOMIC_POS   = 1 << 15;\n+        /// The file is readable (set by the inode, not the open mode).\n+        const CAN_READ     = 1 << 17;\n+        /// The file is writable (set by the inode, not the open mode).\n+        const CAN_WRITE    = 1 << 18;\n+        /// The file is a stream (e.g., pipe, socket, terminal).\n+        ///\n+        /// Stream files ignore the file offset on `read`/`write`\n+        /// and do not support `pread`/`pwrite` or `lseek`.\n+        const STREAM       = 1 << 21;\n+        /// Suppress inotify events on this file.\n+        const NONOTIFY     = 1 << 25;\n+        /// Suppress inotify permission events on this file.\n+        const NONOTIFY_PERM = 1 << 26;\n+    }",
+          "body": "I don't think introducing the Linux `FileMode` is the most suitable approach to solving the specific pread/pwrite problem. For instance, the access mode (read/write/O_PATH) is already encoded in the `rights` field of `InodeHandle`, and most of the flags in `FileMode` would simply go unused.\r\n\r\nMore importantly, the Linux semantics of `FileMode::LSEEK` are ambiguous. What does it mean for a file to not support lseek? Does it mean that calling lseek on such a file returns error? Or that it returns `Ok` but leaves the file offset unchanged? For example, pipes do not support seeking — but in practice, lseek on a pipe returns success without actually changing the file offset. I'd argue that our current `check_seekable` and `is_offset_aware` abstractions have clearer and more well-defined semantics than the corresponding Linux definition. \r\n\r\nAsterinas aims to be compatible with Linux behavior, but that doesn't mean our internal implementation has to mirror Linux's exactly."
+        },
+        {
+          "path": "kernel/src/syscall/preadv.rs",
+          "line": 98,
+          "diff_hunk": "@@ -86,37 +86,9 @@ fn do_sys_preadv(\n     let mut file_table = ctx.thread_local.borrow_file_table_mut();\n     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);\n \n-    if io_vec_count == 0 {\n-        return Ok(0);\n-    }\n-\n-    let mut total_len: usize = 0;\n-    let mut cur_offset = offset as usize;\n-\n     let user_space = ctx.user_space();\n     let mut writer_array = VmWriterArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;\n-    for writer in writer_array.writers_mut() {",
+          "body": "I agree that our preadv/pwritev implementation is problematic, and I also think introducing `read_at_array`/`write_at_array` is the right direction. However, this feels like it deserves its own separate commit (or PR). There are broader implications to consider — for instance, readv/writev would need similar changes, and we'd need to think through whether read/write should directly delegate to read_at_array/write_at_array. Given the scope of these changes, I don't think it's a good idea to bundle them all together. It would be better to open a dedicated PR to discuss and address this more holistically, while keeping this PR focused on the pread/pwrite and seek semantics."
+        },
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 546,
+          "diff_hunk": "@@ -524,15 +539,11 @@ pub enum SeekFrom {\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n-    /// Checks whether the `seek()` operation should fail.\n-    fn check_seekable(&self) -> Result<()>;\n-\n-    /// Returns whether the `read()`/`write()` operation should use and advance the offset.\n+    /// Returns the file mode describing capabilities of this opened file.\n     ///\n-    /// If [`FileIo::check_seekable`] succeeds but this method returns `false`,\n-    /// the offset in the `seek()` operation will be ignored.\n-    /// In that case, the `seek()` operation will do nothing but succeed.\n-    fn is_offset_aware(&self) -> bool;\n+    /// The mode encodes whether the file supports seeking, pread/pwrite,\n+    /// and whether it behaves as a stream (e.g., pipes, sockets).\n+    fn mode(&self) -> FileMode;",
+          "body": "I think the root of the pread/pwrite issue lies in the fact that our current implementation treats pread/pwrite as having the same semantics as `check_seekable(&self)`, whereas Linux's implementation does not. This is indeed a problem with our existing implementation. However, the current fix doesn't feel quite right, for two main reasons: the LSEEK + STREAM check from Linux is less intuitive than our existing logic; and `FileMode` treats `pread` and `pwrite` as two separate permissions, whereas we currently do not — read/write permissions are already handled in `InodeHandle`.\n\nFurthermore, based on your description, the logic for determining seekability and support for pread/pwrite is consistent across most file types, with nsfs being the only exception so far. We could provide a default implementation to simplify the code. I'd suggest the following approach:\n\n```rust\npub trait FileIo {\n    fn check_seekable(&self) -> Result<()>;\n    fn is_offset_aware(&self) -> bool;\n    // Checks whether a file supports pread/pwrite operations.\n    fn check_positional_io(&self) -> Result<()> {\n        // I guess for most files, being seekable implies support for positional I/O,\n        // so we provide a default implementation here. If this assumption\n        // turns out to be incorrect, feel free to remove it.\n        self.check_seekable()\n    }\n}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "BattiestStone4",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-03T09:15:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/file_attr/file_mode.rs",
+          "line": 47,
+          "diff_hunk": "@@ -0,0 +1,65 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! File mode flags describing I/O capabilities of an opened file.\n+//!\n+//! These flags encode whether a file supports seeking, positional I/O\n+//! (`pread`/`pwrite`), stream semantics (no offset tracking), and other\n+//! properties. They are returned by [`FileIo::mode`] and [`FileLike::mode`].\n+\n+use bitflags::bitflags;\n+\n+use crate::fs::file::AccessMode;\n+\n+bitflags! {\n+    /// Capability flags for an opened file.\n+    ///\n+    /// Each flag corresponds to a specific I/O capability.\n+    /// File implementations return the appropriate combination\n+    /// to describe which operations they support.\n+    pub struct FileMode: u32 {\n+        /// The file was opened for reading.\n+        const READ         = 1 << 0;\n+        /// The file was opened for writing.\n+        const WRITE        = 1 << 1;\n+        /// The file supports `lseek`.\n+        const LSEEK        = 1 << 2;\n+        /// The file supports `pread` / `preadv`.\n+        const PREAD        = 1 << 3;\n+        /// The file supports `pwrite` / `pwritev`.\n+        const PWRITE       = 1 << 4;\n+        /// The file was opened with `O_PATH` (no I/O permitted).\n+        const PATH         = 1 << 14;\n+        /// The file uses atomic shared file offset.\n+        const ATOMIC_POS   = 1 << 15;\n+        /// The file is readable (set by the inode, not the open mode).\n+        const CAN_READ     = 1 << 17;\n+        /// The file is writable (set by the inode, not the open mode).\n+        const CAN_WRITE    = 1 << 18;\n+        /// The file is a stream (e.g., pipe, socket, terminal).\n+        ///\n+        /// Stream files ignore the file offset on `read`/`write`\n+        /// and do not support `pread`/`pwrite` or `lseek`.\n+        const STREAM       = 1 << 21;\n+        /// Suppress inotify events on this file.\n+        const NONOTIFY     = 1 << 25;\n+        /// Suppress inotify permission events on this file.\n+        const NONOTIFY_PERM = 1 << 26;\n+    }",
+          "body": "Agreed. I've removed `FileMode` entirely. Your point about `FMODE_LSEEK` having ambiguous semantics is well taken — `check_seekable()`/`is_offset_aware()` are indeed clearer abstractions."
+        }
+      ]
+    },
+    {
+      "reviewer": "BattiestStone4",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-03T09:18:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/preadv.rs",
+          "line": 98,
+          "diff_hunk": "@@ -86,37 +86,9 @@ fn do_sys_preadv(\n     let mut file_table = ctx.thread_local.borrow_file_table_mut();\n     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);\n \n-    if io_vec_count == 0 {\n-        return Ok(0);\n-    }\n-\n-    let mut total_len: usize = 0;\n-    let mut cur_offset = offset as usize;\n-\n     let user_space = ctx.user_space();\n     let mut writer_array = VmWriterArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;\n-    for writer in writer_array.writers_mut() {",
+          "body": "Removed from this PR. I kept the per-buffer loops in the syscall handlers as before."
+        }
+      ]
+    },
+    {
+      "reviewer": "BattiestStone4",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-03T09:18:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 546,
+          "diff_hunk": "@@ -524,15 +539,11 @@ pub enum SeekFrom {\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n pub trait FileIo: Pollable + InodeIo + Any + Send + Sync + 'static {\n-    /// Checks whether the `seek()` operation should fail.\n-    fn check_seekable(&self) -> Result<()>;\n-\n-    /// Returns whether the `read()`/`write()` operation should use and advance the offset.\n+    /// Returns the file mode describing capabilities of this opened file.\n     ///\n-    /// If [`FileIo::check_seekable`] succeeds but this method returns `false`,\n-    /// the offset in the `seek()` operation will be ignored.\n-    /// In that case, the `seek()` operation will do nothing but succeed.\n-    fn is_offset_aware(&self) -> bool;\n+    /// The mode encodes whether the file supports seeking, pread/pwrite,\n+    /// and whether it behaves as a stream (e.g., pipes, sockets).\n+    fn mode(&self) -> FileMode;",
+          "body": "Adopted your suggested approach. Added `check_positional_io()` with a default implementation delegating to `check_seekable()`. Only nsfs overrides it to return `Ok(())`. The rest of the fix is minimal: reordering the checks in `read_at`/`write_at` so that `ESPIPE` takes priority over `EBADF`, and removing early returns for zero-length requests in `pread64`/`pwrite64`/`preadv`/`pwritev`.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-03T09:26:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/file_attr/file_mode.rs",
+          "line": 47,
+          "diff_hunk": "@@ -0,0 +1,65 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! File mode flags describing I/O capabilities of an opened file.\n+//!\n+//! These flags encode whether a file supports seeking, positional I/O\n+//! (`pread`/`pwrite`), stream semantics (no offset tracking), and other\n+//! properties. They are returned by [`FileIo::mode`] and [`FileLike::mode`].\n+\n+use bitflags::bitflags;\n+\n+use crate::fs::file::AccessMode;\n+\n+bitflags! {\n+    /// Capability flags for an opened file.\n+    ///\n+    /// Each flag corresponds to a specific I/O capability.\n+    /// File implementations return the appropriate combination\n+    /// to describe which operations they support.\n+    pub struct FileMode: u32 {\n+        /// The file was opened for reading.\n+        const READ         = 1 << 0;\n+        /// The file was opened for writing.\n+        const WRITE        = 1 << 1;\n+        /// The file supports `lseek`.\n+        const LSEEK        = 1 << 2;\n+        /// The file supports `pread` / `preadv`.\n+        const PREAD        = 1 << 3;\n+        /// The file supports `pwrite` / `pwritev`.\n+        const PWRITE       = 1 << 4;\n+        /// The file was opened with `O_PATH` (no I/O permitted).\n+        const PATH         = 1 << 14;\n+        /// The file uses atomic shared file offset.\n+        const ATOMIC_POS   = 1 << 15;\n+        /// The file is readable (set by the inode, not the open mode).\n+        const CAN_READ     = 1 << 17;\n+        /// The file is writable (set by the inode, not the open mode).\n+        const CAN_WRITE    = 1 << 18;\n+        /// The file is a stream (e.g., pipe, socket, terminal).\n+        ///\n+        /// Stream files ignore the file offset on `read`/`write`\n+        /// and do not support `pread`/`pwrite` or `lseek`.\n+        const STREAM       = 1 << 21;\n+        /// Suppress inotify events on this file.\n+        const NONOTIFY     = 1 << 25;\n+        /// Suppress inotify permission events on this file.\n+        const NONOTIFY_PERM = 1 << 26;\n+    }",
+          "body": "I think we probably still need Linux `FileMode` semantics, because the relevant behavior is not limited to `pread`/`pwrite`. A number of other file-related paths also appear to depend on it, including notification-related behavior.\r\n\r\nHowever, I do not think we should directly mirror Linux's current `f_mode` implementation. The Linux approach is essentially a flat bitmask that mixes several different concerns together: access permissions, position semantics, seekability, object-specific restrictions, notification capabilities, and so on. That representation works in Linux largely because it has accumulated organically inside the VFS over time, but it makes the semantics implicit and spreads the checks across many unrelated call sites.\r\n\r\nA better approach may be to preserve Linux-compatible semantics while implementing them using a more structured internal representation. For example, instead of a single `fmode` bitmask, we could separate the semantics into several explicit categories:\r\n\r\n* access capabilities (`read`, `write`, `append`, etc.)\r\n* position semantics (`uses file position`, `supports positional I/O`, `seekable`)\r\n* object properties (`regular file`, `pipe`, `socket`, `directory`, ...)\r\n* notification/watch semantics\r\n\r\nThen, if necessary, we can still derive or export a Linux-compatible `FileMode` view at the boundary layer. This would let us remain semantically compatible with Linux where needed, while keeping the internal design cleaner, easier to reason about, and less dependent on Linux-specific historical implementation details.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-07T09:30:43Z",
+      "body": "Thanks for the revision! The changes look mostly good to me. Just a few minor comments remaining.\r\n\r\n\r\nSince the scope of this PR has changed quite a bit, it would be worth updating the PR title and perhaps the description to better reflect its current state.\r\n\r\nYou may also want to mark any outdated comments as resolved so they don't draw unnecessary attention.\r\n\r\n> The only CI failure is flock_test on exFAT (conformance-exfat-multiboot2-nokvm).\r\n\r\nYes, this failure is unrelated to this PR — it has been a pre-existing issue for quite some time.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/file/inode_handle.rs",
+          "line": 105,
+          "diff_hunk": "@@ -100,9 +100,12 @@ impl InodeHandle {\n         (inode.as_ref(), is_offset_aware)\n     }\n \n-    fn inode_io_and_check_seekable(&self) -> Result<&dyn InodeIo> {\n+    /// Returns the I/O backend for positional I/O, rejecting files\n+    /// that do not support `pread`/`pwrite` or whose underlying inode\n+    /// is not seekable.",
+          "body": "```suggestion\n    /// Returns the `InodeIo` for positional I/O, rejecting files\n    /// that do not support `pread`/`pwrite`.\n```\n\nUsing `InodeIo` here would be more appropriate — the term \"I/O backend\" doesn't appear to be used anywhere else. Also, `seekable` probably shouldn't be mentioned here either, since `check_seekable` is not actually called at this point."
+        },
+        {
+          "path": "test/initramfs/src/regression/device/full.c",
+          "line": 61,
+          "diff_hunk": "@@ -56,6 +56,11 @@ FN_TEST(write)\n \tTEST_ERRNO(write(fd, NULL, 1), ENOSPC);\n \tTEST_ERRNO(write(fd, NULL, 0), ENOSPC);\n #pragma GCC diagnostic pop\n+\n+\t// Verifies `/dev/full` positional writes keep returning `ENOSPC`.\n+\t// `/dev/full` support was introduced in PR #2439.",
+          "body": "Remove `/dev/full support was introduced in PR #2439.` line. This is useless comment."
+        },
+        {
+          "path": "test/initramfs/src/regression/ipc/pipe/pipe_err.c",
+          "line": 223,
+          "diff_hunk": "@@ -210,3 +212,30 @@ FN_TEST(zero_writes_always_succeed)\n \tTEST_SUCC(close(fildes[1]));\n }\n END_TEST()\n+\n+// Verifies the Linux-compatible `ESPIPE` result for positional I/O on pipes.\n+FN_TEST(zero_length_positional_io_fails_on_pipe)\n+{\n+\tint fildes[2];\n+\tchar buf[1] = { 'z' };\n+\tstruct iovec iov = { .iov_base = buf, .iov_len = 0 };\n+\n+\tCHECK(pipe(fildes));",
+          "body": "Use `TEST_SUCC` insead of `CHECK`. In `FN_TEST`, we always perfer `TEST_SUCC` than `CHECK`."
+        },
+        {
+          "path": "test/initramfs/src/regression/security/namespace/proc_nsfs.c",
+          "line": 69,
+          "diff_hunk": "@@ -64,6 +65,11 @@ FN_TEST(common_fs_operations)\n \n \t\t/* read(2) and write(2) are not supported. */\n \t\tTEST_ERRNO(read(nsfd, buf, 1), EINVAL);\n+\t\t/* Regression coverage for zero-length `pread` on nsfs. See PR\n+\t\t * #2966. Linux rejects it with `EINVAL` rather than `ESPIPE`.",
+          "body": "Remove `See PR #2966`."
+        },
+        {
+          "path": "test/initramfs/src/regression/security/namespace/proc_nsfs.c",
+          "line": 22,
+          "diff_hunk": "@@ -19,6 +19,7 @@\n #include <sys/stat.h>\n #include <sys/syscall.h>\n #include <sys/types.h>\n+#include <sys/uio.h>",
+          "body": "`#include <sys/uio.h>` can be removed?"
+        },
+        {
+          "path": "kernel/src/fs/file/file_attr/file_mode.rs",
+          "line": 47,
+          "diff_hunk": "@@ -0,0 +1,65 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! File mode flags describing I/O capabilities of an opened file.\n+//!\n+//! These flags encode whether a file supports seeking, positional I/O\n+//! (`pread`/`pwrite`), stream semantics (no offset tracking), and other\n+//! properties. They are returned by [`FileIo::mode`] and [`FileLike::mode`].\n+\n+use bitflags::bitflags;\n+\n+use crate::fs::file::AccessMode;\n+\n+bitflags! {\n+    /// Capability flags for an opened file.\n+    ///\n+    /// Each flag corresponds to a specific I/O capability.\n+    /// File implementations return the appropriate combination\n+    /// to describe which operations they support.\n+    pub struct FileMode: u32 {\n+        /// The file was opened for reading.\n+        const READ         = 1 << 0;\n+        /// The file was opened for writing.\n+        const WRITE        = 1 << 1;\n+        /// The file supports `lseek`.\n+        const LSEEK        = 1 << 2;\n+        /// The file supports `pread` / `preadv`.\n+        const PREAD        = 1 << 3;\n+        /// The file supports `pwrite` / `pwritev`.\n+        const PWRITE       = 1 << 4;\n+        /// The file was opened with `O_PATH` (no I/O permitted).\n+        const PATH         = 1 << 14;\n+        /// The file uses atomic shared file offset.\n+        const ATOMIC_POS   = 1 << 15;\n+        /// The file is readable (set by the inode, not the open mode).\n+        const CAN_READ     = 1 << 17;\n+        /// The file is writable (set by the inode, not the open mode).\n+        const CAN_WRITE    = 1 << 18;\n+        /// The file is a stream (e.g., pipe, socket, terminal).\n+        ///\n+        /// Stream files ignore the file offset on `read`/`write`\n+        /// and do not support `pread`/`pwrite` or `lseek`.\n+        const STREAM       = 1 << 21;\n+        /// Suppress inotify events on this file.\n+        const NONOTIFY     = 1 << 25;\n+        /// Suppress inotify permission events on this file.\n+        const NONOTIFY_PERM = 1 << 26;\n+    }",
+          "body": "> I think we probably still need Linux FileMode semantics, because the relevant behavior is not limited to pread/pwrite. A number of other file-related paths also appear to depend on it, including notification-related behavior.\r\n\r\nYes, there are some flags in Linux's `FileMode` that our current implementation does not yet cover. We will likely need them at some point, but let's defer that decision and address how to incorporate them when we actually encounter the need."
+        },
+        {
+          "path": "test/initramfs/src/regression/io/file_io/access_err.c",
+          "line": 12,
+          "diff_hunk": "@@ -2,12 +2,15 @@\n \n #define _GNU_SOURCE\n \n-#include <unistd.h>\n+#include <errno.h>\n #include <fcntl.h>\n+#include <poll.h>\n+#include <sys/file.h>\n #include <sys/ioctl.h>\n #include <sys/mman.h>\n-#include <sys/file.h>\n-#include <poll.h>\n+#include <sys/syscall.h>\n+#include <sys/uio.h>",
+          "body": "`#include <sys/uio.h>` can be removed?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-07T15:35:11Z",
+      "body": "Just some minor readability issues about the test changes. Should be trivial to fix.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/io/file_io/access_err.c",
+          "line": 189,
+          "diff_hunk": "@@ -182,9 +184,33 @@ FN_TEST(path)\n \t// Test 1: Normal file\n \n \tfd = TEST_SUCC(open(FILENAME, O_RDWR | O_PATH));\n+\tstruct iovec empty_iov = {\n+\t\t.iov_base = buf,\n+\t\t.iov_len = 0,\n+\t};\n+\tstruct iovec single_byte_iov = {\n+\t\t.iov_base = buf,\n+\t\t.iov_len = 1,\n+\t};",
+          "body": "This is a wrong location to define variables. Move it to a correct location like:\n```c\n\tint fd;\n\tchar buf[1];\n\tstruct iovec empty_iov = {\n\t\t.iov_base = buf,\n\t\t.iov_len = 0,\n\t};\n\tstruct iovec single_byte_iov = {\n\t\t.iov_base = buf,\n\t\t.iov_len = 1,\n\t};\n\tstruct pollfd pfd;\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/io/file_io/access_err.c",
+          "line": 219,
+          "diff_hunk": "@@ -182,9 +184,33 @@ FN_TEST(path)\n \t// Test 1: Normal file\n \n \tfd = TEST_SUCC(open(FILENAME, O_RDWR | O_PATH));\n+\tstruct iovec empty_iov = {\n+\t\t.iov_base = buf,\n+\t\t.iov_len = 0,\n+\t};\n+\tstruct iovec single_byte_iov = {\n+\t\t.iov_base = buf,\n+\t\t.iov_len = 1,\n+\t};\n \n \tTEST_ERRNO(read(fd, buf, sizeof(buf)), EBADF);\n \tTEST_ERRNO(write(fd, buf, sizeof(buf)), EBADF);\n+\t/*\n+\t * Regression coverage for `O_PATH` positional I/O. This complements\n+\t * the existing `lseek` checks so that zero-length and nonzero-length\n+\t * `pread`/`pwrite`/`preadv`/`pwritev` all keep returning `EBADF`\n+\t * like Linux.\n+\t */\n+\tTEST_ERRNO(pread(fd, buf, 0, 0), EBADF);\n+\tTEST_ERRNO(pread(fd, buf, 1, 0), EBADF);\n+\tTEST_ERRNO(pwrite(fd, buf, 0, 0), EBADF);\n+\tTEST_ERRNO(pwrite(fd, buf, 1, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_preadv, fd, NULL, 0, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_pwritev, fd, NULL, 0, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_preadv, fd, &empty_iov, 1, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_pwritev, fd, &empty_iov, 1, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_preadv, fd, &single_byte_iov, 1, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_pwritev, fd, &single_byte_iov, 1, 0, 0), EBADF);",
+          "body": "If you want to keep the comments, please move it to a separate code block. So the reader can be clear about the comment scope, e.g.,\n```c\n\tTEST_ERRNO(fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, 1), EBADF);\n\n\t/*\n\t * Regression coverage for `O_PATH` positional I/O. This complements\n\t * the existing `lseek` checks so that zero-length and nonzero-length\n\t * `pread`/`pwrite`/`preadv`/`pwritev` all keep returning `EBADF`\n\t * like Linux.\n\t */\n\tTEST_ERRNO(pread(fd, buf, 0, 0), EBADF);\n\tTEST_ERRNO(pread(fd, buf, 1, 0), EBADF);\n\tTEST_ERRNO(pwrite(fd, buf, 0, 0), EBADF);\n\tTEST_ERRNO(pwrite(fd, buf, 1, 0), EBADF);\n\tTEST_ERRNO(syscall(SYS_preadv, fd, NULL, 0, 0, 0), EBADF);\n\tTEST_ERRNO(syscall(SYS_pwritev, fd, NULL, 0, 0, 0), EBADF);\n\tTEST_ERRNO(syscall(SYS_preadv, fd, &empty_iov, 1, 0, 0), EBADF);\n\tTEST_ERRNO(syscall(SYS_pwritev, fd, &empty_iov, 1, 0, 0), EBADF);\n\tTEST_ERRNO(syscall(SYS_preadv, fd, &single_byte_iov, 1, 0, 0), EBADF);\n\tTEST_ERRNO(syscall(SYS_pwritev, fd, &single_byte_iov, 1, 0, 0), EBADF);\n\n\tTEST_ERRNO(mmap(NULL, PAGE_SIZE, PROT_READ, MAP_SHARED, fd, 0), EBADF);\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/io/file_io/access_err.c",
+          "line": 255,
+          "diff_hunk": "@@ -225,9 +251,21 @@ FN_TEST(path)\n \t// Test 2: Directory\n \n \tfd = TEST_SUCC(open(DIRNAME, O_RDWR | O_PATH));\n+\tempty_iov.iov_base = buf;\n+\tsingle_byte_iov.iov_base = buf;",
+          "body": "Are these assignments useless? Since no one has changed them, I think they can be removed."
+        },
+        {
+          "path": "test/initramfs/src/regression/io/file_io/access_err.c",
+          "line": 277,
+          "diff_hunk": "@@ -225,9 +251,21 @@ FN_TEST(path)\n \t// Test 2: Directory\n \n \tfd = TEST_SUCC(open(DIRNAME, O_RDWR | O_PATH));\n+\tempty_iov.iov_base = buf;\n+\tsingle_byte_iov.iov_base = buf;\n \n \tTEST_ERRNO(read(fd, buf, sizeof(buf)), EBADF);\n \tTEST_ERRNO(write(fd, buf, sizeof(buf)), EBADF);\n+\tTEST_ERRNO(pread(fd, buf, 0, 0), EBADF);\n+\tTEST_ERRNO(pread(fd, buf, 1, 0), EBADF);\n+\tTEST_ERRNO(pwrite(fd, buf, 0, 0), EBADF);\n+\tTEST_ERRNO(pwrite(fd, buf, 1, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_preadv, fd, NULL, 0, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_pwritev, fd, NULL, 0, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_preadv, fd, &empty_iov, 1, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_pwritev, fd, &empty_iov, 1, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_preadv, fd, &single_byte_iov, 1, 0, 0), EBADF);\n+\tTEST_ERRNO(syscall(SYS_pwritev, fd, &single_byte_iov, 1, 0, 0), EBADF);",
+          "body": "If you address my previous comment and move the previous code to a separate code block, please do something similar here:\r\n```c\r\n\t/*\r\n\t * Regression coverage for `O_PATH` positional I/O. For details, see\r\n\t * comments above in \"Test 1: Normal file\".\r\n\t */\r\n\tTEST_ERRNO(pread(fd, buf, 0, 0), EBADF);\r\n\tTEST_ERRNO(pread(fd, buf, 1, 0), EBADF);\r\n\tTEST_ERRNO(pwrite(fd, buf, 0, 0), EBADF);\r\n\tTEST_ERRNO(pwrite(fd, buf, 1, 0), EBADF);\r\n\tTEST_ERRNO(syscall(SYS_preadv, fd, NULL, 0, 0, 0), EBADF);\r\n\tTEST_ERRNO(syscall(SYS_pwritev, fd, NULL, 0, 0, 0), EBADF);\r\n\tTEST_ERRNO(syscall(SYS_preadv, fd, &empty_iov, 1, 0, 0), EBADF);\r\n\tTEST_ERRNO(syscall(SYS_pwritev, fd, &empty_iov, 1, 0, 0), EBADF);\r\n\tTEST_ERRNO(syscall(SYS_preadv, fd, &single_byte_iov, 1, 0, 0), EBADF);\r\n\tTEST_ERRNO(syscall(SYS_pwritev, fd, &single_byte_iov, 1, 0, 0), EBADF);\r\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/security/namespace/proc_nsfs.c",
+          "line": 72,
+          "diff_hunk": "@@ -64,6 +64,11 @@ FN_TEST(common_fs_operations)\n \n \t\t/* read(2) and write(2) are not supported. */\n \t\tTEST_ERRNO(read(nsfd, buf, 1), EINVAL);\n+\t\t/* Regression coverage for zero-length `pread` on nsfs.\n+\t\t * Linux rejects it with `EINVAL` rather than `ESPIPE`.\n+\t\t */\n+\t\tTEST_ERRNO(pread(nsfd, buf, 0, 0), EINVAL);\n+\t\tTEST_ERRNO(pread(nsfd, buf, 1, 0), EINVAL);",
+          "body": "Move this after `write`. So the future code readers (who are not aware of this commit's diff) can easily learn the comment's scope:\n```rust\n\t\t/* read(2) and write(2) are not supported. */\n\t\tTEST_ERRNO(read(nsfd, buf, 1), EINVAL);\n\t\tTEST_ERRNO(write(nsfd, buf, 1), EBADF);\n\t\t/* Regression coverage for zero-length `pread` on nsfs.\n\t\t * Linux rejects it with `EINVAL` rather than `ESPIPE`.\n\t\t */\n\t\tTEST_ERRNO(pread(nsfd, buf, 0, 0), EINVAL);\n\t\tTEST_ERRNO(pread(nsfd, buf, 1, 0), EINVAL);\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/security/namespace/proc_nsfs.c",
+          "line": 462,
+          "diff_hunk": "@@ -443,11 +448,25 @@ END_TEST()\n FN_TEST(open_with_o_path)\n {\n \tint nsfd = TEST_SUCC(open(\"/proc/self/ns/uts\", O_PATH));\n+\tchar buf[1] = { 0 };\n+\tstruct iovec empty_iov = {\n+\t\t.iov_base = buf,\n+\t\t.iov_len = 0,\n+\t};\n \n \t/* An O_PATH fd does not support ioctl. */\n \tTEST_ERRNO(ioctl(nsfd, NS_GET_NSTYPE), EBADF);\n \tTEST_ERRNO(ioctl(nsfd, NS_GET_USERNS), EBADF);\n \tTEST_ERRNO(ioctl(nsfd, NS_GET_PARENT), EBADF);\n+\tTEST_ERRNO(pread(nsfd, buf, 0, 0), EBADF);",
+          "body": "Insert a blank line before this `pread` line.\n\nThe `read`/`pwrite`/... tests are not related to the preivous code block which has a comment saying \"An O_PATH fd does not support ioctl\". "
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-08T06:45:00Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-09T03:26:34Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

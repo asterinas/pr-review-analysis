@@ -1,0 +1,119 @@
+{
+  "number": 3468,
+  "title": "Increase vDSO clock update frequency  to fix `__vdso_time`",
+  "url": "https://github.com/asterinas/asterinas/pull/3468",
+  "author": "hxjerry",
+  "state": "OPEN",
+  "created_at": "2026-06-27T04:38:52Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-27T04:41:26Z",
+      "body": "## Pull request overview\n\nThis PR addresses Issue #3459 (guest time not advancing smoothly) by increasing how often the TSC-based clocksource refreshes its recorded instant, so vDSO (`__vdso_time`) can observe up-to-date seconds.\n\n**Changes:**\n- Introduce an upper bound on the refresh interval (in timer ticks) to force more frequent clock/vDSO updates.\n- Reduce the effective maximum update delay from `TIMER_FREQ * max_delay_secs` to a smaller capped value.\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/tsc.rs",
+          "line": 78,
+          "diff_hunk": "@@ -73,7 +73,9 @@ fn init_timer() {\n     // If without KVM, the delayed time will be larger.\n     // TODO: This is a temporary solution, and should be modified in the future.\n     let max_delay_secs = CLOCK.get().unwrap().max_delay_secs() >> 1;\n-    let delay_counts = TIMER_FREQ * max_delay_secs;\n+\n+    const MAX_REFRESH_TICKS: u64 = TIMER_FREQ / 4; // Cap refresh ticks to satisfy precision requirements of vDSO\n+    let delay_counts =  (TIMER_FREQ * max_delay_secs).min(MAX_REFRESH_TICKS);",
+          "body": "`TIMER_FREQ / 4` is a magic number here; the comment mentions vDSO precision requirements but doesn’t state what the target refresh rate is or why 4Hz was chosen. Consider introducing a named constant for the intended vDSO refresh rate (and referencing #3459) to make the rationale and units clear (also fixes minor spacing/punctuation)."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-29T02:54:34Z",
+      "body": "Thanks for fixing the bug of vdso usages!\n\nIt seems that the `vdso_clock_gettime_test` CI fails. I suspect that increasing the update frequency has made some previously overlooked races occur more consistently.\n\nMy guess is that the issue may be with how we handle `seq` when writing the vDSO data (not sure, you can do some additional work to figure out). In Asterinas, the current update logic is:\n\n```text\nseq = 1\nwrite last_cycles / basetime\nseq = 0\n```\n\nLinux, on the other hand, uses a monotonically increasing sequence number:\n\n```text\neven -> odd -> next even\n```\n\nOn the read side, it records the initial even `seq`, and if it sees that `seq` has changed by the end, it retries the read. With Asterinas’s `0 -> 1 -> 0` scheme, if the reader starts when `seq=0` and a full update happens in between, then sees `seq=0` again afterward, it may incorrectly assume nothing changed and thus potentially observe mixed data.\n\nYou could try fixing this issue so that CI can pass reliably.",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/tsc.rs",
+          "line": 78,
+          "diff_hunk": "@@ -73,7 +73,9 @@ fn init_timer() {\n     // If without KVM, the delayed time will be larger.\n     // TODO: This is a temporary solution, and should be modified in the future.\n     let max_delay_secs = CLOCK.get().unwrap().max_delay_secs() >> 1;\n-    let delay_counts = TIMER_FREQ * max_delay_secs;\n+\n+    const MAX_REFRESH_TICKS: u64 = TIMER_FREQ / 4; // Cap refresh ticks to satisfy precision requirements of vDSO\n+    let delay_counts = (TIMER_FREQ * max_delay_secs).min(MAX_REFRESH_TICKS);",
+          "body": "Making this timestamp update more frequently would be more in line with Linux’s approach, but some changes may be needed here:\n\n1. Previously, since we only considered vDSO usage such as `clock_gettime` and only considered the case where the vDSO data segment is used as the base time, we used an update frequency related to `max_delay_secs`. However, once the update frequency is increased, it is no longer really tied to `max_delay_secs`, so the above calculation can be removed.\n\n2. The new update frequency, `TIMER_FREQ / 4`, needs an explanation for why this value was chosen. Ideally, there should be either a reference or a reasonable comment explaining the rationale."
+        }
+      ]
+    },
+    {
+      "reviewer": "hxjerry",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-30T07:18:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/tsc.rs",
+          "line": 78,
+          "diff_hunk": "@@ -73,7 +73,9 @@ fn init_timer() {\n     // If without KVM, the delayed time will be larger.\n     // TODO: This is a temporary solution, and should be modified in the future.\n     let max_delay_secs = CLOCK.get().unwrap().max_delay_secs() >> 1;\n-    let delay_counts = TIMER_FREQ * max_delay_secs;\n+\n+    const MAX_REFRESH_TICKS: u64 = TIMER_FREQ / 4; // Cap refresh ticks to satisfy precision requirements of vDSO\n+    let delay_counts = (TIMER_FREQ * max_delay_secs).min(MAX_REFRESH_TICKS);",
+          "body": "Linux updates vDsO every kernel tick, thus commonly 100Hz or 1000Hz. Previously 4Hz was chosen as a relatively low value that can provide good precision for the second. Added a explicit constant for the update frequency. Also removed `max_delay_secs`. "
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-30T08:45:31Z",
+      "body": "Thanks for the revision!",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/clocksource.rs",
+          "line": 114,
+          "diff_hunk": "@@ -99,7 +99,18 @@ impl ClockSource {\n         };\n \n         let delta_nanos = {\n-            let delta_cycles = instant_cycles - last_cycles;\n+            let delta_cycles = match instant_cycles.checked_sub(last_cycles) {\n+                Some(delta) => delta,\n+                None => {\n+                    ostd::warn!(\n+                        \"The clock source becomes not reliable since TSC \\\n+                        has moved backwards from {} to {}\",\n+                        last_cycles,\n+                        instant_cycles\n+                    );\n+                    0\n+                }\n+            };\n             self.cycles_to_nanos_lossy(delta_cycles)",
+          "body": "Why not use:\n```rust\n let delta_nanos = match instant_cycles.checked_sub(last_cycles) {\n    Some(delta_cycles) => self.cycles_to_nanos_lossy(delta_cycles),\n    None => {\n         ostd::warn!(\"...\");\n         0,\n    }\n};\n```\n\nIt will be a bit simpler and can avoid calling `cycles_to_nanos_lossy` when the result of `checked_sub` is `None`."
+        },
+        {
+          "path": "kernel/comps/time/src/tsc.rs",
+          "line": 74,
+          "diff_hunk": "@@ -72,8 +72,9 @@ fn init_timer() {\n     // This results in the actual trigger time of the timer being delayed by about 5 seconds compared to the set time.\n     // If without KVM, the delayed time will be larger.\n     // TODO: This is a temporary solution, and should be modified in the future.",
+          "body": "These can be removed."
+        },
+        {
+          "path": "kernel/comps/time/src/tsc.rs",
+          "line": 77,
+          "diff_hunk": "@@ -72,8 +72,9 @@ fn init_timer() {\n     // This results in the actual trigger time of the timer being delayed by about 5 seconds compared to the set time.\n     // If without KVM, the delayed time will be larger.\n     // TODO: This is a temporary solution, and should be modified in the future.\n-    let max_delay_secs = CLOCK.get().unwrap().max_delay_secs() >> 1;\n-    let delay_counts = TIMER_FREQ * max_delay_secs;\n+\n+    const VDSO_UPDATE_FREQ: u64 = 10; // Sets frequency for vDsO updates.\n+    let delay_counts = TIMER_FREQ / VDSO_UPDATE_FREQ;",
+          "body": "Well, since we currently don’t have a complete timekeeping module, nor a dedicated CPU for timekeeping, maybe updating too frequently might hurt performance. I think it would help if you added a comment explaining the current choice of `VDSO_UPDATE_FREQ`—using a magic number without any comment is always confusing:\n\n```rust\n// This update frequency provides reasonably good time accuracy \n// without causing noticeable performance impact.\n// TODO: Implement a more complete and efficient timekeeping mechanism,\n// then align this update frequency with Linux.\nconst VDSO_UPDATE_FREQ: u64 = 10;\n```"
+        },
+        {
+          "path": "kernel/src/vdso.rs",
+          "line": 308,
+          "diff_hunk": "@@ -273,23 +277,27 @@ impl Vdso {\n \n         data.update_high_res_instant(instant, instant_cycles);\n \n+        data.seq = data.seq.wrapping_add(1);\n         // Update begins.\n         self.data_frame\n-            .write_once(vdso_data_field_offset!(seq), &1)\n+            .write_once(vdso_data_field_offset!(seq), &data.seq)\n             .unwrap();\n \n+        fence(Ordering::Release);\n+\n         self.data_frame\n             .write_val(vdso_data_field_offset!(last_cycles), &instant_cycles)\n             .unwrap();\n         for clock_id in HIGH_RES_CLOCK_IDS {\n             self.update_data_frame_instant(clock_id, &mut data);\n         }\n \n+        fence(Ordering::Release);\n+\n         // Update finishes.\n-        // FIXME: To synchronize with the vDSO library, this needs to be an atomic write with the\n-        // Release memory order.\n+        data.seq = data.seq.wrapping_add(1);\n         self.data_frame\n-            .write_once(vdso_data_field_offset!(seq), &0)\n+            .write_once(vdso_data_field_offset!(seq), &data.seq)\n             .unwrap();\n     }",
+          "body": "Can we provide two methods for `Vdso` to aovid some duplicate code snippets?\n\n```rust\nimpl Vdso {\n    fn begin_update_data_frame(&self, &mut data) {\n        debug_assert!(data.seq.is_multiple_of(2));\n\n        data.seq = data.seq.wrapping_add(1);\n        self.data_frame\n            .write_once(vdso_data_field_offset!(seq), &data.seq)\n            .unwrap();\n\n        fence(Ordering::Release);\n    }\n    \n    fn finish_updata_data_frame(&self, &mut data) {\n        ...\n    }\n}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-07-01T01:40:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vdso.rs",
+          "line": 308,
+          "diff_hunk": "@@ -273,23 +277,27 @@ impl Vdso {\n \n         data.update_high_res_instant(instant, instant_cycles);\n \n+        data.seq = data.seq.wrapping_add(1);\n         // Update begins.\n         self.data_frame\n-            .write_once(vdso_data_field_offset!(seq), &1)\n+            .write_once(vdso_data_field_offset!(seq), &data.seq)\n             .unwrap();\n \n+        fence(Ordering::Release);\n+\n         self.data_frame\n             .write_val(vdso_data_field_offset!(last_cycles), &instant_cycles)\n             .unwrap();\n         for clock_id in HIGH_RES_CLOCK_IDS {\n             self.update_data_frame_instant(clock_id, &mut data);\n         }\n \n+        fence(Ordering::Release);\n+\n         // Update finishes.\n-        // FIXME: To synchronize with the vDSO library, this needs to be an atomic write with the\n-        // Release memory order.\n+        data.seq = data.seq.wrapping_add(1);\n         self.data_frame\n-            .write_once(vdso_data_field_offset!(seq), &0)\n+            .write_once(vdso_data_field_offset!(seq), &data.seq)\n             .unwrap();\n     }",
+          "body": "`fence(Ordering::Release)` has nothing to do with `read_once`. Memory model is a **very** complex topic. Please avoid removing the original FIXME and adding the `fence(Ordering::Release)`.\r\n\r\n1. `read_once` is **not** an atomic operation. It is a single-instruction (but non-atomic) operations. \r\n2. `fence()` [has nothing to do without atomic operations](https://doc.rust-lang.org/std/sync/atomic/fn.fence.html#mandatory-atomic).\r\n3. Even we treat `read_once` as an atomic operation, its relationship with `fence` is **still not** clear because we need to consider if they're in the same memory model.\r\n4. Having only `fence(Release)` does nothing. Some acquire operations are mandatory to establish the synchronization. Here, the `Acquire` operation is in the vDSO library, so we need to determine if it uses the same memory model as the Rust code to ensure proper synchronization.\r\n "
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-07-01T06:06:37Z",
+      "body": "Only some minor comments, otherwise LGTM!",
+      "comments": [
+        {
+          "path": "kernel/src/vdso.rs",
+          "line": 288,
+          "diff_hunk": "@@ -268,15 +268,33 @@ impl Vdso {\n         }\n     }\n \n+    fn begin_update_data_frame(&self, data: &mut VdsoData) {\n+        debug_assert!(data.seq.is_multiple_of(2));\n+\n+        data.seq = data.seq.wrapping_add(1);\n+        self.data_frame\n+            .write_once(vdso_data_field_offset!(seq), &data.seq)\n+            .unwrap();\n+    }\n+\n+    fn finish_update_data_frame(&self, data: &mut VdsoData) {\n+        debug_assert!(!data.seq.is_multiple_of(2));\n+\n+        data.seq = data.seq.wrapping_add(1);\n+        self.data_frame\n+            .write_once(vdso_data_field_offset!(seq), &data.seq)\n+            .unwrap();\n+        // FIXME: To synchronize with the vDSO library, this needs to be an atomic write with the\n+        // Release memory order.",
+          "body": "Move this FIXME above, like it was in the previous version of the code."
+        },
+        {
+          "path": "kernel/comps/time/src/tsc.rs",
+          "line": 73,
+          "diff_hunk": "@@ -66,14 +66,10 @@ fn update_clocksource() {\n static TSC_UPDATE_COUNTER: AtomicU64 = AtomicU64::new(1);\n \n fn init_timer() {\n-    // The `max_delay_secs` should be set as `clock.max_delay_secs() >> 1` or something much smaller than `max_delay_secs`.\n-    // This is because the initialization of this timer occurs during system startup,\n-    // and the system will also undergo other initialization processes, during which time interrupts are disabled.\n-    // This results in the actual trigger time of the timer being delayed by about 5 seconds compared to the set time.\n-    // If without KVM, the delayed time will be larger.\n-    // TODO: This is a temporary solution, and should be modified in the future.\n-    let max_delay_secs = CLOCK.get().unwrap().max_delay_secs() >> 1;\n-    let delay_counts = TIMER_FREQ * max_delay_secs;\n+    // `__vdso_time` uses `basetime` vDSO field directly, so this must update frequent enough\n+    // to provide second accurate values, chose 10Hz for ~100ms worst case staleness.\n+    const VDSO_UPDATE_FREQ: u64 = 10;",
+          "body": "Maybe also add a `TODO` like the [comment](https://github.com/asterinas/asterinas/pull/3468#discussion_r3497333774)? "
+        }
+      ]
+    }
+  ]
+}

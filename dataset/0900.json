@@ -1,0 +1,418 @@
+{
+  "number": 900,
+  "title": "Add syscall mknod",
+  "url": "https://github.com/asterinas/asterinas/pull/900",
+  "author": "Plucky923",
+  "state": "MERGED",
+  "created_at": "2024-06-02T11:43:46Z",
+  "merged_at": "2024-07-03T13:59:25Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-24T14:09:35Z",
+      "body": "Thanks for adding the mknod system call, which is a quite important feature. I find some minor issues that I would hope you can address.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/stat.rs",
+          "line": 86,
+          "diff_hunk": "@@ -75,11 +75,19 @@ pub fn sys_fstatat(\n     Ok(SyscallReturn::Return(0))\n }\n \n-pub const S_IFMT: u32 = 0o170000;\n-pub const S_IFCHR: u32 = 0o020000;\n-pub const S_IFDIR: u32 = 0o040000;\n-pub const S_IFREG: u32 = 0o100000;\n-pub const S_IFLNK: u32 = 0o120000;\n+bitflags! {\n+    /// File type.\n+    pub struct FileTypeFlags: u16 {\n+        const S_IFMT   = 0o170000; // File type mask.\n+        const S_IFSOCK = 0o140000; // Socket.\n+        const S_IFCHR  = 0o020000; // Character device.\n+        const S_IFBLK  = 0o060000; // Block device.",
+          "body": "These should not be implemented as flags. `S_IFMT` is a mask, the rest should be viewed as enums."
+        },
+        {
+          "path": "kernel/aster-nix/src/device/mod.rs",
+          "line": 55,
+          "diff_hunk": "@@ -43,3 +43,20 @@ pub fn init() -> Result<()> {\n     pty::init()?;\n     Ok(())\n }\n+\n+pub fn get_device(dev: usize) -> Result<Arc<dyn Device>> {",
+          "body": "Add a TODO here.\r\n\r\n```rust\r\n// TODO: Implement a more scalable solution for ID-to-device mapping.\r\n// Instead of hardcoding every device numbers in this function,\r\n// a registration mechanism should be used to allow each driver to\r\n// allocate device IDs either statically or dynamically.\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;\n+    } else if file_type.contains(FileTypeFlags::S_IFCHR)\n+        || file_type.contains(FileTypeFlags::S_IFBLK)\n+    {\n+        let _ = dir_dentry.mknod(name.trim_end_matches('/'), inode_mode, get_device(dev)?)?;",
+          "body": "For each line of code, do one thing. Having temporary variables is not a sin. Instead, if these temporary variables are properly named, then you are doing the reader a great favor.\r\n\r\nCompare the original code\r\n\r\n```rust\r\n{\r\n    let _ = dir_dentry.mknod(name.trim_end_matches('/'), inode_mode, get_device(dev)?)?;\r\n}\r\n```\r\n\r\nwith the following revised version\r\n\r\n```rust\r\n{\r\n    let device_name = name.trim_end_matches('/');\r\n    let device_inode = get_device(dev)?;\r\n    let _ = dir_dentry.mknod(device_name, inode_mode, device_inode)?;\r\n}\r\n```\r\n\r\nThe reviser version is longer but more clear. We should value clarity over all else."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "Why is valid for the user to give a file path that ends with `/`, such as `/a/b/c/`, for creating a regular file?"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-27T02:22:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/device/mod.rs",
+          "line": 55,
+          "diff_hunk": "@@ -43,3 +43,20 @@ pub fn init() -> Result<()> {\n     pty::init()?;\n     Ok(())\n }\n+\n+pub fn get_device(dev: usize) -> Result<Arc<dyn Device>> {",
+          "body": "Done."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-27T02:22:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;\n+    } else if file_type.contains(FileTypeFlags::S_IFCHR)\n+        || file_type.contains(FileTypeFlags::S_IFBLK)\n+    {\n+        let _ = dir_dentry.mknod(name.trim_end_matches('/'), inode_mode, get_device(dev)?)?;",
+          "body": "Done."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-27T02:25:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/stat.rs",
+          "line": 86,
+          "diff_hunk": "@@ -75,11 +75,19 @@ pub fn sys_fstatat(\n     Ok(SyscallReturn::Return(0))\n }\n \n-pub const S_IFMT: u32 = 0o170000;\n-pub const S_IFCHR: u32 = 0o020000;\n-pub const S_IFDIR: u32 = 0o040000;\n-pub const S_IFREG: u32 = 0o100000;\n-pub const S_IFLNK: u32 = 0o120000;\n+bitflags! {\n+    /// File type.\n+    pub struct FileTypeFlags: u16 {\n+        const S_IFMT   = 0o170000; // File type mask.\n+        const S_IFSOCK = 0o140000; // Socket.\n+        const S_IFCHR  = 0o020000; // Character device.\n+        const S_IFBLK  = 0o060000; // Block device.",
+          "body": "Thank you for your feedback. I have modified the code accordingly. Here is the updated implementation:\r\n```rust\r\n/// File type mask.\r\nconst S_IFMT: u16 = 0o170000;\r\n\r\n/// Enum representing different file types.\r\n#[derive(Debug, PartialEq)]\r\npub enum FileType {\r\n    Empty,\r\n    Socket,\r\n    CharacterDevice,\r\n    BlockDevice,\r\n    Directory,\r\n    Fifo,\r\n    RegularFile,\r\n    Symlink,\r\n    Unknown,\r\n}\r\n\r\nimpl FileType {\r\n    /// Extract the file type from the mode.\r\n    pub fn from_mode(mode: u16) -> FileType {\r\n        match mode & S_IFMT {\r\n            0 => FileType::Empty,                  // Empty file type.\r\n            0o140000 => FileType::Socket,          // Socket.\r\n            0o020000 => FileType::CharacterDevice, // Character device.\r\n            0o060000 => FileType::BlockDevice,     // Block device.\r\n            0o040000 => FileType::Directory,       // Directory.\r\n            0o010000 => FileType::Fifo,            // FIFO (named pipe).\r\n            0o100000 => FileType::RegularFile,     // Regular file.\r\n            0o120000 => FileType::Symlink,         // Symbolic link.\r\n            _ => FileType::Unknown,                // Unknown file type.\r\n        }\r\n    }\r\n}\r\n```\r\nI've implemented the file types as an enum, as suggested, and used `S_IFMT` as a mask to extract the file type from the mode. "
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-27T02:33:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "Thank you for pointing that out. Indeed, creating a regular file or a device with a path ending in `/` can cause issues. In Linux, using a path like `/a/b/c/` to create a file will return `File exists` if the directory exists or `No such file or directory` if it doesn't.\r\n\r\nTo address this, I've implemented the following function to parse the pathname up to the last `/`. With this addition, using mknod to create a regular file or a device with a path ending in `/` will return the same errors as in Linux.\r\n\r\n```rust\r\n/// Lookup the dir dentry until the last slash of the given path.\r\npub fn lookup_dir_until_last_slash(&self, path: &FsPath) -> Result<(Arc<Dentry>, String)> {\r\n    let (dir_dentry, name) = self.lookup_dir_and_base_name_inner(path, false)?;\r\n    if name.ends_with(\"/\") {\r\n        let dir_dentry = dir_dentry.lookup(name.trim_end_matches('/'))?;\r\n        Ok((dir_dentry, String::from(\".\")))\r\n    } else {\r\n        Ok((dir_dentry, name))\r\n    }\r\n}\r\n```\r\nWith this change, the code will now correctly handle paths ending in `/` for mknod, providing the appropriate error messages similar to Linux behavior. "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-28T13:07:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "This new `lookup_dir_until_last_slash` does not seem to be in the same league as other `lookup` methods. It looks quite ad-hoc, designed to solve the special need of mknod. Its name (containing the word \"slash\") is ugly. In addition, the semantics of `openat` with `O_CREAT` flags and `mknodat` are quite similar. I am wondering why the former does not need this method. Given these signs of bad code, I encourage you to think twice: is it adding this method the best way to implement `mknodat`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-30T09:29:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "Yes, you are right. This method is indeed very ugly and ad-hoc. However, I encountered many issues while writing `mknod`, and with the current methods, it was difficult to handle `mknod` properly. The main problems I found are as follows:\r\n\r\n# Main Issues\r\n\r\n## Method Definitions in the VFS Layer\r\n\r\nThere is a lot of redundant code in the current VFS layer's method definitions, which define operations on a case-by-case basis. For instance, given the pathname `/a/b/c`, there are two potential operations: one is to resolve the entire pathname, and the other is to leave the last component `c` for other processing. The VFS layer currently defines two separate methods for these cases:\r\n\r\n```Rust\r\nfn lookup_inner(&self, path: &FsPath, follow_tail_link: bool) -> Result<Arc<Dentry>> {\r\n    let dentry = match path.inner {\r\n        FsPathInner::Absolute(path) => {\r\n            self.lookup_from_parent(&self.root, path.trim_start_matches('/'), follow_tail_link)?\r\n        }\r\n        FsPathInner::CwdRelative(path) => {\r\n            self.lookup_from_parent(&self.cwd, path, follow_tail_link)?\r\n        }\r\n        FsPathInner::Cwd => self.cwd.clone(),\r\n        FsPathInner::FdRelative(fd, path) => {\r\n            let parent = self.lookup_from_fd(fd)?;\r\n            self.lookup_from_parent(&parent, path, follow_tail_link)?\r\n        }\r\n        FsPathInner::Fd(fd) => self.lookup_from_fd(fd)?,\r\n    };\r\n    Ok(dentry)\r\n}\r\n\r\nfn lookup_dir_and_base_name_inner(\r\n    &self,\r\n    path: &FsPath,\r\n    follow_tail_link: bool,\r\n) -> Result<(Arc<Dentry>, String)> {\r\n    let (mut dir_dentry, mut base_name) = match path.inner {\r\n        FsPathInner::Absolute(path) => {\r\n            let (dir, file_name) = split_path(path);\r\n            (\r\n                self.lookup_from_parent(&self.root, dir.trim_start_matches('/'), true)?,\r\n                String::from(file_name),\r\n            )\r\n        }\r\n        FsPathInner::CwdRelative(path) => {\r\n            let (dir, file_name) = split_path(path);\r\n            (\r\n                self.lookup_from_parent(&self.cwd, dir, true)?,\r\n                String::from(file_name),\r\n            )\r\n        }\r\n        FsPathInner::FdRelative(fd, path) => {\r\n            let (dir, file_name) = split_path(path);\r\n            let parent = self.lookup_from_fd(fd)?;\r\n            (\r\n                self.lookup_from_parent(&parent, dir, true)?,\r\n                String::from(file_name),\r\n            )\r\n        }\r\n        _ => return_errno!(Errno::ENOENT),\r\n    };\r\n    // ...\r\n    Ok((dir_dentry, base_name))\r\n}\r\n```\r\n\r\n`lookup_inner` actually resolves the entire pathname, whereas `lookup_dir_and_base_name_inner` splits the pathname into two parts. For example, given `/a/b/c`, `lookup_dir_and_base_name_inner` splits it into `/a/b` and `c`, and then resolves `/a/b`. It is evident that both `lookup_inner` and `lookup_dir_and_base_name_inner` perform the same resolution of `/a/b`. However, separate functions have been defined for this. In fact, `lookup_inner` only needs to handle the last component `c` based on `lookup_dir_and_base_name_inner`.\r\n\r\n## Issues of Code Redundancy in Syscall Open\r\n\r\nThe above example results in code redundancy, which is also evident in a segment of logic in the syscall `open`.\r\n\r\n```Rust\r\nlet dentry = match self.lookup_inner(path, follow_tail_link) {\r\n    Ok(dentry) => {\r\n        let inode = dentry.inode();\r\n        if inode.type_() == InodeType::SymLink\r\n            && creation_flags.contains(CreationFlags::O_NOFOLLOW)\r\n            && !status_flags.contains(StatusFlags::O_PATH)\r\n        {\r\n            return_errno_with_message!(Errno::ELOOP, \"file is a symlink\");\r\n        }\r\n        if creation_flags.contains(CreationFlags::O_CREAT)\r\n            && creation_flags.contains(CreationFlags::O_EXCL)\r\n        {\r\n            return_errno_with_message!(Errno::EEXIST, \"file exists\");\r\n        }\r\n        if creation_flags.contains(CreationFlags::O_DIRECTORY)\r\n            && inode.type_() != InodeType::Dir\r\n        {\r\n            return_errno_with_message!(\r\n                Errno::ENOTDIR,\r\n                \"O_DIRECTORY is specified but file is not a directory\"\r\n            );\r\n        }\r\n        dentry\r\n    }\r\n    Err(e) if e.error() == Errno::ENOENT && creation_flags.contains(CreationFlags::O_CREAT) => {\r\n        if creation_flags.contains(CreationFlags::O_DIRECTORY) {\r\n            return_errno_with_message!(Errno::ENOTDIR, \"cannot create directory\");\r\n        }\r\n        let (dir_dentry, file_name) =\r\n            self.lookup_dir_and_base_name_inner(path, follow_tail_link)?;\r\n        if file_name.ends_with('/') {\r\n            return_errno_with_message!(Errno::EISDIR, \"path refers to a directory\");\r\n        }\r\n        if !dir_dentry.mode()?.is_writable() {\r\n            return_errno_with_message!(Errno::EACCES, \"file cannot be created\");\r\n        }\r\n        dir_dentry.new_fs_child(&file_name, InodeType::File, inode_mode)?\r\n    }\r\n    Err(e) => return Err(e),\r\n};\r\n```\r\n\r\nTaking the pathname `/a/b/c` as an example, you can see that this logic first uses `lookup_inner` to search for the entire pathname. If it does not find the corresponding file, it then calls `lookup_dir_and_base_name_inner` to resolve `/a/b/`. It is evident that the segment `/a/b/` has been resolved twice in this logic. However, we only need to resolve it once, and then handle the last component `c` accordingly.\r\n\r\n## Handling of the Last Component\r\n\r\nThe above syscall `open` needs to handle the last component `c` accordingly, and other syscalls also need to handle the last component differently based on different situations. They can be roughly categorized into the following types:\r\n\r\n- Need to open the last component, such as `open`.\r\n- Need to create a file based on the last component, such as `mkdir`, `mknod`, `link`, `symlink`.\r\n- Need to perform other operations based on the last component, such as `rename`, `rmdir`, etc.\r\n- Need to resolve the entire pathname directly, such as `stat`, `chmod`, etc.\r\n\r\nThis categorization is mainly based on the fact that each category has similar error handling during pathname resolution. However, the current system calls have very inconsistent error handling, which is also incompatible with Linux. For example, the syscall `link` does not return `EISDIR` in Linux, but asterinas will. For these reasons, I believe it is necessary to define methods suitable for each category and ensure that error handling is compatible with Linux. Another example is when I was writing `mknod`, I found that the existing methods were not completely suitable for `mknod`, so I forcibly defined an ugly method `lookup_dir_until_last_slash`.\r\n\r\n# Need to do\r\n\r\nBased on the issues found above, I think we need to improve the methods in the VFS layer. I believe it is unnecessary to provide `lookup_XXX` methods to others. Based on the analysis above, only the handling of the last component differs, so I think the main actions needed are:\r\n\r\n1. Only one `lookup_XXX` method is needed to resolve the pathname up to the last component, similar to the previous `lookup_dir_and_base_name_inner`. This method should be private.\r\n2. Define methods corresponding to each category of syscalls, and these methods should be public. For example:\r\n   1. For opening the last component, define `path_open()`. The main logic is to use `lookup_dir_and_base_name_inner` and then handle the opening of the last component accordingly.\r\n   2. For creating a file based on the last component, define `path_create()`. The main logic is to use `lookup_dir_and_base_name_inner` and then handle the unified processing of the last component for creation operations, such as returning unified errors.\r\n   3. For other operations based on the last component, such as `rename`, `rmdir`, etc., define `path_parentat()`. The main logic is to use `lookup_dir_and_base_name_inner`, and then let each syscall handle the last component, including error handling.\r\n   4. For directly resolving the entire pathname, such as `stat`, `chmod`, etc., define `path_lookup`. The main logic is to use `lookup_dir_and_base_name_inner` and then resolve the last component.\r\n\r\nThe above is a general design. I will further summarize the VFS layer and propose an issue for specific naming and design.\r\n\r\n# Handling of `mknod`\r\n\r\nBased on the analysis above, I defined a `path_create` as a workaround and applied this method to `mkdir`, `link`, and `symlink`.\r\n\r\n```Rust\r\n/// The method used to create a new file using pathname.\r\n///\r\n/// For example, mkdir, mknod, link, and symlink all need to create\r\n/// a new file and all need to perform unique processing on the last\r\n/// component of the pathname. path_create is used to provide a unified\r\n/// method for pathname lookup and error handling.\r\npub fn path_create(\r\n    &self,\r\n    path: &FsPath,\r\n    lookup_flags: LookupFlags,\r\n) -> Result<(Arc<Dentry>, String)> {\r\n    let (dir_dentry, filename) = self.lookup_dir_and_base_name_inner(path, false)?;\r\n    if dir_dentry.lookup(filename.trim_end_matches('/')).is_ok() {\r\n        return_errno_with_message!(Errno\r\n\r\n::EEXIST, \"file exists\");\r\n    }\r\n\r\n    if !lookup_flags.contains(LookupFlags::LOOKUP_DIRECTORY) && filename.ends_with('/') {\r\n        return_errno_with_message!(Errno::ENOENT, \"No such file or directory\");\r\n    }\r\n\r\n    Ok((dir_dentry, filename))\r\n}\r\n```\r\n\r\nI will integrate the introduction of other functions in subsequent updates."
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T03:00:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "@liqinggd Could you add your comments to the mentioned issues? Thanks!"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T03:19:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/device/mod.rs",
+          "line": 55,
+          "diff_hunk": "@@ -47,3 +47,20 @@ pub fn init() -> Result<()> {\n     pty::init()?;\n     Ok(())\n }\n+\n+pub fn get_device(dev: usize) -> Result<Arc<dyn Device>> {",
+          "body": "Why not use `DeviceId`  here?\r\nhttps://github.com/asterinas/asterinas/blob/9e4775d9e2c013899ce50dbc33250dbd5084a5a4/kernel/aster-nix/src/fs/device.rs#L46"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T03:23:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "Hi, the reason that we define `lookup_inner` and `lookup_dir_and_base_name_inner` is that the `lookup_inner` method should handle the case where the `FsPath` is just a `cwd` or a `fd`. In this case, you can not lookup the parent dir. But in the case of `lookup_dir_and_base_name_inner`, the common case is used to some syscalls like `link`, `mkdir` or `rename`,  This syscalls must ensures that the path is not a `cwd` or `fd`."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T03:27:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "BTW, the `open` method is not efficient when we should create a new inode, so we should improve it."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T07:37:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/device/mod.rs",
+          "line": 55,
+          "diff_hunk": "@@ -47,3 +47,20 @@ pub fn init() -> Result<()> {\n     pty::init()?;\n     Ok(())\n }\n+\n+pub fn get_device(dev: usize) -> Result<Arc<dyn Device>> {",
+          "body": "Thank you for pointing this out, but the creation of `DeviceId` requires `major ID` and `minor ID`, and the parameter device number `dev` of `mknod` is composed of `major ID` and `minor ID`. Therefore, what we need is to convert the `dev` parameter into `major ID` and `minor ID` respectively, and `DeviceId` does not seem to provide this function , because it first requires `major ID` and `minor ID` to create it, but if we can calculate `major ID` and `minor ID`, why do we need to create a `DeviceId`?\r\n\r\n```rust\r\nimpl DeviceId {\r\n    pub fn new(major: u32, minor: u32) -> Self {\r\n        let major = major as u64;\r\n        let minor = minor as u64;\r\n        Self(\r\n            (major & 0xffff_f000) << 32\r\n                | (major & 0x0000_0fff) << 8\r\n                | (minor & 0xffff_ff00) << 12\r\n                | (minor & 0x0000_00ff),\r\n        )\r\n    }\r\n    ...\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:00:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "> Hi, the reason that we define `lookup_inner` and `lookup_dir_and_base_name_inner` is that the `lookup_inner` method should handle the case where the `FsPath` is just a `cwd` or a `fd`. In this case, you can not lookup the parent dir. But in the case of `lookup_dir_and_base_name_inner`, the common case is used to some syscalls like `link`, `mkdir` or `rename`, This syscalls must ensures that the path is not a `cwd` or `fd`.\r\n\r\nI think what you said corresponds to the situations I mentioned.\r\n> Need to open the last component, such as open.\r\nNeed to create a file based on the last component, such as mkdir, mknod, link, symlink.\r\nNeed to perform other operations based on the last component, such as rename, rmdir, etc.\r\nNeed to resolve the entire pathname directly, such as stat, chmod, etc.\r\n\r\n`lookup_inner` and `lookup_dir_and_base_name_inner` simply divide these cases into two types. And although `lookup_inner` handles cwd and fd, these two cases are not designed for pathname lookup, that is, the pathname lookup process still has some duplication.\r\n\r\nAlthough system calls such as `link`, `mkdir` or `rename` have similar parts in pathname lookup, because they all leave the last component for special processing, it is not feasible to simply classify them into one category. As my classification shows, the processing of the last component can be further classified.\r\n\r\nBelow is the original symlink code:\r\n```rust\r\nif linkpath.is_empty() {\r\nreturn_errno_with_message!(Errno::ENOENT, \"linkpath is empty\");\r\n}\r\nif linkpath.ends_with('/') {\r\nreturn_errno_with_message!(Errno::EISDIR, \"linkpath is dir\");\r\n}\r\nlet fs_path = FsPath::new(dirfd, linkpath.as_ref())?;\r\ncurrent.fs().read().lookup_dir_and_base_name(&fs_path)?\r\n```\r\nYou can see that if the path name ends with /, EISDIR will be returned, but in fact, according to the [Linux manual](https://man7.org/linux/man-pages/man2/symlink.2.html), `symlink` does not return `EISDIR`. In fact, `mkdir`, `mknod`, `link`, and `symlink` handle the last component of the path name in a similar way, including the return of errors. Now, the processing of the last component by these system calls, including error returns, needs to be completed by each system call itself, without a unified definition, which leads to different error returns.\r\n\r\nAnd some other system calls can also classify the processing of the last component, such as the need for `lookup_inner`.\r\n\r\nTherefore, I think in order to reduce code redundancy and adapt to various situations more comprehensively, we need to redesign the methods provided by VFS.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:01:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "> BTW, the `open` method is not efficient when we should create a new inode, so we should improve it.\r\n\r\nI think this problem can be solved after we redesign the approach of VFS."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:39:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/fs_resolver.rs",
+          "line": 328,
+          "diff_hunk": "@@ -318,6 +318,29 @@ impl FsResolver {\n \n         Ok((dir_dentry, base_name))\n     }\n+\n+    /// The method used to create a new file using pathname.\n+    ///\n+    /// For example, mkdir, mknod, link, and symlink all need to create\n+    /// new file and all need to perform unique processing on the last\n+    /// component of the path name. path_create is used to provide a unified\n+    /// method for pathname lookup and error handling.\n+    pub fn path_create(",
+          "body": "Simply calling this method `create` to comply with Rust naming convention, which requires every method name to start with a verb (unless the method is a getter or setter)."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "@Plucky923 You have done an excellent job in summarizing the current status. So you plan to refactor existing method of `VfsResolver` in another PR, right?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:46:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/device/mod.rs",
+          "line": 55,
+          "diff_hunk": "@@ -47,3 +47,20 @@ pub fn init() -> Result<()> {\n     pty::init()?;\n     Ok(())\n }\n+\n+pub fn get_device(dev: usize) -> Result<Arc<dyn Device>> {",
+          "body": "In general, it is a good idea for the kernel to use the more powerful and safe `DeviceId`. This conversion from its raw value to `DeviceId` is zero cost. So using `DeviceId` is always more preferable.\r\n\r\n```rust\r\nimpl From<u64> from DeviceId {\r\n    fn from(raw: u64) {\r\n        Self(raw)\r\n    }\r\n}\r\n```\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:51:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/fs_resolver.rs",
+          "line": 328,
+          "diff_hunk": "@@ -318,6 +318,29 @@ impl FsResolver {\n \n         Ok((dir_dentry, base_name))\n     }\n+\n+    /// The method used to create a new file using pathname.\n+    ///\n+    /// For example, mkdir, mknod, link, and symlink all need to create\n+    /// new file and all need to perform unique processing on the last\n+    /// component of the path name. path_create is used to provide a unified\n+    /// method for pathname lookup and error handling.\n+    pub fn path_create(",
+          "body": "Thank you for pointing this out, but isn't it a bad idea to just name it `create`? Because create is the purpose of using pathname. In this method, only pathname lookup and some error handling are performed, and no actual so-called create operation is performed."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:51:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "> @Plucky923 You have done an excellent job in summarizing the current status. So you plan to refactor existing method of `VfsResolver` in another PR, right?\r\n\r\nYes, but the classification of VFS is not detailed enough at present. I will raise an issue after a more detailed summary, and then raise a PR for comprehensive revision."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T09:02:54Z",
+      "body": "Thanks for keep improving the code. I think we are now inches close to getting this PR merged.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/stat.rs",
+          "line": 86,
+          "diff_hunk": "@@ -77,11 +77,39 @@ pub fn sys_fstatat(\n     Ok(SyscallReturn::Return(0))\n }\n \n-pub const S_IFMT: u32 = 0o170000;\n-pub const S_IFCHR: u32 = 0o020000;\n-pub const S_IFDIR: u32 = 0o040000;\n-pub const S_IFREG: u32 = 0o100000;\n-pub const S_IFLNK: u32 = 0o120000;\n+/// File type mask.\n+const S_IFMT: u16 = 0o170000;\n+\n+/// Enum representing different file types.\n+#[derive(Debug, PartialEq)]\n+pub enum FileType {\n+    Empty,",
+          "body": "What is the meaning of `FileType::Empty`?"
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/fs_resolver.rs",
+          "line": 445,
+          "diff_hunk": "@@ -411,3 +434,15 @@ pub fn split_path(path: &str) -> (&str, &str) {\n \n     (dir_path, file_name)\n }\n+\n+bitflags! {\n+    pub struct LookupFlags: u32 {\n+        // pathwalk mode\n+        const LOOKUP_FOLLOW\t\t= 0x0001;\t// Follow links at the end.\n+        const LOOKUP_DIRECTORY\t= 0x0002;\t// Require a directory.\n+        const LOOKUP_AUTOMOUNT\t= 0x0004;   // Force terminal automount.\n+        const LOOKUP_EMPTY\t\t= 0x4000;\t// Accept empty path [user_... only].\n+        const LOOKUP_DOWN\t\t= 0x8000;\t// Follow mounts in the starting point.",
+          "body": "The value column is not vertically aligned."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/fs_resolver.rs",
+          "line": 443,
+          "diff_hunk": "@@ -411,3 +434,15 @@ pub fn split_path(path: &str) -> (&str, &str) {\n \n     (dir_path, file_name)\n }\n+\n+bitflags! {\n+    pub struct LookupFlags: u32 {\n+        // pathwalk mode\n+        const LOOKUP_FOLLOW\t\t= 0x0001;\t// Follow links at the end.\n+        const LOOKUP_DIRECTORY\t= 0x0002;\t// Require a directory.\n+        const LOOKUP_AUTOMOUNT\t= 0x0004;   // Force terminal automount.",
+          "body": "When writing code for the `aster-nix` crate, you should think in a two-layered mental model: the top layer interfaces with the C-style, Linux public ABI, while the bottom layer provides the Rust-style, safe, internal API. We want to keep a clear boundary between the top and bottom layer and minimize the top layer because we absolutely do not want to work in the C style. In addition, one day we may decide to implement another OS ABI (e.g., Windows NT) on top of the bottom layer.\r\n\r\nNow back onto the proposed changes to this file. This file belongs to the bottom layer. So it should not define types such as `LookupFlags` in the C or Linux style.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T09:39:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/device/mod.rs",
+          "line": 55,
+          "diff_hunk": "@@ -47,3 +47,20 @@ pub fn init() -> Result<()> {\n     pty::init()?;\n     Ok(())\n }\n+\n+pub fn get_device(dev: usize) -> Result<Arc<dyn Device>> {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T09:52:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/stat.rs",
+          "line": 86,
+          "diff_hunk": "@@ -77,11 +77,39 @@ pub fn sys_fstatat(\n     Ok(SyscallReturn::Return(0))\n }\n \n-pub const S_IFMT: u32 = 0o170000;\n-pub const S_IFCHR: u32 = 0o020000;\n-pub const S_IFDIR: u32 = 0o040000;\n-pub const S_IFREG: u32 = 0o100000;\n-pub const S_IFLNK: u32 = 0o120000;\n+/// File type mask.\n+const S_IFMT: u16 = 0o170000;\n+\n+/// Enum representing different file types.\n+#[derive(Debug, PartialEq)]\n+pub enum FileType {\n+    Empty,",
+          "body": "`FileType::Empty` represents the situation where no flags are set, that is, when `mode&S_IFMT` is 0, and this situation may need special handling."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T02:15:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mknod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,62 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    device::get_device,\n+    fs::{\n+        file_table::FileDesc,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        utils::{InodeMode, InodeType},\n+    },\n+    prelude::*,\n+    syscall::{constants::MAX_FILENAME_LEN, stat::FileTypeFlags},\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mknodat(\n+    dirfd: FileDesc,\n+    path_addr: Vaddr,\n+    mode: u16,\n+    dev: usize,\n+) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let current = current!();\n+    let inode_mode = {\n+        let mask_mode = mode & !current.umask().read().get();\n+        InodeMode::from_bits_truncate(mask_mode)\n+    };\n+    let file_type = FileTypeFlags::from_bits_truncate(mode);\n+    debug!(\n+        \"dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}\",\n+        dirfd, path, inode_mode, file_type, dev\n+    );\n+\n+    let (dir_dentry, name) = {\n+        let path = path.to_string_lossy();\n+        if path.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+        }\n+        let fs_path = FsPath::new(dirfd, path.as_ref())?;\n+        current.fs().read().lookup_dir_and_base_name(&fs_path)?\n+    };\n+\n+    if file_type.contains(FileTypeFlags::S_IFREG) || file_type.is_empty() {\n+        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;",
+          "body": "@Plucky923 Yes, currently, many of our system calls still have issues with returning error codes. Your summary of how different syscalls handle the last component is excellent. I'm looking forward to your new PR to address this problem."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T07:41:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/stat.rs",
+          "line": 86,
+          "diff_hunk": "@@ -77,11 +77,39 @@ pub fn sys_fstatat(\n     Ok(SyscallReturn::Return(0))\n }\n \n-pub const S_IFMT: u32 = 0o170000;\n-pub const S_IFCHR: u32 = 0o020000;\n-pub const S_IFDIR: u32 = 0o040000;\n-pub const S_IFREG: u32 = 0o100000;\n-pub const S_IFLNK: u32 = 0o120000;\n+/// File type mask.\n+const S_IFMT: u16 = 0o170000;\n+\n+/// Enum representing different file types.\n+#[derive(Debug, PartialEq)]\n+pub enum FileType {\n+    Empty,",
+          "body": "It seems that 0 is the default value, which means the file is a regular file. So we don't really need the `FileType::Empty` field. We can handle the default value of 0 when converting the raw value to `FileType`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T07:48:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/fs_resolver.rs",
+          "line": 328,
+          "diff_hunk": "@@ -318,6 +318,29 @@ impl FsResolver {\n \n         Ok((dir_dentry, base_name))\n     }\n+\n+    /// The method used to create a new file using pathname.\n+    ///\n+    /// For example, mkdir, mknod, link, and symlink all need to create\n+    /// new file and all need to perform unique processing on the last\n+    /// component of the path name. path_create is used to provide a unified\n+    /// method for pathname lookup and error handling.\n+    pub fn path_create(",
+          "body": "Yes, you are right: `create` would make a bad name. How about `lookup_dir_and_new_basename`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T08:36:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/fs_resolver.rs",
+          "line": 328,
+          "diff_hunk": "@@ -318,6 +318,29 @@ impl FsResolver {\n \n         Ok((dir_dentry, base_name))\n     }\n+\n+    /// The method used to create a new file using pathname.\n+    ///\n+    /// For example, mkdir, mknod, link, and symlink all need to create\n+    /// new file and all need to perform unique processing on the last\n+    /// component of the path name. path_create is used to provide a unified\n+    /// method for pathname lookup and error handling.\n+    pub fn path_create(",
+          "body": "I think it can be temporarily called `lookup_dir_and_new_basename`, but as I said about the classification of system calls, `lookup_dir_and_new_basename` is provided for `mkdir`, `mknod`, `link`, `symlink`. Other categories also need to define similar methods and have a suitable name. I think we can standardize the naming of these methods later."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T08:37:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/stat.rs",
+          "line": 86,
+          "diff_hunk": "@@ -77,11 +77,39 @@ pub fn sys_fstatat(\n     Ok(SyscallReturn::Return(0))\n }\n \n-pub const S_IFMT: u32 = 0o170000;\n-pub const S_IFCHR: u32 = 0o020000;\n-pub const S_IFDIR: u32 = 0o040000;\n-pub const S_IFREG: u32 = 0o100000;\n-pub const S_IFLNK: u32 = 0o120000;\n+/// File type mask.\n+const S_IFMT: u16 = 0o170000;\n+\n+/// Enum representing different file types.\n+#[derive(Debug, PartialEq)]\n+pub enum FileType {\n+    Empty,",
+          "body": "You're right. I think that's a good way to handle it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-03T13:59:18Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

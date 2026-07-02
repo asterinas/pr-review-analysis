@@ -1,0 +1,170 @@
+{
+  "number": 2908,
+  "title": "Fix ext2 fast symlink inode detection logic",
+  "url": "https://github.com/asterinas/asterinas/pull/2908",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2026-01-20T11:11:26Z",
+  "merged_at": "2026-01-29T02:43:02Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-21T01:29:46Z",
+      "body": "Good job on identifying the bug so quickly.\r\n\r\nWhile I was reading the code, the PR turned to draft. But I submitted the reviews anyway.\r\n\r\nThe logic of this bugfix does not feel right to me. And you might want to take a look at the `write_link` method, which is also problematic:\r\n\r\nhttps://github.com/asterinas/asterinas/blob/cab259e0287e6e83ffe1f234ac362f7451814175/kernel/src/fs/ext2/inode.rs#L1343-L1352\r\n\r\nCalling `InodeImpl::resize` does not make any sense. As I understand it, a symbolic link whose link string is stored inline should have a block count of 0.\r\n\r\n---\r\n\r\nEdit: when writing a fast symbolic link, a correct implementation needs to take into account that the inode may currently store a normal symbolic link. In this case, the block count needs to be updated to zero. Otherwise, the `write_link` method should not touch the block count (which must already be zero).",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 2227,
+          "diff_hunk": "@@ -2210,11 +2210,23 @@ impl InodeDesc {\n     }\n \n     fn size_to_blocks(&self, size: usize) -> Ext2Bid {\n-        if self.type_ == InodeType::SymLink && size <= MAX_FAST_SYMLINK_LEN {\n+        if self.is_fast_symlink() {\n             return 0;\n         }\n         size.div_ceil(BLOCK_SIZE) as Ext2Bid\n     }\n+\n+    /// Returns whether the inode is a fast symlink.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/ext2/inode.c#L48-L55>.\n+    fn is_fast_symlink(&self) -> bool {\n+        if self.type_ != InodeType::SymLink {\n+            return false;\n+        }\n+\n+        let extra_sectors = self.acl.map_or(0, |_| BLOCK_SIZE / SECTOR_SIZE) as u32;",
+          "body": "Just a few lines below is a `sectors_to_blocks` utility function for exactly this purpose..."
+        },
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 2228,
+          "diff_hunk": "@@ -2210,11 +2210,23 @@ impl InodeDesc {\n     }\n \n     fn size_to_blocks(&self, size: usize) -> Ext2Bid {\n-        if self.type_ == InodeType::SymLink && size <= MAX_FAST_SYMLINK_LEN {\n+        if self.is_fast_symlink() {\n             return 0;\n         }\n         size.div_ceil(BLOCK_SIZE) as Ext2Bid\n     }\n+\n+    /// Returns whether the inode is a fast symlink.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/ext2/inode.c#L48-L55>.\n+    fn is_fast_symlink(&self) -> bool {\n+        if self.type_ != InodeType::SymLink {\n+            return false;\n+        }\n+\n+        let extra_sectors = self.acl.map_or(0, |_| BLOCK_SIZE / SECTOR_SIZE) as u32;\n+        self.sector_count == extra_sectors",
+          "body": "On what the basis should the ACL field be used to check whether a symbolic link is fast or not..."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-21T02:05:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 2228,
+          "diff_hunk": "@@ -2210,11 +2210,23 @@ impl InodeDesc {\n     }\n \n     fn size_to_blocks(&self, size: usize) -> Ext2Bid {\n-        if self.type_ == InodeType::SymLink && size <= MAX_FAST_SYMLINK_LEN {\n+        if self.is_fast_symlink() {\n             return 0;\n         }\n         size.div_ceil(BLOCK_SIZE) as Ext2Bid\n     }\n+\n+    /// Returns whether the inode is a fast symlink.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/ext2/inode.c#L48-L55>.\n+    fn is_fast_symlink(&self) -> bool {\n+        if self.type_ != InodeType::SymLink {\n+            return false;\n+        }\n+\n+        let extra_sectors = self.acl.map_or(0, |_| BLOCK_SIZE / SECTOR_SIZE) as u32;\n+        self.sector_count == extra_sectors",
+          "body": "My understanding is that `self.sector_count` stores the total number of disk sectors used by this inode, including both the file content itself and the extended ACL file (which occupies one block). Therefore, if we subtract the ACL file sectors and sector_count is still non-zero, it indicates that this symlink's content is stored in a separate data block."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-21T03:10:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 2228,
+          "diff_hunk": "@@ -2210,11 +2210,23 @@ impl InodeDesc {\n     }\n \n     fn size_to_blocks(&self, size: usize) -> Ext2Bid {\n-        if self.type_ == InodeType::SymLink && size <= MAX_FAST_SYMLINK_LEN {\n+        if self.is_fast_symlink() {\n             return 0;\n         }\n         size.div_ceil(BLOCK_SIZE) as Ext2Bid\n     }\n+\n+    /// Returns whether the inode is a fast symlink.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/ext2/inode.c#L48-L55>.\n+    fn is_fast_symlink(&self) -> bool {\n+        if self.type_ != InodeType::SymLink {\n+            return false;\n+        }\n+\n+        let extra_sectors = self.acl.map_or(0, |_| BLOCK_SIZE / SECTOR_SIZE) as u32;\n+        self.sector_count == extra_sectors",
+          "body": "> My understanding is that `self.sector_count` stores the total number of disk sectors used by this inode\r\n\r\nThen, what is the basis of this understanding? \r\n\r\n* From the perspective of our implementation: the [`try_expand_blocks`](https://github.com/asterinas/asterinas/blob/cab259e0287e6e83ffe1f234ac362f7451814175/kernel/src/fs/ext2/inode.rs#L1436) method sets `sector_count` without taking into account of `acl`.\r\n* From the perspective of [the Ext2 spec](https://www.nongnu.org/ext2-doc/ext2.html): \r\n  > i_blocks\r\n  > 32-bit value representing the total number of 512-bytes blocks reserved to contain the data of this inode. The block numbers of these reserved blocks are contained in the i_block array.\r\n  >\r\n  > h_blocks\r\n  > In Linux a value of h_blocks higher than 1 is considered invalid. This effectively restrict the amount of extended attributes to what can be fit in a single block.\r\n\r\n  `i_blocks` only accounts for the blocks for _data_, not ACL. And the length of ACL is restricted to one block.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-21T04:55:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 2228,
+          "diff_hunk": "@@ -2210,11 +2210,23 @@ impl InodeDesc {\n     }\n \n     fn size_to_blocks(&self, size: usize) -> Ext2Bid {\n-        if self.type_ == InodeType::SymLink && size <= MAX_FAST_SYMLINK_LEN {\n+        if self.is_fast_symlink() {\n             return 0;\n         }\n         size.div_ceil(BLOCK_SIZE) as Ext2Bid\n     }\n+\n+    /// Returns whether the inode is a fast symlink.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/ext2/inode.c#L48-L55>.\n+    fn is_fast_symlink(&self) -> bool {\n+        if self.type_ != InodeType::SymLink {\n+            return false;\n+        }\n+\n+        let extra_sectors = self.acl.map_or(0, |_| BLOCK_SIZE / SECTOR_SIZE) as u32;\n+        self.sector_count == extra_sectors",
+          "body": "> Then, what is the basis of this understanding?\r\n\r\nSee reference: https://elixir.bootlin.com/linux/v6.18/source/fs/ext2/inode.c#L48-L55\r\n\r\n> i_blocks\r\n32-bit value representing the total number of 512-bytes blocks reserved to contain the data of this inode.\r\n\r\nThe `i_blocks` field represents \"the data of this inode\" rather than \"the data of this file\". Based on Linux kernel implementation, ACL is counted as part of `i_blocks`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-21T08:35:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 2228,
+          "diff_hunk": "@@ -2210,11 +2210,23 @@ impl InodeDesc {\n     }\n \n     fn size_to_blocks(&self, size: usize) -> Ext2Bid {\n-        if self.type_ == InodeType::SymLink && size <= MAX_FAST_SYMLINK_LEN {\n+        if self.is_fast_symlink() {\n             return 0;\n         }\n         size.div_ceil(BLOCK_SIZE) as Ext2Bid\n     }\n+\n+    /// Returns whether the inode is a fast symlink.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/ext2/inode.c#L48-L55>.\n+    fn is_fast_symlink(&self) -> bool {\n+        if self.type_ != InodeType::SymLink {\n+            return false;\n+        }\n+\n+        let extra_sectors = self.acl.map_or(0, |_| BLOCK_SIZE / SECTOR_SIZE) as u32;\n+        self.sector_count == extra_sectors",
+          "body": "Then the up-to-date Linux implementation is inconsistent with the written spec. We have to respect the \"executing spec\" (the code itself) over the written one.\r\n\r\nHowever, the changes of this PR can't be right because the semantics of `i_blocks` is inconsistent across our Ext2 implementation. In the other part of the code (`try_expand_blocks`), `i_blocks` is interpreted as a counter that only accounts the data blocks, not ACL ones."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-24T03:50:33Z",
+      "body": "The new version is almost correct except that it does not keep the invariant that\r\n\r\n```\r\nsector_count == # of data sectors + # of ACL sectors\r\n```\r\n\r\nwhen ACL is updated via `set_acl`.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 1522,
+          "diff_hunk": "@@ -1519,7 +1518,8 @@ impl InodeImpl {\n             return Err(e);\n         }\n \n-        self.desc.sector_count = blocks_to_sectors(range.start + device_range.len() as u32);\n+        self.desc.sector_count = blocks_to_sectors(range.start + device_range.len() as u32)\n+            + self.desc.file_acl_sectors();",
+          "body": "This pattern has appeared triple. Wrap this pattern into a reusable method."
+        },
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 2238,
+          "diff_hunk": "@@ -2215,6 +2213,30 @@ impl InodeDesc {\n         }\n         size.div_ceil(BLOCK_SIZE) as Ext2Bid\n     }\n+\n+    /// Returns the number of sectors used for extended attribute block (file ACL).\n+    fn file_acl_sectors(&self) -> u32 {\n+        let Some(bid) = self.acl else {\n+            return 0;\n+        };\n+\n+        if bid.to_raw() == 0 {\n+            return 0;\n+        }\n+\n+        blocks_to_sectors(1)\n+    }\n+\n+    /// Returns whether the inode is a fast symlink.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/ext2/inode.c#L48-L55>.\n+    fn is_fast_symlink(&self) -> bool {\n+        if self.type_ != InodeType::SymLink {\n+            return false;\n+        }\n+\n+        self.sector_count == self.file_acl_sectors()",
+          "body": "I prefer a more revealing way to write the same logic:\r\n\r\n```rust\r\nlet nr_data_sectors = self.sector_count - self.file_acl_sectors();\r\nnr_data_sectors == 0\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-28T00:47:54Z",
+      "body": "Great. The code is correct... finally.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 2228,
+          "diff_hunk": "@@ -2215,6 +2218,44 @@ impl InodeDesc {\n         }\n         size.div_ceil(BLOCK_SIZE) as Ext2Bid\n     }\n+\n+    /// Returns the number of sectors used for ACL.\n+    fn acl_sectors(&self) -> u32 {\n+        let Some(bid) = self.acl else {\n+            return 0;\n+        };\n+\n+        if bid.to_raw() == 0 {",
+          "body": "If `bid` is allowed to contain zero, then using `Option<_>` for the `acl` field becomes pointless. So I suggest changing its type to `Bid`. And this method will also be simplified."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-28T04:28:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 71,
+          "diff_hunk": "@@ -66,9 +66,12 @@ impl Inode {\n                 None\n             },\n             block_group_idx,\n-            xattr: desc\n-                .acl\n-                .map(|acl| Xattr::new(acl, weak_self.clone(), fs.clone())),\n+            xattr: match desc.type_ {\n+                InodeType::Dir | InodeType::File => {\n+                    Some(Xattr::new(desc.acl, weak_self.clone(), fs.clone()))",
+          "body": "This is NOT equivalent to the original code, which skips the creation of `Xattr` if `desc.acl` is none (or 0 in the new code)."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-28T05:03:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 71,
+          "diff_hunk": "@@ -66,9 +66,12 @@ impl Inode {\n                 None\n             },\n             block_group_idx,\n-            xattr: desc\n-                .acl\n-                .map(|acl| Xattr::new(acl, weak_self.clone(), fs.clone())),\n+            xattr: match desc.type_ {\n+                InodeType::Dir | InodeType::File => {\n+                    Some(Xattr::new(desc.acl, weak_self.clone(), fs.clone()))",
+          "body": "From the old code, `acl` would not be `None` for `File` and `Dir`:\nhttps://github.com/asterinas/asterinas/blob/306cc714ae9fe1dada55499d7ecab0853b068a5a/kernel/src/fs/ext2/inode.rs#L2165-L2169\n\nFrom the new code, acl can indeed be `0`, but this is not a problem. The lazy initialization in `xattr::lazy_init` will check the `Bid` value; if an `Xattr` is not created there, it can still be created later when functions like `set_xattr` are called, based on the inode type:\nhttps://github.com/asterinas/asterinas/blob/306cc714ae9fe1dada55499d7ecab0853b068a5a/kernel/src/fs/ext2/xattr.rs#L110-L116"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-29T02:42:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 71,
+          "diff_hunk": "@@ -66,9 +66,12 @@ impl Inode {\n                 None\n             },\n             block_group_idx,\n-            xattr: desc\n-                .acl\n-                .map(|acl| Xattr::new(acl, weak_self.clone(), fs.clone())),\n+            xattr: match desc.type_ {\n+                InodeType::Dir | InodeType::File => {\n+                    Some(Xattr::new(desc.acl, weak_self.clone(), fs.clone()))",
+          "body": "Yes, you are right. Thanks for the explanation."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-29T02:42:56Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

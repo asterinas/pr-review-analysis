@@ -1,0 +1,87 @@
+{
+  "number": 2859,
+  "title": "Add FIXMEs for `FsEvent::{DELETE_SELF, IN_IGNORED}` and support `InotifyControls::ONESHOT`",
+  "url": "https://github.com/asterinas/asterinas/pull/2859",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2026-01-08T09:14:11Z",
+  "merged_at": "2026-01-19T02:39:32Z",
+  "reviews": [
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-15T07:50:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/mod.rs",
+          "line": 140,
+          "diff_hunk": "@@ -126,8 +126,18 @@ impl FsEventPublisher {\n         }\n \n         let subscribers = self.subscribers.read();\n+        let mut has_oneshot = false;\n         for subscriber in subscribers.iter() {\n-            subscriber.deliver_event(events, name.clone());\n+            has_oneshot |= subscriber.deliver_event(events, name.clone());\n+        }\n+        drop(subscribers);\n+\n+        if has_oneshot {\n+            let mut subscribers = self.subscribers.write();\n+            // The `deliver_event()` method should already deliver the `FsEvents::IN_IGNORED`\n+            // events for one-shot subscribers. Here, we simply remove them.\n+            subscribers.retain(|m| !m.is_dead());\n+            self.recalc_interesting_events(&subscribers);",
+          "body": "In fsnotify mechanism, not all subscribers need oneshot, such as dnotify (although obsolete), fanotify.\r\nAt present, only inotify needs to be marked as dead, and other subscribers are monitored persistently.\r\nSo, propagating inotify's unique flags to the common interface layer might not be a relatively good choice.\r\n\r\n- https://man7.org/linux/man-pages/man7/fanotify.7.html"
+        },
+        {
+          "path": "kernel/src/fs/notify/mod.rs",
+          "line": 140,
+          "diff_hunk": "@@ -126,8 +126,18 @@ impl FsEventPublisher {\n         }\n \n         let subscribers = self.subscribers.read();\n+        let mut has_oneshot = false;\n         for subscriber in subscribers.iter() {\n-            subscriber.deliver_event(events, name.clone());\n+            has_oneshot |= subscriber.deliver_event(events, name.clone());\n+        }\n+        drop(subscribers);\n+\n+        if has_oneshot {\n+            let mut subscribers = self.subscribers.write();\n+            // The `deliver_event()` method should already deliver the `FsEvents::IN_IGNORED`\n+            // events for one-shot subscribers. Here, we simply remove them.\n+            subscribers.retain(|m| !m.is_dead());\n+            self.recalc_interesting_events(&subscribers);\n         }\n     }",
+          "body": "When a one-shot event triggers, we iterate the list 3 times (1 read, 1 retain, 1 recalc). At least the retain of this traversal should be avoidable, right"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-15T09:20:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/mod.rs",
+          "line": 140,
+          "diff_hunk": "@@ -126,8 +126,18 @@ impl FsEventPublisher {\n         }\n \n         let subscribers = self.subscribers.read();\n+        let mut has_oneshot = false;\n         for subscriber in subscribers.iter() {\n-            subscriber.deliver_event(events, name.clone());\n+            has_oneshot |= subscriber.deliver_event(events, name.clone());\n+        }\n+        drop(subscribers);\n+\n+        if has_oneshot {\n+            let mut subscribers = self.subscribers.write();\n+            // The `deliver_event()` method should already deliver the `FsEvents::IN_IGNORED`\n+            // events for one-shot subscribers. Here, we simply remove them.\n+            subscribers.retain(|m| !m.is_dead());\n+            self.recalc_interesting_events(&subscribers);\n         }\n     }",
+          "body": "Seems to be the case. Thanks for catching this. I think we should just replace `recalc_interesting_events` with `retain_and_recalc_events`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-15T09:20:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/mod.rs",
+          "line": 140,
+          "diff_hunk": "@@ -126,8 +126,18 @@ impl FsEventPublisher {\n         }\n \n         let subscribers = self.subscribers.read();\n+        let mut has_oneshot = false;\n         for subscriber in subscribers.iter() {\n-            subscriber.deliver_event(events, name.clone());\n+            has_oneshot |= subscriber.deliver_event(events, name.clone());\n+        }\n+        drop(subscribers);\n+\n+        if has_oneshot {\n+            let mut subscribers = self.subscribers.write();\n+            // The `deliver_event()` method should already deliver the `FsEvents::IN_IGNORED`\n+            // events for one-shot subscribers. Here, we simply remove them.\n+            subscribers.retain(|m| !m.is_dead());\n+            self.recalc_interesting_events(&subscribers);",
+          "body": "Do you have an alternative design? This is the best I can come up with.\r\n\r\nI considered some alternative designs, such as maintaining a special `Vec<OneshotSubscriber>` list. However, I found that it would complicate the code too much.\r\n\r\n> the common interface layer\r\n\r\nThe \"common\" layer needs to know something about the one-shot behavior in order to remove subscribers because subscribers cannot remove themselves (which would cause deadlocks). It's a fundamental thing, and I don't see how to avoid it.\r\n\r\n> not all subscribers need oneshot, such as dnotify (although obsolete), fanotify.\r\n\r\nSo we can provide a default implementation of `is_dead` that returns `false`.\r\n```rust\r\nfn is_dead(&self) -> bool {\r\n    false\r\n}\r\n```\r\n\r\nThen, other subscribers won't need to worry about it.\r\n\r\n---\r\n\r\n[In the last revision](https://github.com/asterinas/asterinas/compare/4b3dacd79daa2a6f2917d21727c5077b9f7f4167..63d7642d3d9599ebc831969d96786622959ad9f0), I renamed `is_dead` to `is_oneshot_and_dead` and provided a default implementation that returns `false`. Hopefully, this is clearer.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-15T09:26:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/notify/mod.rs",
+          "line": 140,
+          "diff_hunk": "@@ -126,8 +126,18 @@ impl FsEventPublisher {\n         }\n \n         let subscribers = self.subscribers.read();\n+        let mut has_oneshot = false;\n         for subscriber in subscribers.iter() {\n-            subscriber.deliver_event(events, name.clone());\n+            has_oneshot |= subscriber.deliver_event(events, name.clone());\n+        }\n+        drop(subscribers);\n+\n+        if has_oneshot {\n+            let mut subscribers = self.subscribers.write();\n+            // The `deliver_event()` method should already deliver the `FsEvents::IN_IGNORED`\n+            // events for one-shot subscribers. Here, we simply remove them.\n+            subscribers.retain(|m| !m.is_dead());\n+            self.recalc_interesting_events(&subscribers);",
+          "body": "I think, as you said, since the subscriber cannot delete itself, I believe the current implementation should be the most concise approach."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-15T09:27:12Z",
+      "body": "LGTM",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-19T02:39:21Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

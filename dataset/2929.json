@@ -1,0 +1,408 @@
+{
+  "number": 2929,
+  "title": "Add `/proc/mounts` support and expose mount sources in mountinfo",
+  "url": "https://github.com/asterinas/asterinas/pull/2929",
+  "author": "Fischer0522",
+  "state": "MERGED",
+  "created_at": "2026-01-26T07:24:11Z",
+  "merged_at": "2026-02-03T22:03:37Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-26T07:28:07Z",
+      "body": "## Pull request overview\n\nThis PR wires mount “source” information through the VFS mount structures and exposes it via both `/proc/[pid]/mountinfo` and the new `/proc/[pid]/mounts`, plus adds `/proc/mounts` as a symlink to `/proc/self/mounts`, enabling tools like `findmnt` and `umount <device>` to work.\n\n**Changes:**\n- Extend the `Mount` and `Path` APIs to track and expose a mount “source” string (device path or filesystem name), and plumb this through `do_new_mount`.\n- Implement `/proc/[pid]/mounts` based on the current task’s `PathResolver`, and add `/proc/mounts` as a symlink to `self/mounts`.\n- Update `/proc/[pid]/mountinfo` to use the real mount source and adjust in-kernel mounts (`/dev`, `/dev/pts`, `/dev/shm`) to have appropriate source names for user-visible interfaces.\n\n### Reviewed changes\n\nCopilot reviewed 11 out of 11 changed files in this pull request and generated 1 comment.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| `kernel/src/syscall/mount.rs` | Computes a filesystem-dependent `source` string (device path for disk-backed FS, fs type name for virtual FS) and passes it into the VFS mount path. |\r\n| `kernel/src/fs/procfs/pid/task/mounts.rs` | Adds `MountsFileOps` to implement `/proc/[pid]/task/[tid]/mounts` and `/proc/[pid]/mounts` by delegating to `PathResolver::read_mounts`. |\r\n| `kernel/src/fs/procfs/pid/task/mod.rs` | Wires the new `mounts` entry into `TidDirOps::STATIC_ENTRIES` so both `/proc/[pid]/mounts` and `/proc/[pid]/task/[tid]/mounts` are available. |\r\n| `kernel/src/fs/procfs/mounts.rs` | Introduces `MountsSymOps` implementing `/proc/mounts` as a symlink to `self/mounts` (i.e., `/proc/self/mounts`). |\r\n| `kernel/src/fs/procfs/mod.rs` | Registers the new `/proc/mounts` symlink at the procfs root. |\r\n| `kernel/src/fs/path/resolver.rs` | Updates `/proc/*/mountinfo` to use `mount.source()` and adds `read_mounts` plus `MountsEntry` to produce Linux-style `/proc/[pid]/mounts` content. |\r\n| `kernel/src/fs/path/mount.rs` | Extends `Mount` with a `source: String`, propagates it through constructors, cloning, and `do_mount`, and exposes `source()` accessor. |\r\n| `kernel/src/fs/path/mod.rs` | Extends `Path::mount` to accept a `source: String` and pass it through to `Mount::do_mount`. |\r\n| `kernel/src/device/shm.rs` | Mounts the `/dev/shm` ramfs with a user-visible source string `\\\"tmpfs\\\"` for `/proc` reporting. |\r\n| `kernel/src/device/pty/mod.rs` | Mounts `devpts` with `\\\"devpts\\\"` as the mount source for `/proc` reporting. |\r\n| `kernel/src/device/mod.rs` | Mounts the `/dev` ramfs with `\\\"ramfs\\\"` as the mount source for `/proc` reporting. |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 355,
+          "diff_hunk": "@@ -327,6 +327,69 @@ impl PathResolver {\n \n         Ok(printer.bytes_written())\n     }\n+\n+    /// Reads the information of the mounts visible to this resolver.\n+    ///\n+    /// Here, the visible mounts are defined as follows:\n+    /// 1. If the resolver's root is a mount point, the visible mounts are the mount of the\n+    ///    resolver's root directory and all of its descendant mounts in the mount tree.\n+    /// 2. If the resolver's root is not a mount point, the visible mounts are all descendant\n+    ///    mounts that are mounted under the resolver's root directory.\n+    pub fn read_mounts(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+\n+        let mut stack = Vec::new();\n+        if self.root.is_mount_root() {\n+            stack.push(self.root.mount.clone());\n+        } else {\n+            // The root is not a mount root, so we need to find the visible child mounts.\n+            let children = self.root.mount.children.read();\n+            for child_mount in children.values() {\n+                if child_mount\n+                    .mountpoint()\n+                    .is_some_and(|dentry| dentry.is_equal_or_descendant_of(&self.root.dentry))\n+                {\n+                    stack.push(child_mount.clone());\n+                }\n+            }\n+        }",
+          "body": "`read_mounts` duplicates most of the stack-building and visibility logic from `read_mount_info`, which makes it easier for the two paths to diverge subtly in the future (for example if the visibility rules or traversal order change in one but not the other). Consider factoring this shared logic (collecting the visible mounts starting from `self.root`) into a small helper that both `read_mount_info` and `read_mounts` call, so future behavior changes only need to be implemented in one place."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-26T09:10:59Z",
+      "body": "Thank you for your contribution! This PR will help us take a step toward enabling xfstests. The overall code quality is good, and I've raised a few minor issues.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/mounts.rs",
+          "line": 11,
+          "diff_hunk": "@@ -0,0 +1,28 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::{ProcSymBuilder, SymOps},\n+        utils::{Inode, SymbolicLink, mkmod},\n+    },\n+    prelude::*,\n+};\n+\n+/// Represents the inode at `/proc/mounts`.",
+          "body": "Insert a blank line here."
+        },
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 219,
+          "diff_hunk": "@@ -198,8 +198,29 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type_obj = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if fs_type_obj.properties().contains(FsProperties::NEED_DISK) {\n+        // Block device filesystem: use device path\n+        ctx.user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned()\n+    } else {\n+        // Virtual filesystem: use filesystem type name\n+        fs_type_str.to_string()",
+          "body": "I tested this logic in Linux 6.11.0. It seems that when the source parameter is NULL, the source string in the `mounts` and `mountinfo` will be `none`."
+        },
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 200,
+          "diff_hunk": "@@ -186,15 +188,17 @@ impl Mount {\n         fs: Arc<dyn FileSystem>,\n         mnt_ns: Weak<MountNamespace>,\n     ) -> Arc<Self> {\n-        Self::new(fs, PerMountFlags::default(), None, mnt_ns)\n+        let source = fs.name().to_string();\n+        Self::new(fs, PerMountFlags::default(), None, mnt_ns, source)\n     }\n \n     /// Creates a pseudo mount node with an associated FS.\n     ///\n     /// This pseudo mount is not mounted on other mount nodes, has no parent, and does not\n     /// belong to any mount namespace.\n     pub(in crate::fs) fn new_pseudo(fs: Arc<dyn FileSystem>) -> Arc<Self> {\n-        Self::new(fs, PerMountFlags::KERNMOUNT, None, Weak::new())\n+        let source = fs.name().to_string();",
+          "body": "I think the `source` field in `Mount` should be `Option<String>`. On one hand, for pseudo filesystems, this field is completely unnecessary. On the other hand, when the mount syscall does not pass a source parameter, it is natural to pass `None` as the source argument."
+        },
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 242,
+          "diff_hunk": "@@ -232,6 +238,11 @@ impl Mount {\n         self.id\n     }\n \n+    /// Returns the mount source (device path or filesystem name).\n+    pub fn source(&self) -> &str {",
+          "body": "`pub(super)` is enough. We should control the visibility of the API to the greatest extent possible."
+        },
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 347,
+          "diff_hunk": "@@ -318,11 +339,45 @@ impl PathResolver {\n             };\n \n             writeln!(printer, \"{}\", entry)?;\n+        }\n \n-            let children = mount.children.read();\n-            for child_mount in children.values() {\n-                stack.push(child_mount.clone());\n-            }\n+        Ok(printer.bytes_written())\n+    }\n+\n+    /// Reads the information of the mounts visible to this resolver.",
+          "body": "Make the documentation for `read_mounts` and `read_mountinfo` somewhat distinct, clarifying which file each typically corresponds to."
+        },
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 430,
+          "diff_hunk": "@@ -372,6 +427,37 @@ impl core::fmt::Display for MountInfoEntry<'_> {\n     }\n }\n \n+struct MountsEntry<'a> {",
+          "body": "To be consistent, add documents to `MountsEntry` like `MountInfoEntry`"
+        },
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 268,
+          "diff_hunk": "@@ -260,31 +260,52 @@ impl PathResolver {\n     ///    resolver's root directory and all of its descendant mounts in the mount tree.\n     /// 2. If the resolver's root is not a mount point, the visible mounts are all descendant\n     ///    mounts that are mounted under the resolver's root directory.\n-    pub fn read_mount_info(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        let mut printer = VmPrinter::new_skip(writer, offset);\n-\n+    fn collect_visible_mounts(&self) -> Vec<Arc<Mount>> {\n         let mut stack = Vec::new();\n-        if self.root.is_mount_root() {\n-            stack.push(self.root.mount.clone());\n-        } else {\n-            // The root is not a mount root, so we need to find the visible child mounts.\n-            let children = self.root.mount.children.read();\n+        let mut visible = Vec::new();\n+        let filter_root_children = !self.root.is_mount_root();\n+\n+        stack.push((self.root.mount.clone(), filter_root_children));",
+          "body": "I think this approach is a bit odd. \n\nTo handle the special case where root isn't the mount root, every element in the stack now has an extra bool, which doesn't seem very necessary. \n\nAdditionally, maintaining two vectors here introduces some efficiency concerns. \n\nI think we could stick with just one working vector and avoid popping elements, instead using something like `while index < visible.len()` for iteration."
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-26T12:43:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 268,
+          "diff_hunk": "@@ -260,31 +260,52 @@ impl PathResolver {\n     ///    resolver's root directory and all of its descendant mounts in the mount tree.\n     /// 2. If the resolver's root is not a mount point, the visible mounts are all descendant\n     ///    mounts that are mounted under the resolver's root directory.\n-    pub fn read_mount_info(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        let mut printer = VmPrinter::new_skip(writer, offset);\n-\n+    fn collect_visible_mounts(&self) -> Vec<Arc<Mount>> {\n         let mut stack = Vec::new();\n-        if self.root.is_mount_root() {\n-            stack.push(self.root.mount.clone());\n-        } else {\n-            // The root is not a mount root, so we need to find the visible child mounts.\n-            let children = self.root.mount.children.read();\n+        let mut visible = Vec::new();\n+        let filter_root_children = !self.root.is_mount_root();\n+\n+        stack.push((self.root.mount.clone(), filter_root_children));",
+          "body": "The `while index < len` approach effectively implements BFS, which diverges from the DFS strategy used by Linux. To maintain compatibility with the Linux implementation, perhaps we should switch to recursion?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T00:17:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 224,
+          "diff_hunk": "@@ -198,8 +198,29 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type_obj = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if fs_type_obj.properties().contains(FsProperties::NEED_DISK) {\n+        // Block device filesystem: use device path\n+        ctx.user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned()\n+    } else {\n+        // Virtual filesystem: use filesystem type name\n+        fs_type_str.to_string()\n+    };\n+\n     let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;",
+          "body": "First, I really doubt that the correct implementation would record this `source` literally as a string. Consider four lightly different `mount` system call.\r\n\r\n```c\r\nmount(\"/dev/vda\",          \"/mnt\", \"ext4\", null)\r\nmount(\"vda\",               \"/mnt\", \"ext4\", null) // CWD = \"/dev/\"\r\nmount(\"../vda\",            \"/mnt\", \"ext4\", null) // CWD = \"/dev/xxx\"\r\nmount(\"/dev/../dev/vda\",   \"/mnt\", \"ext4\", null)\r\n```\r\n\r\nIf `source` is recorded literally, then the four `mount` system call would have four different \"source\" displayed in procfs, while in fact they refer to the same source.\r\n\r\nSecond, at the conceptual level, the source information is already captured by a FS instance. A pseudo FS does not have a source. A persistent FS such as Ext2 must include a field that refers to the underlying disk, which is the source.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/459a634e4acc865b4bad99116a416910835083e5/kernel/src/fs/ext2/fs.rs#L22-L33\r\n\r\nI think we should find an elegant way to extract the source information already kept by a FS. I emphasize \"elegant\" because there are some technical obstacles to do so. Although `BlockDevice` is this source, this trait does not provide a way to get its path (I am not saying that the trait should do so!). In addition, the `FileSystem` trait does not provide a method to expose the underlying block device. So the trait should be extended in one of the two options:\r\n\r\n```rust\r\npub trait FileSystem {\r\n    fn source(&self) -> Option<Path>;\r\n}\r\n\r\npub trait FileSystem {\r\n    fn source(&self) -> Option<String>;\r\n}\r\n```\r\n\r\nI think you need to check out Linux's implementation in order to decide what to do.\r\n\r\n"
+        },
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 263,
+          "diff_hunk": "@@ -260,31 +260,52 @@ impl PathResolver {\n     ///    resolver's root directory and all of its descendant mounts in the mount tree.\n     /// 2. If the resolver's root is not a mount point, the visible mounts are all descendant\n     ///    mounts that are mounted under the resolver's root directory.\n-    pub fn read_mount_info(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        let mut printer = VmPrinter::new_skip(writer, offset);\n-\n+    fn collect_visible_mounts(&self) -> Vec<Arc<Mount>> {",
+          "body": "This is a good refactoring. We can push in this direction one step further. It is actually not good to have `read_mount_info` and `read_mounts` as methods of `PathResolver` because they are highly coupled with procfs. Now that you add a `collect_visible_mounts` method, we can make it public and then migrate the logic of `read_mount_info` and `read_mounts` to ProcFS."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T02:08:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 224,
+          "diff_hunk": "@@ -198,8 +198,29 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type_obj = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if fs_type_obj.properties().contains(FsProperties::NEED_DISK) {\n+        // Block device filesystem: use device path\n+        ctx.user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned()\n+    } else {\n+        // Virtual filesystem: use filesystem type name\n+        fs_type_str.to_string()\n+    };\n+\n     let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;",
+          "body": "> Second, at the conceptual level, the source information is already captured by a FS instance.\r\n\r\nThis makes sense. We can create many `Mount` objects for a file system through bind mounts, but they should correspond to the same source. There is no need for us to store multiple copies.  \r\n\r\n> So the trait should be extended in one of the two options:\r\n\r\nFor filesystems that do not require a disk, I recall that in Linux, the source can be specified as any arbitrary string. If true, we might need to consider the latter API:\r\n\r\n```rust\r\npub trait FileSystem {\r\n    fn source(&self) -> Option<String>;\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T02:24:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 268,
+          "diff_hunk": "@@ -260,31 +260,52 @@ impl PathResolver {\n     ///    resolver's root directory and all of its descendant mounts in the mount tree.\n     /// 2. If the resolver's root is not a mount point, the visible mounts are all descendant\n     ///    mounts that are mounted under the resolver's root directory.\n-    pub fn read_mount_info(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        let mut printer = VmPrinter::new_skip(writer, offset);\n-\n+    fn collect_visible_mounts(&self) -> Vec<Arc<Mount>> {\n         let mut stack = Vec::new();\n-        if self.root.is_mount_root() {\n-            stack.push(self.root.mount.clone());\n-        } else {\n-            // The root is not a mount root, so we need to find the visible child mounts.\n-            let children = self.root.mount.children.read();\n+        let mut visible = Vec::new();\n+        let filter_root_children = !self.root.is_mount_root();\n+\n+        stack.push((self.root.mount.clone(), filter_root_children));",
+          "body": "> which diverges from the DFS strategy used by Linux. \r\n\r\nI'm not sure whether the order in which mounts are displayed matters, but it does make sense to align with Linux's behavior. I agree with maintaining DFS order.\r\n\r\n> perhaps we should switch to recursion\r\n\r\nIn operating systems, thread stack resources are relatively limited, so we should avoid recursion as much as possible. \r\n\r\nAfter removing the bool values from the vector, the current implementation feels quite clean. If we want to further eliminate the extra vector, we could consider refactoring the function like this:\r\n\r\n```rust\r\npub fn for_each_visible_mount<F>(&self, mut f: F) -> Result<()>\r\nwhere\r\n    F: FnMut(&Arc<Mount>) -> Result<()>,\r\n{\r\n    let mut stack = Vec::new();\r\n    ...\r\n\r\n    while let Some(mount) = stack.pop() {\r\n        f(&mount)?;\r\n        ...\r\n    }\r\n}\r\n```\r\n\r\nYet this function is unlikely to be a performance bottleneck, so keeping the current implementation is also acceptable."
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T11:40:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 224,
+          "diff_hunk": "@@ -198,8 +198,29 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type_obj = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if fs_type_obj.properties().contains(FsProperties::NEED_DISK) {\n+        // Block device filesystem: use device path\n+        ctx.user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned()\n+    } else {\n+        // Virtual filesystem: use filesystem type name\n+        fs_type_str.to_string()\n+    };\n+\n     let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;",
+          "body": "> If source is recorded literally, then the four mount system call would have four different \"source\" displayed in procfs, while in fact they refer to the same source.\r\n\r\nI did a quick experiment on Linux regarding how mount sources are recorded, and the results were quite different from what I expected. I initially thought Linux would normalize the source path, but it actually records the literal string provided in the syscall.\r\n\r\nFor example, if I mount the same device using different relative paths, `cat /proc/mounts` shows them exactly as I typed them:\r\n\r\n```bash\r\n# cat /proc/mounts\r\n/dev/loop6 /tmp/mnt1 ext4 rw,relatime 0 0\r\n./loop6 /tmp/mnt3 ext4 rw,relatime 0 0\r\n../dev/loop6 /tmp/mnt2 ext4 rw,relatime 0 0\r\n```\r\n\r\nI did some digging into the kernel source, and here is how Linux handles it:\r\n1. Linux stores the raw string in `fs_context->source` during the parsing stage.\r\n2. Even though it validates the source (via `lookup_bdev`), it never actually updates that original string.\r\n3. The `mount` struct just copies this raw string into `mnt_devname` (if the source is  `NULL`, `mnt_devname` will be set as \"none\").\r\n4. When reading /proc/mounts, the kernel tries a `show_devname` callback that is provided by file systems. However, most filesystems like ext2/ext4 do not implement this, so it just falls back to printing the raw `mnt_devname`. (Only a few like Btrfs or NFS actually register the callback).\r\n\r\nWith the standard mount command, paths typically appear absolute because the utility resolves them (e.g., via `getcwd`) before issuing the syscall.\r\n\r\nSince Linux keeps it this way, should we align with their behavior and record the raw `source` in Asterinas' `Mount` struct? Or would we prefer to let the filesystem provide a normalized source?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-29T02:53:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 224,
+          "diff_hunk": "@@ -198,8 +198,29 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type_obj = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if fs_type_obj.properties().contains(FsProperties::NEED_DISK) {\n+        // Block device filesystem: use device path\n+        ctx.user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned()\n+    } else {\n+        // Virtual filesystem: use filesystem type name\n+        fs_type_str.to_string()\n+    };\n+\n     let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;",
+          "body": "@Fischer0522 Thanks for digging into Linux's source code! This is quite a surprise to me because recording and displaying the raw source string leads to ambiguity. But if this is the Linux behavior, then let's follow it in the name of compatibility. Please add some comments (referring to the discussion) to justify recoding the raw source string."
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-29T03:17:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 224,
+          "diff_hunk": "@@ -198,8 +198,29 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type_obj = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if fs_type_obj.properties().contains(FsProperties::NEED_DISK) {\n+        // Block device filesystem: use device path\n+        ctx.user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned()\n+    } else {\n+        // Virtual filesystem: use filesystem type name\n+        fs_type_str.to_string()\n+    };\n+\n     let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;",
+          "body": "One last thing: I’ve introduced a `source()` method in trait `FileSystem` to align with Linux’s `get_devname`.\r\n``` Rust\r\npub trait FileSystem {\r\n    fn source(&self) -> Option<String>;\r\n}\r\n```\r\nBut since most file systems in Linux don't register this callback, should we implement this method for our file systems (e.g., ext2 or exFAT)?"
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-29T08:11:22Z",
+      "body": "## Pull request overview\n\nCopilot reviewed 14 out of 14 changed files in this pull request and generated 1 comment.\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 261,
+          "diff_hunk": "@@ -253,122 +252,39 @@ impl AbsPathResult {\n \n // Mount info reading implementation\n impl PathResolver {\n-    /// Reads the information of the mounts visible to this resolver.\n+    /// Collects the mounts visible to this resolver.\n     ///\n     /// Here, the visible mounts are defined as follows:\n     /// 1. If the resolver's root is a mount point, the visible mounts are the mount of the\n     ///    resolver's root directory and all of its descendant mounts in the mount tree.\n     /// 2. If the resolver's root is not a mount point, the visible mounts are all descendant\n     ///    mounts that are mounted under the resolver's root directory.",
+          "body": "The documentation for `collect_visible_mounts` no longer matches the implementation: in case (2) where the resolver root is not a mount point, the function still includes the containing root mount itself in the returned list, whereas the comment says only descendant mounts under the resolver root are visible. Please update the comment to describe the actual behavior (including the root mount when appropriate) so future readers don’t get a misleading picture of the visibility rules.\n```suggestion\n    /// 2. If the resolver's root is not a mount point, the visible mounts are the mount that\n    ///    contains the resolver's root directory, plus all descendant mounts whose mountpoints\n    ///    are equal to or descendants of the resolver's root directory.\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-31T23:08:18Z",
+      "body": "The code looks great, with only a few minor issues to get fixed.\r\n\r\nTo ensure that our implementation is correct, it would be great to have some tests added for `/proc/self/mounts` or `/proc/self/mountinfo`. There are at least three relevant test cases from the Gvisor [procfs test suites](https://github.com/google/gvisor/blob/9dd9b9b1b6c4456ad37a904aee09169ca9ff6c01/test/syscalls/linux/proc.cc) that should be removed from [the block list](https://github.com/asterinas/asterinas/blob/main/test/initramfs/src/syscall/gvisor/blocklists/proc_test):\r\n\r\n```\r\nProcMounts.IsSymlink\r\nProcSelfMounts.ContainsProcfsEntry\r\nProcSelfMounts.RequiredFieldsArePresent\r\n```",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 228,
+          "diff_hunk": "@@ -198,16 +198,37 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n-    let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if src_name_addr == 0 {\n+        None\n+    } else {\n+        let s = ctx\n+            .user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned();\n+        Some(s)\n+    };\n+\n+    let fs = get_fs(source.as_deref(), flags, fs_type, data_addr, ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;\n     Ok(())\n }\n \n /// Gets the filesystem by fs_type and devname.\n fn get_fs(",
+          "body": "Let's rename this function to `open_fs` because the verb `get` sounds too light-weight."
+        },
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 229,
+          "diff_hunk": "@@ -198,16 +198,37 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n-    let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if src_name_addr == 0 {\n+        None\n+    } else {\n+        let s = ctx\n+            .user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned();\n+        Some(s)\n+    };\n+\n+    let fs = get_fs(source.as_deref(), flags, fs_type, data_addr, ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;\n     Ok(())\n }\n \n /// Gets the filesystem by fs_type and devname.\n fn get_fs(\n-    src_name_addr: Vaddr,\n+    devname: Option<&str>,",
+          "body": "`devname` --> `dev_name`"
+        },
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 206,
+          "diff_hunk": "@@ -198,16 +198,37 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n-    let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(",
+          "body": "Group the entire code paragraph about `fs_type` into a code block for improved clarity.\r\n\r\n```rust\r\n    let fs_type = {\r\n        let fs_type_cstr = ctx\r\n            .user_space()\r\n            .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\r\n        if fs_type_cstr.is_empty() {\r\n            return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\r\n        }\r\n\r\n        // Determine the source string based on filesystem type\r\n        let fs_type_str = fs_type_cstr\r\n            .to_str()\r\n            .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\r\n\r\n        crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\r\n            Errno::ENODEV,\r\n            \"the filesystem is not configured in the kernel\",\r\n        ))?\r\n    };\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mounts.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,116 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use aster_util::printer::VmPrinter;\n+\n+use super::TidDirOps;\n+use crate::{\n+    fs::{\n+        path::{Path, PathResolver, PerMountFlags},\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, mkmod},\n+    },\n+    prelude::*,\n+    process::posix_thread::AsPosixThread,\n+};\n+\n+/// A single entry in the mounts file.\n+struct MountsEntry<'a> {",
+          "body": "A single entry represents _a_ mount. So this struct should be named `MountEntry`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-02T05:47:26Z",
+      "body": "Minor comments for some code style only.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 167,
+          "diff_hunk": "@@ -160,6 +160,12 @@ pub struct Mount {\n     mountpoint: RwLock<Option<Arc<Dentry>>>,\n     /// The associated FS.\n     fs: Arc<dyn FileSystem>,\n+    /// The mount source (device path like \"/dev/vda\" or filesystem name like \"proc\").\n+    ///\n+    /// Aligned with Linux behavior for consistency.\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/mount.h#L68>\n+    // Discussion: <https://github.com/asterinas/asterinas/pull/2929#discussion_r2729739818>",
+          "body": "Without delving into the discussion, it's difficult for the reader to understand what \"Linux behavior\" is trying to convey. Let's add a few words to summarize why we want to leave the comments. It can be as simple as:\r\n```rust\r\n    /// The source is a string, not a [`Path`]. This behavior aligns with that of Linux.\r\n    /// Concrete examples can be found here:\r\n    /// <https://github.com/asterinas/asterinas/pull/2929#discussion_r2729739818>.\r\n    ///\r\n    /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/mount.h#L68>\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/path/resolver.rs",
+          "line": 272,
+          "diff_hunk": "@@ -253,122 +252,43 @@ impl AbsPathResult {\n \n // Mount info reading implementation\n impl PathResolver {\n-    /// Reads the information of the mounts visible to this resolver.\n+    /// Collects the mounts visible to this resolver.\n     ///\n     /// Here, the visible mounts are defined as follows:\n     /// 1. If the resolver's root is a mount point, the visible mounts are the mount of the\n     ///    resolver's root directory and all of its descendant mounts in the mount tree.\n     /// 2. If the resolver's root is not a mount point, the visible mounts are all descendant\n     ///    mounts that are mounted under the resolver's root directory.\n-    pub fn read_mount_info(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        let mut printer = VmPrinter::new_skip(writer, offset);\n-\n-        let mut stack = Vec::new();\n-        if self.root.is_mount_root() {\n-            stack.push(self.root.mount.clone());\n-        } else {\n-            // The root is not a mount root, so we need to find the visible child mounts.\n-            let children = self.root.mount.children.read();\n-            for child_mount in children.values() {\n-                if child_mount\n-                    .mountpoint()\n-                    .is_some_and(|dentry| dentry.is_equal_or_descendant_of(&self.root.dentry))\n-                {\n-                    stack.push(child_mount.clone());\n-                }\n-            }\n-        }\n+    ///\n+    /// The mounts are collected in depth-first order.\n+    pub(in crate::fs) fn collect_visible_mounts(&self) -> Vec<Arc<Mount>> {\n+        let mut visible = Vec::new();\n+        let mut stack = vec![self.root.mount.clone()];\n+        let is_root_mount_root = self.root.is_mount_root();\n \n         while let Some(mount) = stack.pop() {\n-            let mount_id = mount.id();\n-            let parent = mount.parent().and_then(|parent| parent.upgrade());\n-            let parent_id = parent.as_ref().map_or(mount_id, |p| p.id());\n-            let root = mount.root_dentry().path_name();\n-            let mount_point = if let Some(parent) = parent {\n-                if let Some(mount_point_dentry) = mount.mountpoint() {\n-                    self.make_abs_path(&Path::new(parent, mount_point_dentry))\n-                        .into_string()\n-                } else {\n-                    \"\".to_string()\n-                }\n-            } else {\n-                // No parent means it's the root of the namespace.\n-                \"/\".to_string()\n-            };\n-            let mount_flags = mount.flags();\n-            let fs_type = mount.fs().name();\n-            let fs_flags = mount.fs().flags();\n-\n-            // The following fields are dummy for now.\n-            let major = 0;\n-            let minor = 0;\n-            let source = \"none\";\n-\n-            let entry = MountInfoEntry {\n-                mount_id,\n-                parent_id,\n-                major,\n-                minor,\n-                root: &root,\n-                mount_point: &mount_point,\n-                mount_flags,\n-                fs_type,\n-                source,\n-                fs_flags,\n-            };\n+            let is_root_mount = Arc::ptr_eq(&mount, &self.root.mount);\n \n-            writeln!(printer, \"{}\", entry)?;\n+            // Only add root mount if it's a mount root",
+          "body": "```suggestion\n            // Add the root mount only if `self` is at the mount root.\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mounts.rs",
+          "line": 52,
+          "diff_hunk": "@@ -0,0 +1,116 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use aster_util::printer::VmPrinter;\n+\n+use super::TidDirOps;\n+use crate::{\n+    fs::{\n+        path::{Path, PathResolver, PerMountFlags},\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, mkmod},\n+    },\n+    prelude::*,\n+    process::posix_thread::AsPosixThread,\n+};\n+\n+/// A single entry in the mounts file.\n+struct MountEntry<'a> {\n+    /// Filesystem-specific information or \"none\".\n+    source: &'a str,\n+    /// Mount point relative to the process's root directory.\n+    mount_point: &'a str,\n+    /// The type of the filesystem in the form \"type[.subtype]\".\n+    fs_type: &'a str,\n+    /// Per-mount flags.\n+    mount_flags: PerMountFlags,\n+    /// The dump field is used by the dump(8) program to determine which\n+    /// filesystems need to be dumped.\n+    dump: u32,\n+    /// The fsck(8) program uses this field.\n+    pass: u32,\n+}\n+\n+impl core::fmt::Display for MountEntry<'_> {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        write!(\n+            f,\n+            \"{} {} {} {} {} {}\",\n+            &self.source,\n+            &self.mount_point,\n+            &self.fs_type,\n+            &self.mount_flags,\n+            &self.dump,\n+            &self.pass,\n+        )\n+    }\n+}\n+pub struct MountsFileOps(TidDirOps);",
+          "body": " - Add a blank line.\n - Also the comments:\n```rust\n/// Represents the inode at `/proc/[pid]/task/[tid]/mounts` (and also `/proc/[pid]/mounts`).\npub struct MountInfoFileOps(TidDirOps);\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mounts.rs",
+          "line": 62,
+          "diff_hunk": "@@ -0,0 +1,116 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use aster_util::printer::VmPrinter;\n+\n+use super::TidDirOps;\n+use crate::{\n+    fs::{\n+        path::{Path, PathResolver, PerMountFlags},\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, mkmod},\n+    },\n+    prelude::*,\n+    process::posix_thread::AsPosixThread,\n+};\n+\n+/// A single entry in the mounts file.\n+struct MountEntry<'a> {\n+    /// Filesystem-specific information or \"none\".\n+    source: &'a str,\n+    /// Mount point relative to the process's root directory.\n+    mount_point: &'a str,\n+    /// The type of the filesystem in the form \"type[.subtype]\".\n+    fs_type: &'a str,\n+    /// Per-mount flags.\n+    mount_flags: PerMountFlags,\n+    /// The dump field is used by the dump(8) program to determine which\n+    /// filesystems need to be dumped.\n+    dump: u32,\n+    /// The fsck(8) program uses this field.\n+    pass: u32,\n+}\n+\n+impl core::fmt::Display for MountEntry<'_> {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        write!(\n+            f,\n+            \"{} {} {} {} {} {}\",\n+            &self.source,\n+            &self.mount_point,\n+            &self.fs_type,\n+            &self.mount_flags,\n+            &self.dump,\n+            &self.pass,\n+        )\n+    }\n+}\n+pub struct MountsFileOps(TidDirOps);\n+\n+impl MountsFileOps {\n+    pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3351>\n+        ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+\n+    /// Reads mount information for `/proc/[pid]/mounts` and `/proc/mounts`.\n+    ///\n+    /// Provides a simplified view of mounted filesystems in the traditional\n+    /// `/etc/fstab` format.\n+    pub fn read_mounts(",
+          "body": "```suggestion\n    fn read_mounts(\n```"
+        },
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 246,
+          "diff_hunk": "@@ -218,18 +241,10 @@ fn get_fs(\n         Some(user_space.read_cstring(data_addr, MAX_FILENAME_LEN)?)\n     };\n \n-    let fs_type = fs_type\n-        .to_str()\n-        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n-    let fs_type = crate::fs::registry::look_up(fs_type).ok_or(Error::with_message(\n-        Errno::ENODEV,\n-        \"the filesystem is not configured in the kernel\",\n-    ))?;\n-\n     let disk = if fs_type.properties().contains(FsProperties::NEED_DISK) {\n-        let devname = user_space.read_cstring(src_name_addr, MAX_FILENAME_LEN)?;\n-        let path = devname.to_string_lossy();\n-        let fs_path = FsPath::from_fd_and_path(AT_FDCWD, path.as_ref())?;\n+        let devname =\n+            dev_name.ok_or_else(|| Error::with_message(Errno::EINVAL, \"No source specified\"))?;",
+          "body": "```suggestion\n            dev_name.ok_or_else(|| Error::with_message(Errno::EINVAL, \"the source is not specified\"))?;\n```\n\nBe consistent with the following \"the path is no the device file\"/\"the device is not found\" messages."
+        },
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 200,
+          "diff_hunk": "@@ -192,22 +192,45 @@ fn do_new_mount(\n         return_errno_with_message!(Errno::ENOTDIR, \"mountpoint must be directory\");\n     };\n \n-    let fs_type = ctx\n-        .user_space()\n-        .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\n-    if fs_type.is_empty() {\n-        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n-    }\n-    let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    let fs_type = {\n+        let fs_type_cstr = ctx\n+            .user_space()\n+            .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\n+        if fs_type_cstr.is_empty() {\n+            return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");",
+          "body": "To be consistent with the following `invalid file system type` message, change this to `empty file system type`. (This was not introduced in this PR, but it appears in the diff because the code was moved around. )\r\n\r\n```suggestion\r\n            return_errno_with_message!(Errno::EINVAL, \"empty file system type\");\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/mounts.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,27 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::{ProcSymBuilder, SymOps},\n+        utils::{Inode, SymbolicLink, mkmod},\n+    },\n+    prelude::*,\n+};\n+\n+/// Represents the inode at `/proc/mounts`.\n+pub struct MountsSymOps;\n+\n+impl MountsSymOps {\n+    pub fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcSymBuilder::new(Self, mkmod!(a+rwx))",
+          "body": "For the permission (symbolic links are almost always `a+rwx`, but let's be consistent with other files anyway):\r\n```rust\r\n        // Reference:\r\n        // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/root.c#L291>\r\n        // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/generic.c#L466>\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-02T05:52:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 216,
+          "diff_hunk": "@@ -192,22 +192,45 @@ fn do_new_mount(\n         return_errno_with_message!(Errno::ENOTDIR, \"mountpoint must be directory\");\n     };\n \n-    let fs_type = ctx\n-        .user_space()\n-        .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\n-    if fs_type.is_empty() {\n-        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n-    }\n-    let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    let fs_type = {\n+        let fs_type_cstr = ctx\n+            .user_space()\n+            .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\n+        if fs_type_cstr.is_empty() {\n+            return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n+        }\n+\n+        // Determine the source string based on filesystem type\n+        let fs_type_str = fs_type_cstr\n+            .to_str()\n+            .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+        crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+            Errno::ENODEV,\n+            \"the filesystem is not configured in the kernel\",\n+        ))?\n+    };\n+\n+    let source = if src_name_addr == 0 {\n+        None\n+    } else {\n+        let s = ctx",
+          "body": "```suggestion\n        let source = ctx\n```"
+        },
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 229,
+          "diff_hunk": "@@ -198,16 +198,37 @@ fn do_new_mount(\n     if fs_type.is_empty() {\n         return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n     }\n-    let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+\n+    // Determine the source string based on filesystem type\n+    let fs_type_str = fs_type\n+        .to_str()\n+        .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+    let fs_type = crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+        Errno::ENODEV,\n+        \"the filesystem is not configured in the kernel\",\n+    ))?;\n+\n+    let source = if src_name_addr == 0 {\n+        None\n+    } else {\n+        let s = ctx\n+            .user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned();\n+        Some(s)\n+    };\n+\n+    let fs = get_fs(source.as_deref(), flags, fs_type, data_addr, ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;\n     Ok(())\n }\n \n /// Gets the filesystem by fs_type and devname.\n fn get_fs(\n-    src_name_addr: Vaddr,\n+    devname: Option<&str>,",
+          "body": "https://github.com/asterinas/asterinas/pull/2929#discussion_r2744431600\r\n\r\n> devname --> dev_name\r\n\r\n\r\nI suppose the following `devname` should be changed together:\r\n```rust\r\n        let devname =\r\n            dev_name.ok_or_else(...)\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-02-03T02:54:56Z",
+      "body": "LGTM. Only a minor issue.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 270,
+          "diff_hunk": "@@ -248,13 +265,20 @@ impl Mount {\n         fs: Arc<dyn FileSystem>,\n         flags: PerMountFlags,\n         mountpoint: &Arc<Dentry>,\n+        source: Option<String>,",
+          "body": "The function's Rust doc should add a description about this `source` argument."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-02-03T04:47:56Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-02-03T05:17:20Z",
+      "body": "The code looks good. I left some minor nits to address when I take another look. Otherwise, LGTM.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 229,
+          "diff_hunk": "@@ -192,22 +192,45 @@ fn do_new_mount(\n         return_errno_with_message!(Errno::ENOTDIR, \"mountpoint must be directory\");\n     };\n \n-    let fs_type = ctx\n-        .user_space()\n-        .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\n-    if fs_type.is_empty() {\n-        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n-    }\n-    let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    let fs_type = {\n+        let fs_type_cstr = ctx\n+            .user_space()\n+            .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\n+        if fs_type_cstr.is_empty() {\n+            return_errno_with_message!(Errno::EINVAL, \"empty file system type\");\n+        }\n+\n+        // Determine the source string based on filesystem type\n+        let fs_type_str = fs_type_cstr\n+            .to_str()\n+            .map_err(|_| Error::with_message(Errno::ENODEV, \"invalid file system type\"))?;\n+        crate::fs::registry::look_up(fs_type_str).ok_or(Error::with_message(\n+            Errno::ENODEV,\n+            \"the filesystem is not configured in the kernel\",\n+        ))?\n+    };\n+\n+    let source = if src_name_addr == 0 {\n+        None\n+    } else {\n+        let source = ctx\n+            .user_space()\n+            .read_cstring(src_name_addr, MAX_FILENAME_LEN)?\n+            .to_string_lossy()\n+            .into_owned();\n+        Some(source)\n+    };\n+\n+    let fs = open_fs(source.as_deref(), flags, fs_type, data_addr, ctx)?;\n+    target_path.mount(fs, flags.into(), source, ctx)?;\n     Ok(())\n }\n \n /// Gets the filesystem by fs_type and devname.",
+          "body": "```suggestion\n/// Gets the filesystem by fs_type and dev_name.\n```"
+        },
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 203,
+          "diff_hunk": "@@ -192,22 +192,45 @@ fn do_new_mount(\n         return_errno_with_message!(Errno::ENOTDIR, \"mountpoint must be directory\");\n     };\n \n-    let fs_type = ctx\n-        .user_space()\n-        .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\n-    if fs_type.is_empty() {\n-        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n-    }\n-    let fs = get_fs(src_name_addr, flags, fs_type, data_addr, ctx)?;\n-    target_path.mount(fs, flags.into(), ctx)?;\n+    let fs_type = {\n+        let fs_type_cstr = ctx\n+            .user_space()\n+            .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;\n+        if fs_type_cstr.is_empty() {\n+            return_errno_with_message!(Errno::EINVAL, \"empty file system type\");\n+        }\n+\n+        // Determine the source string based on filesystem type",
+          "body": "What does this comment mean? The following code looks up the FS and has nothing to do with the source string. In any case, I don't think this comment is necessary. Maybe just remove it.\n```suggestion\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mountinfo.rs",
+          "line": 124,
+          "diff_hunk": "@@ -21,6 +67,71 @@ impl MountInfoFileOps {\n             .build()\n             .unwrap()\n     }\n+\n+    /// Reads mount information for `/proc/[pid]/mountinfo`.\n+    ///\n+    /// Provides detailed mount information including mount IDs, parent relationships,\n+    /// and device numbers.\n+    fn read_mount_info(\n+        &self,\n+        path_resolver: &PathResolver,\n+        offset: usize,\n+        writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+\n+        for mount in path_resolver.collect_visible_mounts() {\n+            let mount_id = mount.id();\n+            let parent = mount.parent().and_then(|parent| parent.upgrade());\n+            let parent_id = parent.as_ref().map_or(mount_id, |p| p.id());\n+            let is_resolver_root_mount = Arc::ptr_eq(&mount, path_resolver.root().mount_node());\n+            let root = if is_resolver_root_mount {\n+                path_resolver.root().dentry().path_name()\n+            } else {\n+                mount.root_dentry().path_name()\n+            };\n+            let mount_point = if is_resolver_root_mount {\n+                \"/\".to_string()\n+            } else if let Some(parent) = parent {\n+                if let Some(mount_point_dentry) = mount.mountpoint() {\n+                    path_resolver\n+                        .make_abs_path(&Path::new(parent, mount_point_dentry))\n+                        .into_string()\n+                } else {\n+                    \"\".to_string()\n+                }\n+            } else {\n+                // No parent means it's the root of the namespace.\n+                \"/\".to_string()\n+            };\n+            let mount_flags = mount.flags();\n+            let fs_type = mount.fs().name();\n+            let fs_flags = mount.fs().flags();\n+\n+            let source = mount.source().unwrap_or(\"none\");",
+          "body": "The existing fields are listed in order. Keep the newly added field as well:\n```rust\n            let mount_point = ...;\n            let mount_flags = mount.flags();\n            let fs_type = mount.fs().name();\n            let source = mount.source().unwrap_or(\"none\");\n            let fs_flags = mount.fs().flags();\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mounts.rs",
+          "line": 87,
+          "diff_hunk": "@@ -0,0 +1,118 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use aster_util::printer::VmPrinter;\n+\n+use super::TidDirOps;\n+use crate::{\n+    fs::{\n+        path::{Path, PathResolver, PerMountFlags},\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, mkmod},\n+    },\n+    prelude::*,\n+    process::posix_thread::AsPosixThread,\n+};\n+\n+/// A single entry in the mounts file.\n+struct MountEntry<'a> {\n+    /// Filesystem-specific information or \"none\".\n+    source: &'a str,\n+    /// Mount point relative to the process's root directory.\n+    mount_point: &'a str,\n+    /// The type of the filesystem in the form \"type[.subtype]\".\n+    fs_type: &'a str,\n+    /// Per-mount flags.\n+    mount_flags: PerMountFlags,\n+    /// The dump field is used by the dump(8) program to determine which\n+    /// filesystems need to be dumped.\n+    dump: u32,\n+    /// The fsck(8) program uses this field.\n+    pass: u32,\n+}\n+\n+impl core::fmt::Display for MountEntry<'_> {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        write!(\n+            f,\n+            \"{} {} {} {} {} {}\",\n+            &self.source,\n+            &self.mount_point,\n+            &self.fs_type,\n+            &self.mount_flags,\n+            &self.dump,\n+            &self.pass,\n+        )\n+    }\n+}\n+\n+/// Represents the inode at `/proc/[pid]/task/[tid]/mounts` (and also `/proc/[pid]/mounts`).\n+pub struct MountsFileOps(TidDirOps);\n+\n+impl MountsFileOps {\n+    pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3351>\n+        ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+\n+    /// Reads mount information for `/proc/[pid]/mounts` and `/proc/mounts`.\n+    ///\n+    /// Provides a simplified view of mounted filesystems in the traditional\n+    /// `/etc/fstab` format.\n+    fn read_mounts(\n+        &self,\n+        path_resolver: &PathResolver,\n+        offset: usize,\n+        writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+\n+        for mount in path_resolver.collect_visible_mounts() {\n+            let parent = mount.parent().and_then(|parent| parent.upgrade());\n+            let is_resolver_root_mount = Arc::ptr_eq(&mount, path_resolver.root().mount_node());\n+            let mount_point = if is_resolver_root_mount {\n+                \"/\".to_string()\n+            } else if let Some(parent) = parent {\n+                if let Some(mount_point_dentry) = mount.mountpoint() {\n+                    path_resolver\n+                        .make_abs_path(&Path::new(parent, mount_point_dentry))\n+                        .into_string()\n+                } else {\n+                    \"\".to_string()\n+                }\n+            } else {\n+                // No parent means it's the root of the namespace.\n+                \"/\".to_string()\n+            };\n+            let mount_flags = mount.flags();\n+            let fs_type = mount.fs().name();\n+            let source = mount.source().unwrap_or(\"none\");\n+",
+          "body": "Similar to `mount_info`. Let's make the dummy fields explicit by writing:\n```rust\n            // The following fields are dummy for now.\n            let dump = 0;\n            let pass = 0;\n\n            let entry = MountEntry {\n                source,\n                mount_point: &mount_point,\n                fs_type,\n                mount_flags,\n                dump,\n                pass,\n            };\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mountinfo.rs",
+          "line": 93,
+          "diff_hunk": "@@ -21,6 +67,71 @@ impl MountInfoFileOps {\n             .build()\n             .unwrap()\n     }\n+\n+    /// Reads mount information for `/proc/[pid]/mountinfo`.\n+    ///\n+    /// Provides detailed mount information including mount IDs, parent relationships,\n+    /// and device numbers.\n+    fn read_mount_info(\n+        &self,\n+        path_resolver: &PathResolver,\n+        offset: usize,\n+        writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+\n+        for mount in path_resolver.collect_visible_mounts() {\n+            let mount_id = mount.id();\n+            let parent = mount.parent().and_then(|parent| parent.upgrade());\n+            let parent_id = parent.as_ref().map_or(mount_id, |p| p.id());\n+            let is_resolver_root_mount = Arc::ptr_eq(&mount, path_resolver.root().mount_node());\n+            let root = if is_resolver_root_mount {\n+                path_resolver.root().dentry().path_name()\n+            } else {\n+                mount.root_dentry().path_name()\n+            };\n+            let mount_point = if is_resolver_root_mount {",
+          "body": "To avoid duplicate code, this can be extracted to a function. Given that it is only used in `mountinfo.rs` and `mount.rs`, perhaps the simplest solution is to define a local helper?\n```rust\npub(super) fn make_mount_point_path(\n    is_resolver_root_mount: bool,\n    parent: Option<&Mount>,\n    mount: &Mount,\n    path_resolver: &PathResolver\n) -> String {\n    todo!();\n}\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mounts.rs",
+          "line": 119,
+          "diff_hunk": "@@ -0,0 +1,118 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use aster_util::printer::VmPrinter;\n+\n+use super::TidDirOps;\n+use crate::{\n+    fs::{\n+        path::{Path, PathResolver, PerMountFlags},\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, mkmod},\n+    },\n+    prelude::*,\n+    process::posix_thread::AsPosixThread,\n+};\n+\n+/// A single entry in the mounts file.\n+struct MountEntry<'a> {\n+    /// Filesystem-specific information or \"none\".\n+    source: &'a str,\n+    /// Mount point relative to the process's root directory.\n+    mount_point: &'a str,\n+    /// The type of the filesystem in the form \"type[.subtype]\".\n+    fs_type: &'a str,\n+    /// Per-mount flags.\n+    mount_flags: PerMountFlags,\n+    /// The dump field is used by the dump(8) program to determine which\n+    /// filesystems need to be dumped.\n+    dump: u32,\n+    /// The fsck(8) program uses this field.\n+    pass: u32,\n+}\n+\n+impl core::fmt::Display for MountEntry<'_> {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        write!(\n+            f,\n+            \"{} {} {} {} {} {}\",\n+            &self.source,\n+            &self.mount_point,\n+            &self.fs_type,\n+            &self.mount_flags,\n+            &self.dump,\n+            &self.pass,\n+        )\n+    }\n+}\n+\n+/// Represents the inode at `/proc/[pid]/task/[tid]/mounts` (and also `/proc/[pid]/mounts`).\n+pub struct MountsFileOps(TidDirOps);\n+\n+impl MountsFileOps {\n+    pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3351>\n+        ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+\n+    /// Reads mount information for `/proc/[pid]/mounts` and `/proc/mounts`.\n+    ///\n+    /// Provides a simplified view of mounted filesystems in the traditional\n+    /// `/etc/fstab` format.\n+    fn read_mounts(\n+        &self,\n+        path_resolver: &PathResolver,\n+        offset: usize,\n+        writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+\n+        for mount in path_resolver.collect_visible_mounts() {\n+            let parent = mount.parent().and_then(|parent| parent.upgrade());\n+            let is_resolver_root_mount = Arc::ptr_eq(&mount, path_resolver.root().mount_node());\n+            let mount_point = if is_resolver_root_mount {\n+                \"/\".to_string()\n+            } else if let Some(parent) = parent {\n+                if let Some(mount_point_dentry) = mount.mountpoint() {\n+                    path_resolver\n+                        .make_abs_path(&Path::new(parent, mount_point_dentry))\n+                        .into_string()\n+                } else {\n+                    \"\".to_string()\n+                }\n+            } else {\n+                // No parent means it's the root of the namespace.\n+                \"/\".to_string()\n+            };\n+            let mount_flags = mount.flags();\n+            let fs_type = mount.fs().name();\n+            let source = mount.source().unwrap_or(\"none\");\n+\n+            let entry = MountEntry {\n+                source,\n+                mount_point: &mount_point,\n+                fs_type,\n+                mount_flags,\n+                dump: 0,\n+                pass: 0,\n+            };\n+\n+            writeln!(printer, \"{}\", entry)?;\n+        }\n+\n+        Ok(printer.bytes_written())\n+    }\n+}\n+\n+impl FileOps for MountsFileOps {\n+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let thread = self.0.thread();\n+        let posix_thread = thread.as_posix_thread().unwrap();\n+\n+        let fs = posix_thread.read_fs();\n+        let path_resolver = fs.resolver().read();\n+        self.read_mounts(&path_resolver, offset, writer)",
+          "body": "To be consistent, add a blank line before `self.read_mounts` in this file:\r\nhttps://github.com/asterinas/asterinas/blob/66a0f7d2e8ae4e037ccf8a02009798d9d52eb06c/kernel/src/fs/procfs/pid/task/mounts.rs#L114-L116\r\n\r\n**Or** remove the blank line before `self.read_mount_info` in `mountinfo.rs`.\r\nhttps://github.com/asterinas/asterinas/blob/66a0f7d2e8ae4e037ccf8a02009798d9d52eb06c/kernel/src/fs/procfs/pid/task/mountinfo.rs#L142-L145"
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-03T05:59:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mounts.rs",
+          "line": 87,
+          "diff_hunk": "@@ -0,0 +1,118 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use aster_util::printer::VmPrinter;\n+\n+use super::TidDirOps;\n+use crate::{\n+    fs::{\n+        path::{Path, PathResolver, PerMountFlags},\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, mkmod},\n+    },\n+    prelude::*,\n+    process::posix_thread::AsPosixThread,\n+};\n+\n+/// A single entry in the mounts file.\n+struct MountEntry<'a> {\n+    /// Filesystem-specific information or \"none\".\n+    source: &'a str,\n+    /// Mount point relative to the process's root directory.\n+    mount_point: &'a str,\n+    /// The type of the filesystem in the form \"type[.subtype]\".\n+    fs_type: &'a str,\n+    /// Per-mount flags.\n+    mount_flags: PerMountFlags,\n+    /// The dump field is used by the dump(8) program to determine which\n+    /// filesystems need to be dumped.\n+    dump: u32,\n+    /// The fsck(8) program uses this field.\n+    pass: u32,\n+}\n+\n+impl core::fmt::Display for MountEntry<'_> {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        write!(\n+            f,\n+            \"{} {} {} {} {} {}\",\n+            &self.source,\n+            &self.mount_point,\n+            &self.fs_type,\n+            &self.mount_flags,\n+            &self.dump,\n+            &self.pass,\n+        )\n+    }\n+}\n+\n+/// Represents the inode at `/proc/[pid]/task/[tid]/mounts` (and also `/proc/[pid]/mounts`).\n+pub struct MountsFileOps(TidDirOps);\n+\n+impl MountsFileOps {\n+    pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3351>\n+        ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+\n+    /// Reads mount information for `/proc/[pid]/mounts` and `/proc/mounts`.\n+    ///\n+    /// Provides a simplified view of mounted filesystems in the traditional\n+    /// `/etc/fstab` format.\n+    fn read_mounts(\n+        &self,\n+        path_resolver: &PathResolver,\n+        offset: usize,\n+        writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+\n+        for mount in path_resolver.collect_visible_mounts() {\n+            let parent = mount.parent().and_then(|parent| parent.upgrade());\n+            let is_resolver_root_mount = Arc::ptr_eq(&mount, path_resolver.root().mount_node());\n+            let mount_point = if is_resolver_root_mount {\n+                \"/\".to_string()\n+            } else if let Some(parent) = parent {\n+                if let Some(mount_point_dentry) = mount.mountpoint() {\n+                    path_resolver\n+                        .make_abs_path(&Path::new(parent, mount_point_dentry))\n+                        .into_string()\n+                } else {\n+                    \"\".to_string()\n+                }\n+            } else {\n+                // No parent means it's the root of the namespace.\n+                \"/\".to_string()\n+            };\n+            let mount_flags = mount.flags();\n+            let fs_type = mount.fs().name();\n+            let source = mount.source().unwrap_or(\"none\");\n+",
+          "body": "Unlike the `major` and `minor` fields in `mountinfo`, `dump` and `pass` are currently functional fields instead of  dummy fields in Asterinas. On Linux, `dump` and `pass` are hardcoded to 0. But I agree we should add a comment to clarify this."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-03T06:45:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mod.rs",
+          "line": 48,
+          "diff_hunk": "@@ -37,11 +38,35 @@ mod gid_map;\n mod maps;\n mod mem;\n mod mountinfo;\n+mod mounts;\n mod oom_score_adj;\n mod stat;\n mod status;\n mod uid_map;\n \n+/// A helper function to create the mount point path for a given mount (used by `mounts` and `mountinfo`).\n+pub(super) fn make_mount_point_path(",
+          "body": "Actually we should put the helper method in `mountinfo.rs` [^1].\r\n\r\n[^1]: Only this way, it needs to be `pub(super)`, otherwise if it lives in the `mod.rs` it does not need to be `pub(super)`.\r\n\r\nIt's odd to see it in `task/mod.rs` since those who read `task/mod.rs` likely won't care about mount-related stuff."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-03T06:46:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mounts.rs",
+          "line": 86,
+          "diff_hunk": "@@ -0,0 +1,118 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use aster_util::printer::VmPrinter;\n+\n+use super::{TidDirOps, make_mount_point_path};\n+use crate::{\n+    fs::{\n+        path::{PathResolver, PerMountFlags},\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, mkmod},\n+    },\n+    prelude::*,\n+    process::posix_thread::AsPosixThread,\n+};\n+\n+/// A single entry in the mounts file.\n+struct MountEntry<'a> {\n+    /// Filesystem-specific information or \"none\".\n+    source: &'a str,\n+    /// Mount point relative to the process's root directory.\n+    mount_point: &'a str,\n+    /// The type of the filesystem in the form \"type[.subtype]\".\n+    fs_type: &'a str,\n+    /// Per-mount flags.\n+    mount_flags: PerMountFlags,\n+    /// The dump field is used by the dump(8) program to determine which\n+    /// filesystems need to be dumped.\n+    dump: u32,\n+    /// The fsck(8) program uses this field.\n+    pass: u32,\n+}\n+\n+impl core::fmt::Display for MountEntry<'_> {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        write!(\n+            f,\n+            \"{} {} {} {} {} {}\",\n+            &self.source,\n+            &self.mount_point,\n+            &self.fs_type,\n+            &self.mount_flags,\n+            &self.dump,\n+            &self.pass,\n+        )\n+    }\n+}\n+\n+/// Represents the inode at `/proc/[pid]/task/[tid]/mounts` (and also `/proc/[pid]/mounts`).\n+pub struct MountsFileOps(TidDirOps);\n+\n+impl MountsFileOps {\n+    pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3351>\n+        ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+\n+    /// Reads mount information for `/proc/[pid]/mounts` and `/proc/mounts`.\n+    ///\n+    /// Provides a simplified view of mounted filesystems in the traditional\n+    /// `/etc/fstab` format.\n+    fn read_mounts(\n+        &self,\n+        path_resolver: &PathResolver,\n+        offset: usize,\n+        writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+\n+        for mount in path_resolver.collect_visible_mounts() {\n+            let parent = mount.parent().and_then(|parent| parent.upgrade());\n+            let is_resolver_root_mount = Arc::ptr_eq(&mount, path_resolver.root().mount_node());\n+            let mount_point = make_mount_point_path(\n+                is_resolver_root_mount,\n+                parent.as_ref(),\n+                mount.as_ref(),\n+                path_resolver,\n+            );\n+            let mount_flags = mount.flags();\n+            let fs_type = mount.fs().name();\n+            let source = mount.source().unwrap_or(\"none\");\n+\n+            // The dump and pass fields are hardcoded to 0, because the kernel considers them userspace policy\n+            // (managed by /etc/fstab) and does not store them in the VFS layer.",
+          "body": "```rust\r\n            // The dump and pass fields are hardcoded to 0, because the kernel considers them\r\n            // userspace policy (managed by /etc/fstab) and does not store them in the VFS layer.\r\n```\r\n\r\nThe first line is too long. Break it."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mounts.rs",
+          "line": 87,
+          "diff_hunk": "@@ -0,0 +1,118 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use aster_util::printer::VmPrinter;\n+\n+use super::TidDirOps;\n+use crate::{\n+    fs::{\n+        path::{Path, PathResolver, PerMountFlags},\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, mkmod},\n+    },\n+    prelude::*,\n+    process::posix_thread::AsPosixThread,\n+};\n+\n+/// A single entry in the mounts file.\n+struct MountEntry<'a> {\n+    /// Filesystem-specific information or \"none\".\n+    source: &'a str,\n+    /// Mount point relative to the process's root directory.\n+    mount_point: &'a str,\n+    /// The type of the filesystem in the form \"type[.subtype]\".\n+    fs_type: &'a str,\n+    /// Per-mount flags.\n+    mount_flags: PerMountFlags,\n+    /// The dump field is used by the dump(8) program to determine which\n+    /// filesystems need to be dumped.\n+    dump: u32,\n+    /// The fsck(8) program uses this field.\n+    pass: u32,\n+}\n+\n+impl core::fmt::Display for MountEntry<'_> {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        write!(\n+            f,\n+            \"{} {} {} {} {} {}\",\n+            &self.source,\n+            &self.mount_point,\n+            &self.fs_type,\n+            &self.mount_flags,\n+            &self.dump,\n+            &self.pass,\n+        )\n+    }\n+}\n+\n+/// Represents the inode at `/proc/[pid]/task/[tid]/mounts` (and also `/proc/[pid]/mounts`).\n+pub struct MountsFileOps(TidDirOps);\n+\n+impl MountsFileOps {\n+    pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3351>\n+        ProcFileBuilder::new(Self(dir.clone()), mkmod!(a+r))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+\n+    /// Reads mount information for `/proc/[pid]/mounts` and `/proc/mounts`.\n+    ///\n+    /// Provides a simplified view of mounted filesystems in the traditional\n+    /// `/etc/fstab` format.\n+    fn read_mounts(\n+        &self,\n+        path_resolver: &PathResolver,\n+        offset: usize,\n+        writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+\n+        for mount in path_resolver.collect_visible_mounts() {\n+            let parent = mount.parent().and_then(|parent| parent.upgrade());\n+            let is_resolver_root_mount = Arc::ptr_eq(&mount, path_resolver.root().mount_node());\n+            let mount_point = if is_resolver_root_mount {\n+                \"/\".to_string()\n+            } else if let Some(parent) = parent {\n+                if let Some(mount_point_dentry) = mount.mountpoint() {\n+                    path_resolver\n+                        .make_abs_path(&Path::new(parent, mount_point_dentry))\n+                        .into_string()\n+                } else {\n+                    \"\".to_string()\n+                }\n+            } else {\n+                // No parent means it's the root of the namespace.\n+                \"/\".to_string()\n+            };\n+            let mount_flags = mount.flags();\n+            let fs_type = mount.fs().name();\n+            let source = mount.source().unwrap_or(\"none\");\n+",
+          "body": "Yes. Thanks for the explanation and for adding the comments!"
+        }
+      ]
+    }
+  ]
+}

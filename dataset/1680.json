@@ -1,0 +1,283 @@
+{
+  "number": 1680,
+  "title": "Set socket options to underlying sockets",
+  "url": "https://github.com/asterinas/asterinas/pull/1680",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-12-05T09:11:11Z",
+  "merged_at": "2024-12-15T08:50:44Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-06T08:07:18Z",
+      "body": "Thanks for bringing this up!",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 388,
+          "diff_hunk": "@@ -366,16 +366,29 @@ impl<E> BoundTcpSocket<E> {\n     }\n \n     /// Calls `f` with an immutable reference to the associated [`RawTcpSocket`].\n-    //\n-    // NOTE: If a mutable reference is required, add a method above that correctly updates the next\n-    // polling time.\n     pub fn raw_with<F, R>(&self, f: F) -> R\n     where\n         F: FnOnce(&RawTcpSocket) -> R,\n     {\n         let socket = self.0.socket.lock();\n         f(&socket)\n     }\n+\n+    /// Calls `f` with a mutable reference to the associated [`RawTcpSocket`].\n+    pub fn raw_with_mut<F, R>(&mut self, f: F) -> R\n+    where\n+        F: FnOnce(&mut RawTcpSocket) -> R,\n+    {\n+        let result = {\n+            let mut socket = self.0.socket.lock();\n+            f(&mut socket)\n+        };\n+        // FIXME: Ideally, not all operations would require polling of the interface immediately.\n+        // However, it's challenging to determine which operations necessitate polling\n+        // and which do not, so we perform polling regardless.",
+          "body": "So, how about just add methods like `set_keepalive`? Honestly, it's the originally meaning of the removed comments above:\r\n```rust\r\n    // NOTE: If a mutable reference is required, add a method above that correctly updates the next\r\n    // polling time.\r\n```\r\n\r\nMaybe it's a bit redundant, but I think it's more correct and makes the bigtcp box more self-contained.\r\n\r\n**EDIT:** Oh, I see the problem. We have to repeat the methods for `UnboundTcpSocket`. That's bad. But `UnboundTcpSocket` will be removed in the backlog optimization anyway..."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/listen.rs",
+          "line": 112,
+          "diff_hunk": "@@ -102,6 +105,38 @@ impl ListenStream {\n             IoEvents::empty()\n         }\n     }\n+\n+    /// Calls `f` on each backlog socket that is in listen state.\n+    ///\n+    /// This method will also call `f` on the bound socket.\n+    pub(super) fn for_each_listen_backlog(&mut self, f: impl Fn(&mut RawTcpSocket)) {",
+          "body": "Any purpose to accept a `&mut self`?"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/listen.rs",
+          "line": 118,
+          "diff_hunk": "@@ -102,6 +105,38 @@ impl ListenStream {\n             IoEvents::empty()\n         }\n     }\n+\n+    /// Calls `f` on each backlog socket that is in listen state.\n+    ///\n+    /// This method will also call `f` on the bound socket.\n+    pub(super) fn for_each_listen_backlog(&mut self, f: impl Fn(&mut RawTcpSocket)) {\n+        self.bound_socket\n+            .raw_with_mut(|raw_tcp_socket| f(raw_tcp_socket));\n+        self.backlog_sockets.write().iter_mut().for_each(|socket| {",
+          "body": "Any purpose to take a write lock (instead of a read lock)?"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 109,
+          "diff_hunk": "@@ -93,11 +96,29 @@ impl StreamSocket {\n         })\n     }\n \n-    fn new_connected(connected_stream: ConnectedStream) -> Arc<Self> {\n+    fn new_accepted(mut connected_stream: ConnectedStream) -> Arc<Self> {\n+        let options = {\n+            let mut options = OptionSet::new();\n+\n+            if connected_stream\n+                .for_raw_socket(|raw_tcp_socket| raw_tcp_socket.keep_alive().is_some())\n+            {\n+                options.socket.set_keep_alive(true);\n+            }\n+\n+            if !connected_stream.for_raw_socket(|raw_tcp_socket| raw_tcp_socket.nagle_enabled()) {\n+                options.tcp.set_no_delay(true);\n+            }",
+          "body": "Maybe you can merge them into one `for_raw_socket` to avoid taking the same lock multiple times?"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 744,
+          "diff_hunk": "@@ -715,6 +737,48 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n+impl State {\n+    /// Calls `f` on raw socket.\n+    ///\n+    /// Note that for listening socket, this `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, f won't be called on backlog sockets in `SynReceived` or `Established` state.",
+          "body": "```suggestion\r\n    /// That is to say, `f` won't be called on backlog sockets in `SynReceived` or `Established` state.\r\n```\r\n"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 777,
+          "diff_hunk": "@@ -715,6 +737,48 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n+impl State {\n+    /// Calls `f` on raw socket.\n+    ///\n+    /// Note that for listening socket, this `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, f won't be called on backlog sockets in `SynReceived` or `Established` state.\n+    fn for_raw_socket(&mut self, f: impl Fn(&mut RawTcpSocket)) {\n+        match self {\n+            State::Init(init_stream) => init_stream.for_raw_socket(f),\n+            State::Connecting(connecting_stream) => connecting_stream.for_raw_socket(f),\n+            State::Connected(connected_stream) => connected_stream.for_raw_socket(f),\n+            State::Listen(listen_stream) => listen_stream.for_each_listen_backlog(f),\n+        }\n+    }\n+}\n+\n+impl SetSocketLevelOption for State {\n+    fn set_keep_alive(&mut self, keep_alive: bool) {\n+        /// The keepalive interval.\n+        ///\n+        /// The linux value can be found at `/proc/sys/net/ipv4/tcp_keepalive_intvl`,\n+        /// which is by default 75 seconds for most Linux distributions.\n+        const KEEPALIVE_INTERVAL: aster_bigtcp::time::Duration =\n+            aster_bigtcp::time::Duration::from_secs(75);\n+\n+        let set_keep_alive = |raw_socket: &mut RawTcpSocket| {\n+            if keep_alive {\n+                raw_socket.set_keep_alive(Some(KEEPALIVE_INTERVAL))\n+            } else {\n+                raw_socket.set_keep_alive(None);\n+            }\n+        };\n+        match self {\n+            State::Init(init_stream) => init_stream.for_raw_socket(set_keep_alive),\n+            State::Connecting(connecting_stream) => {\n+                connecting_stream.for_raw_socket(set_keep_alive)\n+            }\n+            State::Connected(connected_stream) => connected_stream.for_raw_socket(set_keep_alive),\n+            State::Listen(listen_stream) => listen_stream.for_each_backlog(set_keep_alive),",
+          "body": "Are you sure this is the right behavior?\r\n\r\nI think it's very wired, so I check the Linux kernel implementation. It seems that `SO_KEEPALIVE` simply cannot be set for listening sockets. So I think your conclusion is probably wrong.\r\n\r\nhttps://elixir.bootlin.com/linux/v6.13-rc1/source/net/ipv4/tcp_timer.c#L756"
+        },
+        {
+          "path": "kernel/src/net/socket/util/options.rs",
+          "line": 175,
+          "diff_hunk": "@@ -152,3 +169,9 @@ impl LingerOption {\n         self.timeout\n     }\n }\n+\n+/// A trait used for setting socket level options on actual sockets\n+pub(in crate::net) trait SetSocketLevelOption {\n+    /// Sets keep alive",
+          "body": "```suggestion\r\n    /// Sets whether keepalive messages are enabled.\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/util/options.rs",
+          "line": 173,
+          "diff_hunk": "@@ -152,3 +169,9 @@ impl LingerOption {\n         self.timeout\n     }\n }\n+\n+/// A trait used for setting socket level options on actual sockets",
+          "body": "```suggestion\r\n/// A trait used for setting socket level options on actual sockets.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-06T08:09:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/network/sockoption.c",
+          "line": 20,
+          "diff_hunk": "@@ -1,27 +1,62 @@\n // SPDX-License-Identifier: MPL-2.0\n-\n #include <stdio.h>\n #include <stdlib.h>\n #include <sys/socket.h>\n #include <netinet/in.h>\n #include <netinet/tcp.h>\n #include <unistd.h>\n+#include <arpa/inet.h>\n #include \"test.h\"\n \n-int sockfd;\n+int sk_unbound;\n+int sk_listen;\n+int sk_connected;\n+int sk_accepted;\n+struct sockaddr_in listen_addr;\n+#define LISTEN_PORT htons(0x1241)\n int option;",
+          "body": "Add some blank lines to split unrelated variables?\r\n```c\r\nint sk_unbound;\r\nint sk_listen;\r\nint sk_connected;\r\nint sk_accepted;\r\n\r\nstruct sockaddr_in listen_addr;\r\n#define LISTEN_PORT htons(0x1241)\r\n\r\nint option;\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-10T09:40:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 777,
+          "diff_hunk": "@@ -715,6 +737,48 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n+impl State {\n+    /// Calls `f` on raw socket.\n+    ///\n+    /// Note that for listening socket, this `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, f won't be called on backlog sockets in `SynReceived` or `Established` state.\n+    fn for_raw_socket(&mut self, f: impl Fn(&mut RawTcpSocket)) {\n+        match self {\n+            State::Init(init_stream) => init_stream.for_raw_socket(f),\n+            State::Connecting(connecting_stream) => connecting_stream.for_raw_socket(f),\n+            State::Connected(connected_stream) => connected_stream.for_raw_socket(f),\n+            State::Listen(listen_stream) => listen_stream.for_each_listen_backlog(f),\n+        }\n+    }\n+}\n+\n+impl SetSocketLevelOption for State {\n+    fn set_keep_alive(&mut self, keep_alive: bool) {\n+        /// The keepalive interval.\n+        ///\n+        /// The linux value can be found at `/proc/sys/net/ipv4/tcp_keepalive_intvl`,\n+        /// which is by default 75 seconds for most Linux distributions.\n+        const KEEPALIVE_INTERVAL: aster_bigtcp::time::Duration =\n+            aster_bigtcp::time::Duration::from_secs(75);\n+\n+        let set_keep_alive = |raw_socket: &mut RawTcpSocket| {\n+            if keep_alive {\n+                raw_socket.set_keep_alive(Some(KEEPALIVE_INTERVAL))\n+            } else {\n+                raw_socket.set_keep_alive(None);\n+            }\n+        };\n+        match self {\n+            State::Init(init_stream) => init_stream.for_raw_socket(set_keep_alive),\n+            State::Connecting(connecting_stream) => {\n+                connecting_stream.for_raw_socket(set_keep_alive)\n+            }\n+            State::Connected(connected_stream) => connected_stream.for_raw_socket(set_keep_alive),\n+            State::Listen(listen_stream) => listen_stream.for_each_backlog(set_keep_alive),",
+          "body": "I noticed the code earlier. This is because setting the keep-alive option for a listening socket is useless on Linux. \r\n\r\nOn Linux, the keep-alive flag is actually set when a new connection request arrives, leading to the creation of a new backlog socket to handle the request.\r\n\r\nRefer to the following link for details: https://elixir.bootlin.com/linux/v6.0.9/source/net/ipv4/tcp_minisocks.c#L453\r\n\r\nThe new backlog socket inherits the socket flags from the listening socket, including the keep-alive flag. Since our backlog sockets are created in advance, we need to set this flag for each backlog socket. \r\n\r\nHowever, the original implementation is incorrect. I discovered that disabling keep-alive on a listening socket actually does not take effect (I couldn't find any Linux source code confirming this behavior, but a new test case corroborates it). Any further accepted socket will also have keep-alive enabled. Therefore, the keep-alive on `ListenStream` should, like other methods, only affect backlog sockets in the Listen state."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-10T09:44:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 388,
+          "diff_hunk": "@@ -366,16 +366,29 @@ impl<E> BoundTcpSocket<E> {\n     }\n \n     /// Calls `f` with an immutable reference to the associated [`RawTcpSocket`].\n-    //\n-    // NOTE: If a mutable reference is required, add a method above that correctly updates the next\n-    // polling time.\n     pub fn raw_with<F, R>(&self, f: F) -> R\n     where\n         F: FnOnce(&RawTcpSocket) -> R,\n     {\n         let socket = self.0.socket.lock();\n         f(&socket)\n     }\n+\n+    /// Calls `f` with a mutable reference to the associated [`RawTcpSocket`].\n+    pub fn raw_with_mut<F, R>(&mut self, f: F) -> R\n+    where\n+        F: FnOnce(&mut RawTcpSocket) -> R,\n+    {\n+        let result = {\n+            let mut socket = self.0.socket.lock();\n+            f(&mut socket)\n+        };\n+        // FIXME: Ideally, not all operations would require polling of the interface immediately.\n+        // However, it's challenging to determine which operations necessitate polling\n+        // and which do not, so we perform polling regardless.",
+          "body": "Do you mean something like the following code? I have changed it in the newest commit.\r\n\r\n```rust\r\n/// Invokes `f` with a mutable reference to the associated [`RawTcpSocket`].\r\n    ///\r\n    /// Note that this method does _not_ update the interface's next polling time.\r\n    /// Therefore, operations that necessitate immediate interface polling, such as\r\n    /// closing a socket or enabling socket keep-alive, should _not_ use this method.\r\n    /// Instead, such operations should utilize [`BoundTcpSocket::close`] or\r\n    /// [`BoundTcpSocket::set_keep_alive`].\r\n    pub fn raw_with_mut<F, R>(&self, f: F) -> R\r\n    where\r\n        F: FnOnce(&mut RawTcpSocket) -> R,\r\n    {\r\n        let mut socket = self.0.socket.lock();\r\n        f(&mut socket)\r\n    }\r\n\r\n    /// Sets the keep alive interval.\r\n    ///\r\n    /// If the `interval` is some, polling the iface is _always_ required after this method succeeds.\r\n    pub fn set_keep_alive(&self, interval: Option<Duration>) {\r\n        let mut socket = self.0.socket.lock();\r\n        socket.set_keep_alive(interval);\r\n        if interval.is_some() {\r\n            self.0.update_next_poll_at_ms(PollAt::Now);\r\n        }\r\n    }\r\n```\r\nI still only keep `raw_with_mut` on `UnboundTcpSocket`, it seems `UnboundTcpSocket` does not need a special `keep_alive` method.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-11T06:12:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/network/sockoption.c",
+          "line": 20,
+          "diff_hunk": "@@ -6,22 +6,60 @@\n #include <netinet/in.h>\n #include <netinet/tcp.h>\n #include <unistd.h>\n+#include <arpa/inet.h>\n #include \"test.h\"\n \n-int sockfd;\n+int sk_unbound;\n+int sk_listen;\n+int sk_connected;\n+int sk_accepted;\n+\n+struct sockaddr_in listen_addr;\n+#define LISTEN_PORT htons(0x1241)\n+\n int option;",
+          "body": "Maybe you can just remove this global variable and replace `option = 1` at the beginning of functions to `int option = 1`, since this variable is not intended to be used to pass messages between multiple functions."
+        },
+        {
+          "path": "test/apps/network/sockoption.c",
+          "line": 85,
+          "diff_hunk": "@@ -31,39 +69,150 @@ FN_TEST(socket_error)\n {\n \tint error;\n \tsocklen_t error_len = sizeof(error);\n-\tTEST_RES(getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &error, &error_len),\n+\n+\tTEST_RES(getsockopt(sk_unbound, SOL_SOCKET, SO_ERROR, &error,\n+\t\t\t    &error_len),\n \t\t error_len == sizeof(error) && error == 0);\n }\n END_TEST()\n \n FN_TEST(nagle)\n {\n-\t// Disable Nagle algorithm\n \toption = 1;\n-\tCHECK(setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &option,\n-\t\t\t sizeof(option)));\n-\n-\t// Get new value\n \tint nagle;\n \tsocklen_t nagle_len = sizeof(nagle);\n-\tTEST_RES(getsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nagle,\n+\n+\t// 1. Disable Nagle algorithm on unbound socket",
+          "body": "Perhaps add \"1. Check default values\" before this step can be clearer and aligned with the keepalive tests."
+        },
+        {
+          "path": "test/apps/network/sockoption.c",
+          "line": 211,
+          "diff_hunk": "@@ -31,39 +69,150 @@ FN_TEST(socket_error)\n {\n \tint error;\n \tsocklen_t error_len = sizeof(error);\n-\tTEST_RES(getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &error, &error_len),\n+\n+\tTEST_RES(getsockopt(sk_unbound, SOL_SOCKET, SO_ERROR, &error,\n+\t\t\t    &error_len),\n \t\t error_len == sizeof(error) && error == 0);\n }\n END_TEST()\n \n FN_TEST(nagle)\n {\n-\t// Disable Nagle algorithm\n \toption = 1;\n-\tCHECK(setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &option,\n-\t\t\t sizeof(option)));\n-\n-\t// Get new value\n \tint nagle;\n \tsocklen_t nagle_len = sizeof(nagle);\n-\tTEST_RES(getsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nagle,\n+\n+\t// 1. Disable Nagle algorithm on unbound socket\n+\tCHECK(setsockopt(sk_unbound, IPPROTO_TCP, TCP_NODELAY, &option,\n+\t\t\t sizeof(option)));\n+\tTEST_RES(getsockopt(sk_unbound, IPPROTO_TCP, TCP_NODELAY, &nagle,\n+\t\t\t    &nagle_len),\n+\t\t nagle == 1);\n+\n+\t// 2. Disable Nagle algorithm on connected socket\n+\tCHECK(setsockopt(sk_connected, IPPROTO_TCP, TCP_NODELAY, &option,\n+\t\t\t sizeof(option)));\n+\tTEST_RES(getsockopt(sk_connected, IPPROTO_TCP, TCP_NODELAY, &nagle,\n+\t\t\t    &nagle_len),\n+\t\t nagle == 1);\n+\n+\t// 3. Disable Nagle algorithm on listening socket before connection\n+\tCHECK(setsockopt(sk_listen, IPPROTO_TCP, TCP_NODELAY, &option,\n+\t\t\t sizeof(option)));\n+\tTEST_RES(getsockopt(sk_listen, IPPROTO_TCP, TCP_NODELAY, &nagle,\n+\t\t\t    &nagle_len),\n+\t\t nagle == 1);\n+\n+\trefresh_connection();\n+\tTEST_RES(getsockopt(sk_connected, IPPROTO_TCP, TCP_NODELAY, &nagle,\n+\t\t\t    &nagle_len),\n+\t\t nagle == 0);\n+\tTEST_RES(getsockopt(sk_accepted, IPPROTO_TCP, TCP_NODELAY, &nagle,\n \t\t\t    &nagle_len),\n \t\t nagle == 1);\n+\n+\t// 4. Disable Nagle algorithm on listening socket after connection\n+\toption = 0;\n+\tCHECK(setsockopt(sk_listen, IPPROTO_TCP, TCP_NODELAY, &option,\n+\t\t\t sizeof(option)));\n+\n+\tclose(sk_connected);\n+\tclose(sk_accepted);\n+\n+\tsk_connected = CHECK(socket(AF_INET, SOCK_STREAM, 0));\n+\tCHECK(connect(sk_connected, (struct sockaddr *)&listen_addr,\n+\t\t      sizeof(listen_addr)));\n+\n+\toption = 1;\n+\tCHECK(setsockopt(sk_listen, IPPROTO_TCP, TCP_NODELAY, &option,\n+\t\t\t sizeof(option)));\n+\n+\tsk_accepted = CHECK(accept(sk_listen, NULL, NULL));\n+\n+\tTEST_RES(getsockopt(sk_connected, IPPROTO_TCP, TCP_NODELAY, &nagle,\n+\t\t\t    &nagle_len),\n+\t\t nagle == 0);\n+\tTEST_RES(getsockopt(sk_accepted, IPPROTO_TCP, TCP_NODELAY, &nagle,\n+\t\t\t    &nagle_len),\n+\t\t nagle == 0);\n }\n END_TEST()\n \n FN_TEST(reuseaddr)\n {\n-\t// Enable reuse address\n \toption = 1;\n-\tCHECK(setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &option,\n+\tCHECK(setsockopt(sk_unbound, SOL_SOCKET, SO_REUSEADDR, &option,\n \t\t\t sizeof(option)));\n \n-\t// Get new value\n \tint reuseaddr;\n \tsocklen_t reuseaddr_len = sizeof(reuseaddr);\n-\tTEST_RES(getsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &reuseaddr,\n+\n+\tTEST_RES(getsockopt(sk_unbound, SOL_SOCKET, SO_REUSEADDR, &reuseaddr,\n \t\t\t    &reuseaddr_len),\n \t\t reuseaddr == 1);\n }\n END_TEST()\n+\n+FN_TEST(keepalive)\n+{\n+\toption = 1;\n+\tint keepalive;\n+\tsocklen_t keepalive_len = sizeof(keepalive);\n+\n+\trefresh_connection();\n+\n+\t// 1. Check default values\n+\tTEST_RES(getsockopt(sk_connected, SOL_SOCKET, SO_KEEPALIVE, &keepalive,\n+\t\t\t    &keepalive_len),\n+\t\t keepalive == 0);\n+\tTEST_RES(getsockopt(sk_accepted, SOL_SOCKET, SO_KEEPALIVE, &keepalive,\n+\t\t\t    &keepalive_len),\n+\t\t keepalive == 0);\n+\n+\t// 2. Enable keepalive on unbound socket\n+\tCHECK(setsockopt(sk_unbound, SOL_SOCKET, SO_KEEPALIVE, &option,\n+\t\t\t sizeof(option)));\n+\tTEST_RES(getsockopt(sk_unbound, SOL_SOCKET, SO_KEEPALIVE, &keepalive,\n+\t\t\t    &keepalive_len),\n+\t\t keepalive == 1);\n+\n+\t// 3. Enable keepalive on connected socket\n+\tCHECK(setsockopt(sk_connected, SOL_SOCKET, SO_KEEPALIVE, &option,\n+\t\t\t sizeof(option)));\n+\tTEST_RES(getsockopt(sk_connected, SOL_SOCKET, SO_KEEPALIVE, &keepalive,\n+\t\t\t    &keepalive_len),\n+\t\t keepalive == 1);\n+\n+\t// 4. Enable keepalive on listening socket\n+\tCHECK(setsockopt(sk_listen, SOL_SOCKET, SO_KEEPALIVE, &option,\n+\t\t\t sizeof(option)));\n+\tTEST_RES(getsockopt(sk_listen, SOL_SOCKET, SO_KEEPALIVE, &keepalive,\n+\t\t\t    &keepalive_len),\n+\t\t keepalive == 1);\n+\n+\trefresh_connection();\n+\tTEST_RES(getsockopt(sk_connected, SOL_SOCKET, SO_KEEPALIVE, &keepalive,\n+\t\t\t    &keepalive_len),\n+\t\t keepalive == 0);\n+\tTEST_RES(getsockopt(sk_accepted, SOL_SOCKET, SO_KEEPALIVE, &keepalive,\n+\t\t\t    &keepalive_len),\n+\t\t keepalive == 1);\n+\n+\t// 5. Disable keepalive on listening socket does not actually make effect.\n+\toption = 0;\n+\tCHECK(setsockopt(sk_listen, SOL_SOCKET, SO_KEEPALIVE, &option,\n+\t\t\t sizeof(option)));\n+\tTEST_RES(getsockopt(sk_listen, SOL_SOCKET, SO_KEEPALIVE, &keepalive,\n+\t\t\t    &keepalive_len),\n+\t\t keepalive == 0);\n+\n+\trefresh_connection();\n+\n+\tTEST_RES(getsockopt(sk_connected, IPPROTO_TCP, TCP_NODELAY, &keepalive,",
+          "body": "Well, that's wrong, because you must mean `TCP_KEEPALIVE` (instead of `TCP_NODELAY`)."
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 383,
+          "diff_hunk": "@@ -366,16 +366,39 @@ impl<E> BoundTcpSocket<E> {\n     }\n \n     /// Calls `f` with an immutable reference to the associated [`RawTcpSocket`].\n-    //\n-    // NOTE: If a mutable reference is required, add a method above that correctly updates the next\n-    // polling time.\n     pub fn raw_with<F, R>(&self, f: F) -> R\n     where\n         F: FnOnce(&RawTcpSocket) -> R,\n     {\n         let socket = self.0.socket.lock();\n         f(&socket)\n     }\n+\n+    /// Invokes `f` with a mutable reference to the associated [`RawTcpSocket`].\n+    ///\n+    /// Note that this method does _not_ update the interface's next polling time.\n+    /// Therefore, operations that necessitate immediate interface polling, such as\n+    /// closing a socket or enabling socket keep-alive, should _not_ use this method.\n+    /// Instead, such operations should utilize [`BoundTcpSocket::close`] or\n+    /// [`BoundTcpSocket::set_keep_alive`].",
+          "body": "I'm thinking something like this:\r\n\r\n```rust\r\ntrait TcpSetOptions {\r\n    fn set_keep_alive(&self, interval: Option<Duration>);\r\n    fn set_nagle_enabled(&self, enabled: bool);\r\n}\r\n```\r\n\r\nThen,\r\n1. we can implement this for `BoundTcpSocket` and `UnboundTcpSocket` (or `TcpConnection` and `TcpListener` after backlog optimization);\r\n2. `for_raw_socket` can pass `dyn TcpSetOptions` to set socket options;\r\n3. `raw_with_mut` can be removed.\r\n\r\nI generally prefer this because it ensures that the bigtcp crate knows which sets of socket options can be set on raw sockets (instead of hiding behind the obscure `raw_with_mut` method).\r\n - This makes the crate more self-contained.\r\n - It will become even more important after the backlog optimization (because `TcpListener` needs to pass the socket options to the newly establishing sockets).\r\n\r\nIt has the disadvantage that inheriting each socket option requires locking the socket once, which leads to duplicate locks when creating backlog sockets. However, this will not be a problem after the backlog optimization because the logic is done in bigtcp and we already have direct access to the raw sockets inside the bigtcp crate."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 777,
+          "diff_hunk": "@@ -715,6 +737,48 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n+impl State {\n+    /// Calls `f` on raw socket.\n+    ///\n+    /// Note that for listening socket, this `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, f won't be called on backlog sockets in `SynReceived` or `Established` state.\n+    fn for_raw_socket(&mut self, f: impl Fn(&mut RawTcpSocket)) {\n+        match self {\n+            State::Init(init_stream) => init_stream.for_raw_socket(f),\n+            State::Connecting(connecting_stream) => connecting_stream.for_raw_socket(f),\n+            State::Connected(connected_stream) => connected_stream.for_raw_socket(f),\n+            State::Listen(listen_stream) => listen_stream.for_each_listen_backlog(f),\n+        }\n+    }\n+}\n+\n+impl SetSocketLevelOption for State {\n+    fn set_keep_alive(&mut self, keep_alive: bool) {\n+        /// The keepalive interval.\n+        ///\n+        /// The linux value can be found at `/proc/sys/net/ipv4/tcp_keepalive_intvl`,\n+        /// which is by default 75 seconds for most Linux distributions.\n+        const KEEPALIVE_INTERVAL: aster_bigtcp::time::Duration =\n+            aster_bigtcp::time::Duration::from_secs(75);\n+\n+        let set_keep_alive = |raw_socket: &mut RawTcpSocket| {\n+            if keep_alive {\n+                raw_socket.set_keep_alive(Some(KEEPALIVE_INTERVAL))\n+            } else {\n+                raw_socket.set_keep_alive(None);\n+            }\n+        };\n+        match self {\n+            State::Init(init_stream) => init_stream.for_raw_socket(set_keep_alive),\n+            State::Connecting(connecting_stream) => {\n+                connecting_stream.for_raw_socket(set_keep_alive)\n+            }\n+            State::Connected(connected_stream) => connected_stream.for_raw_socket(set_keep_alive),\n+            State::Listen(listen_stream) => listen_stream.for_each_backlog(set_keep_alive),",
+          "body": "> I discovered that disabling keep-alive on a listening socket actually does not take effect (I couldn't find any Linux source code confirming this behavior, but a new test case corroborates it).\r\n\r\nLooks like your tests have a typo that affects the results, please check the comments below."
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 388,
+          "diff_hunk": "@@ -366,16 +366,29 @@ impl<E> BoundTcpSocket<E> {\n     }\n \n     /// Calls `f` with an immutable reference to the associated [`RawTcpSocket`].\n-    //\n-    // NOTE: If a mutable reference is required, add a method above that correctly updates the next\n-    // polling time.\n     pub fn raw_with<F, R>(&self, f: F) -> R\n     where\n         F: FnOnce(&RawTcpSocket) -> R,\n     {\n         let socket = self.0.socket.lock();\n         f(&socket)\n     }\n+\n+    /// Calls `f` with a mutable reference to the associated [`RawTcpSocket`].\n+    pub fn raw_with_mut<F, R>(&mut self, f: F) -> R\n+    where\n+        F: FnOnce(&mut RawTcpSocket) -> R,\n+    {\n+        let result = {\n+            let mut socket = self.0.socket.lock();\n+            f(&mut socket)\n+        };\n+        // FIXME: Ideally, not all operations would require polling of the interface immediately.\n+        // However, it's challenging to determine which operations necessitate polling\n+        // and which do not, so we perform polling regardless.",
+          "body": "Thanks! But I should be clearer at the beginning. I'm thinking about defining a `TcpSetOptions` trait to completely remove the `raw_with_mut` method, see comments below."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T07:33:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 777,
+          "diff_hunk": "@@ -715,6 +737,48 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n+impl State {\n+    /// Calls `f` on raw socket.\n+    ///\n+    /// Note that for listening socket, this `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, f won't be called on backlog sockets in `SynReceived` or `Established` state.\n+    fn for_raw_socket(&mut self, f: impl Fn(&mut RawTcpSocket)) {\n+        match self {\n+            State::Init(init_stream) => init_stream.for_raw_socket(f),\n+            State::Connecting(connecting_stream) => connecting_stream.for_raw_socket(f),\n+            State::Connected(connected_stream) => connected_stream.for_raw_socket(f),\n+            State::Listen(listen_stream) => listen_stream.for_each_listen_backlog(f),\n+        }\n+    }\n+}\n+\n+impl SetSocketLevelOption for State {\n+    fn set_keep_alive(&mut self, keep_alive: bool) {\n+        /// The keepalive interval.\n+        ///\n+        /// The linux value can be found at `/proc/sys/net/ipv4/tcp_keepalive_intvl`,\n+        /// which is by default 75 seconds for most Linux distributions.\n+        const KEEPALIVE_INTERVAL: aster_bigtcp::time::Duration =\n+            aster_bigtcp::time::Duration::from_secs(75);\n+\n+        let set_keep_alive = |raw_socket: &mut RawTcpSocket| {\n+            if keep_alive {\n+                raw_socket.set_keep_alive(Some(KEEPALIVE_INTERVAL))\n+            } else {\n+                raw_socket.set_keep_alive(None);\n+            }\n+        };\n+        match self {\n+            State::Init(init_stream) => init_stream.for_raw_socket(set_keep_alive),\n+            State::Connecting(connecting_stream) => {\n+                connecting_stream.for_raw_socket(set_keep_alive)\n+            }\n+            State::Connected(connected_stream) => connected_stream.for_raw_socket(set_keep_alive),\n+            State::Listen(listen_stream) => listen_stream.for_each_backlog(set_keep_alive),",
+          "body": "Thank you for pointing that out! I've fixed the issue, and I've discovered that keep-alive behaves just like TCP_NODELAY; only the backlog socket in the listen state is affected. This is consistent with the Linux source code."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T07:55:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/bound.rs",
+          "line": 383,
+          "diff_hunk": "@@ -366,16 +366,39 @@ impl<E> BoundTcpSocket<E> {\n     }\n \n     /// Calls `f` with an immutable reference to the associated [`RawTcpSocket`].\n-    //\n-    // NOTE: If a mutable reference is required, add a method above that correctly updates the next\n-    // polling time.\n     pub fn raw_with<F, R>(&self, f: F) -> R\n     where\n         F: FnOnce(&RawTcpSocket) -> R,\n     {\n         let socket = self.0.socket.lock();\n         f(&socket)\n     }\n+\n+    /// Invokes `f` with a mutable reference to the associated [`RawTcpSocket`].\n+    ///\n+    /// Note that this method does _not_ update the interface's next polling time.\n+    /// Therefore, operations that necessitate immediate interface polling, such as\n+    /// closing a socket or enabling socket keep-alive, should _not_ use this method.\n+    /// Instead, such operations should utilize [`BoundTcpSocket::close`] or\n+    /// [`BoundTcpSocket::set_keep_alive`].",
+          "body": "I have incorporated the suggested trait named `RawTcpSetOption` as follows:\r\n\r\n```rust\r\npub trait RawTcpSetOption {\r\n    fn set_keep_alive(&mut self, interval: Option<Duration>);\r\n    fn set_nagle_enabled(&mut self, enabled: bool);\r\n}\r\n```\r\n\r\nThe only notable difference from the original suggestion are that the methods must take `&mut self` instead of `&self`. This is necessary because `UnboundSocket` does not have an internal lock mechanism. Once `UnboundSocket` is removed, these methods can be refactored to accept `&self`.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T08:42:25Z",
+      "body": "The required polling never seems to happen, which seems a bit wired (and not seriously correct)?\r\n\r\nOtherwise LGTM.",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/util/options.rs",
+          "line": 96,
+          "diff_hunk": "@@ -87,13 +91,21 @@ impl SocketOptionSet {\n                 let linger = self.linger();\n                 socket_linger.set(linger);\n             },\n+            socket_keepalive: KeepAlive => {\n+                let keep_alive = self.keep_alive();\n+                socket_keepalive.set(keep_alive);",
+          "body": "```rust\r\n    /// If the `interval` is some, polling the iface is _always_ required after this method succeeds.\r\n```\r\n\r\nBut that never happens anyway.."
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/socket/option.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,19 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use smoltcp::time::Duration;\n+\n+/// A trait defines setting socket options on a raw socket.\n+///\n+/// TODO: When `UnboundSocket` is removed, all methods in this trait can accept\n+/// `&self` instead of `&mut self` as parameter.\n+pub trait RawTcpSetOption {\n+    /// Sets the keep alive interval.\n+    ///\n+    /// If the `interval` is some, polling the iface is _always_ required after this method succeeds.\n+    fn set_keep_alive(&mut self, interval: Option<Duration>);\n+\n+    /// Enables or disables Nagle’s Algorithm.",
+          "body": "```suggestion\r\n    /// Enables or disables Nagle's Algorithm.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T10:29:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 779,
+          "diff_hunk": "@@ -719,17 +751,61 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n-impl Drop for StreamSocket {\n-    fn drop(&mut self) {\n-        let state = self.state.write().take();\n+impl State {\n+    /// Calls `f` to set raw socket option.\n+    ///\n+    /// Note that for listening socket, `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, `f` won't be called on backlog sockets in `SynReceived` or `Established` state.\n+    fn set_raw_option(&mut self, set_option: impl Fn(&mut dyn RawTcpSetOption)) {\n+        match self {\n+            State::Init(init_stream) => init_stream.set_raw_option(set_option),\n+            State::Connecting(connecting_stream) => connecting_stream.set_raw_option(set_option),\n+            State::Connected(connected_stream) => connected_stream.set_raw_option(set_option),\n+            State::Listen(listen_stream) => listen_stream.set_raw_option(set_option),\n+        }\n+    }\n \n-        let iface_to_poll = match state {\n+    fn iface_to_poll(&self) -> Option<Arc<Iface>> {\n+        match self {\n             State::Init(_) => None,\n             State::Connecting(ref connecting_stream) => Some(connecting_stream.iface().clone()),\n             State::Connected(ref connected_stream) => Some(connected_stream.iface().clone()),\n             State::Listen(ref listen_stream) => Some(listen_stream.iface().clone()),\n+        }\n+    }\n+}\n+\n+impl SetSocketLevelOption for State {\n+    fn set_keep_alive(&mut self, keep_alive: bool) -> bool {",
+          "body": "Instead of changing this method's signature to return boolean, I would rather do this:\r\n```rust\r\npub trait RawTcpSetOption {\r\n    /// Sets the keepalive interval.\r\n    ///\r\n    /// Polling the iface _may_ be required after this method succeeds.\r\n    fn set_keep_alive(&mut self, interval: Option<Duration>) -> NeedIfacePoll;\r\n}\r\n```\r\nThis is consistent with `BoundTcpSocket::{send,recv}`, which also returns `NeedIfacePoll` to indicate a conditionally required poll.\r\nhttps://github.com/asterinas/asterinas/blob/fc45592a28b0cdfa0816fd58a7d2a51105532b68/kernel/libs/aster-bigtcp/src/socket/bound.rs#L318-L321\r\n\r\nThen, `SetSocketLevelOption::set_keep_alive` will also return `NeedIfacePoll`. Following that, `SocketOptionSet::set_option` should return `Result<NeedIfacePoll>`. Note that comments describing what the returned boolean means can be safely removed (as the type name is clear enough)."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 689,
+          "diff_hunk": "@@ -651,11 +670,23 @@ impl Socket for StreamSocket {\n     }\n \n     fn set_option(&self, option: &dyn SocketOption) -> Result<()> {\n-        let mut options = self.options.write();\n+        let (mut options, mut state) = self.update_connecting();\n \n-        match options.socket.set_option(option) {\n+        match options.socket.set_option(option, state.as_mut()) {\n             Err(err) if err.error() == Errno::ENOPROTOOPT => (),\n-            res => return res,\n+            Ok(true) => {\n+                let iface_to_poll = state.iface_to_poll();\n+\n+                drop(state);\n+                drop(options);\n+\n+                if let Some(iface) = iface_to_poll {\n+                    iface.poll();\n+                }\n+\n+                return Ok(());\n+            }\n+            res => return res.map(|_| ()),",
+          "body": "This can be made to be more consistent with how `try_send`/`try_recv` deals with the conditional polling.\r\n ```suggestion\r\n            Err(err) => return Err(err),\r\n            Ok(need_poll) => {\r\n                let iface_to_poll = need_poll.then(|| state.iface().cloned()).flatten();\r\n\r\n                drop(state);\r\n                drop(options);\r\n                if let Some(iface) = iface_to_poll {\r\n                    iface.poll();\r\n                }\r\n\r\n                return Ok(());\r\n            }\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 768,
+          "diff_hunk": "@@ -719,17 +751,61 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n-impl Drop for StreamSocket {\n-    fn drop(&mut self) {\n-        let state = self.state.write().take();\n+impl State {\n+    /// Calls `f` to set raw socket option.\n+    ///\n+    /// Note that for listening socket, `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, `f` won't be called on backlog sockets in `SynReceived` or `Established` state.\n+    fn set_raw_option(&mut self, set_option: impl Fn(&mut dyn RawTcpSetOption)) {\n+        match self {\n+            State::Init(init_stream) => init_stream.set_raw_option(set_option),\n+            State::Connecting(connecting_stream) => connecting_stream.set_raw_option(set_option),\n+            State::Connected(connected_stream) => connected_stream.set_raw_option(set_option),\n+            State::Listen(listen_stream) => listen_stream.set_raw_option(set_option),\n+        }\n+    }\n \n-        let iface_to_poll = match state {\n+    fn iface_to_poll(&self) -> Option<Arc<Iface>> {",
+          "body": "I think we should rename `State::iface_to_poll` to `State::iface` and change its return value to `Option<&Arc<Iface>>` and let the caller decide if it wants to do the cloning."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T11:52:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 806,
+          "diff_hunk": "@@ -719,19 +751,59 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n+impl State {\n+    /// Calls `f` to set raw socket option.\n+    ///\n+    /// Note that for listening socket, `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, `f` won't be called on backlog sockets in `SynReceived` or `Established` state.\n+    fn set_raw_option<R>(&mut self, set_option: impl Fn(&mut dyn RawTcpSetOption) -> R) -> R {\n+        match self {\n+            State::Init(init_stream) => init_stream.set_raw_option(set_option),\n+            State::Connecting(connecting_stream) => connecting_stream.set_raw_option(set_option),\n+            State::Connected(connected_stream) => connected_stream.set_raw_option(set_option),\n+            State::Listen(listen_stream) => listen_stream.set_raw_option(set_option),\n+        }\n+    }\n+\n+    fn iface(&self) -> Option<&Arc<Iface>> {\n+        match self {\n+            State::Init(_) => None,\n+            State::Connecting(ref connecting_stream) => Some(connecting_stream.iface()),\n+            State::Connected(ref connected_stream) => Some(connected_stream.iface()),\n+            State::Listen(ref listen_stream) => Some(listen_stream.iface()),\n+        }\n+    }\n+}\n+\n+impl SetSocketLevelOption for State {\n+    fn set_keep_alive(&mut self, keep_alive: bool) -> NeedIfacePoll {\n+        /// The keepalive interval.\n+        ///\n+        /// The linux value can be found at `/proc/sys/net/ipv4/tcp_keepalive_intvl`,\n+        /// which is by default 75 seconds for most Linux distributions.\n+        const KEEPALIVE_INTERVAL: aster_bigtcp::time::Duration =\n+            aster_bigtcp::time::Duration::from_secs(75);\n+\n+        let interval = if keep_alive {\n+            Some(KEEPALIVE_INTERVAL)\n+        } else {\n+            None\n+        };\n+\n+        let set_keepalive =\n+            |raw_socket: &mut dyn RawTcpSetOption| raw_socket.set_keep_alive(interval);\n+\n+        self.set_raw_option(set_keepalive)\n+    }\n+}\n+\n impl Drop for StreamSocket {\n     fn drop(&mut self) {\n         let state = self.state.write().take();\n \n-        let iface_to_poll = match state {\n-            State::Init(_) => None,\n-            State::Connecting(ref connecting_stream) => Some(connecting_stream.iface().clone()),\n-            State::Connected(ref connected_stream) => Some(connected_stream.iface().clone()),\n-            State::Listen(ref listen_stream) => Some(listen_stream.iface().clone()),\n-        };\n+        let iface = state.iface();\n \n-        drop(state);\n-        if let Some(iface) = iface_to_poll {\n+        if let Some(iface) = iface {",
+          "body": "Changes here are incorrect and need to be reverted. This iface poll is required _after_ `drop(state)`, so it cannot be done _without_ dropping the state.\r\n\r\nThis can be confusing, so maybe add more comments:\r\n```rust\r\n        let iface_to_poll = state.iface().cloned();\r\n\r\n        // Dropping the state will drop the sockets. This will trigger the socket close process (if\r\n        // needed) and require immediate iface polling afterwards.\r\n        drop(state);\r\n\r\n        if let Some(iface) = iface_to_poll {\r\n            iface.poll();\r\n        }\r\n```\r\n\r\n(And please keep the `iface_to_poll` naming, so we're consistent with other places.)"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-12T12:00:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 806,
+          "diff_hunk": "@@ -719,19 +751,59 @@ impl SocketEventObserver for StreamSocket {\n     }\n }\n \n+impl State {\n+    /// Calls `f` to set raw socket option.\n+    ///\n+    /// Note that for listening socket, `f` is called on all backlog sockets in `Listen` State.\n+    /// That is to say, `f` won't be called on backlog sockets in `SynReceived` or `Established` state.\n+    fn set_raw_option<R>(&mut self, set_option: impl Fn(&mut dyn RawTcpSetOption) -> R) -> R {\n+        match self {\n+            State::Init(init_stream) => init_stream.set_raw_option(set_option),\n+            State::Connecting(connecting_stream) => connecting_stream.set_raw_option(set_option),\n+            State::Connected(connected_stream) => connected_stream.set_raw_option(set_option),\n+            State::Listen(listen_stream) => listen_stream.set_raw_option(set_option),\n+        }\n+    }\n+\n+    fn iface(&self) -> Option<&Arc<Iface>> {\n+        match self {\n+            State::Init(_) => None,\n+            State::Connecting(ref connecting_stream) => Some(connecting_stream.iface()),\n+            State::Connected(ref connected_stream) => Some(connected_stream.iface()),\n+            State::Listen(ref listen_stream) => Some(listen_stream.iface()),\n+        }\n+    }\n+}\n+\n+impl SetSocketLevelOption for State {\n+    fn set_keep_alive(&mut self, keep_alive: bool) -> NeedIfacePoll {\n+        /// The keepalive interval.\n+        ///\n+        /// The linux value can be found at `/proc/sys/net/ipv4/tcp_keepalive_intvl`,\n+        /// which is by default 75 seconds for most Linux distributions.\n+        const KEEPALIVE_INTERVAL: aster_bigtcp::time::Duration =\n+            aster_bigtcp::time::Duration::from_secs(75);\n+\n+        let interval = if keep_alive {\n+            Some(KEEPALIVE_INTERVAL)\n+        } else {\n+            None\n+        };\n+\n+        let set_keepalive =\n+            |raw_socket: &mut dyn RawTcpSetOption| raw_socket.set_keep_alive(interval);\n+\n+        self.set_raw_option(set_keepalive)\n+    }\n+}\n+\n impl Drop for StreamSocket {\n     fn drop(&mut self) {\n         let state = self.state.write().take();\n \n-        let iface_to_poll = match state {\n-            State::Init(_) => None,\n-            State::Connecting(ref connecting_stream) => Some(connecting_stream.iface().clone()),\n-            State::Connected(ref connected_stream) => Some(connected_stream.iface().clone()),\n-            State::Listen(ref listen_stream) => Some(listen_stream.iface().clone()),\n-        };\n+        let iface = state.iface();\n \n-        drop(state);\n-        if let Some(iface) = iface_to_poll {\n+        if let Some(iface) = iface {",
+          "body": "Thanks for pointing out the problem! I'm just wondering why a `poll_close` regression test fails after the change."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-12T12:08:33Z",
+      "body": "Thanks for your efforts in responding to all the comments.\r\n\r\nChanges LGTM now!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-13T01:15:04Z",
+      "body": "Oh. Since there are conflicts to resolve anyway, maybe this very small nit can be addressed together (sorry for not posting this earlier).",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 689,
+          "diff_hunk": "@@ -651,11 +670,23 @@ impl Socket for StreamSocket {\n     }\n \n     fn set_option(&self, option: &dyn SocketOption) -> Result<()> {\n-        let mut options = self.options.write();\n+        let (mut options, mut state) = self.update_connecting();\n \n-        match options.socket.set_option(option) {\n+        match options.socket.set_option(option, state.as_mut()) {\n             Err(err) if err.error() == Errno::ENOPROTOOPT => (),\n-            res => return res,\n+            Ok(need_iface_poll) => {\n+                let iface_to_poll = need_iface_poll.then(|| state.iface().cloned()).flatten();\n+\n+                drop(state);\n+                drop(options);\n+\n+                if let Some(iface) = iface_to_poll {\n+                    iface.poll();\n+                }\n+\n+                return Ok(());\n+            }\n+            res => return res.map(|_| ()),",
+          "body": "I think making the pattern explicit by writing `Err(err) => return Err(err)` should improve the readability of the code (otherwise the reader may have to think about whether `res` can be here).\r\n\r\nAlso, putting `Err(err) => return Err(err)` just below `Err(err) if err.error() == Errno::ENOPROTOOPT => (),` should be even better."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-15T08:50:38Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

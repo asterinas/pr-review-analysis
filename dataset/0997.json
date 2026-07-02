@@ -1,0 +1,239 @@
+{
+  "number": 997,
+  "title": "Refactor `cpu_local!` and the usages",
+  "url": "https://github.com/asterinas/asterinas/pull/997",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-06-28T15:53:15Z",
+  "merged_at": "2024-07-03T09:40:54Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:13:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu.rs",
+          "line": 685,
+          "diff_hunk": "@@ -669,3 +670,23 @@ impl Default for FpRegs {\n struct FxsaveArea {\n     data: [u8; 512], // 512 bytes\n }\n+\n+/// Sets the base address for the CPU local storage by writing to the FS base model-specific register.\n+/// This operation is marked as `unsafe` because it directly interfaces with low-level CPU registers.\n+///\n+/// # Safety\n+///\n+///  - This function is safe to call provided that the FS register is dedicated entirely for CPU local storage\n+///    and is not concurrently accessed for other purposes.\n+///  - The caller must ensure that `addr` is a valid address and properly aligned, as required by the CPU.\n+///  - This function should only be called in contexts where the CPU is in a state to accept such changes,\n+///    such as during processor initialization.\n+pub(crate) unsafe fn set_cpu_local_base(addr: u64) {\n+    wrmsr(IA32_FS_BASE, addr);",
+          "body": "Use `wrfsbase` and `rdfsbase` instruction instead as they are much faster than reading and writing MSRs. This is especially important for `get_cpu_local_base` as it will be invoked on every access to CPU local variables."
+        },
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 3,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.",
+          "body": "I don't think abstractions for CPU local storage should belong to the memory management subsystem. Think about thread-local storage (TLS). The implementation of TLS mainly relies on the Pthread library. For the same reason, CPU-local storage should be part of our processor/CPU management subsystem. This subsystem should provide API to get the ID of the current CPU, get the total number of CPUs, and use CPU-local storage. Therefore, the original location for CPU-local storage, which is the `cpu` module, seems to be more appropriate."
+        },
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 125,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::cpu::{get_cpu_local_base, set_cpu_local_base};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+/// }\n+///\n+/// println!(\"FOO VAL: {:?}\", *FOO.borrow());\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\n+        $(\n+            #[allow(clippy::macro_metavars_in_unsafe)]\n+            #[link_section = \".cpu_local\"]\n+            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = unsafe { $crate::CpuLocal::new($init) };\n+        )*\n+    };\n+}\n+\n+extern \"C\" {\n+    fn __cpu_local_start();\n+    fn __cpu_local_end();\n+}\n+\n+/// CPU-local objects.\n+///\n+/// A CPU-local object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., [`AtomicU32`]) or internally mutable\n+/// objects (e.g., [`RefCell`]).\n+///\n+/// [`AtomicU32`]: core::sync::atomic::AtomicU32\n+/// [`RefCell`]: core::cell::RefCell\n+pub struct CpuLocal<T>(T);\n+\n+// SAFETY: At any given time, only one task can access the inner value T of a cpu-local variable.\n+unsafe impl<T> Sync for CpuLocal<T> {}\n+\n+impl<T> CpuLocal<T> {\n+    /// Initialize a CPU-local object.\n+    ///\n+    /// Do not call this function directly. Instead, use the `cpu_local!` macro.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The caller should ensure that the object initialized by this function resides in the\n+    /// `.cpu_local` section. Otherwise the behavior is undefined.\n+    #[doc(hidden)]\n+    pub const unsafe fn new(val: T) -> Self {\n+        Self(val)\n+    }\n+\n+    /// Get access to the underlying value through a raw pointer.\n+    ///\n+    /// This function calculates the virtual address of the CPU-local object based on the per-\n+    /// cpu base address and the offset in the BSP.\n+    fn get(&self) -> *const T {\n+        let offset = {\n+            let bsp_va = self as *const _ as usize;\n+            let bsp_base = __cpu_local_start as usize;\n+            // The implementation should ensure that the CPU-local object resides in the `.cpu_local`.\n+            debug_assert!(bsp_va + core::mem::size_of::<T>() <= __cpu_local_end as usize);\n+\n+            bsp_va - bsp_base as usize\n+        };\n+\n+        let local_base = get_cpu_local_base() as usize;\n+        let local_va = local_base + offset;\n+\n+        // A sanity check about the alignment.\n+        debug_assert_eq!(local_va % core::mem::align_of::<T>(), 0);\n+\n+        local_va as *mut T\n+    }\n+}\n+\n+impl<T> Deref for CpuLocal<T> {\n+    type Target = T;\n+\n+    fn deref(&self) -> &Self::Target {\n+        // SAFETY: it should be properly initialized before accesses.\n+        // And we do not create a mutable reference over it.\n+        unsafe { &*self.get() }\n+    }\n+}\n+\n+/// Initializes the CPU local data for the bootstrap processor (BSP).\n+///\n+/// # Safety\n+///\n+/// It must be guaranteed that the BSP will not access local data before this function being called,\n+/// otherwise copying non-constant values will result in pretty bad undefined behavior.\n+pub unsafe fn init_as_bsp() {",
+          "body": "`init_on_bsp` seems to be a more accurate name."
+        },
+        {
+          "path": "ostd/src/mm/mod.rs",
+          "line": 11,
+          "diff_hunk": "@@ -8,6 +8,7 @@ pub type Vaddr = usize;\n /// Physical addresses.\n pub type Paddr = usize;\n \n+pub mod cpu_local;",
+          "body": "The original implementation of CPU local storage has not been removed."
+        },
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 37,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::cpu::{get_cpu_local_base, set_cpu_local_base};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);",
+          "body": "I think the new implementation of `CpuLocal` still has to keep the IRQ-disabled `borrow_with` method. An `!Sync` type like `RefCell` can work perfectly when stored in a thread-local storage, but not in a CPU-local one. Consider the following code snippet.\r\n\r\n```rust\r\ncpu_local! {\r\n    static FOO: RefCell<u32> = RefCell::new(1);\r\n}\r\n\r\nfn use_foo_in_task_context() {\r\n    let foo = FOO.borrow_mut();\r\n    // If the right interrupt occurs and invokes the function below,\r\n    // then a panic will be triggered due to the cell being borrowed mutably again!\r\n    *foo = 1;\r\n}\r\n\r\nfn use_foo_in_interrupt_context() {\r\n    let foo = FOO.borrow_mut();\r\n    *foo = 2;    \r\n}\r\n```\r\n"
+        },
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]",
+          "body": "Why \"sadly\"? This is a good observation."
+        },
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 48,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::cpu::{get_cpu_local_base, set_cpu_local_base};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+/// }\n+///\n+/// println!(\"FOO VAL: {:?}\", *FOO.borrow());\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\n+        $(\n+            #[allow(clippy::macro_metavars_in_unsafe)]\n+            #[link_section = \".cpu_local\"]\n+            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = unsafe { $crate::CpuLocal::new($init) };",
+          "body": "This macro is _unsound_ as the unsafe block includes the user-given expression `init`. For example, the user can abuse this macro to do the things like below.\r\n\r\n```rust\r\ncpu_local! {\r\n    static FOO: u32 = {\r\n        // Inject malicous unsafe code\r\n        let any_ptr: *mut u32 = 0xdeadbeef as *mut u32;\r\n        let any_val = 1234;\r\n        any_ptr.write(any_value);\r\n\r\n        0\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 69,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::cpu::{get_cpu_local_base, set_cpu_local_base};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+/// }\n+///\n+/// println!(\"FOO VAL: {:?}\", *FOO.borrow());\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\n+        $(\n+            #[allow(clippy::macro_metavars_in_unsafe)]\n+            #[link_section = \".cpu_local\"]\n+            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = unsafe { $crate::CpuLocal::new($init) };\n+        )*\n+    };\n+}\n+\n+extern \"C\" {\n+    fn __cpu_local_start();\n+    fn __cpu_local_end();\n+}\n+\n+/// CPU-local objects.\n+///\n+/// A CPU-local object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., [`AtomicU32`]) or internally mutable\n+/// objects (e.g., [`RefCell`]).\n+///\n+/// [`AtomicU32`]: core::sync::atomic::AtomicU32\n+/// [`RefCell`]: core::cell::RefCell\n+pub struct CpuLocal<T>(T);\n+\n+// SAFETY: At any given time, only one task can access the inner value T of a cpu-local variable.\n+unsafe impl<T> Sync for CpuLocal<T> {}",
+          "body": "It is important to prevent the compiler from implementing auto traits such as `Copy` and `Clone` for `CpuLocal`.\r\n\r\n```rust\r\n// SAFETY: Prevent valid instances of CpuLocal from being copied to any memory area outside the .cpu_local section.\r\nimpl<T> !Copy for CpuLocal<T> {}\r\n\r\n// SAFETY: Prevent valid instances of CpuLocal from being cloned to any memory area outside the .cpu_local section.\r\nimpl<T> !Clone for CpuLocal<T> {}\r\n```\r\n\r\nHaving `Send` trait implemented for `CpuLocal` is probably sound but confusing. So it should also be prevented.\r\n\r\n```rust\r\n// In general, it does not make any sense to send instances of CpuLocal to other threads as they may live on other CPUs.\r\nimpl<T> !Send for CpuLocal<T> {}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:35:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 37,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::cpu::{get_cpu_local_base, set_cpu_local_base};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);",
+          "body": "The problem is that the removed `borrow_with` implementation (the implementation in the main branch) absolutely prevents nothing:\r\n\r\n```rust\r\n    pub fn borrow_with<'a, U, F: FnOnce(&'a T) -> U>(this: &'a Self, f: F) -> U {\r\n        let _guard = disable_local();\r\n        let val_ref = unsafe { this.do_borrow() };\r\n        f(val_ref)\r\n    }\r\n```\r\n\r\nThe user can leak the borrow through the closure's return value, re-enabling IRQs early:\r\n\r\n```rust\r\ncpu_local! {\r\n    static FOO: RefCell<u32> = RefCell::new(1);\r\n}\r\n\r\nfn do_something() {\r\n      let foo = FOO.borrow_with(|obj| obj.borrow_mut());\r\n      // IRQs already enabled here.\r\n      *foo = 1;\r\n}\r\n```\r\n\r\nSuch usage patterns do exist in our code base. And they seemed not practical to fix.\r\n\r\n---\r\n\r\nThe fact is, this is not only a problem for `cpu_local`, it is a problem for all global variables. If an interrupt handler tries to acquire a lock of a global variable, it cannot guarantee that the lock would be successful. So in the interrupt handler the implementor absolutely cannot assume `.borrow_mut()` being always successful.\r\n\r\nLuckily since we do not allow `&mut` reference over the CPU local storage, no UB is allowed without unsafe code. Panicking is good."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T08:45:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]",
+          "body": "Hmm, I suggest it as an observation we exploit rather than a well defined language feature? Although Rust won't ever break it but it is indeed a bit more fragile than most of the code we write."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T09:50:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 37,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::cpu::{get_cpu_local_base, set_cpu_local_base};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);",
+          "body": "> The user can leak the borrow through the closure's return value, re-enabling IRQs early:\r\n\r\nThis is a good point. But I think it is fixable. How about re-designing the `borrow_with` interface as follows?\r\n\r\n```rust\r\nimpl<T> CpuLocal {\r\n    pub fn borrow_with<'a, 'b, U, F, G>(this: &'a Self, guard: &'b G, f: F) -> U \r\n    where\r\n        F: FnOnce(&'b T) -> U,\r\n        G: AnyDisabledIrqGuard\r\n    {\r\n        ...\r\n    }\r\n}\r\n\r\n/// A trait to represent any guard type that disables IRQs.\r\npub unsafe trait AnyDisabledIrqGuard;\r\n```\r\n\r\nNot only is the new interface sound, but also avoids disabling IRQs again when a guard already exists.\r\n\r\n> If an interrupt handler tries to acquire a lock of a global variable, it cannot guarantee that the lock would be successful.\r\n\r\nThis is a deadlock situation, not a panicking one. And this situation can be avoided by using `lock_irq_disabled` correctly."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T09:53:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]",
+          "body": "You should say \"cleverly\" 😄 "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T10:32:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/cpu_local.rs",
+          "line": 37,
+          "diff_hunk": "@@ -0,0 +1,157 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism sadly exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::cpu::{get_cpu_local_base, set_cpu_local_base};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);",
+          "body": "### Another case for using preemption guards with CPU locals\r\n\r\nLet me make another for using preemption guards with CPU locals. Kernel-mode preemption is a must-have feature. We don't have it today, but we will get there. So our API for CPU-local variables must work with the following situation.\r\n\r\n```rust\r\ncpu_local! {\r\n    static FOO: RefCell<u32> = RefCell::new(1);\r\n}\r\n\r\nfn use_foo_in_thread_a() {\r\n    let foo = FOO.borrow_mut();\r\n    // A kernel-mode preemption occurs and the CPU switches to the function below in another thread.\r\n    // A panic will be triggered due to the cell being borrowed mutably again!\r\n    *foo = 1;\r\n}\r\n\r\nfn use_foo_in_thread_b() {\r\n    let foo = FOO.borrow_mut();\r\n    *foo = 2;    \r\n}\r\n```\r\n\r\nIn such a situation, `FOO` must be protected with a preemption guard.\r\n\r\n### Unsound `Deref`\r\n\r\n```rust\r\nimpl<T> Deref for CpuLocal<T> { ... }\r\n```\r\n\r\nIn light of kernel-mode preemption, the soundness of this `Deref` implementation becomes questionable. In fact, even if we only consider interrupts, not kernel-mode preemption, the `Deref` is unsound because it allows `T: !Sync` to be dereferenced by both a task and an interrupt handler.\r\n\r\n### Towards a harder-to-misuse API\r\n\r\nThe following combination should be sound.\r\n\r\n```rust\r\nunsafe impl<T> Sync for CpuLocal<T> {}\r\n\r\n// Note that the trait bound of T: Sync\r\nimpl<T: Sync> Deref for CpuLocal<T> {\r\n    type Target = T;\r\n\r\n    fn deref(&self) -> &Self::Target {\r\n        unsafe { &*self.get() }\r\n    }\r\n}\r\n\r\n// borrow_with works for any T because it use help from guards.\r\nimpl<T> CpuLocal {\r\n    pub fn borrow_with<'a, 'b, U, F, G>(this: &'a Self, guard: &'b G, f: F) -> U \r\n    where\r\n        F: FnOnce(&'b T) -> U,\r\n        G: AnyDisabledIrqGuard\r\n    {\r\n        ...\r\n    }\r\n}\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T14:44:59Z",
+      "body": "Great. This PR looks in a much better shape, although I still find some minor issues",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/cpu_local.rs",
+          "line": 101,
+          "diff_hunk": "@@ -0,0 +1,223 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::{\n+    cpu::{get_cpu_local_base, set_cpu_local_base},\n+    trap::{disable_local, DisabledLocalIrqGuard},\n+};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+/// }\n+///\n+/// println!(\"FOO VAL: {:?}\", *FOO.borrow());\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\n+        $(\n+            #[link_section = \".cpu_local\"]\n+            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = $crate::CpuLocal::__new($init);\n+        )*\n+    };\n+}\n+\n+extern \"C\" {\n+    fn __cpu_local_start();\n+    fn __cpu_local_end();\n+}\n+\n+/// CPU-local objects.\n+///\n+/// A CPU-local object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., [`AtomicU32`]) or internally mutable\n+/// objects (e.g., [`RefCell`]).\n+///\n+/// [`AtomicU32`]: core::sync::atomic::AtomicU32\n+/// [`RefCell`]: core::cell::RefCell\n+pub struct CpuLocal<T>(T);\n+\n+// SAFETY: At any given time, only one task can access the inner value T\n+// of a cpu-local variable even if `T` is not `Sync`.\n+unsafe impl<T> Sync for CpuLocal<T> {}\n+\n+// Prevent valid instances of CpuLocal from being copied to any memory\n+// area outside the .cpu_local section.\n+impl<T> !Copy for CpuLocal<T> {}\n+impl<T> !Clone for CpuLocal<T> {}\n+\n+// In general, it does not make any sense to send instances of CpuLocal to\n+// other tasks as they should live on other CPUs to make sending useful.\n+impl<T> !Send for CpuLocal<T> {}\n+\n+impl<T> CpuLocal<T> {\n+    /// Initialize a CPU-local object.\n+    ///\n+    /// Please do not call this function directly. Instead, use the\n+    /// `cpu_local!` macro.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The caller should ensure that the object initialized by this\n+    /// function resides in the `.cpu_local` section. Otherwise the\n+    /// behavior is undefined.\n+    ///\n+    /// The reason why whe don't mark it unsafe is that instantiating\n+    /// a `CpuLocal` object with the macro is safe, but wrapping it\n+    /// in an unsafe block would allow you to write unsafe code when\n+    /// constructing `val`. So, again, please don't call this function\n+    /// directly.\n+    #[doc(hidden)]\n+    pub const fn __new(val: T) -> Self {",
+          "body": "Thanks for writing up the rationale regarding why the `unsafe` keyword is removed from the function defitition, although the rationale itself is well... insufficient.\r\n\r\nThe constructor method must be unsafe and the macro can be fixed.\r\n\r\n```rust\r\nmacro_rules! cpu_local {\r\n    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\r\n        $(\r\n            #[link_section = \".cpu_local\"]\r\n            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = {\r\n                let val = $init;\r\n                // SAFETY: The CPU local variable is statically stored in\r\n                // the special .cpu_local section.\r\n                unsafe {\r\n                    $crate::CpuLocal::__new(val)\r\n                }\r\n            }\r\n        )*\r\n    };\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/taskless.rs",
+          "line": 140,
+          "diff_hunk": "@@ -133,10 +133,10 @@ fn do_schedule(\n     {\n         return;\n     }\n-\n-    CpuLocal::borrow_with(taskless_list, |list| {\n-        list.lock_irq_disabled().push_front(taskless.clone());\n-    });\n+    taskless_list\n+        .borrow_irq_disabled()\n+        .lock()\n+        .push_front(taskless.clone());",
+          "body": "@cchanging Could you refresh my memory as to why we have prefered `CpuLocal<SpinLock<LinkedList<TasklessAdapter>>>` over the more light-weight `CpuLocal<RefCell<LinkedList<TasklessAdapter>>>`? I think we should use the latter one."
+        },
+        {
+          "path": "ostd/src/cpu/cpu_local.rs",
+          "line": 70,
+          "diff_hunk": "@@ -0,0 +1,223 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::{\n+    cpu::{get_cpu_local_base, set_cpu_local_base},\n+    trap::{disable_local, DisabledLocalIrqGuard},\n+};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+/// }\n+///\n+/// println!(\"FOO VAL: {:?}\", *FOO.borrow());\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\n+        $(\n+            #[link_section = \".cpu_local\"]\n+            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = $crate::CpuLocal::__new($init);\n+        )*\n+    };\n+}\n+\n+extern \"C\" {\n+    fn __cpu_local_start();\n+    fn __cpu_local_end();\n+}\n+\n+/// CPU-local objects.\n+///\n+/// A CPU-local object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., [`AtomicU32`]) or internally mutable\n+/// objects (e.g., [`RefCell`]).\n+///\n+/// [`AtomicU32`]: core::sync::atomic::AtomicU32\n+/// [`RefCell`]: core::cell::RefCell\n+pub struct CpuLocal<T>(T);",
+          "body": "Need to use `UnsafeCell<T>` internally. The original implementation is correct on this point."
+        },
+        {
+          "path": "ostd/src/cpu/cpu_local.rs",
+          "line": 57,
+          "diff_hunk": "@@ -0,0 +1,223 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::{\n+    cpu::{get_cpu_local_base, set_cpu_local_base},\n+    trap::{disable_local, DisabledLocalIrqGuard},\n+};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+/// }\n+///\n+/// println!(\"FOO VAL: {:?}\", *FOO.borrow());\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\n+        $(\n+            #[link_section = \".cpu_local\"]\n+            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = $crate::CpuLocal::__new($init);\n+        )*\n+    };\n+}\n+\n+extern \"C\" {\n+    fn __cpu_local_start();\n+    fn __cpu_local_end();",
+          "body": "Move this block of code to the bottom of this file. They are implementation details."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T14:58:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/cpu_local.rs",
+          "line": 101,
+          "diff_hunk": "@@ -0,0 +1,223 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::{\n+    cpu::{get_cpu_local_base, set_cpu_local_base},\n+    trap::{disable_local, DisabledLocalIrqGuard},\n+};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+/// }\n+///\n+/// println!(\"FOO VAL: {:?}\", *FOO.borrow());\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\n+        $(\n+            #[link_section = \".cpu_local\"]\n+            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = $crate::CpuLocal::__new($init);\n+        )*\n+    };\n+}\n+\n+extern \"C\" {\n+    fn __cpu_local_start();\n+    fn __cpu_local_end();\n+}\n+\n+/// CPU-local objects.\n+///\n+/// A CPU-local object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., [`AtomicU32`]) or internally mutable\n+/// objects (e.g., [`RefCell`]).\n+///\n+/// [`AtomicU32`]: core::sync::atomic::AtomicU32\n+/// [`RefCell`]: core::cell::RefCell\n+pub struct CpuLocal<T>(T);\n+\n+// SAFETY: At any given time, only one task can access the inner value T\n+// of a cpu-local variable even if `T` is not `Sync`.\n+unsafe impl<T> Sync for CpuLocal<T> {}\n+\n+// Prevent valid instances of CpuLocal from being copied to any memory\n+// area outside the .cpu_local section.\n+impl<T> !Copy for CpuLocal<T> {}\n+impl<T> !Clone for CpuLocal<T> {}\n+\n+// In general, it does not make any sense to send instances of CpuLocal to\n+// other tasks as they should live on other CPUs to make sending useful.\n+impl<T> !Send for CpuLocal<T> {}\n+\n+impl<T> CpuLocal<T> {\n+    /// Initialize a CPU-local object.\n+    ///\n+    /// Please do not call this function directly. Instead, use the\n+    /// `cpu_local!` macro.\n+    ///\n+    /// # Safety\n+    ///\n+    /// The caller should ensure that the object initialized by this\n+    /// function resides in the `.cpu_local` section. Otherwise the\n+    /// behavior is undefined.\n+    ///\n+    /// The reason why whe don't mark it unsafe is that instantiating\n+    /// a `CpuLocal` object with the macro is safe, but wrapping it\n+    /// in an unsafe block would allow you to write unsafe code when\n+    /// constructing `val`. So, again, please don't call this function\n+    /// directly.\n+    #[doc(hidden)]\n+    pub const fn __new(val: T) -> Self {",
+          "body": "wow"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T04:13:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/cpu_local.rs",
+          "line": 70,
+          "diff_hunk": "@@ -0,0 +1,223 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU local storage.\n+//!\n+//! This module provides a mechanism to define CPU-local objects.\n+//!\n+//! This is acheived by placing the CPU-local objects in a special section\n+//! `.cpu_local`. The bootstrap processor (BSP) uses the objects linked in this\n+//! section, and these objects are copied to dynamically allocated local\n+//! storage of each application processors (AP) during the initialization\n+//! process.\n+//!\n+//! Such a mechanism exploits the fact that constant values of non-[`Copy`]\n+//! types can be bitwise copied. For example, a [`Option<T>`] object, though\n+//! being not [`Copy`], have a constant constructor [`Option::None`] that\n+//! produces a value that can be bitwise copied to create a new instance.\n+//! [`alloc::sync::Arc`] however, don't have such a constructor, and thus cannot\n+//! be directly used as a CPU-local object. Wrapping it in a type that has a\n+//! constant constructor, like [`Option<T>`], can make it CPU-local.\n+\n+use core::ops::Deref;\n+\n+use crate::{\n+    cpu::{get_cpu_local_base, set_cpu_local_base},\n+    trap::{disable_local, DisabledLocalIrqGuard},\n+};\n+\n+/// Defines a CPU-local variable.\n+///\n+/// # Example\n+///\n+/// ```rust\n+/// use crate::cpu_local;\n+/// use core::cell::RefCell;\n+///\n+/// cpu_local! {\n+///     static FOO: RefCell<u32> = RefCell::new(1);\n+///\n+///     #[allow(unused)]\n+///     pub static BAR: RefCell<f32> = RefCell::new(1.0);\n+/// }\n+///\n+/// println!(\"FOO VAL: {:?}\", *FOO.borrow());\n+/// ```\n+#[macro_export]\n+macro_rules! cpu_local {\n+    ($( $(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; )*) => {\n+        $(\n+            #[link_section = \".cpu_local\"]\n+            $(#[$attr])* $vis static $name: $crate::CpuLocal<$t> = $crate::CpuLocal::__new($init);\n+        )*\n+    };\n+}\n+\n+extern \"C\" {\n+    fn __cpu_local_start();\n+    fn __cpu_local_end();\n+}\n+\n+/// CPU-local objects.\n+///\n+/// A CPU-local object only gives you immutable references to the underlying value.\n+/// To mutate the value, one can use atomic values (e.g., [`AtomicU32`]) or internally mutable\n+/// objects (e.g., [`RefCell`]).\n+///\n+/// [`AtomicU32`]: core::sync::atomic::AtomicU32\n+/// [`RefCell`]: core::cell::RefCell\n+pub struct CpuLocal<T>(T);",
+          "body": "Second thought. Since we ain't going to provide mutable references of `T` via `CpuLocal<T>`, there is no need to use `UnsafeCell<T>`. You are right on removing it."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T05:06:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/taskless.rs",
+          "line": 140,
+          "diff_hunk": "@@ -133,10 +133,10 @@ fn do_schedule(\n     {\n         return;\n     }\n-\n-    CpuLocal::borrow_with(taskless_list, |list| {\n-        list.lock_irq_disabled().push_front(taskless.clone());\n-    });\n+    taskless_list\n+        .borrow_irq_disabled()\n+        .lock()\n+        .push_front(taskless.clone());",
+          "body": "Now I also think it seems better to use `CpuLocal<RefCell<LinkedList<TasklessAdapter>>>` and call `borrow_irq_disabled()`. The requirement here should be to disable irq and achieve interior mutability. Previously, with only the `borrow` interface available, it might have been more convenient to use a `SpinLock` and we may have overlooked this point."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T05:49:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/taskless.rs",
+          "line": 140,
+          "diff_hunk": "@@ -133,10 +133,10 @@ fn do_schedule(\n     {\n         return;\n     }\n-\n-    CpuLocal::borrow_with(taskless_list, |list| {\n-        list.lock_irq_disabled().push_front(taskless.clone());\n-    });\n+    taskless_list\n+        .borrow_irq_disabled()\n+        .lock()\n+        .push_front(taskless.clone());",
+          "body": "Ok. Then we agree on adopting `CpuLocal<RefCell<LinkedList<TasklessAdapter>>>`.\r\n\r\n@junyang-zh Could you also fix this point in this PR?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T09:13:38Z",
+      "body": "Looks good to myself.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-03T09:40:48Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

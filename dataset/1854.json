@@ -1,0 +1,133 @@
+{
+  "number": 1854,
+  "title": "Move socket errors from `OptionSet` to `State`",
+  "url": "https://github.com/asterinas/asterinas/pull/1854",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-02-25T01:58:26Z",
+  "merged_at": "2025-03-05T11:48:29Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-25T09:47:23Z",
+      "body": "Good job! Just some minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 45,
+          "diff_hunk": "@@ -1,60 +1,77 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use core::{\n+    net::Ipv4Addr,\n+    sync::atomic::{AtomicBool, Ordering},\n+};\n+\n use aster_bigtcp::{socket::RawTcpOption, wire::IpEndpoint};\n \n use super::{connecting::ConnectingStream, listen::ListenStream, StreamObserver};\n use crate::{\n     events::IoEvents,\n     net::{\n         iface::BoundPort,\n-        socket::ip::common::{bind_port, get_ephemeral_endpoint},\n+        socket::{\n+            ip::common::{bind_port, get_ephemeral_endpoint},\n+            SendRecvFlags, SocketAddr,\n+        },\n     },\n     prelude::*,\n+    util::{MultiRead, MultiWrite},\n };\n \n-pub enum InitStream {\n-    Unbound,\n-    Bound(BoundPort),\n+pub struct InitStream {\n+    bound_port: Option<BoundPort>,\n+    /// Indicates if we can connect to a new remote.\n+    ///\n+    /// For non-blocking sockets, if the first `connect()` returns `EINPROGRESS`, the second\n+    /// `connect()` will _always_ fail, even if the connection was refused and the socket error was\n+    /// cleared (via `getsockopt(SOL_SOCKET, SO_ERROR)`).\n+    ///\n+    /// This boolean value is used to mimic the above behavior. It is set to false after the\n+    /// connection is refused, and then set to true on the second `connect()`.\n+    can_connect_new: bool,\n+    /// Indicates whether the socket error is `ECONNREFUSED`.\n+    ///\n+    /// This boolean value is true after the connection is refused and is set to false on either\n+    /// `getsockopt(SOL_SOCKET, SO_ERROR)` or the second `connect()`.\n+    is_conn_refused: AtomicBool,\n }",
+          "body": "How about renaming `can_connect_new` to `is_conn_refused`（Of course, this value needs to be inverted） and `is_conn_refused` to `has_conn_refused_error` to better reflect their meanings? The name `can_connect_new` does not only control the behavior of the next `connect`, but also the next `listen`.\r\n\r\nThe documentation might need to be revised as well. Initially, the document led me to think that `can_connect_new` would be set to false only if the connection request was nonblocking. However, after reading the code I know the flag will also be set to false for blocking connection requests, although it will be set to true immediately during `check_connect`."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 158,
+          "diff_hunk": "@@ -90,19 +147,66 @@ impl InitStream {\n \n         match ListenStream::new(bound_port, backlog, option, observer) {\n             Ok(listen_stream) => Ok(listen_stream),\n-            Err((bound_port, error)) => Err((error, Self::Bound(bound_port))),\n+            Err((bound_port, error)) => Err((error, Self::new_bound(bound_port))),\n         }\n     }\n \n-    pub fn local_endpoint(&self) -> Option<IpEndpoint> {\n-        match self {\n-            InitStream::Unbound => None,\n-            InitStream::Bound(bound_port) => Some(bound_port.endpoint().unwrap()),\n+    pub fn try_recv(\n+        &self,\n+        _writer: &mut dyn MultiWrite,\n+        _flags: SendRecvFlags,\n+    ) -> Result<(usize, SocketAddr)> {",
+          "body": "Since `InitStream` cannot actually send and receive, there's no need to pass `writer` and `flags` as parameters?"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 107,
+          "diff_hunk": "@@ -63,13 +80,44 @@ impl InitStream {\n         option: &RawTcpOption,\n         observer: StreamObserver,\n     ) -> core::result::Result<ConnectingStream, (Error, Self)> {\n-        let bound_port = match self {\n-            InitStream::Bound(bound_port) => bound_port,\n-            InitStream::Unbound => self.bind_to_ephemeral_endpoint(remote_endpoint)?,\n+        // `check_connect` should be called before calling `connect`.\n+        debug_assert!(self.can_connect_new);\n+\n+        let bound_port = if let Some(bound_port) = self.bound_port {\n+            bound_port\n+        } else {\n+            let endpoint = get_ephemeral_endpoint(remote_endpoint);\n+            match bind_port(&endpoint, false) {\n+                Ok(bound_port) => bound_port,\n+                Err(err) => return Err((err, self)),\n+            }\n         };\n \n-        ConnectingStream::new(bound_port, *remote_endpoint, option, observer)\n-            .map_err(|(err, bound_port)| (err, InitStream::Bound(bound_port)))\n+        ConnectingStream::new(bound_port, *remote_endpoint, option, observer).map_err(\n+            |(err, bound_port)| {\n+                if err.error() == Errno::ECONNREFUSED {\n+                    (err, InitStream::new_refused(bound_port))\n+                } else {\n+                    (err, InitStream::new_bound(bound_port))\n+                }\n+            },\n+        )\n+    }\n+\n+    pub fn check_connect(&mut self) -> Result<()> {",
+          "body": "Maybe better renamed as `check_and_reset_confused` or `check_and_clear_confused`?"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 159,
+          "diff_hunk": "@@ -144,39 +144,25 @@ impl StreamSocket {\n             };\n             drop(state);\n \n-            self.update_connecting();\n+            self.write_updated_state();\n         }\n     }\n \n     /// Ensures that the socket state is up to date and obtains a write lock on it.\n     ///\n-    /// For a description of what \"up-to-date\" means, see [`Self::update_connecting`].\n-    fn write_updated_state(&self) -> RwLockWriteGuard<Takeable<State>, PreemptDisabled> {\n-        self.update_connecting().1\n-    }\n-\n-    /// Updates the socket state if the socket is an obsolete connecting socket.\n-    ///\n     /// A connecting socket can become obsolete because some network events can set the socket to\n     /// connected state (if the connection succeeds) or initial state (if the connection is\n-    /// refused) in [`Self::update_io_events`], but the state transition is delayed until the user\n+    /// refused) in [`Self::check_io_events`], but the state transition is delayed until the user\n     /// operates on the socket to avoid too many locks in the interrupt handler.\n     ///\n     /// This method performs the delayed state transition to ensure that the state is up to date\n-    /// and returns the guards of the write-locked options and state.\n-    fn update_connecting(\n-        &self,\n-    ) -> (\n-        RwLockWriteGuard<OptionSet, PreemptDisabled>,\n-        RwLockWriteGuard<Takeable<State>, PreemptDisabled>,\n-    ) {\n-        // Hold the lock in advance to avoid race conditions.\n-        let mut options = self.options.write();\n+    /// and returns the guards of the write-locked state.",
+          "body": "guards -> guard"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 205,
+          "diff_hunk": "@@ -90,19 +147,66 @@ impl InitStream {\n \n         match ListenStream::new(bound_port, backlog, option, observer) {\n             Ok(listen_stream) => Ok(listen_stream),\n-            Err((bound_port, error)) => Err((error, Self::Bound(bound_port))),\n+            Err((bound_port, error)) => Err((error, Self::new_bound(bound_port))),\n         }\n     }\n \n-    pub fn local_endpoint(&self) -> Option<IpEndpoint> {\n-        match self {\n-            InitStream::Unbound => None,\n-            InitStream::Bound(bound_port) => Some(bound_port.endpoint().unwrap()),\n+    pub fn try_recv(\n+        &self,\n+        _writer: &mut dyn MultiWrite,\n+        _flags: SendRecvFlags,\n+    ) -> Result<(usize, SocketAddr)> {\n+        // FIXME: Linux does not return addresses for `recvfrom` on connection-oriented sockets.\n+        // This is a placeholder that has no Linux equivalent. (Note also that in this case\n+        // `getpeeraddr` will simply fail with `ENOTCONN`).\n+        const UNSPECIFIED_SOCKET_ADDR: SocketAddr = SocketAddr::IPv4(Ipv4Addr::UNSPECIFIED, 0);\n+\n+        // Below are some magic checks to make our behavior identical to Linux.\n+\n+        if self.can_connect_new {\n+            return_errno_with_message!(Errno::ENOTCONN, \"the socket is not connected\");\n+        }\n+\n+        if let Some(err) = self.test_and_clear_error() {\n+            return Err(err);\n         }\n+\n+        Ok((0, UNSPECIFIED_SOCKET_ADDR))\n+    }\n+\n+    pub fn try_send(&self, _reader: &mut dyn MultiRead, _flags: SendRecvFlags) -> Result<usize> {\n+        if let Some(err) = self.test_and_clear_error() {\n+            return Err(err);\n+        }\n+\n+        return_errno_with_message!(Errno::EPIPE, \"the socket is not connected\");\n+    }\n+\n+    pub fn local_endpoint(&self) -> Option<IpEndpoint> {\n+        self.bound_port\n+            .as_ref()\n+            .map(|bound_port| bound_port.endpoint().unwrap())\n     }\n \n     pub(super) fn check_io_events(&self) -> IoEvents {\n         // Linux adds OUT and HUP events for a newly created socket\n-        IoEvents::OUT | IoEvents::HUP\n+        let mut events = IoEvents::OUT | IoEvents::HUP;\n+\n+        if self.is_conn_refused.load(Ordering::Relaxed) {\n+            events |= IoEvents::ERR;",
+          "body": "I haven't noticed anywhere that calls `self.pollee.notify(IoEvents::ERR)` when the connection is refused. But from this code, `ERR` should be notified if the connection is refused. Did I miss something?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-26T05:53:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 45,
+          "diff_hunk": "@@ -1,60 +1,77 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use core::{\n+    net::Ipv4Addr,\n+    sync::atomic::{AtomicBool, Ordering},\n+};\n+\n use aster_bigtcp::{socket::RawTcpOption, wire::IpEndpoint};\n \n use super::{connecting::ConnectingStream, listen::ListenStream, StreamObserver};\n use crate::{\n     events::IoEvents,\n     net::{\n         iface::BoundPort,\n-        socket::ip::common::{bind_port, get_ephemeral_endpoint},\n+        socket::{\n+            ip::common::{bind_port, get_ephemeral_endpoint},\n+            SendRecvFlags, SocketAddr,\n+        },\n     },\n     prelude::*,\n+    util::{MultiRead, MultiWrite},\n };\n \n-pub enum InitStream {\n-    Unbound,\n-    Bound(BoundPort),\n+pub struct InitStream {\n+    bound_port: Option<BoundPort>,\n+    /// Indicates if we can connect to a new remote.\n+    ///\n+    /// For non-blocking sockets, if the first `connect()` returns `EINPROGRESS`, the second\n+    /// `connect()` will _always_ fail, even if the connection was refused and the socket error was\n+    /// cleared (via `getsockopt(SOL_SOCKET, SO_ERROR)`).\n+    ///\n+    /// This boolean value is used to mimic the above behavior. It is set to false after the\n+    /// connection is refused, and then set to true on the second `connect()`.\n+    can_connect_new: bool,\n+    /// Indicates whether the socket error is `ECONNREFUSED`.\n+    ///\n+    /// This boolean value is true after the connection is refused and is set to false on either\n+    /// `getsockopt(SOL_SOCKET, SO_ERROR)` or the second `connect()`.\n+    is_conn_refused: AtomicBool,\n }",
+          "body": "How about renaming `can_connect_new` to `is_connect_done`?\r\n\r\nThe only concern is that we should have two terms for TCP connect (which is done when the connection is refused) and socket connect (which is done only after some error code is reported via `connect()`). But it's hard to find the two terms. So now it's mostly explained by context or in comments."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-26T05:53:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 107,
+          "diff_hunk": "@@ -63,13 +80,44 @@ impl InitStream {\n         option: &RawTcpOption,\n         observer: StreamObserver,\n     ) -> core::result::Result<ConnectingStream, (Error, Self)> {\n-        let bound_port = match self {\n-            InitStream::Bound(bound_port) => bound_port,\n-            InitStream::Unbound => self.bind_to_ephemeral_endpoint(remote_endpoint)?,\n+        // `check_connect` should be called before calling `connect`.\n+        debug_assert!(self.can_connect_new);\n+\n+        let bound_port = if let Some(bound_port) = self.bound_port {\n+            bound_port\n+        } else {\n+            let endpoint = get_ephemeral_endpoint(remote_endpoint);\n+            match bind_port(&endpoint, false) {\n+                Ok(bound_port) => bound_port,\n+                Err(err) => return Err((err, self)),\n+            }\n         };\n \n-        ConnectingStream::new(bound_port, *remote_endpoint, option, observer)\n-            .map_err(|(err, bound_port)| (err, InitStream::Bound(bound_port)))\n+        ConnectingStream::new(bound_port, *remote_endpoint, option, observer).map_err(\n+            |(err, bound_port)| {\n+                if err.error() == Errno::ECONNREFUSED {\n+                    (err, InitStream::new_refused(bound_port))\n+                } else {\n+                    (err, InitStream::new_bound(bound_port))\n+                }\n+            },\n+        )\n+    }\n+\n+    pub fn check_connect(&mut self) -> Result<()> {",
+          "body": "Now it's `finish_last_connect`. Please see the latest code."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-26T05:54:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 205,
+          "diff_hunk": "@@ -90,19 +147,66 @@ impl InitStream {\n \n         match ListenStream::new(bound_port, backlog, option, observer) {\n             Ok(listen_stream) => Ok(listen_stream),\n-            Err((bound_port, error)) => Err((error, Self::Bound(bound_port))),\n+            Err((bound_port, error)) => Err((error, Self::new_bound(bound_port))),\n         }\n     }\n \n-    pub fn local_endpoint(&self) -> Option<IpEndpoint> {\n-        match self {\n-            InitStream::Unbound => None,\n-            InitStream::Bound(bound_port) => Some(bound_port.endpoint().unwrap()),\n+    pub fn try_recv(\n+        &self,\n+        _writer: &mut dyn MultiWrite,\n+        _flags: SendRecvFlags,\n+    ) -> Result<(usize, SocketAddr)> {\n+        // FIXME: Linux does not return addresses for `recvfrom` on connection-oriented sockets.\n+        // This is a placeholder that has no Linux equivalent. (Note also that in this case\n+        // `getpeeraddr` will simply fail with `ENOTCONN`).\n+        const UNSPECIFIED_SOCKET_ADDR: SocketAddr = SocketAddr::IPv4(Ipv4Addr::UNSPECIFIED, 0);\n+\n+        // Below are some magic checks to make our behavior identical to Linux.\n+\n+        if self.can_connect_new {\n+            return_errno_with_message!(Errno::ENOTCONN, \"the socket is not connected\");\n+        }\n+\n+        if let Some(err) = self.test_and_clear_error() {\n+            return Err(err);\n         }\n+\n+        Ok((0, UNSPECIFIED_SOCKET_ADDR))\n+    }\n+\n+    pub fn try_send(&self, _reader: &mut dyn MultiRead, _flags: SendRecvFlags) -> Result<usize> {\n+        if let Some(err) = self.test_and_clear_error() {\n+            return Err(err);\n+        }\n+\n+        return_errno_with_message!(Errno::EPIPE, \"the socket is not connected\");\n+    }\n+\n+    pub fn local_endpoint(&self) -> Option<IpEndpoint> {\n+        self.bound_port\n+            .as_ref()\n+            .map(|bound_port| bound_port.endpoint().unwrap())\n     }\n \n     pub(super) fn check_io_events(&self) -> IoEvents {\n         // Linux adds OUT and HUP events for a newly created socket\n-        IoEvents::OUT | IoEvents::HUP\n+        let mut events = IoEvents::OUT | IoEvents::HUP;\n+\n+        if self.is_conn_refused.load(Ordering::Relaxed) {\n+            events |= IoEvents::ERR;",
+          "body": "It's notified by `SocketEvent::CLOSED`. I've added `IoEvents::ERR` below:\r\nhttps://github.com/asterinas/asterinas/blob/794327616ca24483c8cd4d2f38b69ca963da0094/kernel/src/net/socket/ip/stream/observer.rs#L32-L35"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-26T06:35:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 205,
+          "diff_hunk": "@@ -90,19 +147,66 @@ impl InitStream {\n \n         match ListenStream::new(bound_port, backlog, option, observer) {\n             Ok(listen_stream) => Ok(listen_stream),\n-            Err((bound_port, error)) => Err((error, Self::Bound(bound_port))),\n+            Err((bound_port, error)) => Err((error, Self::new_bound(bound_port))),\n         }\n     }\n \n-    pub fn local_endpoint(&self) -> Option<IpEndpoint> {\n-        match self {\n-            InitStream::Unbound => None,\n-            InitStream::Bound(bound_port) => Some(bound_port.endpoint().unwrap()),\n+    pub fn try_recv(\n+        &self,\n+        _writer: &mut dyn MultiWrite,\n+        _flags: SendRecvFlags,\n+    ) -> Result<(usize, SocketAddr)> {\n+        // FIXME: Linux does not return addresses for `recvfrom` on connection-oriented sockets.\n+        // This is a placeholder that has no Linux equivalent. (Note also that in this case\n+        // `getpeeraddr` will simply fail with `ENOTCONN`).\n+        const UNSPECIFIED_SOCKET_ADDR: SocketAddr = SocketAddr::IPv4(Ipv4Addr::UNSPECIFIED, 0);\n+\n+        // Below are some magic checks to make our behavior identical to Linux.\n+\n+        if self.can_connect_new {\n+            return_errno_with_message!(Errno::ENOTCONN, \"the socket is not connected\");\n+        }\n+\n+        if let Some(err) = self.test_and_clear_error() {\n+            return Err(err);\n         }\n+\n+        Ok((0, UNSPECIFIED_SOCKET_ADDR))\n+    }\n+\n+    pub fn try_send(&self, _reader: &mut dyn MultiRead, _flags: SendRecvFlags) -> Result<usize> {\n+        if let Some(err) = self.test_and_clear_error() {\n+            return Err(err);\n+        }\n+\n+        return_errno_with_message!(Errno::EPIPE, \"the socket is not connected\");\n+    }\n+\n+    pub fn local_endpoint(&self) -> Option<IpEndpoint> {\n+        self.bound_port\n+            .as_ref()\n+            .map(|bound_port| bound_port.endpoint().unwrap())\n     }\n \n     pub(super) fn check_io_events(&self) -> IoEvents {\n         // Linux adds OUT and HUP events for a newly created socket\n-        IoEvents::OUT | IoEvents::HUP\n+        let mut events = IoEvents::OUT | IoEvents::HUP;\n+\n+        if self.is_conn_refused.load(Ordering::Relaxed) {\n+            events |= IoEvents::ERR;",
+          "body": "Got it! Thanks for your explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-26T06:37:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/stream/init.rs",
+          "line": 45,
+          "diff_hunk": "@@ -1,60 +1,77 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use core::{\n+    net::Ipv4Addr,\n+    sync::atomic::{AtomicBool, Ordering},\n+};\n+\n use aster_bigtcp::{socket::RawTcpOption, wire::IpEndpoint};\n \n use super::{connecting::ConnectingStream, listen::ListenStream, StreamObserver};\n use crate::{\n     events::IoEvents,\n     net::{\n         iface::BoundPort,\n-        socket::ip::common::{bind_port, get_ephemeral_endpoint},\n+        socket::{\n+            ip::common::{bind_port, get_ephemeral_endpoint},\n+            SendRecvFlags, SocketAddr,\n+        },\n     },\n     prelude::*,\n+    util::{MultiRead, MultiWrite},\n };\n \n-pub enum InitStream {\n-    Unbound,\n-    Bound(BoundPort),\n+pub struct InitStream {\n+    bound_port: Option<BoundPort>,\n+    /// Indicates if we can connect to a new remote.\n+    ///\n+    /// For non-blocking sockets, if the first `connect()` returns `EINPROGRESS`, the second\n+    /// `connect()` will _always_ fail, even if the connection was refused and the socket error was\n+    /// cleared (via `getsockopt(SOL_SOCKET, SO_ERROR)`).\n+    ///\n+    /// This boolean value is used to mimic the above behavior. It is set to false after the\n+    /// connection is refused, and then set to true on the second `connect()`.\n+    can_connect_new: bool,\n+    /// Indicates whether the socket error is `ECONNREFUSED`.\n+    ///\n+    /// This boolean value is true after the connection is refused and is set to false on either\n+    /// `getsockopt(SOL_SOCKET, SO_ERROR)` or the second `connect()`.\n+    is_conn_refused: AtomicBool,\n }",
+          "body": "Thanks for your efforts! The new code and docoment make the meaning clearer to me now."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-26T06:37:36Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-05T11:48:23Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+{
+  "number": 834,
+  "title": "[ktest] Implement real parallel ktest and measure ktest time",
+  "url": "https://github.com/asterinas/asterinas/pull/834",
+  "author": "junyang-zh",
+  "state": "CLOSED",
+  "created_at": "2024-05-11T09:42:39Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-13T12:23:35Z",
+      "body": "I like the clever trick of introducing `KtestDependencies` so that ktest can work regardless of the runtime environment.\r\n\r\nMy big question is whether this PR is solving a problem that the users really care. I think the users want to enable benchmarks via `cargo osdk bench`.\r\n\r\n```rust\r\n#[cfg(ktest)]\r\nmod tests {\r\n    use super::*;\r\n    use ktest::Bencher;\r\n\r\n    #[kbench]\r\n    fn bench_add_two(b: &mut Bencher) {\r\n        b.iter(|| add_two(2));\r\n    }\r\n}\r\n```\r\n\r\nNot measuring the elapsed time of individual tests.\r\n\r\n```rust\r\n    let start_millis = (deps.monotonic_millis)();\r\n    let test_result = test.run(&deps.catch_unwind);\r\n    let duration_millis = (deps.monotonic_millis)() - start_millis;\r\n```\r\n\r\nA test usually repeats an operation repeatedly. Showing the total time of a test is not quite helpful.",
+      "comments": [
+        {
+          "path": "framework/libs/ktest/src/runner.rs",
+          "line": 29,
+          "diff_hunk": "@@ -1,24 +1,44 @@\n // SPDX-License-Identifier: MPL-2.0\n \n //! Test runner enabling control over the tests.\n-//!\n \n use alloc::{collections::BTreeSet, string::String, vec::Vec};\n-use core::format_args;\n+use core::{\n+    format_args,\n+    sync::atomic::{AtomicUsize, Ordering},\n+};\n \n use owo_colors::OwoColorize;\n \n use crate::{\n     path::{KtestPath, SuffixTrie},\n+    sync::{lock_and, spinlock},\n     tree::{KtestCrate, KtestTree},\n-    CatchUnwindImpl, KtestError, KtestItem, KtestIter,\n+    CatchUnwindFn, KtestError, KtestItem, KtestIter,\n };\n \n pub enum KtestResult {\n     Ok,\n     Failed,\n }\n \n+/// A set of functions needed to perform ktests.\n+#[derive(Clone)]\n+pub struct KtestDependencies {\n+    /// The corresponding utility of `std::panic::catch_unwind`.\n+    pub catch_unwind: CatchUnwindFn,",
+          "body": "I think it is a good practice to add a `_fn` suffix to the name of a closure or function."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-14T11:23:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/libs/ktest/src/runner.rs",
+          "line": 136,
+          "diff_hunk": "@@ -110,35 +120,41 @@ where\n                     continue;\n                 }\n             }\n-            print!(\n-                \"test {}::{} ...\",\n-                test.info().module_path,\n-                test.info().fn_name\n-            );\n+\n             debug_assert_eq!(test.info().package, crate_name);\n-            match test.run(catch_unwind) {\n-                Ok(()) => {\n-                    print!(\" {}\\n\", \"ok\".green());\n-                    passed += 1;\n-                }\n-                Err(e) => {\n-                    print!(\" {}\\n\", \"FAILED\".red());\n-                    failed_tests.push((test.clone(), e.clone()));\n-                }\n-            }\n+\n+            spawn_ktest(deps, test);\n         }\n     }\n+\n+    // Wait for all spawned tests.\n+    while FINISHED.load(Ordering::Relaxed) < crate_.nr_tot_tests() {\n+        (deps.yield_fn)()",
+          "body": "This is inefficient.\r\n\r\nHow about replacing `yield_fn` with `join_fn`?\r\n\r\n```rust\r\n    /// Spawn a new task, returning the task ID.\r\n    pub spawn_fn: fn(fn() -> ()) -> u32,\r\n    /// Join the task of a given ID.\r\n    pub join_fn: fn(u32),\r\n```"
+        },
+        {
+          "path": "framework/libs/ktest/src/runner.rs",
+          "line": 244,
+          "diff_hunk": "@@ -170,3 +186,76 @@ where\n     }\n     KtestResult::Ok\n }\n+\n+// These are used to receive results from tasks which doesn't have return values.\n+static PASSED: AtomicUsize = AtomicUsize::new(0);\n+spinlock! {\n+    static FAILED_TESTS: Vec<(KtestItem, KtestError)> = Vec::new();\n+}\n+// The finished count. This is helpful to wait for all tasks in the main task.\n+static FINISHED: AtomicUsize = AtomicUsize::new(0);\n+// The total real test time in milliseconds.\n+// TODO: this is not accurate if the tests can be preempted. Currently ktest tasks\n+// cannot be preempted so this is fine.\n+static TOTAL_TEST_TIME_MILLIS: AtomicUsize = AtomicUsize::new(0);\n+\n+// It is used by a trick to send parameters to a task which cannot accept parameters:\n+// we store a parameter set before spawning a task, and the task will consume one parameter\n+// when it starts.\n+spinlock! {\n+    static AVAILABLE_TASKS: Vec<(KtestDependencies, KtestItem)> = Vec::new();\n+}\n+\n+fn spawn_ktest(deps: &KtestDependencies, test: &KtestItem) {\n+    // Provide a parameter set of a task.\n+    lock_and!(AVAILABLE_TASKS -> |a| {\n+        a.push((deps.clone(), test.clone()));\n+    });\n+\n+    (deps.spawn_fn)(ktest_task);\n+}\n+\n+fn ktest_task() {\n+    // Consume a parameter set.\n+    let (deps, test) = lock_and!(AVAILABLE_TASKS -> |a| {\n+        a.pop().unwrap()\n+    });\n+\n+    macro_rules! print {\n+        ($fmt: literal $(, $($arg: tt)+)?) => {\n+            (deps.print_fn)(format_args!($fmt $(, $($arg)+)?))\n+        }\n+    }\n+\n+    print!(\n+        \"test {}::{} ...\",\n+        test.info().module_path,\n+        test.info().fn_name\n+    );\n+    let start_millis = (deps.monotonic_millis_fn)();\n+    let test_result = test.run(&deps.catch_unwind_fn);\n+    let duration_millis = (deps.monotonic_millis_fn)() - start_millis;\n+    TOTAL_TEST_TIME_MILLIS.fetch_add(duration_millis as usize, Ordering::Relaxed);\n+    // TODO: the results printed will interweave if the test is running in parallel.\n+    // The best solution is to move the cursor to the position where the test prompt\n+    // is shown.\n+    // This is a workaround printing the test prompt again, making it a bit ugly.\n+    print!(\n+        \"\\ntest {}::{} ...\",",
+          "body": "Now that tests run concurrently, the output messages may interleave with each other, resulting in unreadable output like the following.\r\n\r\n```\r\ntest foo::bar ...\r\ntest foo::bar2 ... FAILED\r\n  ok\r\n```\r\n\r\n"
+        },
+        {
+          "path": "framework/libs/ktest/src/runner.rs",
+          "line": 126,
+          "diff_hunk": "@@ -110,35 +120,41 @@ where\n                     continue;\n                 }\n             }\n-            print!(\n-                \"test {}::{} ...\",\n-                test.info().module_path,\n-                test.info().fn_name\n-            );\n+\n             debug_assert_eq!(test.info().package, crate_name);\n-            match test.run(catch_unwind) {\n-                Ok(()) => {\n-                    print!(\" {}\\n\", \"ok\".green());\n-                    passed += 1;\n-                }\n-                Err(e) => {\n-                    print!(\" {}\\n\", \"FAILED\".red());\n-                    failed_tests.push((test.clone(), e.clone()));\n-                }\n-            }\n+\n+            spawn_ktest(deps, test);",
+          "body": "Spawning too many tasks is not an ideal configuration. A more sensible configuration is to have as many tasks as the number of CPUs. `cargo test` even allow the user to specify the concurrency at run time (e.g., `cargo test -- --test-threads=2`). I think the ktest framework should take such an argument."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-15T13:05:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/libs/ktest/src/runner.rs",
+          "line": 136,
+          "diff_hunk": "@@ -110,35 +120,41 @@ where\n                     continue;\n                 }\n             }\n-            print!(\n-                \"test {}::{} ...\",\n-                test.info().module_path,\n-                test.info().fn_name\n-            );\n+\n             debug_assert_eq!(test.info().package, crate_name);\n-            match test.run(catch_unwind) {\n-                Ok(()) => {\n-                    print!(\" {}\\n\", \"ok\".green());\n-                    passed += 1;\n-                }\n-                Err(e) => {\n-                    print!(\" {}\\n\", \"FAILED\".red());\n-                    failed_tests.push((test.clone(), e.clone()));\n-                }\n-            }\n+\n+            spawn_ktest(deps, test);\n         }\n     }\n+\n+    // Wait for all spawned tests.\n+    while FINISHED.load(Ordering::Relaxed) < crate_.nr_tot_tests() {\n+        (deps.yield_fn)()",
+          "body": "Not planned. We haven't got a `join()` method in the frame yet. This is indeed inefficient for FIFO scheduling..."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-15T13:09:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/libs/ktest/src/runner.rs",
+          "line": 126,
+          "diff_hunk": "@@ -110,35 +120,41 @@ where\n                     continue;\n                 }\n             }\n-            print!(\n-                \"test {}::{} ...\",\n-                test.info().module_path,\n-                test.info().fn_name\n-            );\n+\n             debug_assert_eq!(test.info().package, crate_name);\n-            match test.run(catch_unwind) {\n-                Ok(()) => {\n-                    print!(\" {}\\n\", \"ok\".green());\n-                    passed += 1;\n-                }\n-                Err(e) => {\n-                    print!(\" {}\\n\", \"FAILED\".red());\n-                    failed_tests.push((test.clone(), e.clone()));\n-                }\n-            }\n+\n+            spawn_ktest(deps, test);",
+          "body": "Currently (spawning == creating and running immediately) and no preemption is allowed. So it would be main -> test1 -> main -> test2 -> main -> test3 ... currently in single CPU.\r\n\r\nIt is not a big deal of problem currently I guess. But supporting test workers is indeed better."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-08T08:38:22Z",
+      "body": "This PR aims to introducing two aspects of improvements.\r\n1. Timekeeping;\r\n2. Parallel execution.\r\n\r\nIt has done a good job of achieving the first goal, but not the second one. This can been seen from code like this\r\n\r\n```rust\r\n            // FIXME: This spawns every ktest as a task, which may be inefficient.\r\n            // We need to spawn runners that take tasks and run them.\r\n            spawn_ktest(deps, test, spawned);\r\n            spawned += 1;\r\n```\r\n\r\nand this\r\n\r\n```\r\n    // Wait for all spawned tests.\r\n    while FINISHED.load(Ordering::Relaxed) < spawned {\r\n        (deps.yield_fn)()\r\n```\r\n\r\nIf we want to run tests in parallel, we must do it the right way. Since Asterinas does not have multiprocessor support for now, doing it the \"wrong\" way does not bring any true benefit. In fact, doing the \"wrong\" way is even harmful: having a runnable thread that keeps yielding will make it impossible to do benchmark using the ktest infrastructure as our task scheduler is not smart enough to guarantee the benchmark task to have most of the CPU time.\r\n\r\nSo I suggest (1) accomplishing the two goals in separate PRs, and (2) running parallel tests in the right way.\r\n\r\n",
+      "comments": []
+    }
+  ]
+}

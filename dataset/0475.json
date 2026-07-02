@@ -1,0 +1,150 @@
+{
+  "number": 475,
+  "title": "Adding split functionality to VmMapping for optimizing permission management",
+  "url": "https://github.com/asterinas/asterinas/pull/475",
+  "author": "cchanging",
+  "state": "CLOSED",
+  "created_at": "2023-11-07T09:05:51Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-30T11:56:28Z",
+      "body": "That's for your contibution. This PR mostly looks good to me. I have some minor comments.\r\n\r\nCould you also please fix the CI check failure?",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/mod.rs",
+          "line": 752,
+          "diff_hunk": "@@ -716,12 +743,20 @@ impl<R> Vmar<R> {\n         self.0.size\n     }\n \n-    /// get a mapped vmo\n+    /// Get a mapped vmo.\n     pub fn get_vm_mapping(&self, offset: Vaddr) -> Result<Arc<VmMapping>> {\n         let rights = Rights::all();\n         self.check_rights(rights)?;\n         self.0.get_vm_mapping(offset)\n     }\n+\n+    /// Get a range of vm_mappings.\n+    /// Currently only used for madvise.\n+    pub fn get_vm_mappings(&self, range: Range<usize>) -> Result<Vec<Arc<VmMapping>>> {\n+        let rights = Rights::all();\n+        self.check_rights(rights)?;\n+        self.0.get_vm_mappings(range)\n+    }\n }",
+          "body": "I think that `vmar` should not expose `VmMapping` to outside. `VmMapping` should be internal APIs and may be changed over time.\r\n\r\nI scan the usage in `madvise`, this method is used to get mapping and unmap the range. So just use `unmap` method of `Vmar` is enough."
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 53,
+          "diff_hunk": "@@ -48,12 +48,9 @@ struct VmMappingInner {\n     map_to_addr: Vaddr,\n     /// is destroyed\n     is_destroyed: bool,\n-    /// The pages already mapped. The key is the page index in vmo.\n-    mapped_pages: BTreeSet<usize>,\n-    /// The permission of each page. The key is the page index in vmo.\n-    /// This map can be filled when mapping a vmo to vmar and can be modified when call mprotect.\n-    /// We keep the options in case the page is not committed(or create copy on write mappings) and will further need these options.\n-    page_perms: BTreeMap<usize, VmPerm>,\n+    /// The permission of pages in the mapping.\n+    /// All pages within the same VmMapping have the same permissions.\n+    perm: VmPerm,",
+          "body": "have the same permissions -> have the same permission. No last `s`."
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 237,
+          "diff_hunk": "@@ -226,12 +233,38 @@ impl VmMapping {\n         self.map_one_page(page_idx, frame, is_readonly)\n     }\n \n-    pub(super) fn protect(&self, perms: VmPerms, range: Range<usize>) -> Result<()> {\n-        let rights = Rights::from(perms);\n+    /// Protect a specified range of pages in the mapping to the target perms.\n+    /// The VmMapping will be splitted to maintain its property.",
+          "body": "splitted -> split. Please also change that words in method name."
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 253,
+          "diff_hunk": "@@ -226,12 +233,38 @@ impl VmMapping {\n         self.map_one_page(page_idx, frame, is_readonly)\n     }\n \n-    pub(super) fn protect(&self, perms: VmPerms, range: Range<usize>) -> Result<()> {\n-        let rights = Rights::from(perms);\n+    /// Protect a specified range of pages in the mapping to the target perms.\n+    /// The VmMapping will be splitted to maintain its property.\n+    /// \n+    /// Since this method will modify the `vm_mappings` in the vmar, \n+    /// it should not be called during the direct iteration of the `vm_mappings`. \n+    pub(super) fn protect(&self, new_perms: VmPerms, range: Range<usize>) -> Result<()> {\n+        // Pages in the VmMapping have the same permission. \n+        // If `new_perms` is equal to `old_perms`, `protect()` will not modify any permission in the VmMapping. \n+        let old_perms = VmPerms::from(self.inner.lock().perm);\n+        if old_perms == new_perms {\n+            return Ok(());\n+        }\n+        \n+        let rights = Rights::from(new_perms);\n         self.vmo().check_rights(rights)?;\n         let vmar = self.parent.upgrade().unwrap();\n         let vm_space = vmar.vm_space();\n-        self.inner.lock().protect(vm_space, perms, range)\n+        self.inner.lock().protect(vm_space, new_perms, range.clone())?;",
+          "body": "I think protecting `vm_space` should be done at last. After protecting the vm space, the user can see the new page permission. I think this point should be delayed to kernel finished all things.\r\n\r\nFurther, I thought the `inner` lock should always be hold when you protect permission. The VmMapping may be in invalid state and should not be visited by others."
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 323,
+          "diff_hunk": "@@ -266,6 +298,45 @@ impl VmMapping {\n         self.map_to_addr()..self.map_to_addr() + self.map_size()\n     }\n \n+    /// Build split mappings from the existing VmMapping to assign new permissions within the specific range.\n+    /// There are four conditions:\n+    /// 1. |--------old perm--------| -> |-old-| + |------new------|\n+    /// 2. |--------old perm--------| -> |-new-| + |------old------|\n+    /// 3. |--------old perm--------| -> |-old-| + |-new-| + |-old-|\n+    /// 4. |--------old perm--------| -> |---------new perm--------|\n+    /// Generally, this function only used in `protect()` method.\n+    /// We store the splitted mappings in `mappings_to_append` and modify the parent `Vmar` after the rest instructions\n+    /// of `protect()` succeed to ensure consistency.\n+    fn build_splitted_mapping(\n+        &self,\n+        intersect_range: Range<usize>,\n+        perm: VmPerm,\n+    ) -> Result<BTreeMap<Vaddr, Arc<VmMapping>>> {\n+        let mut mappings_to_append = BTreeMap::new();\n+        let range = self.range();\n+        // Condition 4, the mappings_to_append will be empty.\n+        if range.start == intersect_range.start && range.end == intersect_range.end {\n+            return Ok(mappings_to_append);\n+        }\n+        // Condition 1 or 3, which needs an addtional new VmMapping with range (range.start..intersect_range.start)\n+        if range.start < intersect_range.start {\n+            let addition_left_mapping =",
+          "body": "addition -> additional. Please also modify other words."
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 114,
+          "diff_hunk": "@@ -109,6 +94,28 @@ impl VmMapping {\n         })\n     }\n \n+    /// Build a new VmMapping based on part of a full `VmMapping`.\n+    /// The mapping range of the new mapping must be contained in the full mapping.\n+    /// \n+    /// Note: Since such new mappings will intersect with the full mapping,\n+    /// making sure that when adding the new mapping into a Vmar, the corresponding full mapping in the Vmar will be removed.\n+    fn build_from_partial(\n+        full_mapping: &VmMapping,\n+        range: Range<usize>,\n+        new_perm: Option<VmPerm>,\n+    ) -> Result<Arc<VmMapping>> {\n+        let partial_mapping = Arc::new(full_mapping.try_clone()?);\n+        \n+        let mut inner = partial_mapping.inner.lock();\n+        inner.shrink_range(range);\n+        if new_perm.is_some() {\n+            inner.perm = new_perm.unwrap();\n+        }\n+        drop(inner);",
+          "body": "`drop(inner)` is redudant here"
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 111,
+          "diff_hunk": "@@ -109,6 +94,28 @@ impl VmMapping {\n         })\n     }\n \n+    /// Build a new VmMapping based on part of a full `VmMapping`.\n+    /// The mapping range of the new mapping must be contained in the full mapping.\n+    /// \n+    /// Note: Since such new mappings will intersect with the full mapping,\n+    /// making sure that when adding the new mapping into a Vmar, the corresponding full mapping in the Vmar will be removed.\n+    fn build_from_partial(\n+        full_mapping: &VmMapping,\n+        range: Range<usize>,\n+        new_perm: Option<VmPerm>,\n+    ) -> Result<Arc<VmMapping>> {\n+        let partial_mapping = Arc::new(full_mapping.try_clone()?);\n+        \n+        let mut inner = partial_mapping.inner.lock();\n+        inner.shrink_range(range);\n+        if new_perm.is_some() {",
+          "body": "The unwrap can be avoided here\r\n```rust\r\nif let Some(new_perm) = new_perm {\r\n    inner.perm = new_perm\r\n}\r\n```"
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 330,
+          "diff_hunk": "@@ -266,6 +298,45 @@ impl VmMapping {\n         self.map_to_addr()..self.map_to_addr() + self.map_size()\n     }\n \n+    /// Build split mappings from the existing VmMapping to assign new permissions within the specific range.\n+    /// There are four conditions:\n+    /// 1. |--------old perm--------| -> |-old-| + |------new------|\n+    /// 2. |--------old perm--------| -> |-new-| + |------old------|\n+    /// 3. |--------old perm--------| -> |-old-| + |-new-| + |-old-|\n+    /// 4. |--------old perm--------| -> |---------new perm--------|\n+    /// Generally, this function only used in `protect()` method.\n+    /// We store the splitted mappings in `mappings_to_append` and modify the parent `Vmar` after the rest instructions\n+    /// of `protect()` succeed to ensure consistency.\n+    fn build_splitted_mapping(\n+        &self,\n+        intersect_range: Range<usize>,\n+        perm: VmPerm,\n+    ) -> Result<BTreeMap<Vaddr, Arc<VmMapping>>> {\n+        let mut mappings_to_append = BTreeMap::new();\n+        let range = self.range();\n+        // Condition 4, the mappings_to_append will be empty.\n+        if range.start == intersect_range.start && range.end == intersect_range.end {\n+            return Ok(mappings_to_append);\n+        }\n+        // Condition 1 or 3, which needs an addtional new VmMapping with range (range.start..intersect_range.start)\n+        if range.start < intersect_range.start {\n+            let addition_left_mapping =\n+                Self::build_from_partial(self, range.start..intersect_range.start, None)?;\n+            mappings_to_append.insert(range.start, addition_left_mapping);\n+        }\n+        // Condition 2 or 3, which needs an addtional new VmMapping with range (intersect_range.end..range.end).\n+        if range.end > intersect_range.end {\n+            let addition_right_mapping =\n+                Self::build_from_partial(self, intersect_range.end..range.end, None)?;",
+          "body": "Why call `Self::build_from_partial(self...` instead of `self.build_from_partial(.....`"
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 536,
+          "diff_hunk": "@@ -461,24 +525,32 @@ impl VmMappingInner {\n         let page_idx_range = (vaddr - self.map_to_addr + self.vmo_offset) / PAGE_SIZE\n             ..(self.map_size + self.vmo_offset) / PAGE_SIZE;\n         for page_idx in page_idx_range {\n-            self.page_perms.remove(&page_idx);\n             let _ = self.unmap_one_page(vm_space, page_idx);\n         }\n         self.map_size = vaddr - self.map_to_addr;\n         Ok(self.map_to_addr)\n     }\n \n+    /// Shrink the current `VmMapping` to the new range.\n+    /// The new range must be contained in the old range.\n+    fn shrink_range(&mut self, new_range: Range<usize>) {",
+          "body": "What about renaming as `shrink_to`?"
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 550,
+          "diff_hunk": "@@ -461,24 +525,32 @@ impl VmMappingInner {\n         let page_idx_range = (vaddr - self.map_to_addr + self.vmo_offset) / PAGE_SIZE\n             ..(self.map_size + self.vmo_offset) / PAGE_SIZE;\n         for page_idx in page_idx_range {\n-            self.page_perms.remove(&page_idx);\n             let _ = self.unmap_one_page(vm_space, page_idx);\n         }\n         self.map_size = vaddr - self.map_to_addr;\n         Ok(self.map_to_addr)\n     }\n \n+    /// Shrink the current `VmMapping` to the new range.\n+    /// The new range must be contained in the old range.\n+    fn shrink_range(&mut self, new_range: Range<usize>) {\n+        debug_assert!(self.map_to_addr <= new_range.start);\n+        debug_assert!(self.map_to_addr + self.map_size >= new_range.end);\n+        self.vmo_offset += new_range.start - self.map_to_addr;\n+        self.map_to_addr = new_range.start;\n+        self.map_size = new_range.end - new_range.start;\n+    }\n+\n     fn range(&self) -> Range<usize> {\n         self.map_to_addr..self.map_to_addr + self.map_size\n     }\n \n     fn check_perm(&self, page_idx: &usize, perm: &VmPerm) -> Result<()> {\n-        let page_perm = self\n-            .page_perms\n-            .get(page_idx)\n-            .ok_or(Error::with_message(Errno::EINVAL, \"invalid page idx\"))?;\n-\n-        if !page_perm.contains(*perm) {\n+        // Check if the page is in current VmMapping.\n+        if (page_idx + 1) * PAGE_SIZE > self.vmo_offset + self.map_size {",
+          "body": "Why only checking one side here?\r\n\r\nIs another side `page_idx * PAGE_SIZE < self.vmo_offset` always incorrect?"
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 551,
+          "diff_hunk": "@@ -461,24 +525,32 @@ impl VmMappingInner {\n         let page_idx_range = (vaddr - self.map_to_addr + self.vmo_offset) / PAGE_SIZE\n             ..(self.map_size + self.vmo_offset) / PAGE_SIZE;\n         for page_idx in page_idx_range {\n-            self.page_perms.remove(&page_idx);\n             let _ = self.unmap_one_page(vm_space, page_idx);\n         }\n         self.map_size = vaddr - self.map_to_addr;\n         Ok(self.map_to_addr)\n     }\n \n+    /// Shrink the current `VmMapping` to the new range.\n+    /// The new range must be contained in the old range.\n+    fn shrink_range(&mut self, new_range: Range<usize>) {\n+        debug_assert!(self.map_to_addr <= new_range.start);\n+        debug_assert!(self.map_to_addr + self.map_size >= new_range.end);\n+        self.vmo_offset += new_range.start - self.map_to_addr;\n+        self.map_to_addr = new_range.start;\n+        self.map_size = new_range.end - new_range.start;\n+    }\n+\n     fn range(&self) -> Range<usize> {\n         self.map_to_addr..self.map_to_addr + self.map_size\n     }\n \n     fn check_perm(&self, page_idx: &usize, perm: &VmPerm) -> Result<()> {\n-        let page_perm = self\n-            .page_perms\n-            .get(page_idx)\n-            .ok_or(Error::with_message(Errno::EINVAL, \"invalid page idx\"))?;\n-\n-        if !page_perm.contains(*perm) {\n+        // Check if the page is in current VmMapping.\n+        if (page_idx + 1) * PAGE_SIZE > self.vmo_offset + self.map_size {\n+            return Err(Error::with_message(Errno::EINVAL, \"invalid page idx\"));\n+        }",
+          "body": "Use the macro `return_errno_with_message` for consistency here."
+        },
+        {
+          "path": "services/libs/jinux-std/src/syscall/madvise.rs",
+          "line": 34,
+          "diff_hunk": "@@ -30,11 +31,14 @@ fn madv_dontneed(start: Vaddr, len: usize) -> Result<()> {\n     debug_assert!(len % PAGE_SIZE == 0);\n     let current = current!();\n     let root_vmar = current.root_vmar();\n-    let vm_mapping = root_vmar.get_vm_mapping(start)?;\n-    // ensure the range is totally in the mapping\n-    debug_assert!(vm_mapping.map_to_addr() <= start);\n-    debug_assert!(start + len <= vm_mapping.map_to_addr() + vm_mapping.map_size());\n-    vm_mapping.unmap_and_decommit(start..(start + len))\n+    let advise_range = start..start + len;",
+          "body": "advise_range -> advised_range. "
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 264,
+          "diff_hunk": "@@ -226,12 +233,38 @@ impl VmMapping {\n         self.map_one_page(page_idx, frame, is_readonly)\n     }\n \n-    pub(super) fn protect(&self, perms: VmPerms, range: Range<usize>) -> Result<()> {\n-        let rights = Rights::from(perms);\n+    /// Protect a specified range of pages in the mapping to the target perms.\n+    /// The VmMapping will be splitted to maintain its property.\n+    /// \n+    /// Since this method will modify the `vm_mappings` in the vmar, \n+    /// it should not be called during the direct iteration of the `vm_mappings`. \n+    pub(super) fn protect(&self, new_perms: VmPerms, range: Range<usize>) -> Result<()> {\n+        // Pages in the VmMapping have the same permission. \n+        // If `new_perms` is equal to `old_perms`, `protect()` will not modify any permission in the VmMapping. \n+        let old_perms = VmPerms::from(self.inner.lock().perm);\n+        if old_perms == new_perms {\n+            return Ok(());\n+        }\n+        \n+        let rights = Rights::from(new_perms);\n         self.vmo().check_rights(rights)?;\n         let vmar = self.parent.upgrade().unwrap();\n         let vm_space = vmar.vm_space();\n-        self.inner.lock().protect(vm_space, perms, range)\n+        self.inner.lock().protect(vm_space, new_perms, range.clone())?;\n+\n+        let mappings_to_append = self.build_splitted_mapping(range, VmPerm::from(new_perms))?;\n+        // If not split the mapping, directly modify the permission.\n+        if mappings_to_append.is_empty() {\n+            self.inner.lock().perm = VmPerm::from(new_perms);\n+        } else {\n+            // Remove the original mapping.\n+            vmar.remove_mapping(self.map_to_addr());\n+            // Add splitted mappings to the vmar.\n+            for (vaddr, mapping) in mappings_to_append {\n+                vmar.add_mapping(mapping);",
+          "body": "`remove_mapping` and `add_mapping` should be done in atomic context. \r\n\r\nSo first acquire lock of `VmMappings` inside `Vmar`, then remove and add, at last release lock."
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 314,
+          "diff_hunk": "@@ -266,6 +298,45 @@ impl VmMapping {\n         self.map_to_addr()..self.map_to_addr() + self.map_size()\n     }\n \n+    /// Build split mappings from the existing VmMapping to assign new permissions within the specific range.\n+    /// There are four conditions:\n+    /// 1. |--------old perm--------| -> |-old-| + |------new------|\n+    /// 2. |--------old perm--------| -> |-new-| + |------old------|\n+    /// 3. |--------old perm--------| -> |-old-| + |-new-| + |-old-|\n+    /// 4. |--------old perm--------| -> |---------new perm--------|\n+    /// Generally, this function only used in `protect()` method.\n+    /// We store the splitted mappings in `mappings_to_append` and modify the parent `Vmar` after the rest instructions\n+    /// of `protect()` succeed to ensure consistency.\n+    fn build_splitted_mapping(\n+        &self,\n+        intersect_range: Range<usize>,\n+        perm: VmPerm,\n+    ) -> Result<BTreeMap<Vaddr, Arc<VmMapping>>> {",
+          "body": "This method returns at last three `VmMappings`. It seems using a Vec is enough?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-12-01T08:52:04Z",
+      "body": "Good job! I only have minor comments now.",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/syscall/madvise.rs",
+          "line": 35,
+          "diff_hunk": "@@ -30,11 +30,9 @@ fn madv_dontneed(start: Vaddr, len: usize) -> Result<()> {\n     debug_assert!(len % PAGE_SIZE == 0);\n     let current = current!();\n     let root_vmar = current.root_vmar();\n-    let vm_mapping = root_vmar.get_vm_mapping(start)?;\n-    // ensure the range is totally in the mapping\n-    debug_assert!(vm_mapping.map_to_addr() <= start);\n-    debug_assert!(start + len <= vm_mapping.map_to_addr() + vm_mapping.map_size());\n-    vm_mapping.unmap_and_decommit(start..(start + len))\n+    let advised_range = start..start + len;\n+    let _ = root_vmar.destroy(advised_range);",
+          "body": "Indeed, in current implementation, the `destroy` method is vague to some extend. What's the difference between `destroy` and `unmap`? "
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/mod.rs",
+          "line": 491,
+          "diff_hunk": "@@ -485,8 +487,8 @@ impl Vmar_ {\n         Ok(child_vmar_)\n     }\n \n-    /// find a free region for child vmar or vmo.\n-    /// returns (region base addr, child real offset)\n+    /// Find a free region for child vmar or vmo.\n+    /// Returns (region base addr, child real offset).",
+          "body": "Remove the last `s` of `Returns` to be consitent with `Find`"
+        },
+        {
+          "path": "services/libs/jinux-std/src/vm/vmar/vm_mapping.rs",
+          "line": 290,
+          "diff_hunk": "@@ -266,6 +277,62 @@ impl VmMapping {\n         self.map_to_addr()..self.map_to_addr() + self.map_size()\n     }\n \n+    /// Subdivide current VmMapping to get a VmMapping with the new perm and other additional VmMappings to maintain the original mappings.\n+    ///\n+    /// There are four conditions:\n+    /// 1. |--------old perm--------| -> |-old-| + |------new------|\n+    /// 2. |--------old perm--------| -> |-new-| + |------old------|\n+    /// 3. |--------old perm--------| -> |-old-| + |-new-| + |-old-|\n+    /// 4. |--------old perm--------| -> |---------new perm--------|\n+    /// Generally, this function is only used in `protect()` method.\n+    /// This method modifies the parent `Vmar` in the end if subdividing is required.\n+    /// It removes current mapping and add splitted mapping to the Vmar.\n+    fn subdivide_and_update_perm(",
+          "body": "What about `partition_with_unique_perm`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-12-05T02:29:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/jinux-std/src/syscall/madvise.rs",
+          "line": 35,
+          "diff_hunk": "@@ -30,11 +30,9 @@ fn madv_dontneed(start: Vaddr, len: usize) -> Result<()> {\n     debug_assert!(len % PAGE_SIZE == 0);\n     let current = current!();\n     let root_vmar = current.root_vmar();\n-    let vm_mapping = root_vmar.get_vm_mapping(start)?;\n-    // ensure the range is totally in the mapping\n-    debug_assert!(vm_mapping.map_to_addr() <= start);\n-    debug_assert!(start + len <= vm_mapping.map_to_addr() + vm_mapping.map_size());\n-    vm_mapping.unmap_and_decommit(start..(start + len))\n+    let advised_range = start..start + len;\n+    let _ = root_vmar.destroy(advised_range);",
+          "body": "#522 tracks the issue. We can delay fixing it."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2023-12-05T02:29:48Z",
+      "body": "",
+      "comments": []
+    }
+  ]
+}

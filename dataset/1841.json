@@ -1,0 +1,307 @@
+{
+  "number": 1841,
+  "title": "Implement vfork syscall",
+  "url": "https://github.com/asterinas/asterinas/pull/1841",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-02-19T09:41:21Z",
+  "merged_at": "2025-04-03T06:44:39Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-20T02:49:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 67,
+          "diff_hunk": "@@ -61,17 +62,43 @@ use crate::{prelude::*, vm::vmar::Vmar};\n  *  (low address)\n  */\n \n-// The process user space virtual memory\n+/// The process user space virtual memory\n pub struct ProcessVm {\n-    root_vmar: Vmar<Full>,\n+    root_vmar: Mutex<Option<Vmar<Full>>>,",
+          "body": "It is an address space lock and surely will hurt scalability. `RcuOption` looks promising."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-20T02:53:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 67,
+          "diff_hunk": "@@ -61,17 +62,43 @@ use crate::{prelude::*, vm::vmar::Vmar};\n  *  (low address)\n  */\n \n-// The process user space virtual memory\n+/// The process user space virtual memory\n pub struct ProcessVm {\n-    root_vmar: Vmar<Full>,\n+    root_vmar: Mutex<Option<Vmar<Full>>>,",
+          "body": "Well, this field is actually not used much, and most operations to obtain `Vmar` are performed through `ThreadLocal` variables."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-20T03:23:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 67,
+          "diff_hunk": "@@ -61,17 +62,43 @@ use crate::{prelude::*, vm::vmar::Vmar};\n  *  (low address)\n  */\n \n-// The process user space virtual memory\n+/// The process user space virtual memory\n pub struct ProcessVm {\n-    root_vmar: Vmar<Full>,\n+    root_vmar: Mutex<Option<Vmar<Full>>>,",
+          "body": " Oh, I see. Thanks."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-31T09:03:01Z",
+      "body": "LGTM! Just some minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 20,
+          "diff_hunk": "@@ -15,6 +15,9 @@ use crate::{prelude::*, process::signal::signals::kernel::KernelSignal};\n pub(super) fn exit_process(thread_local: &ThreadLocal, current_process: &Process) {\n     current_process.status().set_zombie();\n \n+    if current_process.status().is_share_parent_vm() {\n+        current_process.status().set_vm_shared_status(false);\n+    }",
+          "body": "The if condition may be removed. Just calling `current_process.status().set_vm_shared_status(false);` should be enough.\r\n\r\n"
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 87,
+          "diff_hunk": "@@ -83,6 +83,11 @@ impl ProcessVmarGuard<'_> {\n         self.inner.as_ref().unwrap()\n     }\n \n+    /// Sets a new VMAR for the binding process.\n+    pub(super) fn set_new_vmar(&mut self, new_vmar: Vmar<Full>) {",
+          "body": "Merge `set_new_vmar` and `clear` as one.\r\n```rust\r\nfn set_vmar(&mut self, new_vmar: Option<Vmar<Full>>) \r\n```"
+        },
+        {
+          "path": "kernel/src/process/status.rs",
+          "line": 18,
+          "diff_hunk": "@@ -10,17 +10,20 @@ use super::ExitCode;\n ///\n /// This maintains:\n /// 1. Whether the process is a zombie (i.e., all its threads have exited);\n-/// 2. The exit code of the process.\n+/// 2. Whether the process shares the user-space virtual memory with its parent process.\n+/// 3. The exit code of the process.\n #[derive(Debug)]\n pub struct ProcessStatus {\n     is_zombie: AtomicBool,\n+    is_share_parent_vm: AtomicBool,",
+          "body": "Putting this field in `ProcessStatus` is a bit strange. How about moving `is_share_parent_vm` to `ProcessVm`?"
+        },
+        {
+          "path": "kernel/src/syscall/execve.rs",
+          "line": 149,
+          "diff_hunk": "@@ -118,12 +119,40 @@ fn do_execve(\n     drop(closed_files);\n \n     debug!(\"load program to root vmar\");\n+\n+    // FIXME: Currently, the efficiency of replacing the VMAR is lower than that\n+    // of directly clearing the VMAR. Therefore, we only replace the VMAR in the\n+    // case of vfork here.\n+    let new_vmar = if process.status().is_share_parent_vm() {\n+        let new_vmar = Vmar::<Full>::new_root();\n+        *ctx.thread_local.root_vmar().borrow_mut() = Some(new_vmar.dup().unwrap());\n+        Some(new_vmar)\n+    } else {\n+        None\n+    };\n+\n     let (new_executable_path, elf_load_info) = {\n         let fs_resolver = &*posix_thread.fs().resolver().read();\n         let process_vm = process.vm();\n-        load_program_to_vm(process_vm, elf_file.clone(), argv, envp, fs_resolver, 1)?\n+\n+        load_program_to_vm(\n+            process_vm,\n+            elf_file.clone(),\n+            argv,\n+            envp,\n+            fs_resolver,\n+            new_vmar,\n+            1,\n+        )?\n     };\n \n+    // Unstops the parent process.",
+          "body": "Unstops -> Resumes"
+        },
+        {
+          "path": "kernel/src/syscall/execve.rs",
+          "line": 131,
+          "diff_hunk": "@@ -118,12 +119,40 @@ fn do_execve(\n     drop(closed_files);\n \n     debug!(\"load program to root vmar\");\n+\n+    // FIXME: Currently, the efficiency of replacing the VMAR is lower than that\n+    // of directly clearing the VMAR. Therefore, we only replace the VMAR in the\n+    // case of vfork here.\n+    let new_vmar = if process.status().is_share_parent_vm() {\n+        let new_vmar = Vmar::<Full>::new_root();\n+        *ctx.thread_local.root_vmar().borrow_mut() = Some(new_vmar.dup().unwrap());\n+        Some(new_vmar)\n+    } else {\n+        None\n+    };\n+\n     let (new_executable_path, elf_load_info) = {\n         let fs_resolver = &*posix_thread.fs().resolver().read();\n         let process_vm = process.vm();\n-        load_program_to_vm(process_vm, elf_file.clone(), argv, envp, fs_resolver, 1)?\n+\n+        load_program_to_vm(",
+          "body": "Why new just using `new_vmar` to set `process_vm` before calling `load_program_to_vm`? Then `load_program_to_vm` does not need to accept more parameter."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-31T09:53:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/status.rs",
+          "line": 58,
+          "diff_hunk": "@@ -44,6 +48,18 @@ impl ProcessStatus {\n     }\n }\n \n+impl ProcessStatus {\n+    /// Returns whether the process is the vfork child.\n+    pub fn is_vfork_child(&self) -> bool {\n+        self.is_vfork_child.load(Ordering::Acquire)\n+    }\n+\n+    /// Sets whether the process is the vfork child.\n+    pub fn set_vm_shared_status(&self, is_vfork_child: bool) {",
+          "body": "This method should be renamed as `set_vfork_child`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-31T10:17:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/execve.rs",
+          "line": 128,
+          "diff_hunk": "@@ -118,12 +119,40 @@ fn do_execve(\n     drop(closed_files);\n \n     debug!(\"load program to root vmar\");\n+\n+    // FIXME: Currently, the efficiency of replacing the VMAR is lower than that\n+    // of directly clearing the VMAR. Therefore, we only replace the VMAR in the\n+    // case of vfork here.\n+    let new_vmar = if process.status().is_vfork_child() {\n+        let new_vmar = Vmar::<Full>::new_root();\n+        *ctx.thread_local.root_vmar().borrow_mut() = Some(new_vmar.dup().unwrap());",
+          "body": "Ideally we should do the following things together:\r\n - Update `thread_local.root_vmar().borrow_mut()`\r\n - Update `process.lock_root_vmar()`\r\n - Activate the new `VmSpace`.\r\n\r\nIt's quite wired to do things this way, where the three operations are scattered in some seemingly unrelated methods, causing inconsistency states in between. "
+        },
+        {
+          "path": "kernel/src/syscall/execve.rs",
+          "line": 128,
+          "diff_hunk": "@@ -118,12 +119,40 @@ fn do_execve(\n     drop(closed_files);\n \n     debug!(\"load program to root vmar\");\n+\n+    // FIXME: Currently, the efficiency of replacing the VMAR is lower than that\n+    // of directly clearing the VMAR. Therefore, we only replace the VMAR in the\n+    // case of vfork here.\n+    let new_vmar = if process.status().is_vfork_child() {\n+        let new_vmar = Vmar::<Full>::new_root();\n+        *ctx.thread_local.root_vmar().borrow_mut() = Some(new_vmar.dup().unwrap());",
+          "body": "We need to disable preemption when updating `thread_local.root_vmar()`. Moreover, the code should not live in `sys_execve` because it's a basic operating principle rather than system call specific logic."
+        },
+        {
+          "path": "kernel/src/process/status.rs",
+          "line": 14,
+          "diff_hunk": "@@ -10,17 +10,21 @@ use super::ExitCode;\n ///\n /// This maintains:\n /// 1. Whether the process is a zombie (i.e., all its threads have exited);\n-/// 2. The exit code of the process.\n+/// 2. Whether the process is the vfork child, which shares the user-space virtual memory\n+///    with its parent process.",
+          "body": "```suggestion\r\n///    with its parent process;\r\n```"
+        },
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 18,
+          "diff_hunk": "@@ -15,6 +15,7 @@ use crate::{prelude::*, process::signal::signals::kernel::KernelSignal};\n pub(super) fn exit_process(thread_local: &ThreadLocal, current_process: &Process) {\n     current_process.status().set_zombie();\n \n+    current_process.status().set_vm_shared_status(false);",
+          "body": "This has nothing to do with the file table. Why put this line here? Moving it closer to `status().set_zombie()` actually makes some sense."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-01T11:16:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 181,
+          "diff_hunk": "@@ -161,9 +164,22 @@ impl ProcessVm {\n     }\n \n     /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n-        let root_vmar = self.lock_root_vmar();\n-        root_vmar.get().clear().unwrap();\n-        self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n+    ///\n+    /// If the `ctx` is `Some(_)`, the method will replace the VMAR of the\n+    /// current process with the new VMAR.\n+    pub(super) fn clear_and_map(&self, ctx: Option<&Context>) {\n+        let mut root_vmar = self.lock_root_vmar();\n+        if let Some(ctx) = ctx {\n+            let new_vmar = Vmar::<Full>::new_root();\n+\n+            let _guard = disable_preempt();\n+            *ctx.thread_local.root_vmar().borrow_mut() = Some(new_vmar.dup().unwrap());\n+            root_vmar.set_vmar(Some(new_vmar));\n+            ctx.user_space().root_vmar().vm_space().activate();",
+          "body": "This is very unlikely to be the best place to switch a `VmSpace`.\r\n\r\nHow about this approach?\r\n\r\nNote that all the method names are just placeholders! Do use better method names if you can think of better ones.\r\n\r\n\r\n\r\n```rust\r\nstruct ProgramToLoad {\r\n    elf_file: Dentry,\r\n    file_header: Box<[u8; PAGE_SIZE]>,\r\n    // ...\r\n}\r\n\r\nimpl ProgramToLoad {\r\n    fn from_file(\r\n        elf_file: Dentry,\r\n        fs_resolver: &FsResolver,\r\n        recursion_limit: usize,\r\n    ) -> Result<Self>;\r\n\r\n    fn load_with_args(\r\n        self,\r\n        // ProcessVm, argc, envp, ...\r\n    );\r\n}\r\n\r\n// in kernel/src/syscall/execve.rs\r\nfn do_execve() {\r\n    // ...\r\n\r\n    let program_to_load = ProgramToLoad::from_file(...);\r\n\r\n    // ...\r\n\r\n    // Now we're going to modify the VM.\r\n    // No failures can be reported to the userspace anymore!\r\n\r\n     if vfork {\r\n         renew_vm(ctx);\r\n         // set vfork=false and wake up parent\r\n     }\r\n\r\n     program_to_load.load_with_args(...);\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/process/status.rs",
+          "line": 58,
+          "diff_hunk": "@@ -44,6 +48,18 @@ impl ProcessStatus {\n     }\n }\n \n+impl ProcessStatus {\n+    /// Returns whether the process is the vfork child.\n+    pub fn is_vfork_child(&self) -> bool {\n+        self.is_vfork_child.load(Ordering::Acquire)\n+    }\n+\n+    /// Sets whether the process is the vfork child.\n+    pub fn set_is_vfork_child(&self, is_vfork_child: bool) {",
+          "body": "`set_xxx` should make more sense than `set_is_xxx`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T10:03:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 173,
+          "diff_hunk": "@@ -160,10 +163,26 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n-        let root_vmar = self.lock_root_vmar();\n-        root_vmar.get().clear().unwrap();\n-        self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n+    /// Renews the `ProcessVm`.\n+    ///\n+    /// If the `ctx` is `Some(_)`, this method will replace the VMAR of the\n+    /// current process with the new VMAR. Otherwise it will just clear existing\n+    /// mappings in the VMAR.\n+    ///\n+    /// This method will also map the heap vmo to the current VMAR.\n+    pub fn renew(&self, ctx: Option<&Context>) {",
+          "body": "Why mix the two cases in one method? I think if we want to replace the `VmSpace`, we need to have a `Context`, so we don't need to pass the `ProcessVm` (we can get the `ProcessVm` from `context.process.vm()`).\r\n\r\nI think we should make two methods:\r\n```rust\r\n    pub fn renew_and_map(ctx: &Context) {}\r\n\r\n    pub fn clear_and_map(&self) {}\r\n```\r\n\r\n`renew_and_map` does not accept a `ProcessVm`, so it seems a bit odd. I considered making a method of `Context`, but given its limited use, I don't think it's a good idea. I guess putting it near `clear_and_map` is acceptable, but any other ideas or arguments are welcome."
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 172,
+          "diff_hunk": "@@ -160,10 +163,26 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n-        let root_vmar = self.lock_root_vmar();\n-        root_vmar.get().clear().unwrap();\n-        self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n+    /// Renews the `ProcessVm`.\n+    ///\n+    /// If the `ctx` is `Some(_)`, this method will replace the VMAR of the\n+    /// current process with the new VMAR. Otherwise it will just clear existing\n+    /// mappings in the VMAR.\n+    ///\n+    /// This method will also map the heap vmo to the current VMAR.",
+          "body": "`heap VMO`"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T10:14:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 173,
+          "diff_hunk": "@@ -160,10 +163,26 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n-        let root_vmar = self.lock_root_vmar();\n-        root_vmar.get().clear().unwrap();\n-        self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n+    /// Renews the `ProcessVm`.\n+    ///\n+    /// If the `ctx` is `Some(_)`, this method will replace the VMAR of the\n+    /// current process with the new VMAR. Otherwise it will just clear existing\n+    /// mappings in the VMAR.\n+    ///\n+    /// This method will also map the heap vmo to the current VMAR.\n+    pub fn renew(&self, ctx: Option<&Context>) {",
+          "body": "> Why mix the two cases in one method? \r\n\r\nWell this is more like a workaround, because I think finally we can replaces the VMAR every time performing execve, so in reality, we could just keep `renew_and_map` and remove the clear logic. However, based on my testing, the current replacement operation is slower than the clear operation, resulting in about a 5% degradation in the lmbench execve test. That's why we've kept the clear logic for now.\r\n\r\nI now think it might be clearer to retain both `renew_and_map` (I think it is more reasonable to be a method of `ProcessVm`) and `clear_and_map` in `ProcessVm`, and add some FIXME comments?\r\n\r\nEDIT: Oh `renew_and_map` cannot be a method of `ProcessVm`, my mistake. I agree with you that we can put it near `clear_and_map`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T10:37:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 173,
+          "diff_hunk": "@@ -160,10 +163,26 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n-        let root_vmar = self.lock_root_vmar();\n-        root_vmar.get().clear().unwrap();\n-        self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n+    /// Renews the `ProcessVm`.\n+    ///\n+    /// If the `ctx` is `Some(_)`, this method will replace the VMAR of the\n+    /// current process with the new VMAR. Otherwise it will just clear existing\n+    /// mappings in the VMAR.\n+    ///\n+    /// This method will also map the heap vmo to the current VMAR.\n+    pub fn renew(&self, ctx: Option<&Context>) {",
+          "body": "I think we already have a FIXME for this..\r\n\r\n```rust\r\n        // FIXME: Currently, the efficiency of replacing the VMAR is lower than that\r\n        // of directly clearing the VMAR. Therefore, if not in vfork case we will only\r\n        // clear the VMAR.\r\n```\r\n\r\nI'm not sure if I get your point, but from my perspective, this may be a workaround and it does not seem to conflict with having both `renew_and_map` and `clear_and_map`. When we fix the FIXME, we can remove `clear_and_map`. I think it's fine."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T10:39:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/posix_thread_ext.rs",
+          "line": 54,
+          "diff_hunk": "@@ -48,7 +48,9 @@ pub fn create_posix_task_from_executable(\n         let fs_resolver = fs.resolver().read();\n         let fs_path = FsPath::new(AT_FDCWD, executable_path)?;\n         let elf_file = fs.resolver().read().lookup(&fs_path)?;\n-        load_program_to_vm(process_vm, elf_file, argv, envp, &fs_resolver, 1)?\n+        let (program_to_load, full_argv) =\n+            ProgramToLoad::build_from_file(elf_file, argv, &fs_resolver, 1)?;\n+        program_to_load.load_to_vm(process_vm, full_argv, envp, &fs_resolver)?",
+          "body": "It seems that we used to call `process_vm.clear_and_map`, but now we do not. Will this cause problems?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T12:38:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/posix_thread_ext.rs",
+          "line": 54,
+          "diff_hunk": "@@ -48,7 +48,9 @@ pub fn create_posix_task_from_executable(\n         let fs_resolver = fs.resolver().read();\n         let fs_path = FsPath::new(AT_FDCWD, executable_path)?;\n         let elf_file = fs.resolver().read().lookup(&fs_path)?;\n-        load_program_to_vm(process_vm, elf_file, argv, envp, &fs_resolver, 1)?\n+        let (program_to_load, full_argv) =\n+            ProgramToLoad::build_from_file(elf_file, argv, &fs_resolver, 1)?;\n+        program_to_load.load_to_vm(process_vm, full_argv, envp, &fs_resolver)?",
+          "body": "This won't affect the current code because this function is only called at the very beginning. Yet it reminds me that from the API standpoint alone, it does seem like we still need the clear operation here. I'll correct it."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T13:36:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 175,
+          "diff_hunk": "@@ -160,10 +163,24 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n+    /// Clears existing mappings and then maps the heap VMO to the current VMAR.\n+    pub fn clear_and_map(&self) {\n         let root_vmar = self.lock_root_vmar();\n         root_vmar.get().clear().unwrap();\n         self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n     }\n }\n+\n+/// Renews the [`ProcessVm`] of the current process and then maps the heap VMO to the new VMAR.\n+pub fn renew_and_map(ctx: &Context) {",
+          "body": "If it's not an associated method of `ProcessVm`, I think it should be renamed to `renew_vm_and_map` to clarify what it intends to renew."
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 178,
+          "diff_hunk": "@@ -160,10 +163,24 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n+    /// Clears existing mappings and then maps the heap VMO to the current VMAR.\n+    pub fn clear_and_map(&self) {\n         let root_vmar = self.lock_root_vmar();\n         root_vmar.get().clear().unwrap();\n         self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n     }\n }\n+\n+/// Renews the [`ProcessVm`] of the current process and then maps the heap VMO to the new VMAR.\n+pub fn renew_and_map(ctx: &Context) {\n+    let process_vm = ctx.process.vm();\n+    let mut root_vmar = process_vm.lock_root_vmar();\n+    let new_vmar = Vmar::<Full>::new_root();",
+          "body": "Move `let new_vmar = ...` closer to `let _guard = ...` since the `new_vmar` is only accessed in that block of code."
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 182,
+          "diff_hunk": "@@ -160,10 +163,24 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n+    /// Clears existing mappings and then maps the heap VMO to the current VMAR.\n+    pub fn clear_and_map(&self) {\n         let root_vmar = self.lock_root_vmar();\n         root_vmar.get().clear().unwrap();\n         self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n     }\n }\n+\n+/// Renews the [`ProcessVm`] of the current process and then maps the heap VMO to the new VMAR.\n+pub fn renew_and_map(ctx: &Context) {\n+    let process_vm = ctx.process.vm();\n+    let mut root_vmar = process_vm.lock_root_vmar();\n+    let new_vmar = Vmar::<Full>::new_root();\n+\n+    let _guard = disable_preempt();\n+    *ctx.thread_local.root_vmar().borrow_mut() = Some(new_vmar.dup().unwrap());\n+    root_vmar.set_vmar(Some(new_vmar));\n+    ctx.user_space().root_vmar().vm_space().activate();",
+          "body": "It seems better to call `new_vmar.vm_space().activate()` before `root_vmar.set_vmar(Some(new_vmar))`?"
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 182,
+          "diff_hunk": "@@ -160,10 +163,24 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n+    /// Clears existing mappings and then maps the heap VMO to the current VMAR.\n+    pub fn clear_and_map(&self) {\n         let root_vmar = self.lock_root_vmar();\n         root_vmar.get().clear().unwrap();\n         self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n     }\n }\n+\n+/// Renews the [`ProcessVm`] of the current process and then maps the heap VMO to the new VMAR.\n+pub fn renew_and_map(ctx: &Context) {\n+    let process_vm = ctx.process.vm();\n+    let mut root_vmar = process_vm.lock_root_vmar();\n+    let new_vmar = Vmar::<Full>::new_root();\n+\n+    let _guard = disable_preempt();\n+    *ctx.thread_local.root_vmar().borrow_mut() = Some(new_vmar.dup().unwrap());\n+    root_vmar.set_vmar(Some(new_vmar));\n+    ctx.user_space().root_vmar().vm_space().activate();",
+          "body": "Drop the guard after all the information related to the new VM space is settled. It's not necessary to keep preemption disabled while calling `alloc_and_map_vm`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-03T02:26:34Z",
+      "body": "The current `execve` implementation is buggy because it:\r\n - Still tries to return to userspace after making some changes to the current thread (e.g. closing files, resetting the VM, ...).\r\n   - We should find a better place to call `ProgramToLoad::build_from_file` and carefully inspect EVERY \"?\" operator after it.\r\n - Cannot handle multi-threaded scenarios at all.\r\n   - We should never create an inconsistency state between `thread_local.root_vmar()` and `process_vm.lock_root_vmar()`, but it is unavoidable in the current implementation because it does not consider multi-threaded programs.\r\n\r\nI will stop commenting more on the `execve` implementation because it makes the PR more like a refactoring PR instead of adding a new feature. This is why I think such buggy code is simply unmaintainable -- you can only convince yourself that changing correct code to another correct code is reasonable, but changing buggy code to another kind of buggy code is simply never reasonable.\r\n\r\nLet someone else have a look at the code, maybe @StevenJiang1110 ?",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 182,
+          "diff_hunk": "@@ -160,10 +163,25 @@ impl ProcessVm {\n         &self.heap\n     }\n \n-    /// Clears existing mappings and then maps stack and heap vmo.\n-    pub(super) fn clear_and_map(&self) {\n+    /// Clears existing mappings and then maps the heap VMO to the current VMAR.\n+    pub fn clear_and_map(&self) {\n         let root_vmar = self.lock_root_vmar();\n         root_vmar.get().clear().unwrap();\n         self.heap.alloc_and_map_vm(&root_vmar.get()).unwrap();\n     }\n }\n+\n+/// Renews the [`ProcessVm`] of the current process and then maps the heap VMO to the new VMAR.\n+pub fn renew_vm_and_map(ctx: &Context) {\n+    let process_vm = ctx.process.vm();\n+    let mut root_vmar = process_vm.lock_root_vmar();\n+\n+    let new_vmar = Vmar::<Full>::new_root();\n+    let guard = disable_preempt();\n+    *ctx.thread_local.root_vmar().borrow_mut() = Some(new_vmar.dup().unwrap());\n+    ctx.user_space().root_vmar().vm_space().activate();",
+          "body": "Now you can call `new_vmar.vm_space().activate()` instead of looking up the context? After all, you just set the VMAR, so activating it directly seems more natural."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-03T03:01:44Z",
+      "body": "Looks good to me! I just have a small suggestion.",
+      "comments": [
+        {
+          "path": "kernel/src/process/program_loader/mod.rs",
+          "line": 30,
+          "diff_hunk": "@@ -17,56 +17,84 @@ use crate::{\n     prelude::*,\n };\n \n-/// Load an executable to root vmar, including loading programme image, preparing heap and stack,\n-/// initializing argv, envp and aux tables.\n-/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n-/// If the interpreter(the program behind #!) of shebang executable is also a shebang,\n-/// then it will trigger recursion. We will try to setup root vmar for the interpreter.\n-/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n-/// because the interpreter is usually an elf binary(e.g., /bin/bash)\n-pub fn load_program_to_vm(\n-    process_vm: &ProcessVm,\n+/// Represents an executable file that is ready to be loaded into memory and executed.\n+///\n+/// This struct encapsulates the ELF file to be executed along with its header data,\n+pub struct ProgramToLoad {\n     elf_file: Dentry,\n-    argv: Vec<CString>,",
+          "body": "Why not store `argv` and `envp` directly in `ProgramToLoad` when building? Every program needs these, and doing so would simplify the function signatures a bit."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-03T03:42:32Z",
+      "body": "LGTM. It's left to @StevenJiang1110 for deciding when to merge it.",
+      "comments": []
+    },
+    {
+      "reviewer": "grief8",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-03T06:43:20Z",
+      "body": "LGTM! Thank you for the contribution!",
+      "comments": []
+    }
+  ]
+}

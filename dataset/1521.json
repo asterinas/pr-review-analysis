@@ -1,0 +1,199 @@
+{
+  "number": 1521,
+  "title": "Avoid cloning files when do_poll",
+  "url": "https://github.com/asterinas/asterinas/pull/1521",
+  "author": "StevenJiang1110",
+  "state": "CLOSED",
+  "created_at": "2024-10-29T08:54:00Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-29T13:17:19Z",
+      "body": "Sorry, my fault. I didn't correctly access the performance cost of cloning `Arc` in https://github.com/asterinas/asterinas/pull/1496.\r\n\r\nHowever, I cannot agree with the solution proposed in this PR. See comments below. Thanks for the quick fix though.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "This forces `File::poll` to run in atomic mode (since we've held the `file_table().lock()`).\r\n - In our current codebase, this is wrong because some file types try to grab a mutex before touching the pollee (e.g. the UNIX sockets).\r\n - In the future, _if_ at least part of https://github.com/asterinas/asterinas/issues/1356 can be accepted, things will get more complex, as calculating I/O events in `FileLike::poll` will just require us to grab more mutexes.\r\n\r\nSo I don't think the changes proposed in this PR can be a long-term solution.\r\n\r\nAfter reviewing the Linux implementation, I found a really brilliant approach (I mean really brilliant, because I can't easily figure it out): If the current file table isn't shared with another process, we can take the file directly without adding the reference counter.\r\n\r\nThe implementation details can be found [here](https://elixir.bootlin.com/linux/v6.11.5/source/fs/file.c#L1100). I think we can do something similar in Rust (e.g. by temporarily moving the file out). Would you mind giving it a try? (Or maybe I can give it a try, since I am the one introducing the performance drop...)"
+        },
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 63,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();",
+          "body": "There should be an empty line because `file_table` is used by several blocks of code below."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T02:53:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "Thanks for your advice! \r\n\r\n> This forces File::poll to run in atomic mode (since we've held the file_table().lock()).\r\n\r\n> - In our current codebase, this is wrong because some file types try to grab a mutex before touching the pollee > > > (e.g. the UNIX sockets).\r\n> - In the future, if at least part of https://github.com/asterinas/asterinas/issues/1356 can be accepted, things will get > more complex, as calculating I/O events in FileLike::poll will just require us to grab more mutexes.\r\n\r\nYes, this is a real problem. I just don't take into account that `Filelike::poll` can only lock some mutexes.\r\n\r\n> The implementation details can be found [here](https://elixir.bootlin.com/linux/v6.11.5/source/fs/file.c#L1100). I think we can do something similar in Rust (e.g. by temporarily moving the file out). Would you mind giving it a try? (Or maybe I can give it a try, since I am the one introducing the performance drop...)\r\n\r\nWell, I can quickly assess how moving files from the file table, instead of cloning Arc, will impact performance. However, I'm concerned that the Linux approach may not apply directly to our situation.\r\n\r\nIn Linux, each thread has its own task_struct, meaning each thread has its own copy of the file table. So, checking the reference count of the file table is feasible. If the reference count is 1, no other threads can access it, making it valid to temporarily remove files from the file table. However, in our current implementation, the file table resides within the Process struct. This means that even if multiple threads within the Process can access the file table simultaneously, the reference count remains 1. If two threads perform polling concurrently, the latter thread might not see the files in the file table.\r\n\r\nI can think of two possible solutions:\r\n\r\n1. Move the file table from the Process to the PosixThread. This way, each thread would have its own copy of the file table, allowing the reference count check and temporary file removal to function correctly. This is the most straightforward solution.\r\n\r\n2. Introduce a new machanism to indicate whether a struct may be shared by multiple threads or owned by a single thread. If it's shared, it must be protected with a lock and files should be cloned. Otherwise, it can be managed with a RefCell, eliminating the need to clone files. Indeed, our current `Arc<Spinlock<FileTable>>` is heavy if the file table is not shared. A simple RefCell<FileTable> would be better for performance.\"\r\n\r\nHow do you think about this problem?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T02:58:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "I can't see an easy way for our Rust implementation to satisfy these requirements. \r\n\r\n```c\r\n/*\r\n * Lightweight file lookup - no refcnt increment if fd table isn't shared.\r\n *\r\n * You can use this instead of fget if you satisfy all of the following\r\n * conditions:\r\n * 1) You must call fput_light before exiting the syscall and returning control\r\n *    to userspace (i.e. you cannot remember the returned struct file * after\r\n *    returning to userspace).\r\n * 2) You must not call filp_close on the returned struct file * in between\r\n *    calls to fget_light and fput_light.\r\n * 3) You must not clone the current task in between the calls to fget_light\r\n *    and fput_light.\r\n *\r\n * The fput_needed flag returned by fget_light should be passed to the\r\n * corresponding fput_light.\r\n */\r\nstatic unsigned long __fget_light(unsigned int fd, fmode_t mask)\r\n{\r\n```\r\n\r\nAnd by the way, Linux file table uses RCU. Can we mimic Linux's implementation without having RCU?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T03:12:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> 1. Move the file table from the Process to the PosixThread. This way, each thread would have its own copy of the file table, allowing the reference count check and temporary file removal to function correctly. This is the most straightforward solution.\r\n\r\nI don't think this will work. Regardless of where the file table belongs, its container object (`Process` or `PosixThred`) may be cloned and accessed in concurrent threads to get its file table.\r\n\r\n```rust\r\nimpl Process {\r\n    pub fn file_table(&self) -> &Arc<SpinLock<FileTable>> {\r\n        &self.file_table\r\n    }\r\n}\r\n```\r\n\r\nWe will need some fundamentally new and more powerful primitives to express the constraint that a file table may only be accessed by its owner thread using Rust types and reduce the overheads in such cases.\r\n\r\nI think an optimal implementation of file tables will be a touchstone for the expressiveness and efficiency of Rust safe. In Linux, or the C world in general, some advanced (yet dangerous) optimizations can be done safely under some specific _context_ of code. In Asterinas, or safe Rust, optimizations must be safe and sound given the _types_ of code. It will be a very interesting case study to see if Asterinas can implement all sorts of optimizations for file tables as done by Linux."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T03:16:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> I can think of two possible solutions:\r\n\r\nWe can check if it is a single-threaded process, right? If it is a single-threaded process, we can temporarily move the file out (and leave a placeholder in the file table so that further access will panic, indicating that our code has a bug). I guess this will just work?\r\n\r\nNote that we need to provide an API that takes out _all_ requested files; taking them out one at a time will obviously not work if the user program requests some duplicate files.\r\n\r\n> I can't see an easy way for our Rust implementation to satisfy these requirements.\r\n\r\nWe cannot ensure this requirements by the Rust language, but we _can_ just panic if such requirements are violated (e.g., if the file is temporarily moved out, but the file is accessed again, we'll just panic to indicate our code has bugs).\r\n\r\n> And by the way, Linux file table uses RCU. Can we mimic Linux's implementation without having RCU?\r\n\r\nWell, I believe RCU is not related to this topic. Please correct me if I'm wrong."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T06:33:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "I evaluated the performance impact of removing files from the file table and re-adding them after polling all files in `do_poll`. Unfortunately, the performance results were even worse than cloning each `Arc<FileLike>`. It appears that adding and removing files from the file table is also time-consuming. The patched code is available on [this branch](https://github.com/StevenJiang1110/asterinas/tree/remove-files-temporarily). As it is meant for quick verification, no efforts have been made to clean it up"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T07:57:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> I evaluated the performance impact of removing files from the file table and re-adding them after polling all files in `do_poll`. Unfortunately, the performance results were even worse than cloning each `Arc<FileLike>`. It appears that adding and removing files from the file table is also time-consuming. The patched code is available on [this branch](https://github.com/StevenJiang1110/asterinas/tree/remove-files-temporarily). As it is meant for quick verification, no efforts have been made to clean it up\r\n\r\nIt appears that you are moving out the entire `FileTableEntry`. I would guess this is not necessary? The whole `Entry` seems a bit larger to me, although it is not clear if this can cause significant overhead.\r\n\r\n```rust\r\npub struct FileTableEntry {\r\n    file: Arc<dyn FileLike>,\r\n    flags: AtomicU8,\r\n    subject: Subject<FdEvents>,\r\n    owner: Option<Owner>,\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T09:53:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> It appears that you are moving out the entire FileTableEntry. I would guess this is not necessary? The whole Entry seems a bit larger to me, although it is not clear if this can cause significant overhead.\r\n\r\nWell, I can give it another try to see whether only moving out `Arc<FileLike>` will be helpful.\r\n\r\nCould you please take a look at my latest commits? I've introduced a new `ExclusiveOrShared` structure to wrap FileTable. This allows us to avoid acquiring a lock when there is only a single owner of the file table, using AtomicRefCell instead. Consequently, we can hold a reference to the file table during a poll syscall, eliminating the need for Arc::clone. As this might involve significant code changes, I've only ensured it compiles for now, and the implementation is incomplete."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T10:35:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> Could you please take a look at my latest commits?\r\n\r\nI just skimmed it. My initial feelings are as follows:\r\n - `ExclusiveOrShared` doubles the memory cost, because two fields `exclusive` and `shared` contain two instances of `T`.\r\n - [`atomic_refcell`](https://docs.rs/atomic_refcell/latest/atomic_refcell/#) contains unsafe code, so it expands our trusted base.\r\n\r\nSo I think this solution is not very ideal.\r\n\r\n> Well, I can give it another try to see whether only moving out Arc<FileLike> will be helpful.\r\n\r\nBefore trying to draw any meaningful conclusions, I'd like to know if this approach can work, as I think that seems to be an important data point."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-31T03:02:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> So I think this solution is not very ideal.\r\n\r\nYes, I agree. Introducing unsafe dependencies is never desirable, and the current implementation is ugly.\r\n\r\n> Before trying to draw any meaningful conclusions, I'd like to know if this approach can work, as I think that seems to be an important data point.\r\n\r\nI've tested it on our CI machine, and it appears to enhance performance. If with only `Arc<FileLike>` moved out, Asterinas will be faster than Linux (Asterinas: 2.4us, Linux: 2.7us). If you're interested, my patched code is on [this branch](https://github.com/StevenJiang1110/asterinas/tree/remove-files-temporarily), alghouth the code is incomplete now.\r\n\r\nDo you think this is the right choice to proceed with? If so, I can clean up the code in this PR. Temporarily moving files out and adding them back is acceptable to me.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-31T03:32:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> Do you think this is the right choice to proceed with?\r\n\r\nFrom my perspective, yes. I think it's the right way for Rust to mimic Linux behavior, and the resulting code also looks acceptable to me. (But I don't know how @tatetian feels about it, since he left some comments above and I'm not sure I fully understand them at the moment.)"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-01T05:26:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> > And by the way, Linux file table uses RCU. Can we mimic Linux's implementation without having RCU?\r\n> \r\n> Well, I believe RCU is not related to this topic. Please correct me if I'm wrong.\r\n\r\nHowever, I think it is an interesting question how the above approach _interacts_ with RCU.\r\n\r\nBasically, RCU will forbid us to get a mutable reference, which must be a hard requirement. So if we use RCU in the file table, it won't be possible for us to temporarily move the file out.\r\n\r\nIn Linux, one can simply [say](https://elixir.bootlin.com/linux/v6.11.5/source/include/linux/fdtable.h#L72):\r\n```c\r\n/*\r\n * The caller must ensure that fd table isn't shared or hold rcu or file lock\r\n */\r\nstatic inline struct file *files_lookup_fd_raw(struct files_struct *files, unsigned int fd)\r\n```\r\nBut in Rust, the type system cannot easily express this.\r\n\r\n**EDIT:** Actually, after some more thought, I think it's still possible. This should not be a blocker for this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-04T01:57:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/poll.rs",
+          "line": 72,
+          "diff_hunk": "@@ -56,24 +59,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32, ctx: &Context) -> Result<Sy\n }\n \n pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>, ctx: &Context) -> Result<usize> {\n-    let (result, files) = hold_files(poll_fds, ctx);\n-    match result {\n-        FileResult::AllValid => (),\n-        FileResult::SomeInvalid => {\n-            return Ok(count_all_events(poll_fds, &files));\n+    loop {\n+        let file_table = ctx.process.file_table().lock();\n+        let (result, files) = hold_files(&file_table, poll_fds);\n+        match result {\n+            FileResult::AllValid => (),\n+            FileResult::SomeInvalid => {\n+                return Ok(count_all_events(poll_fds, &files));\n+            }\n         }\n-    }\n \n-    let poller = match register_poller(poll_fds, files.as_ref()) {\n-        PollerResult::AllRegistered(poller) => poller,\n-        PollerResult::EventFoundAt(index) => {\n-            let next = index + 1;\n-            let remaining_events = count_all_events(&poll_fds[next..], &files[next..]);\n-            return Ok(1 + remaining_events);\n-        }\n-    };\n+        let poller = match register_poller(poll_fds, &files) {",
+          "body": "> **EDIT:** Actually, after some more thought, I think it's still possible. This should not be a blocker for this PR.\r\n\r\nSee https://github.com/asterinas/asterinas/issues/1550."
+        }
+      ]
+    }
+  ]
+}

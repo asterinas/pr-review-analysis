@@ -1,0 +1,112 @@
+{
+  "number": 2052,
+  "title": "Fix the race between enabling IRQs and halting CPU",
+  "url": "https://github.com/asterinas/asterinas/pull/2052",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-04-30T03:31:32Z",
+  "merged_at": "2025-06-23T14:53:36Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-01T08:06:20Z",
+      "body": "Good job!",
+      "comments": [
+        {
+          "path": "ostd/src/trap/irq.rs",
+          "line": 211,
+          "diff_hunk": "@@ -204,10 +205,10 @@ pub(super) fn process_top_half(trap_frame: &TrapFrame, irq_num: usize) {\n /// # Example\n ///\n /// ```rust\n-/// use ostd::irq;\n+/// use ostd::trap;\n ///\n /// {\n-///     let _ = irq::disable_local();\n+///     let _ = trap::disable_local();",
+          "body": "This is a perfect example to demonstrate why re-exposing the public items from the `irq` module is NOT a good idea. The name `trap::disable_local` is simply misleading: it looks that we are disabling traps, rather than IRQs. \r\n\r\nI suggest refactoring the code in the following way.\r\n\r\n```rust\r\n// Make the IRQ module public.\r\npub mod irq;\r\n\r\n// Remove the following re-exports.\r\n// pub use self::irq::{disable_local, DisabledLocalIrqGuard, IrqCallbackFunction, IrqLine};\r\n```\r\n\r\nAnother option is to reexport `irq::disable_local` as `disable_local_irq`.\r\n"
+        },
+        {
+          "path": "ostd/src/trap/handler.rs",
+          "line": 49,
+          "diff_hunk": "@@ -46,7 +46,7 @@ fn process_bottom_half() {\n \n     // Interrupts should remain disabled when `process_bottom_half` returns,\n     // so we simply forget the guard.\n-    core::mem::forget(irq_guard);\n+    let _ = core::mem::ManuallyDrop::new(irq_guard);",
+          "body": "What is the motivation of this change? I can't see why `ManuallyDrop` is more preferable than `forget` in this particular case. I got the impression that you think that `ManuallyDrop` is better than `forget` _universally_, rather than _conditionally_. The Rust std doc explains [the conditions](https://doc.rust-lang.org/std/mem/fn.forget.html#relationship-with-manuallydrop) when `ManuallyDrop` is more preferable. But when it is not, we should prefer the more concise one."
+        },
+        {
+          "path": "ostd/src/arch/x86/kernel/tsc.rs",
+          "line": 93,
+          "diff_hunk": "@@ -78,12 +78,18 @@ pub fn determine_tsc_freq_via_pit() -> u64 {\n \n     static IS_FINISH: AtomicBool = AtomicBool::new(false);\n     static FREQUENCY: AtomicU64 = AtomicU64::new(0);\n-    x86_64::instructions::interrupts::enable();\n+\n+    // Wait until `FREQUENCY` is ready\n     while !IS_FINISH.load(Ordering::Acquire) {\n-        x86_64::instructions::hlt();\n+        crate::arch::irq::enable_local_and_halt();\n+\n+        // Disable local IRQs so they won't come after checking `IS_FINISH`\n+        // but before halting the CPU.\n+        crate::arch::irq::disable_local();\n     }",
+          "body": "The loop should NOT start with checking `IS_FINISH` because the first check, which happens before IRQ enabling, always fails. So I suggest refactoring it this way.\r\n\r\n```rust\r\n    // Wait until `FREQUENCY` is ready\r\n    loop  {\r\n        crate::arch::irq::enable_local_and_halt();\r\n\r\n        // Disable local IRQs so they won't come after checking `IS_FINISH`\r\n        // but before halting the CPU.\r\n        crate::arch::irq::disable_local();\r\n\r\n        if IS_FINISH.load(Ordering::Acquire) {\r\n            break;\r\n        }\r\n    }\r\n```\r\n"
+        },
+        {
+          "path": "ostd/src/arch/x86/irq.rs",
+          "line": 78,
+          "diff_hunk": "@@ -58,6 +60,29 @@ pub(crate) fn enable_local() {\n     x86_64::instructions::nop();\n }\n \n+/// Enables local IRQs and halts the CPU to wait for interrupts.\n+///\n+/// This method guarantees that no interrupts can occur in the middle. In other words, IRQs must\n+/// either have been processed before this method is called, or they must wake the CPU up from the\n+/// halting state.\n+//\n+// FIXME: Mark this as unsafe. See\n+// <https://github.com/asterinas/asterinas/issues/1120#issuecomment-2748696592>.\n+pub(crate) fn enable_local_and_halt() {\n+    // SAFETY:\n+    // 1. `sti` is safe to use because its safety requirement is upheld by the caller.\n+    // 2. `hlt` is safe to use because it halts the CPU for interrupts.\n+    unsafe {\n+        // Intel(R) 64 and IA-32 Architectures Software Developer's Manual says:\n+        // \"If IF = 0, maskable hardware interrupts remain inhibited on the instruction boundary\n+        // following an execution of STI.\"",
+          "body": "Nice writing 👍 "
+        },
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 163,
+          "diff_hunk": "@@ -157,10 +157,10 @@ fn init_thread() {\n         karg.get_initproc_envp().to_vec(),\n     )\n     .expect(\"Run init process failed.\");\n+\n     // Wait till initproc become zombie.\n     while !initproc.status().is_zombie() {\n-        crate::thread::Thread::yield_now();\n-        ostd::cpu::sleep_for_interrupt();\n+        ostd::task::halt_for_preempt();",
+          "body": "I suggest renaming `task::halt_for_preempt` to `task::halt_cpu`. I think this name conveys the purpose of this method better. From the user's perspective, all she wants is to _halt the CPU_ to save some CPU cycles. But this can only be done properly when taking into considerations how task scheduling and preemption is done. The fact that this method is a preemption point is more like an implementation detail. So I think keep the purpose in the name, while leaving the details in its Rust doc would be better.\r\n\r\nThis is just a minor suggestion. It is your call to make the final decision."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-09T15:12:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 163,
+          "diff_hunk": "@@ -157,10 +157,10 @@ fn init_thread() {\n         karg.get_initproc_envp().to_vec(),\n     )\n     .expect(\"Run init process failed.\");\n+\n     // Wait till initproc become zombie.\n     while !initproc.status().is_zombie() {\n-        crate::thread::Thread::yield_now();\n-        ostd::cpu::sleep_for_interrupt();\n+        ostd::task::halt_for_preempt();",
+          "body": "I don't have an opinion on the name, so I'm going with your suggestion."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-09T15:20:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/trap/handler.rs",
+          "line": 49,
+          "diff_hunk": "@@ -46,7 +46,7 @@ fn process_bottom_half() {\n \n     // Interrupts should remain disabled when `process_bottom_half` returns,\n     // so we simply forget the guard.\n-    core::mem::forget(irq_guard);\n+    let _ = core::mem::ManuallyDrop::new(irq_guard);",
+          "body": "> I got the impression that you think that `ManuallyDrop` is better than `forget` _universally_\r\n\r\nNo, I don't think so. In fact, I agree with everything you said. The related changes have been reverted.\r\n\r\nHowever, I'd still like to explain why I made the changes in the first place, even though I share your opinion.\r\n\r\nI've noticed that existing PRs, such as https://github.com/asterinas/asterinas/pull/1930, are converting `mem::forget` to `ManuallyDrop` without providing a sufficient explanation. I'm making these changes _just_ for consistency, although I agree that `mem::forget` is preferable in these places.\r\n\r\nHere are the related changes in #1930:\r\n```patch\r\n-    // Keep interrupts disabled during context switching. This will be enabled after switching to\r\n-    // the target task (in the code below or in `kernel_task_entry`).\r\n-    core::mem::forget(irq_guard);\r\n+    // We must disable IRQs when switching, see `after_switching_to`.\r\n+    let _ = core::mem::ManuallyDrop::new(irq_guard);\r\n```\r\n\r\nI don't know why you didn't mention this in your review of #1930. Did you just not notice this change? Am I missing something?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-10T00:57:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/trap/handler.rs",
+          "line": 49,
+          "diff_hunk": "@@ -46,7 +46,7 @@ fn process_bottom_half() {\n \n     // Interrupts should remain disabled when `process_bottom_half` returns,\n     // so we simply forget the guard.\n-    core::mem::forget(irq_guard);\n+    let _ = core::mem::ManuallyDrop::new(irq_guard);",
+          "body": "Sure. I should have raised this concern in #1930. For the sake of consistency, could you also change `ManuallyDrop` to `forget` in the context switching logic?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-10T03:59:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/trap/handler.rs",
+          "line": 49,
+          "diff_hunk": "@@ -46,7 +46,7 @@ fn process_bottom_half() {\n \n     // Interrupts should remain disabled when `process_bottom_half` returns,\n     // so we simply forget the guard.\n-    core::mem::forget(irq_guard);\n+    let _ = core::mem::ManuallyDrop::new(irq_guard);",
+          "body": "Of course.\r\n\r\nIt seems that I didn't properly fix all of the code even in this PR. [But it should be fixed now.](https://github.com/asterinas/asterinas/compare/1c4c08139ba7ad80bd56e61ca81575f730f9b005..b240b492b6267a15950c425ec5bcf9df4b62db5c),"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-23T08:27:37Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

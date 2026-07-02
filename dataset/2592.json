@@ -1,0 +1,200 @@
+{
+  "number": 2592,
+  "title": "Support some cgroup attributes required by Podman",
+  "url": "https://github.com/asterinas/asterinas/pull/2592",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-11-17T11:04:52Z",
+  "merged_at": "2025-12-10T07:36:10Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-30T18:36:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/controller/pids.rs",
+          "line": 83,
+          "diff_hunk": "@@ -30,20 +39,55 @@ impl super::SubControl for PidsController {\n \n     fn read_attr_at(\n         &self,\n-        _name: &str,\n-        _offset: usize,\n-        _writer: &mut VmWriter,\n+        name: &str,\n+        offset: usize,\n+        writer: &mut VmWriter,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+        match name {\n+            \"pids.max\" => {\n+                let max_pid = self.max_pid.load(Ordering::Relaxed);\n+                if max_pid == usize::MAX {\n+                    writeln!(printer, \"max\")?;\n+                } else {\n+                    writeln!(printer, \"{}\", max_pid)?;\n+                }\n+            }\n+            _ => return Err(Error::AttributeError),\n+        }\n+\n+        Ok(printer.bytes_written())\n     }\n \n     fn write_attr(\n         &self,\n-        _name: &str,\n-        _reader: &mut VmReader,\n+        name: &str,\n+        reader: &mut VmReader,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        match name {\n+            \"pids.max\" => {\n+                let (content, len) = reader\n+                    .read_cstring_until_end(MAX_ATTR_SIZE)\n+                    .map_err(|_| Error::PageFault)?;\n+                let value = content\n+                    .to_str()\n+                    .map_err(|_| Error::InvalidOperation)?\n+                    .trim();\n+                let value = if value == \"max\" {\n+                    usize::MAX\n+                } else {\n+                    value\n+                        .parse::<usize>()\n+                        .map_err(|_| Error::InvalidOperation)?",
+          "body": "Can we reject this case since we don't really support it?"
+        },
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 234,
+          "diff_hunk": "@@ -185,6 +210,49 @@ impl Debug for CgroupNode {\n struct Inner {\n     /// Processes bound to the cgroup node.\n     processes: BTreeMap<Pid, Weak<Process>>,\n+    /// Whether the cgroup node is frozen.\n+    is_frozen: bool,\n+}\n+\n+impl Inner {\n+    fn new(is_frozen: bool) -> Self {\n+        Self {\n+            processes: BTreeMap::new(),\n+            is_frozen,\n+        }\n+    }\n+\n+    fn do_freeze(&mut self, freeze_op: FreezeOp) -> bool {\n+        match freeze_op {\n+            FreezeOp::Freeze => {\n+                if self.is_frozen {\n+                    return false;\n+                }\n+\n+                for weak_process in self.processes.values() {\n+                    if let Some(process) = weak_process.upgrade() {\n+                        process.stop(SIGSTOP);",
+          "body": "I don't believe this is correct. SIGSTOP notifies the parent process if the parent uses `wait()`. A process can resume after receiving `SIGSTOP` if someone sends a `SIGCONT` to it. However, it is unlikely that `cgroup.freeze` is the case."
+        },
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 234,
+          "diff_hunk": "@@ -185,6 +210,49 @@ impl Debug for CgroupNode {\n struct Inner {\n     /// Processes bound to the cgroup node.\n     processes: BTreeMap<Pid, Weak<Process>>,\n+    /// Whether the cgroup node is frozen.\n+    is_frozen: bool,\n+}\n+\n+impl Inner {\n+    fn new(is_frozen: bool) -> Self {\n+        Self {\n+            processes: BTreeMap::new(),\n+            is_frozen,\n+        }\n+    }\n+\n+    fn do_freeze(&mut self, freeze_op: FreezeOp) -> bool {\n+        match freeze_op {\n+            FreezeOp::Freeze => {\n+                if self.is_frozen {\n+                    return false;\n+                }\n+\n+                for weak_process in self.processes.values() {\n+                    if let Some(process) = weak_process.upgrade() {\n+                        process.stop(SIGSTOP);",
+          "body": "What will happen if someone tries to move a process into a frozen cgroup. I'm not seeing the related code at all."
+        },
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 148,
+          "diff_hunk": "@@ -125,6 +127,29 @@ impl CgroupMembership {\n \n         process.set_cgroup(None);\n     }\n+\n+    fn freeze_cgroup_node(&mut self, cgroup_node: &CgroupNode, freeze_op: FreezeOp) -> Result<()> {\n+        let mut worklist: Vec<Arc<CgroupNode>> =\n+            vec![cgroup_node.fields.weak_self().upgrade().unwrap()];\n+        while let Some(node) = worklist.pop() {\n+            let Some(has_changed) = node.with_inner_mut(|inner| inner.do_freeze(freeze_op)) else {\n+                if node.depth == cgroup_node.depth {\n+                    return Err(Error::IsDead);\n+                }\n+                continue;\n+            };\n+\n+            if has_changed {\n+                for child in node.fields.children_ref().read().values() {\n+                    worklist.push(child.clone());\n+                }\n+            }\n+\n+            // TODO: Add the logics of upward propagation.",
+          "body": "So, what is the behavior? The current logic stops if the value of is_frozen remains unchanged, but that doesn't make much sense because someone could unfreeze a cgroup in the middle. "
+        },
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 237,
+          "diff_hunk": "@@ -185,6 +210,49 @@ impl Debug for CgroupNode {\n struct Inner {\n     /// Processes bound to the cgroup node.\n     processes: BTreeMap<Pid, Weak<Process>>,\n+    /// Whether the cgroup node is frozen.\n+    is_frozen: bool,\n+}\n+\n+impl Inner {\n+    fn new(is_frozen: bool) -> Self {\n+        Self {\n+            processes: BTreeMap::new(),\n+            is_frozen,\n+        }\n+    }\n+\n+    fn do_freeze(&mut self, freeze_op: FreezeOp) -> bool {\n+        match freeze_op {\n+            FreezeOp::Freeze => {\n+                if self.is_frozen {\n+                    return false;\n+                }\n+\n+                for weak_process in self.processes.values() {\n+                    if let Some(process) = weak_process.upgrade() {\n+                        process.stop(SIGSTOP);\n+                    }\n+                }\n+",
+          "body": "Remove this blank line."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-06T05:17:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 234,
+          "diff_hunk": "@@ -185,6 +210,49 @@ impl Debug for CgroupNode {\n struct Inner {\n     /// Processes bound to the cgroup node.\n     processes: BTreeMap<Pid, Weak<Process>>,\n+    /// Whether the cgroup node is frozen.\n+    is_frozen: bool,\n+}\n+\n+impl Inner {\n+    fn new(is_frozen: bool) -> Self {\n+        Self {\n+            processes: BTreeMap::new(),\n+            is_frozen,\n+        }\n+    }\n+\n+    fn do_freeze(&mut self, freeze_op: FreezeOp) -> bool {\n+        match freeze_op {\n+            FreezeOp::Freeze => {\n+                if self.is_frozen {\n+                    return false;\n+                }\n+\n+                for weak_process in self.processes.values() {\n+                    if let Some(process) = weak_process.upgrade() {\n+                        process.stop(SIGSTOP);",
+          "body": "Sorry for late. You are correct — freeze and stop are actually two parallel concepts. Linux processes have a dedicated freeze state, and implementing it correctly involves certain complexities. \r\n\r\nIn recent days, we conducted additional experiments and found that even without supporting write operations on the freeze attribute, Podman usage remains unaffected. Considering that introducing a proper freeze attribute implementation would require substantial effort, we have now changed it to only support read operations for the time being."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-06T05:18:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 234,
+          "diff_hunk": "@@ -185,6 +210,49 @@ impl Debug for CgroupNode {\n struct Inner {\n     /// Processes bound to the cgroup node.\n     processes: BTreeMap<Pid, Weak<Process>>,\n+    /// Whether the cgroup node is frozen.\n+    is_frozen: bool,\n+}\n+\n+impl Inner {\n+    fn new(is_frozen: bool) -> Self {\n+        Self {\n+            processes: BTreeMap::new(),\n+            is_frozen,\n+        }\n+    }\n+\n+    fn do_freeze(&mut self, freeze_op: FreezeOp) -> bool {\n+        match freeze_op {\n+            FreezeOp::Freeze => {\n+                if self.is_frozen {\n+                    return false;\n+                }\n+\n+                for weak_process in self.processes.values() {\n+                    if let Some(process) = weak_process.upgrade() {\n+                        process.stop(SIGSTOP);",
+          "body": "It will be frozen. I did not implement this logic previously."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-06T05:19:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 148,
+          "diff_hunk": "@@ -125,6 +127,29 @@ impl CgroupMembership {\n \n         process.set_cgroup(None);\n     }\n+\n+    fn freeze_cgroup_node(&mut self, cgroup_node: &CgroupNode, freeze_op: FreezeOp) -> Result<()> {\n+        let mut worklist: Vec<Arc<CgroupNode>> =\n+            vec![cgroup_node.fields.weak_self().upgrade().unwrap()];\n+        while let Some(node) = worklist.pop() {\n+            let Some(has_changed) = node.with_inner_mut(|inner| inner.do_freeze(freeze_op)) else {\n+                if node.depth == cgroup_node.depth {\n+                    return Err(Error::IsDead);\n+                }\n+                continue;\n+            };\n+\n+            if has_changed {\n+                for child in node.fields.children_ref().read().values() {\n+                    worklist.push(child.clone());\n+                }\n+            }\n+\n+            // TODO: Add the logics of upward propagation.",
+          "body": "The TODO here refers to that when all child cgroups under a parent cgroup enter the frozen state, this parent cgroup should also be marked as `frozen`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-06T05:20:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/controller/pids.rs",
+          "line": 83,
+          "diff_hunk": "@@ -30,20 +39,55 @@ impl super::SubControl for PidsController {\n \n     fn read_attr_at(\n         &self,\n-        _name: &str,\n-        _offset: usize,\n-        _writer: &mut VmWriter,\n+        name: &str,\n+        offset: usize,\n+        writer: &mut VmWriter,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+        match name {\n+            \"pids.max\" => {\n+                let max_pid = self.max_pid.load(Ordering::Relaxed);\n+                if max_pid == usize::MAX {\n+                    writeln!(printer, \"max\")?;\n+                } else {\n+                    writeln!(printer, \"{}\", max_pid)?;\n+                }\n+            }\n+            _ => return Err(Error::AttributeError),\n+        }\n+\n+        Ok(printer.bytes_written())\n     }\n \n     fn write_attr(\n         &self,\n-        _name: &str,\n-        _reader: &mut VmReader,\n+        name: &str,\n+        reader: &mut VmReader,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        match name {\n+            \"pids.max\" => {\n+                let (content, len) = reader\n+                    .read_cstring_until_end(MAX_ATTR_SIZE)\n+                    .map_err(|_| Error::PageFault)?;\n+                let value = content\n+                    .to_str()\n+                    .map_err(|_| Error::InvalidOperation)?\n+                    .trim();\n+                let value = if value == \"max\" {\n+                    usize::MAX\n+                } else {\n+                    value\n+                        .parse::<usize>()\n+                        .map_err(|_| Error::InvalidOperation)?",
+          "body": "I'm not sure what you mean. Are you suggesting that we should not implement dummy read/write operations for this attribute?"
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-06T05:23:57Z",
+      "body": "## Pull request overview\n\nThis PR adds support for several cgroup controller attributes required by Podman, including the pids controller's `pids.max` attribute, cpuset controller's effective CPU/memory attributes, and the `cgroup.freeze` attribute. The implementation provides basic read/write interfaces for these attributes to satisfy Podman's requirements, though some functionality (like PID limit enforcement and freeze behavior) is not yet implemented.\n\n### Key Changes\n- **PIDs Controller**: Adds full read/write support for `pids.max` attribute with persistent storage using `AtomicU32`, though PID limits are not yet enforced\n- **Cpuset Controller**: Implements read support for `cpuset.cpus.effective` and `cpuset.mems.effective` attributes that report system capabilities\n- **Cgroup Freeze**: Adds the `cgroup.freeze` attribute with read support (always returns \"0\")\n\n### Reviewed changes\n\nCopilot reviewed 3 out of 3 changed files in this pull request and generated 3 comments.\n\n| File | Description |\n| ---- | ----------- |\n| `kernel/src/fs/cgroupfs/systree_node.rs` | Adds `cgroup.freeze` attribute registration and read handler; updates comments about frozen state |\n| `kernel/src/fs/cgroupfs/controller/pids.rs` | Implements read/write handlers for `pids.max` attribute with atomic storage |\n| `kernel/src/fs/cgroupfs/controller/cpuset.rs` | Implements read handlers for `cpuset.cpus.effective` and `cpuset.mems.effective` to report system CPU/memory configuration |\n\n\n<details>\n<summary>Comments suppressed due to low confidence (1)</summary>\n\n**kernel/src/fs/cgroupfs/controller/cpuset.rs:56**\n* The `cpuset.cpus` and `cpuset.mems` attributes are registered as read-write (lines 20-21) but the `write_attr` method returns `Error::AttributeError` for all attributes. This means any attempt to write to these attributes will fail.\n\nEither implement write handlers for these attributes, or change their permissions to read-only in the `init_attr_set` method if write support is not intended.\n```\n    fn write_attr(&self, _name: &str, _reader: &mut VmReader) -> Result<usize> {\n        Err(Error::AttributeError)\n```\n</details>\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 605,
+          "diff_hunk": "@@ -597,8 +601,8 @@ inherit_sys_branch_node!(CgroupNode, fields, {\n                     };\n \n                     writeln!(printer, \"populated {}\", res)?;\n-                    // Currently we have not enabled the \"frozen\" attribute\n-                    // so the \"frozen\" field is always zero.\n+                    // Currently we have not enabled writing to the \"cgroup.freeze\"\n+                    // attribute so the \"frozen\" field is always zero.",
+          "body": "The comment states \"we have not enabled writing to the 'cgroup.freeze' attribute\", but the attribute was actually added with read-write permissions (line 355). The comment should be updated to clarify that while the attribute is writable, the write functionality is not yet implemented, or the frozen field will remain zero until write support is added.\n```suggestion\n                    // The \"cgroup.freeze\" attribute is writable, but write functionality\n                    // is not yet implemented, so the \"frozen\" field is always zero.\n```"
+        },
+        {
+          "path": "kernel/src/fs/cgroupfs/controller/cpuset.rs",
+          "line": 52,
+          "diff_hunk": "@@ -29,8 +33,23 @@ impl CpuSetController {\n }\n \n impl super::SubControl for CpuSetController {\n-    fn read_attr_at(&self, _name: &str, _offset: usize, _writer: &mut VmWriter) -> Result<usize> {\n-        Err(Error::AttributeError)\n+    fn read_attr_at(&self, name: &str, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+        match name {\n+            \"cpuset.cpus.effective\" => {\n+                let num_cpus = num_cpus();\n+                if num_cpus == 1 {\n+                    writeln!(printer, \"0\")?;\n+                } else {\n+                    writeln!(printer, \"0-{}\", num_cpus - 1)?;\n+                }\n+            }\n+            // Currently we only support a single memory node.\n+            \"cpuset.mems.effective\" => writeln!(printer, \"0\")?,\n+            _ => return Err(Error::AttributeError),\n+        }\n+\n+        Ok(printer.bytes_written())",
+          "body": "The `cpuset.cpus` and `cpuset.mems` attributes are registered as read-write in `init_attr_set` (lines 20-21), but the `read_attr_at` method only handles `cpuset.cpus.effective` and `cpuset.mems.effective`. Any attempt to read `cpuset.cpus` or `cpuset.mems` will return `Error::AttributeError`.\n\nImplement read handlers for these attributes or reconsider whether they should be exposed at all."
+        },
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 355,
+          "diff_hunk": "@@ -350,6 +350,10 @@ impl CgroupNode {\n             SysStr::from(\"cgroup.events\"),\n             SysPerms::DEFAULT_RO_ATTR_PERMS,\n         );\n+        builder.add(\n+            SysStr::from(\"cgroup.freeze\"),\n+            SysPerms::DEFAULT_RW_ATTR_PERMS,",
+          "body": "The `cgroup.freeze` attribute is added with `DEFAULT_RW_ATTR_PERMS` (read-write permissions), but there is no corresponding write handler implemented in the `write_attr` method. This means write attempts will fall through to the controller's write handler, which likely doesn't handle this attribute either.\n\nAccording to the PR description, `cgroup.freeze` should \"stop or resume the processes in the corresponding cgroup\", but currently only reading is implemented (hardcoded to return \"0\"). Either:\n1. Implement the write handler for `cgroup.freeze` to support the freeze functionality, or\n2. Change the permissions to `DEFAULT_RO_ATTR_PERMS` if write support is not yet ready.\n```suggestion\n            SysPerms::DEFAULT_RO_ATTR_PERMS,\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-06T07:52:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/controller/pids.rs",
+          "line": 83,
+          "diff_hunk": "@@ -30,20 +39,55 @@ impl super::SubControl for PidsController {\n \n     fn read_attr_at(\n         &self,\n-        _name: &str,\n-        _offset: usize,\n-        _writer: &mut VmWriter,\n+        name: &str,\n+        offset: usize,\n+        writer: &mut VmWriter,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+        match name {\n+            \"pids.max\" => {\n+                let max_pid = self.max_pid.load(Ordering::Relaxed);\n+                if max_pid == usize::MAX {\n+                    writeln!(printer, \"max\")?;\n+                } else {\n+                    writeln!(printer, \"{}\", max_pid)?;\n+                }\n+            }\n+            _ => return Err(Error::AttributeError),\n+        }\n+\n+        Ok(printer.bytes_written())\n     }\n \n     fn write_attr(\n         &self,\n-        _name: &str,\n-        _reader: &mut VmReader,\n+        name: &str,\n+        reader: &mut VmReader,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        match name {\n+            \"pids.max\" => {\n+                let (content, len) = reader\n+                    .read_cstring_until_end(MAX_ATTR_SIZE)\n+                    .map_err(|_| Error::PageFault)?;\n+                let value = content\n+                    .to_str()\n+                    .map_err(|_| Error::InvalidOperation)?\n+                    .trim();\n+                let value = if value == \"max\" {\n+                    usize::MAX\n+                } else {\n+                    value\n+                        .parse::<usize>()\n+                        .map_err(|_| Error::InvalidOperation)?",
+          "body": "I mean, we could return an error if a value other than \"max\" is written. Currently, we only support the \"max\" value.\r\n```rust\r\n                log::warn!(\"The PIDs controller does not enforce PID limits yet.\");\r\n```\r\n\r\nOf course, this may not be a big issue. But if Podman won't really write a non-\"max\" value (or we can configure it not to do so), I guess just rejecting the case is better and more correct."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-06T07:53:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/systree_node.rs",
+          "line": 234,
+          "diff_hunk": "@@ -185,6 +210,49 @@ impl Debug for CgroupNode {\n struct Inner {\n     /// Processes bound to the cgroup node.\n     processes: BTreeMap<Pid, Weak<Process>>,\n+    /// Whether the cgroup node is frozen.\n+    is_frozen: bool,\n+}\n+\n+impl Inner {\n+    fn new(is_frozen: bool) -> Self {\n+        Self {\n+            processes: BTreeMap::new(),\n+            is_frozen,\n+        }\n+    }\n+\n+    fn do_freeze(&mut self, freeze_op: FreezeOp) -> bool {\n+        match freeze_op {\n+            FreezeOp::Freeze => {\n+                if self.is_frozen {\n+                    return false;\n+                }\n+\n+                for weak_process in self.processes.values() {\n+                    if let Some(process) = weak_process.upgrade() {\n+                        process.stop(SIGSTOP);",
+          "body": "Thanks for the explanation! Of course, simplifying the PR is a good thing."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-09T05:54:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/controller/pids.rs",
+          "line": 83,
+          "diff_hunk": "@@ -30,20 +39,55 @@ impl super::SubControl for PidsController {\n \n     fn read_attr_at(\n         &self,\n-        _name: &str,\n-        _offset: usize,\n-        _writer: &mut VmWriter,\n+        name: &str,\n+        offset: usize,\n+        writer: &mut VmWriter,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+        match name {\n+            \"pids.max\" => {\n+                let max_pid = self.max_pid.load(Ordering::Relaxed);\n+                if max_pid == usize::MAX {\n+                    writeln!(printer, \"max\")?;\n+                } else {\n+                    writeln!(printer, \"{}\", max_pid)?;\n+                }\n+            }\n+            _ => return Err(Error::AttributeError),\n+        }\n+\n+        Ok(printer.bytes_written())\n     }\n \n     fn write_attr(\n         &self,\n-        _name: &str,\n-        _reader: &mut VmReader,\n+        name: &str,\n+        reader: &mut VmReader,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        match name {\n+            \"pids.max\" => {\n+                let (content, len) = reader\n+                    .read_cstring_until_end(MAX_ATTR_SIZE)\n+                    .map_err(|_| Error::PageFault)?;\n+                let value = content\n+                    .to_str()\n+                    .map_err(|_| Error::InvalidOperation)?\n+                    .trim();\n+                let value = if value == \"max\" {\n+                    usize::MAX\n+                } else {\n+                    value\n+                        .parse::<usize>()\n+                        .map_err(|_| Error::InvalidOperation)?",
+          "body": "We have done some tests today and found that Podman indeed requires to write a non-\"max\" value to this attribute. If writing is not allowed, it will cause runtime failures. \r\n\r\nThere are quite a few locations involving the write behavior, hence patching would be rather challenging. Therefore, we currently lean towards implementing such a dummy solution in the kernel😂."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-10T06:15:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/cgroupfs/controller/pids.rs",
+          "line": 65,
+          "diff_hunk": "@@ -21,18 +25,54 @@ impl PidsController {\n }\n \n impl super::SubControl for PidsController {\n-    fn read_attr_at(&self, _name: &str, _offset: usize, _writer: &mut VmWriter) -> Result<usize> {\n-        Err(Error::AttributeError)\n+    fn read_attr_at(&self, name: &str, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+        match name {\n+            \"pids.max\" => {\n+                let max_pid = self.max_pid.load(Ordering::Relaxed);\n+                if max_pid == u32::MAX {\n+                    writeln!(printer, \"max\")?;\n+                } else {\n+                    writeln!(printer, \"{}\", max_pid)?;\n+                }\n+            }\n+            _ => return Err(Error::AttributeError),\n+        }\n+\n+        Ok(printer.bytes_written())\n     }\n \n-    fn write_attr(&self, _name: &str, _reader: &mut VmReader) -> Result<usize> {\n-        Err(Error::AttributeError)\n+    fn write_attr(&self, name: &str, reader: &mut VmReader) -> Result<usize> {\n+        match name {\n+            \"pids.max\" => {\n+                let (content, len) = reader\n+                    .read_cstring_until_end(MAX_ATTR_SIZE)\n+                    .map_err(|_| Error::PageFault)?;\n+                let value = content\n+                    .to_str()\n+                    .map_err(|_| Error::InvalidOperation)?\n+                    .trim();\n+                let value = if value == \"max\" {\n+                    u32::MAX\n+                } else {\n+                    value.parse::<u32>().map_err(|_| Error::InvalidOperation)?\n+                };",
+          "body": "```rust\n} else if Ok(value) = value.parse::<u32>() {\n    if value >= PID_MAX {\n        return Err(Error::InvalidOperation);\n    }\n    log::warn!(\"The cgroup's PID limit '{}' will not be enforced\", value)\n} else {\n    return Err(Error::InvalidOperation);\n}\n```\n\n 1. We should reject invalid PIDs like `u32::MAX` (which represents `max` instead), see https://elixir.bootlin.com/linux/v6.6-rc4/source/kernel/cgroup/pids.c#L300-L301. (We've defined `PID_MAX` [here](https://github.com/asterinas/asterinas/blob/0e3ef19ada8d6e833093a47a389d6390a54a4e01/kernel/src/process/posix_thread/mod.rs#L365)).\n 2. We should include more information in warning messages. Ideally, we would print the cgroup path and the limit value. However, it is not possible to obtain the cgroup path here. Therefore, I only print the limit value in the suggested version.\n    - Meanwhile, we should not print the warning messages if `max` is written. "
+        },
+        {
+          "path": "kernel/src/fs/cgroupfs/controller/pids.rs",
+          "line": 83,
+          "diff_hunk": "@@ -30,20 +39,55 @@ impl super::SubControl for PidsController {\n \n     fn read_attr_at(\n         &self,\n-        _name: &str,\n-        _offset: usize,\n-        _writer: &mut VmWriter,\n+        name: &str,\n+        offset: usize,\n+        writer: &mut VmWriter,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        let mut printer = VmPrinter::new_skip(writer, offset);\n+        match name {\n+            \"pids.max\" => {\n+                let max_pid = self.max_pid.load(Ordering::Relaxed);\n+                if max_pid == usize::MAX {\n+                    writeln!(printer, \"max\")?;\n+                } else {\n+                    writeln!(printer, \"{}\", max_pid)?;\n+                }\n+            }\n+            _ => return Err(Error::AttributeError),\n+        }\n+\n+        Ok(printer.bytes_written())\n     }\n \n     fn write_attr(\n         &self,\n-        _name: &str,\n-        _reader: &mut VmReader,\n+        name: &str,\n+        reader: &mut VmReader,\n         _cgroup_node: &dyn CgroupSysNode,\n     ) -> Result<usize> {\n-        Err(Error::AttributeError)\n+        match name {\n+            \"pids.max\" => {\n+                let (content, len) = reader\n+                    .read_cstring_until_end(MAX_ATTR_SIZE)\n+                    .map_err(|_| Error::PageFault)?;\n+                let value = content\n+                    .to_str()\n+                    .map_err(|_| Error::InvalidOperation)?\n+                    .trim();\n+                let value = if value == \"max\" {\n+                    usize::MAX\n+                } else {\n+                    value\n+                        .parse::<usize>()\n+                        .map_err(|_| Error::InvalidOperation)?",
+          "body": "Thanks for the experiments! As we discussed (privately), I think we'll have to accept the dummy implementation due to the design difficulties in enforcing the limit correctly and the tight schedule before the release deadline."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-12-10T07:35:56Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

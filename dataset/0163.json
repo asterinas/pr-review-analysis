@@ -1,0 +1,602 @@
+{
+  "number": 163,
+  "title": "Add basic ProcFS",
+  "url": "https://github.com/asterinas/asterinas/pull/163",
+  "author": "liqinggd",
+  "state": "MERGED",
+  "created_at": "2023-03-21T06:42:51Z",
+  "merged_at": "2023-04-03T06:41:34Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-22T12:42:16Z",
+      "body": "Good job on implementing procfs! It looks great for the most part. The effort of adding a new procfs inode has been minimized. And the code structure is clean. With that said, there are still some issues that needs to be resolved.",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/file_table.rs",
+          "line": 85,
+          "diff_hunk": "@@ -59,16 +61,37 @@ impl FileTable {\n     }\n \n     pub fn insert_at(&mut self, fd: FileDescripter, item: FileHandle) -> Option<FileHandle> {\n-        self.table.insert(fd, item)\n+        let file = self.table.insert(fd, item);\n+        if file.is_some() {\n+            remove_procfs_dentry(fd);\n+        }\n+        file\n     }\n \n     pub fn close_file(&mut self, fd: FileDescripter) -> Option<FileHandle> {\n-        self.table.remove(&fd)\n+        let file = self.table.remove(&fd);\n+        if file.is_some() {\n+            remove_procfs_dentry(fd);\n+        }\n+        file\n     }\n \n     pub fn get_file(&self, fd: FileDescripter) -> Result<&FileHandle> {\n         self.table\n             .get(&fd)\n             .ok_or(Error::with_message(Errno::EBADF, \"fd not exits\"))\n     }\n+\n+    pub fn fds_and_files(&self) -> FileTableIter {",
+          "body": "Actually, there is one common trick to deal with the situation where a (complicated) type name for an iterator needs to be named, which is to use [existential types](https://varkor.github.io/blog/2018/07/03/existential-types-in-rust.html). Put simply, you can simply rewrite the function in the following form.\r\n\r\n```rust\r\npub fn fds_and_files(&self) -> impl Iterator<Item = (&'_ FileDescripter, '_ FileHandle)> {\r\n    self.table.iter()\r\n}\r\n```"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/file_table.rs",
+          "line": 74,
+          "diff_hunk": "@@ -59,16 +61,37 @@ impl FileTable {\n     }\n \n     pub fn insert_at(&mut self, fd: FileDescripter, item: FileHandle) -> Option<FileHandle> {\n-        self.table.insert(fd, item)\n+        let file = self.table.insert(fd, item);\n+        if file.is_some() {\n+            remove_procfs_dentry(fd);\n+        }\n+        file\n     }\n \n     pub fn close_file(&mut self, fd: FileDescripter) -> Option<FileHandle> {\n-        self.table.remove(&fd)\n+        let file = self.table.remove(&fd);\n+        if file.is_some() {\n+            remove_procfs_dentry(fd);",
+          "body": "`FileTable` should have a _general-purpose_ event subscriber and notification mechanism so that any user (e.g., procfs) can know when a file descriptor is closed. This mechanism has the benefit of decoupling the user (say, procfs) from the file table (file table should not contain any file system-specific code). And if my memory serves me well, the epoll system call also need to know when a file descriptor is closed so that it can remove the fd from all epoll files that it is attached to. \r\n\r\nIn addition, we need to the callbacks should also be invoked on `FileTable::drop`.\r\n\r\nNote that according to our design philosophy of everything-is-a-capability, the callback should try to avoid accessing global resources (like the root file system). Instead, whatever capabilities the callback may use should be passed to the closure of the callback by the owner of the capabilities. In this case, the owner is most likely to be the current process. So I guess that the callback should be registered to the file table when creating the `Process` structure for the current process."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,108 @@\n+use alloc::string::{String, ToString};\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::fs::utils::{FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, Pid};\n+\n+use self::pid::PidInode;\n+use self::self_::SelfInode;\n+use self::template::{DirOps, ProcDir, ProcInodeBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// The value is arbitrarily chosen, and it should not be zero.\n+const PROC_ROOT_INO: usize = 0x3210_a9be;",
+          "body": "Why the inode number does not start from 1?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/dentry_cache.rs",
+          "line": 63,
+          "diff_hunk": "@@ -57,12 +59,14 @@ impl Dentry {\n         self.inner.read().this.upgrade().unwrap()\n     }\n \n-    pub fn parent(&self) -> Option<Arc<Dentry>> {\n-        self.inner\n-            .read()\n-            .parent\n-            .as_ref()\n-            .map(|p| p.upgrade().unwrap())\n+    /// Try to get the parent, it may fail if parent has been deleted.\n+    pub fn parent(&self) -> Result<Option<Arc<Dentry>>> {",
+          "body": "Why `Result<Option<_>>` instead of `Result<_>` or `Option<_>`? It seems to me that there is only one possible error, which is that the parent has been deleted. `Dentry` exists completely in memory; so there won't cause any I/O errors. Therefore, I think using `Option<_>` would do the job."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/pid/comm.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,26 @@\n+use super::*;\n+\n+pub struct CommInode(Arc<Process>);\n+\n+impl CommInode {\n+    pub fn new(process_ref: Arc<Process>, parent: Weak<ProcDir>) -> Arc<dyn Inode> {\n+        ProcInodeBuilder::new()\n+            .file(Arc::new(Self(process_ref)))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl FileOps for CommInode {\n+    fn data(&self) -> Result<Vec<u8>> {\n+        let mut comm = {\n+            let exe_path = self.0.executable_path().unwrap();\n+            let comm = exe_path.rsplit('/').next().unwrap_or(exe_path);\n+            comm.as_bytes().to_vec()\n+        };\n+        comm.push(b'\\0');\n+        comm.push(b'\\n');",
+          "body": "If the intent is to construct a null-terminated C string, then `\\0` should be pushed in the end."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/template/builder.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::fs::utils::Inode;\n+use crate::prelude::*;\n+\n+use super::{\n+    dir::{DirOps, ProcDir},\n+    file::{FileOps, ProcFile},\n+    sym::{ProcSym, SymOps},\n+    ProcFS,\n+};\n+\n+pub struct ProcInodeBuilder {\n+    // Must have just one of these fields\n+    file: Option<Arc<dyn FileOps>>,\n+    dir: Option<Arc<dyn DirOps>>,\n+    sym: Option<Arc<dyn SymOps>>,",
+          "body": "Replacing three options with one enum can make the type definition clearer and the `build` method simpler."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/pid/comm.rs",
+          "line": 2,
+          "diff_hunk": "@@ -0,0 +1,26 @@\n+use super::*;\n+",
+          "body": "Add the path of the inode would make the code even more readable.\r\n\r\n```rust\r\n/// Represents the inode at `/proc/[pid]/comm`.\r\npub struct CommInode(Arc<Process>);\r\n```\r\n\r\nIf you think so, add such rustdoc for every inode."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 86,
+          "diff_hunk": "@@ -0,0 +1,108 @@\n+use alloc::string::{String, ToString};\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::fs::utils::{FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, Pid};\n+\n+use self::pid::PidInode;\n+use self::self_::SelfInode;\n+use self::template::{DirOps, ProcDir, ProcInodeBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// The value is arbitrarily chosen, and it should not be zero.\n+const PROC_ROOT_INO: usize = 0x3210_a9be;\n+/// Block size\n+const BLOCK_SIZE: usize = 1024;\n+\n+pub struct ProcFS {\n+    sb: RwLock<SuperBlock>,\n+    root: RwLock<Option<Arc<dyn Inode>>>,\n+    inode_allocator: AtomicUsize,\n+}\n+\n+impl ProcFS {\n+    pub fn new() -> Result<Arc<Self>> {\n+        let procfs = {\n+            let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX);\n+            Arc::new(Self {\n+                sb: RwLock::new(sb),\n+                root: RwLock::new(None),\n+                inode_allocator: AtomicUsize::new(PROC_ROOT_INO),\n+            })\n+        };\n+\n+        let root = RootInode::new(Arc::downgrade(&procfs))?;\n+        *procfs.root.write() = Some(root);\n+        Ok(procfs)\n+    }\n+\n+    pub(in crate::fs::procfs) fn alloc_id(&self) -> usize {\n+        let next_id = self.inode_allocator.fetch_add(1, Ordering::SeqCst);\n+        self.sb.write().files += 1;\n+        next_id\n+    }\n+}\n+\n+impl FileSystem for ProcFS {\n+    fn sync(&self) -> Result<()> {\n+        Ok(())\n+    }\n+\n+    fn root_inode(&self) -> Arc<dyn Inode> {\n+        self.root.read().as_ref().unwrap().clone()\n+    }\n+\n+    fn sb(&self) -> SuperBlock {\n+        self.sb.read().clone()\n+    }\n+\n+    fn flags(&self) -> FsFlags {\n+        FsFlags::UNCACHEABLE\n+    }\n+}\n+\n+struct RootInode;\n+\n+impl RootInode {\n+    pub fn new(fs: Weak<ProcFS>) -> Result<Arc<dyn Inode>> {\n+        ProcInodeBuilder::new().dir(Arc::new(Self)).fs(fs).build()\n+    }\n+}\n+\n+impl DirOps for RootInode {\n+    fn lookup_child(&self, this_ptr: Weak<ProcDir>, name: &str) -> Result<Arc<dyn Inode>> {\n+        let child = if name == \"self\" {\n+            SelfInode::new(this_ptr.clone())",
+          "body": "Some extra care must be taken when creating inodes. Every time an inode, say `SelfInode`, is created it will be assigned a new inode number. But the same (user-perceived) inode should have the same inode number. Note that dentry cache alone cannot ensure this property because dentry is only useful when looking up a path, not when iterating the entries of a dir.\r\n\r\nSo what should we do? One possible strategy is to cache inodes internally in procfs. This way the same logical inode (`/proc/self`) shall only have one instance (`SelfInode`). But this is kind of redundant to dentry cache, which already caches inodes (`Arc<dyn Inode>`). So I think what we should do is to let each procfs dir inode to cache or memorize its _content_, at least the inode number.\r\n\r\n"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/pid/fd.rs",
+          "line": 32,
+          "diff_hunk": "@@ -0,0 +1,69 @@\n+use super::*;\n+use crate::fs::file_handle::FileHandle;\n+use crate::fs::file_table::FileDescripter;\n+\n+pub struct FdInode(Arc<Process>);\n+\n+impl FdInode {\n+    pub fn new(process_ref: Arc<Process>, parent: Weak<ProcDir>) -> Arc<dyn Inode> {\n+        ProcInodeBuilder::new()\n+            .dir(Arc::new(Self(process_ref)))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl DirOps for FdInode {\n+    fn lookup_child(&self, this_ptr: Weak<ProcDir>, name: &str) -> Result<Arc<dyn Inode>> {\n+        let file = {\n+            let fd = name\n+                .parse::<FileDescripter>()\n+                .map_err(|_| Error::new(Errno::ENOENT))?;\n+            let file_table = self.0.file_table().lock();\n+            file_table\n+                .get_file(fd)\n+                .map_err(|_| Error::new(Errno::ENOENT))?\n+                .clone()\n+        };\n+        Ok(FileInode::new(file, this_ptr.clone()))\n+    }\n+\n+    fn children(&self, this_ptr: Weak<ProcDir>) -> BTreeMap<String, Arc<dyn Inode>> {",
+          "body": "I am afraid that the interface of the `children` method needs a major overhaul for two reasons. First, it is not _stable_, which means that the same dir entry is always located at the same offset. This problem is not unique to this implementation for `children`, or `ProcFs`. I guess `RamFs` shares the same problem. It is impossible to achieve stability by returning a `BTreeMap<String, Arc<dyn Inode>>`.\r\n\r\nFor stability, we should consider using a slot-based data structure (e.g., `Vec<DirEntry>`), instead of a tree-like data structure (e.g., `BTreeMap`). At least, a tree-like data structure alone is not enough. Because we now have a dentry cache, the same inode won't be looked up repeatedly. So I think it is ok to treat the performance of point queries (look up a specific dir entry) for the stability of scan queries (`getdents` and `readdir_at`).\r\n\r\nSecond, it returns _too many_. Currently, the `children` method is only used by `readdir_at`, which may read only _some_ dir entries starting from a specified offset. We do not need to reconstruct _all_ inodes under the dir upon every invoke to `readdir_at`. And certainly not creating `Arc<dyn Inode>`: that is not the information required, what required is the inode number, the entry name, etc.\r\n\r\nMaybe we should replace the `children` interface with the `read_dir` interface?"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-24T03:07:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/file_table.rs",
+          "line": 85,
+          "diff_hunk": "@@ -59,16 +61,37 @@ impl FileTable {\n     }\n \n     pub fn insert_at(&mut self, fd: FileDescripter, item: FileHandle) -> Option<FileHandle> {\n-        self.table.insert(fd, item)\n+        let file = self.table.insert(fd, item);\n+        if file.is_some() {\n+            remove_procfs_dentry(fd);\n+        }\n+        file\n     }\n \n     pub fn close_file(&mut self, fd: FileDescripter) -> Option<FileHandle> {\n-        self.table.remove(&fd)\n+        let file = self.table.remove(&fd);\n+        if file.is_some() {\n+            remove_procfs_dentry(fd);\n+        }\n+        file\n     }\n \n     pub fn get_file(&self, fd: FileDescripter) -> Result<&FileHandle> {\n         self.table\n             .get(&fd)\n             .ok_or(Error::with_message(Errno::EBADF, \"fd not exits\"))\n     }\n+\n+    pub fn fds_and_files(&self) -> FileTableIter {",
+          "body": "Thanks for this suggestion"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-24T03:10:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,108 @@\n+use alloc::string::{String, ToString};\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::fs::utils::{FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, Pid};\n+\n+use self::pid::PidInode;\n+use self::self_::SelfInode;\n+use self::template::{DirOps, ProcDir, ProcInodeBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// The value is arbitrarily chosen, and it should not be zero.\n+const PROC_ROOT_INO: usize = 0x3210_a9be;",
+          "body": "\"1\" here makes sense.\r\n\r\nThe OS should not guarantee that the inode id is unique for the entire OS."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-24T03:21:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/pid/comm.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,26 @@\n+use super::*;\n+\n+pub struct CommInode(Arc<Process>);\n+\n+impl CommInode {\n+    pub fn new(process_ref: Arc<Process>, parent: Weak<ProcDir>) -> Arc<dyn Inode> {\n+        ProcInodeBuilder::new()\n+            .file(Arc::new(Self(process_ref)))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl FileOps for CommInode {\n+    fn data(&self) -> Result<Vec<u8>> {\n+        let mut comm = {\n+            let exe_path = self.0.executable_path().unwrap();\n+            let comm = exe_path.rsplit('/').next().unwrap_or(exe_path);\n+            comm.as_bytes().to_vec()\n+        };\n+        comm.push(b'\\0');\n+        comm.push(b'\\n');",
+          "body": "According to the manual,  the strings longer than TASK_COMM_LEN (16) characters (including the terminating null byte) are silently truncated. So i should also truncate the string.\r\n\r\nAccording to https://elixir.bootlin.com/linux/v5.10.8/source/fs/proc/base.c#L1688 , the result should append`\\n` at the end"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-24T03:23:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/template/builder.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,96 @@\n+use crate::fs::utils::Inode;\n+use crate::prelude::*;\n+\n+use super::{\n+    dir::{DirOps, ProcDir},\n+    file::{FileOps, ProcFile},\n+    sym::{ProcSym, SymOps},\n+    ProcFS,\n+};\n+\n+pub struct ProcInodeBuilder {\n+    // Must have just one of these fields\n+    file: Option<Arc<dyn FileOps>>,\n+    dir: Option<Arc<dyn DirOps>>,\n+    sym: Option<Arc<dyn SymOps>>,",
+          "body": "I think this design is clear to tell the user to build a file, dir, or sym inode."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-24T03:23:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/pid/comm.rs",
+          "line": 2,
+          "diff_hunk": "@@ -0,0 +1,26 @@\n+use super::*;\n+",
+          "body": "OK, I wll add it"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-28T10:03:17Z",
+      "body": "The PR looks mostly good. See my comments below for details.",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/events/events.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,42 @@\n+use crate::fs::file_table::FileDescripter;\n+use crate::process::Pid;\n+\n+/// Interesting events.\n+pub enum Events {\n+    Io(IoEvents),\n+    Pid(PidEvents),\n+    Fd(FdEvents),\n+}\n+\n+bitflags::bitflags! {\n+    /// Linux-compatible I/O events.\n+    #[rustfmt::skip]\n+    pub struct IoEvents: u32 {",
+          "body": "`IoEvents` is not useful right now. Leave it as a future work."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/fs.rs",
+          "line": 45,
+          "diff_hunk": "@@ -36,10 +37,31 @@ impl SuperBlock {\n     }\n }\n \n+bitflags! {\n+    pub struct FsFlags: u32 {\n+        /// The inodes cannot be cached\n+        const UNCACHEABLE = 1 << 0;\n+        /// The inodes in dentry cache cannot be evicted.\n+        const PERSISTENT = 1 << 1;",
+          "body": "`PERSISTENT` could be confusing because in the context of file systems, people would think persistent means being persisted on disk. So how about naming it `UNEVICTABLE`?\r\n\r\nAnd again, there could be different forms of caching in VFS. So it is unclear from the name the file system is unevictable for which kind of cache. So I suggest naming it `DENTRY_UNEVICTABLE`."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/fs.rs",
+          "line": 42,
+          "diff_hunk": "@@ -36,10 +37,31 @@ impl SuperBlock {\n     }\n }\n \n+bitflags! {\n+    pub struct FsFlags: u32 {\n+        /// The inodes cannot be cached",
+          "body": "This comment is confusing. Does it mean the data of inodes cannot be cached or the inode cannot be put in a dentry cache? The two meanings are hugely different. After examining the code that uses the flag, I get that the intended meaning is the first one. In this case, I suggest naming this flag `NO_PAGECACHE`."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/fs.rs",
+          "line": 47,
+          "diff_hunk": "@@ -36,10 +37,31 @@ impl SuperBlock {\n     }\n }\n \n+bitflags! {\n+    pub struct FsFlags: u32 {\n+        /// The inodes cannot be cached\n+        const UNCACHEABLE = 1 << 0;\n+        /// The inodes in dentry cache cannot be evicted.\n+        const PERSISTENT = 1 << 1;\n+    }\n+}\n+\n+impl FsFlags {\n+    pub fn is_uncacheable(&self) -> bool {\n+        self.contains(Self::UNCACHEABLE)\n+    }\n+\n+    pub fn is_persistent(&self) -> bool {\n+        self.contains(Self::PERSISTENT)\n+    }",
+          "body": "This two methods are trivial, providing little or no value over using `contains` directly."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/events/subject.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,38 @@\n+use crate::prelude::*;\n+\n+use super::{Events, Observer};\n+\n+/// A Subject notify interesting events to registered observers.\n+pub struct Subject {\n+    observers: Mutex<Vec<Weak<dyn Observer>>>,\n+}\n+\n+impl Subject {\n+    pub fn new() -> Self {\n+        Self {\n+            observers: Mutex::new(Vec::new()),\n+        }\n+    }\n+\n+    /// Register an observer.\n+    pub fn register_observer(&self, observer: Weak<dyn Observer>) {\n+        let mut observers = self.observers.lock();\n+        observers.push(observer);\n+    }\n+\n+    /// Unregister an observer.\n+    pub fn unregister_observer(&self, observer: Weak<dyn Observer>) {\n+        let mut observers = self.observers.lock();\n+        observers.retain(|e| !Weak::ptr_eq(&e, &observer));\n+    }\n+\n+    /// Notify events to all registered observers.\n+    pub fn notify_observers(&self, events: &Events) {\n+        let observers = self.observers.lock();\n+        for observer in observers.iter() {\n+            if let Some(observer) = observer.upgrade() {\n+                observer.on_events(events);\n+            }",
+          "body": "Let's fix the TODO in Occlum, which is to remove stale observers that cannot `upgrade`."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/vnode.rs",
+          "line": 86,
+          "diff_hunk": "@@ -59,15 +83,20 @@ impl Vnode {\n             return_errno!(Errno::EINVAL);\n         }\n         let inner = self.inner.write();\n-        let file_len = inner.inode.len();\n-        if offset + buf.len() > file_len {\n-            inner.page_cache.resize(offset + buf.len())?;\n+        match &inner.page_cache {",
+          "body": "To make the intent more clear, rewrite the logic as the following.\r\n\r\n```rust\r\nif Some(page_cache) = &inner.page_cache {\r\n    // Before overwriting any data on the disk, we need to flush the dirty pages\r\n    // within this range, if any, to the disk.\r\n    page_cache.flush_range((offset, offset + buf.len()));\r\n}\r\n```"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/events/observer.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,11 @@\n+use super::Events;\n+\n+/// An observer for events.\n+///\n+/// In a sense, event observers are just a fancy form of callback functions.\n+/// An observer's `on_events` methods are supposed to be called when\n+/// some events that are interesting to the observer happen.\n+pub trait Observer: Send + Sync + 'static {\n+    /// Notify the observer that some interesting events happen on the pollee.\n+    fn on_events(&self, events: &Events);",
+          "body": "I still believe the right choice is to make `Observer` and `Subject` take a generic event `E: Event`."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/dentry_cache.rs",
+          "line": 36,
+          "diff_hunk": "@@ -5,90 +5,87 @@ use spin::RwLockWriteGuard;\n \n use super::{InodeMode, InodeType, Metadata, Vnode, NAME_MAX};\n \n-pub struct Dentry {\n-    inner: RwLock<Dentry_>,\n-    vnode: Vnode,\n-}\n-\n-struct Dentry_ {\n-    name: String,\n-    this: Weak<Dentry>,\n-    parent: Option<Weak<Dentry>>,\n-    children: BTreeMap<String, Arc<Dentry>>,\n+lazy_static! {\n+    static ref DCACHE: RwLock<BTreeMap<DentryKey, Arc<Dentry>>> = RwLock::new(BTreeMap::new());\n }\n \n-impl Dentry_ {\n-    pub fn new(name: &str, parent: Option<Weak<Dentry>>) -> Self {\n-        Self {\n-            name: String::from(name),\n-            this: Weak::default(),\n-            parent,\n-            children: BTreeMap::new(),\n-        }\n-    }\n+/// The dentry cache to accelerate path lookup\n+pub struct Dentry {\n+    vnode: Vnode,\n+    name_and_parent: RwLock<(String, Option<Arc<Dentry>>)>,\n+    this: RwLock<Weak<Dentry>>,\n+    children: RwLock<Children>,\n }\n \n impl Dentry {\n     /// Create a new dentry cache with root inode\n     pub fn new_root(root_vnode: Vnode) -> Arc<Self> {\n-        let root = Self::new(\"/\", root_vnode, None);\n+        let root = Self::new(\"/\", None, root_vnode);\n+        DCACHE.write().insert(root.key(), root.clone());\n         root\n     }\n \n     /// Internal constructor\n-    fn new(name: &str, vnode: Vnode, parent: Option<Weak<Dentry>>) -> Arc<Self> {\n-        let dentry = {\n-            let inner = RwLock::new(Dentry_::new(name, parent));\n-            Arc::new(Self { inner, vnode })\n-        };\n-        dentry.inner.write().this = Arc::downgrade(&dentry);\n+    fn new(name: &str, parent: Option<Arc<Dentry>>, vnode: Vnode) -> Arc<Self> {\n+        let dentry = Arc::new(Self {\n+            vnode,\n+            name_and_parent: RwLock::new((String::from(name), parent)),\n+            this: RwLock::new(Weak::default()),\n+            children: RwLock::new(Children::new()),\n+        });\n+        *dentry.this.write() = Arc::downgrade(&dentry);",
+          "body": "Can `Arc::new_cyclic` be used to avoid wrapping `this: Weak<Dentry>` with `RwLock`?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/dentry_cache.rs",
+          "line": 45,
+          "diff_hunk": "@@ -5,90 +5,87 @@ use spin::RwLockWriteGuard;\n \n use super::{InodeMode, InodeType, Metadata, Vnode, NAME_MAX};\n \n-pub struct Dentry {\n-    inner: RwLock<Dentry_>,\n-    vnode: Vnode,\n-}\n-\n-struct Dentry_ {\n-    name: String,\n-    this: Weak<Dentry>,\n-    parent: Option<Weak<Dentry>>,\n-    children: BTreeMap<String, Arc<Dentry>>,\n+lazy_static! {\n+    static ref DCACHE: RwLock<BTreeMap<DentryKey, Arc<Dentry>>> = RwLock::new(BTreeMap::new());\n }\n \n-impl Dentry_ {\n-    pub fn new(name: &str, parent: Option<Weak<Dentry>>) -> Self {\n-        Self {\n-            name: String::from(name),\n-            this: Weak::default(),\n-            parent,\n-            children: BTreeMap::new(),\n-        }\n-    }\n+/// The dentry cache to accelerate path lookup\n+pub struct Dentry {\n+    vnode: Vnode,\n+    name_and_parent: RwLock<(String, Option<Arc<Dentry>>)>,\n+    this: RwLock<Weak<Dentry>>,\n+    children: RwLock<Children>,\n }\n \n impl Dentry {\n     /// Create a new dentry cache with root inode\n     pub fn new_root(root_vnode: Vnode) -> Arc<Self> {\n-        let root = Self::new(\"/\", root_vnode, None);\n+        let root = Self::new(\"/\", None, root_vnode);\n+        DCACHE.write().insert(root.key(), root.clone());\n         root\n     }\n \n     /// Internal constructor\n-    fn new(name: &str, vnode: Vnode, parent: Option<Weak<Dentry>>) -> Arc<Self> {\n-        let dentry = {\n-            let inner = RwLock::new(Dentry_::new(name, parent));\n-            Arc::new(Self { inner, vnode })\n-        };\n-        dentry.inner.write().this = Arc::downgrade(&dentry);\n+    fn new(name: &str, parent: Option<Arc<Dentry>>, vnode: Vnode) -> Arc<Self> {\n+        let dentry = Arc::new(Self {\n+            vnode,\n+            name_and_parent: RwLock::new((String::from(name), parent)),\n+            this: RwLock::new(Weak::default()),\n+            children: RwLock::new(Children::new()),\n+        });\n+        *dentry.this.write() = Arc::downgrade(&dentry);\n         dentry\n     }\n \n+    /// Get the name of Dentry.\n     pub fn name(&self) -> String {\n-        self.inner.read().name.clone()\n+        self.name_and_parent.read().0.clone()\n     }\n \n-    fn set_name(&self, name: &str) {\n-        self.inner.write().name = String::from(name);\n+    /// Get the parent dentry",
+          "body": "Add comments to explain when `None` is returned."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/direntry_list.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,74 @@\n+use crate::prelude::*;\n+\n+/// DirEntryList is used to store the entries of a directory.\n+/// It can guarantee that the index of one entry remains unchanged.\n+pub struct DirEntryList<T> {",
+          "body": "See my comments in the original PR for `DirEntryList`."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/file_table.rs",
+          "line": 100,
+          "diff_hunk": "@@ -59,16 +64,57 @@ impl FileTable {\n     }\n \n     pub fn insert_at(&mut self, fd: FileDescripter, item: FileHandle) -> Option<FileHandle> {\n-        self.table.insert(fd, item)\n+        let file = self.table.insert(fd, item);\n+        if file.is_some() {\n+            self.notify_close_fd_events(fd);\n+        }\n+        file\n     }\n \n     pub fn close_file(&mut self, fd: FileDescripter) -> Option<FileHandle> {\n-        self.table.remove(&fd)\n+        let file = self.table.remove(&fd);\n+        if file.is_some() {\n+            self.notify_close_fd_events(fd);\n+        }\n+        file\n     }\n \n     pub fn get_file(&self, fd: FileDescripter) -> Result<&FileHandle> {\n         self.table\n             .get(&fd)\n             .ok_or(Error::with_message(Errno::EBADF, \"fd not exits\"))\n     }\n+\n+    pub fn fds_and_files(&self) -> impl Iterator<Item = (&'_ FileDescripter, &'_ FileHandle)> {\n+        self.table.iter()\n+    }\n+\n+    pub fn register_observer(&self, observer: Weak<dyn Observer>) {\n+        self.subject.register_observer(observer);\n+    }\n+\n+    pub fn unregister_observer(&self, observer: Weak<dyn Observer>) {\n+        self.subject.unregister_observer(observer);\n+    }\n+\n+    fn notify_close_fd_events(&self, fd: FileDescripter) {",
+          "body": "Because there is just one such event, it should be called `notify_close_fd_event` (not `events`)."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/template/mod.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,59 @@\n+use crate::fs::utils::Metadata;\n+use crate::prelude::*;\n+\n+use super::ProcFS;\n+\n+pub use self::builder::ProcInodeBuilder;\n+pub use self::dir::{DirOps, ProcDir};\n+pub use self::file::FileOps;\n+pub use self::sym::SymOps;\n+\n+mod builder;\n+mod dir;\n+mod file;\n+mod sym;\n+\n+struct ProcInodeInfo {\n+    metadata: Metadata,\n+    fs: Weak<ProcFS>,\n+    is_volatile: bool,",
+          "body": "Now that the event notification mechanism is in place, is the volatile property still useful?"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:09:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/events/events.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,42 @@\n+use crate::fs::file_table::FileDescripter;\n+use crate::process::Pid;\n+\n+/// Interesting events.\n+pub enum Events {\n+    Io(IoEvents),\n+    Pid(PidEvents),\n+    Fd(FdEvents),\n+}\n+\n+bitflags::bitflags! {\n+    /// Linux-compatible I/O events.\n+    #[rustfmt::skip]\n+    pub struct IoEvents: u32 {",
+          "body": "There is `IoEvents` defined in fs, so I move it into this file"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:09:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/fs.rs",
+          "line": 45,
+          "diff_hunk": "@@ -36,10 +37,31 @@ impl SuperBlock {\n     }\n }\n \n+bitflags! {\n+    pub struct FsFlags: u32 {\n+        /// The inodes cannot be cached\n+        const UNCACHEABLE = 1 << 0;\n+        /// The inodes in dentry cache cannot be evicted.\n+        const PERSISTENT = 1 << 1;",
+          "body": "Good suggestion"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:09:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/fs.rs",
+          "line": 42,
+          "diff_hunk": "@@ -36,10 +37,31 @@ impl SuperBlock {\n     }\n }\n \n+bitflags! {\n+    pub struct FsFlags: u32 {\n+        /// The inodes cannot be cached",
+          "body": "Ok"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:09:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/fs.rs",
+          "line": 47,
+          "diff_hunk": "@@ -36,10 +37,31 @@ impl SuperBlock {\n     }\n }\n \n+bitflags! {\n+    pub struct FsFlags: u32 {\n+        /// The inodes cannot be cached\n+        const UNCACHEABLE = 1 << 0;\n+        /// The inodes in dentry cache cannot be evicted.\n+        const PERSISTENT = 1 << 1;\n+    }\n+}\n+\n+impl FsFlags {\n+    pub fn is_uncacheable(&self) -> bool {\n+        self.contains(Self::UNCACHEABLE)\n+    }\n+\n+    pub fn is_persistent(&self) -> bool {\n+        self.contains(Self::PERSISTENT)\n+    }",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:09:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/events/subject.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,38 @@\n+use crate::prelude::*;\n+\n+use super::{Events, Observer};\n+\n+/// A Subject notify interesting events to registered observers.\n+pub struct Subject {\n+    observers: Mutex<Vec<Weak<dyn Observer>>>,\n+}\n+\n+impl Subject {\n+    pub fn new() -> Self {\n+        Self {\n+            observers: Mutex::new(Vec::new()),\n+        }\n+    }\n+\n+    /// Register an observer.\n+    pub fn register_observer(&self, observer: Weak<dyn Observer>) {\n+        let mut observers = self.observers.lock();\n+        observers.push(observer);\n+    }\n+\n+    /// Unregister an observer.\n+    pub fn unregister_observer(&self, observer: Weak<dyn Observer>) {\n+        let mut observers = self.observers.lock();\n+        observers.retain(|e| !Weak::ptr_eq(&e, &observer));\n+    }\n+\n+    /// Notify events to all registered observers.\n+    pub fn notify_observers(&self, events: &Events) {\n+        let observers = self.observers.lock();\n+        for observer in observers.iter() {\n+            if let Some(observer) = observer.upgrade() {\n+                observer.on_events(events);\n+            }",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:10:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/vnode.rs",
+          "line": 86,
+          "diff_hunk": "@@ -59,15 +83,20 @@ impl Vnode {\n             return_errno!(Errno::EINVAL);\n         }\n         let inner = self.inner.write();\n-        let file_len = inner.inode.len();\n-        if offset + buf.len() > file_len {\n-            inner.page_cache.resize(offset + buf.len())?;\n+        match &inner.page_cache {",
+          "body": "Good suggestion"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:10:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/dentry_cache.rs",
+          "line": 36,
+          "diff_hunk": "@@ -5,90 +5,87 @@ use spin::RwLockWriteGuard;\n \n use super::{InodeMode, InodeType, Metadata, Vnode, NAME_MAX};\n \n-pub struct Dentry {\n-    inner: RwLock<Dentry_>,\n-    vnode: Vnode,\n-}\n-\n-struct Dentry_ {\n-    name: String,\n-    this: Weak<Dentry>,\n-    parent: Option<Weak<Dentry>>,\n-    children: BTreeMap<String, Arc<Dentry>>,\n+lazy_static! {\n+    static ref DCACHE: RwLock<BTreeMap<DentryKey, Arc<Dentry>>> = RwLock::new(BTreeMap::new());\n }\n \n-impl Dentry_ {\n-    pub fn new(name: &str, parent: Option<Weak<Dentry>>) -> Self {\n-        Self {\n-            name: String::from(name),\n-            this: Weak::default(),\n-            parent,\n-            children: BTreeMap::new(),\n-        }\n-    }\n+/// The dentry cache to accelerate path lookup\n+pub struct Dentry {\n+    vnode: Vnode,\n+    name_and_parent: RwLock<(String, Option<Arc<Dentry>>)>,\n+    this: RwLock<Weak<Dentry>>,\n+    children: RwLock<Children>,\n }\n \n impl Dentry {\n     /// Create a new dentry cache with root inode\n     pub fn new_root(root_vnode: Vnode) -> Arc<Self> {\n-        let root = Self::new(\"/\", root_vnode, None);\n+        let root = Self::new(\"/\", None, root_vnode);\n+        DCACHE.write().insert(root.key(), root.clone());\n         root\n     }\n \n     /// Internal constructor\n-    fn new(name: &str, vnode: Vnode, parent: Option<Weak<Dentry>>) -> Arc<Self> {\n-        let dentry = {\n-            let inner = RwLock::new(Dentry_::new(name, parent));\n-            Arc::new(Self { inner, vnode })\n-        };\n-        dentry.inner.write().this = Arc::downgrade(&dentry);\n+    fn new(name: &str, parent: Option<Arc<Dentry>>, vnode: Vnode) -> Arc<Self> {\n+        let dentry = Arc::new(Self {\n+            vnode,\n+            name_and_parent: RwLock::new((String::from(name), parent)),\n+            this: RwLock::new(Weak::default()),\n+            children: RwLock::new(Children::new()),\n+        });\n+        *dentry.this.write() = Arc::downgrade(&dentry);",
+          "body": "Yes, it is simpler than current implementation"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:17:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/dentry_cache.rs",
+          "line": 45,
+          "diff_hunk": "@@ -5,90 +5,87 @@ use spin::RwLockWriteGuard;\n \n use super::{InodeMode, InodeType, Metadata, Vnode, NAME_MAX};\n \n-pub struct Dentry {\n-    inner: RwLock<Dentry_>,\n-    vnode: Vnode,\n-}\n-\n-struct Dentry_ {\n-    name: String,\n-    this: Weak<Dentry>,\n-    parent: Option<Weak<Dentry>>,\n-    children: BTreeMap<String, Arc<Dentry>>,\n+lazy_static! {\n+    static ref DCACHE: RwLock<BTreeMap<DentryKey, Arc<Dentry>>> = RwLock::new(BTreeMap::new());\n }\n \n-impl Dentry_ {\n-    pub fn new(name: &str, parent: Option<Weak<Dentry>>) -> Self {\n-        Self {\n-            name: String::from(name),\n-            this: Weak::default(),\n-            parent,\n-            children: BTreeMap::new(),\n-        }\n-    }\n+/// The dentry cache to accelerate path lookup\n+pub struct Dentry {\n+    vnode: Vnode,\n+    name_and_parent: RwLock<(String, Option<Arc<Dentry>>)>,\n+    this: RwLock<Weak<Dentry>>,\n+    children: RwLock<Children>,\n }\n \n impl Dentry {\n     /// Create a new dentry cache with root inode\n     pub fn new_root(root_vnode: Vnode) -> Arc<Self> {\n-        let root = Self::new(\"/\", root_vnode, None);\n+        let root = Self::new(\"/\", None, root_vnode);\n+        DCACHE.write().insert(root.key(), root.clone());\n         root\n     }\n \n     /// Internal constructor\n-    fn new(name: &str, vnode: Vnode, parent: Option<Weak<Dentry>>) -> Arc<Self> {\n-        let dentry = {\n-            let inner = RwLock::new(Dentry_::new(name, parent));\n-            Arc::new(Self { inner, vnode })\n-        };\n-        dentry.inner.write().this = Arc::downgrade(&dentry);\n+    fn new(name: &str, parent: Option<Arc<Dentry>>, vnode: Vnode) -> Arc<Self> {\n+        let dentry = Arc::new(Self {\n+            vnode,\n+            name_and_parent: RwLock::new((String::from(name), parent)),\n+            this: RwLock::new(Weak::default()),\n+            children: RwLock::new(Children::new()),\n+        });\n+        *dentry.this.write() = Arc::downgrade(&dentry);\n         dentry\n     }\n \n+    /// Get the name of Dentry.\n     pub fn name(&self) -> String {\n-        self.inner.read().name.clone()\n+        self.name_and_parent.read().0.clone()\n     }\n \n-    fn set_name(&self, name: &str) {\n-        self.inner.write().name = String::from(name);\n+    /// Get the parent dentry",
+          "body": "Yes"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:17:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/direntry_list.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,74 @@\n+use crate::prelude::*;\n+\n+/// DirEntryList is used to store the entries of a directory.\n+/// It can guarantee that the index of one entry remains unchanged.\n+pub struct DirEntryList<T> {",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:17:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/file_table.rs",
+          "line": 100,
+          "diff_hunk": "@@ -59,16 +64,57 @@ impl FileTable {\n     }\n \n     pub fn insert_at(&mut self, fd: FileDescripter, item: FileHandle) -> Option<FileHandle> {\n-        self.table.insert(fd, item)\n+        let file = self.table.insert(fd, item);\n+        if file.is_some() {\n+            self.notify_close_fd_events(fd);\n+        }\n+        file\n     }\n \n     pub fn close_file(&mut self, fd: FileDescripter) -> Option<FileHandle> {\n-        self.table.remove(&fd)\n+        let file = self.table.remove(&fd);\n+        if file.is_some() {\n+            self.notify_close_fd_events(fd);\n+        }\n+        file\n     }\n \n     pub fn get_file(&self, fd: FileDescripter) -> Result<&FileHandle> {\n         self.table\n             .get(&fd)\n             .ok_or(Error::with_message(Errno::EBADF, \"fd not exits\"))\n     }\n+\n+    pub fn fds_and_files(&self) -> impl Iterator<Item = (&'_ FileDescripter, &'_ FileHandle)> {\n+        self.table.iter()\n+    }\n+\n+    pub fn register_observer(&self, observer: Weak<dyn Observer>) {\n+        self.subject.register_observer(observer);\n+    }\n+\n+    pub fn unregister_observer(&self, observer: Weak<dyn Observer>) {\n+        self.subject.unregister_observer(observer);\n+    }\n+\n+    fn notify_close_fd_events(&self, fd: FileDescripter) {",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:18:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/file_table.rs",
+          "line": 74,
+          "diff_hunk": "@@ -59,16 +61,37 @@ impl FileTable {\n     }\n \n     pub fn insert_at(&mut self, fd: FileDescripter, item: FileHandle) -> Option<FileHandle> {\n-        self.table.insert(fd, item)\n+        let file = self.table.insert(fd, item);\n+        if file.is_some() {\n+            remove_procfs_dentry(fd);\n+        }\n+        file\n     }\n \n     pub fn close_file(&mut self, fd: FileDescripter) -> Option<FileHandle> {\n-        self.table.remove(&fd)\n+        let file = self.table.remove(&fd);\n+        if file.is_some() {\n+            remove_procfs_dentry(fd);",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:18:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/dentry_cache.rs",
+          "line": 63,
+          "diff_hunk": "@@ -57,12 +59,14 @@ impl Dentry {\n         self.inner.read().this.upgrade().unwrap()\n     }\n \n-    pub fn parent(&self) -> Option<Arc<Dentry>> {\n-        self.inner\n-            .read()\n-            .parent\n-            .as_ref()\n-            .map(|p| p.upgrade().unwrap())\n+    /// Try to get the parent, it may fail if parent has been deleted.\n+    pub fn parent(&self) -> Result<Option<Arc<Dentry>>> {",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:21:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 86,
+          "diff_hunk": "@@ -0,0 +1,108 @@\n+use alloc::string::{String, ToString};\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::fs::utils::{FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, Pid};\n+\n+use self::pid::PidInode;\n+use self::self_::SelfInode;\n+use self::template::{DirOps, ProcDir, ProcInodeBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// The value is arbitrarily chosen, and it should not be zero.\n+const PROC_ROOT_INO: usize = 0x3210_a9be;\n+/// Block size\n+const BLOCK_SIZE: usize = 1024;\n+\n+pub struct ProcFS {\n+    sb: RwLock<SuperBlock>,\n+    root: RwLock<Option<Arc<dyn Inode>>>,\n+    inode_allocator: AtomicUsize,\n+}\n+\n+impl ProcFS {\n+    pub fn new() -> Result<Arc<Self>> {\n+        let procfs = {\n+            let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX);\n+            Arc::new(Self {\n+                sb: RwLock::new(sb),\n+                root: RwLock::new(None),\n+                inode_allocator: AtomicUsize::new(PROC_ROOT_INO),\n+            })\n+        };\n+\n+        let root = RootInode::new(Arc::downgrade(&procfs))?;\n+        *procfs.root.write() = Some(root);\n+        Ok(procfs)\n+    }\n+\n+    pub(in crate::fs::procfs) fn alloc_id(&self) -> usize {\n+        let next_id = self.inode_allocator.fetch_add(1, Ordering::SeqCst);\n+        self.sb.write().files += 1;\n+        next_id\n+    }\n+}\n+\n+impl FileSystem for ProcFS {\n+    fn sync(&self) -> Result<()> {\n+        Ok(())\n+    }\n+\n+    fn root_inode(&self) -> Arc<dyn Inode> {\n+        self.root.read().as_ref().unwrap().clone()\n+    }\n+\n+    fn sb(&self) -> SuperBlock {\n+        self.sb.read().clone()\n+    }\n+\n+    fn flags(&self) -> FsFlags {\n+        FsFlags::UNCACHEABLE\n+    }\n+}\n+\n+struct RootInode;\n+\n+impl RootInode {\n+    pub fn new(fs: Weak<ProcFS>) -> Result<Arc<dyn Inode>> {\n+        ProcInodeBuilder::new().dir(Arc::new(Self)).fs(fs).build()\n+    }\n+}\n+\n+impl DirOps for RootInode {\n+    fn lookup_child(&self, this_ptr: Weak<ProcDir>, name: &str) -> Result<Arc<dyn Inode>> {\n+        let child = if name == \"self\" {\n+            SelfInode::new(this_ptr.clone())",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:21:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/pid/fd.rs",
+          "line": 32,
+          "diff_hunk": "@@ -0,0 +1,69 @@\n+use super::*;\n+use crate::fs::file_handle::FileHandle;\n+use crate::fs::file_table::FileDescripter;\n+\n+pub struct FdInode(Arc<Process>);\n+\n+impl FdInode {\n+    pub fn new(process_ref: Arc<Process>, parent: Weak<ProcDir>) -> Arc<dyn Inode> {\n+        ProcInodeBuilder::new()\n+            .dir(Arc::new(Self(process_ref)))\n+            .parent(parent)\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl DirOps for FdInode {\n+    fn lookup_child(&self, this_ptr: Weak<ProcDir>, name: &str) -> Result<Arc<dyn Inode>> {\n+        let file = {\n+            let fd = name\n+                .parse::<FileDescripter>()\n+                .map_err(|_| Error::new(Errno::ENOENT))?;\n+            let file_table = self.0.file_table().lock();\n+            file_table\n+                .get_file(fd)\n+                .map_err(|_| Error::new(Errno::ENOENT))?\n+                .clone()\n+        };\n+        Ok(FileInode::new(file, this_ptr.clone()))\n+    }\n+\n+    fn children(&self, this_ptr: Weak<ProcDir>) -> BTreeMap<String, Arc<dyn Inode>> {",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-30T07:53:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/template/mod.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,59 @@\n+use crate::fs::utils::Metadata;\n+use crate::prelude::*;\n+\n+use super::ProcFS;\n+\n+pub use self::builder::ProcInodeBuilder;\n+pub use self::dir::{DirOps, ProcDir};\n+pub use self::file::FileOps;\n+pub use self::sym::SymOps;\n+\n+mod builder;\n+mod dir;\n+mod file;\n+mod sym;\n+\n+struct ProcInodeInfo {\n+    metadata: Metadata,\n+    fs: Weak<ProcFS>,\n+    is_volatile: bool,",
+          "body": "the event notification is used in procfs's cached inodes eviction, and the volatile attribute tells the dentry cache that should not cache it. "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-02T09:04:30Z",
+      "body": "Bravos! I think this PR is good enough to be merged. I raised a few minor issues. After fixing them, we should be good to go.",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/vnode.rs",
+          "line": 95,
+          "diff_hunk": "@@ -59,14 +89,11 @@ impl Vnode {\n             return_errno!(Errno::EINVAL);\n         }\n         let inner = self.inner.write();\n-        let file_len = inner.inode.len();\n-        if offset + buf.len() > file_len {\n-            inner.page_cache.resize(offset + buf.len())?;\n+        if let Some(page_cache) = &inner.page_cache {\n+            // Before overwriting any data on the disk, we need to flush the dirty pages\n+            // within this range, if any, to the disk.\n+            page_cache.flush_range(offset..offset + buf.len());",
+          "body": "Flushing is helpful to ensure that the most up-to-date data is persisted. But that is not enough. Now that the most up-to-date data is on the disk, the page cache for this range must be _invalidated_. So we should call a function named `evict_range`.\r\n\r\n```rust\r\nimpl PageCache {\r\n    /// Evict the data within a specified range from the page cache and persist them to the disk.\r\n    pub fn evict_range(&self, range: Range<usize>) {\r\n        // TODO: implement this method\r\n    }\r\n}\r\n```\r\n\r\nIn the way, future reads would be directed to the disk instead of the page cache."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,129 @@\n+use alloc::string::{String, ToString};\n+use core::any::Any;\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::events::Observer;\n+use crate::fs::utils::{DirEntryVecExt, FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, process_table::PidEvent, Pid};\n+\n+use self::pid::PidDirOps;\n+use self::self_::SelfSymOps;\n+use self::template::{DirOps, ProcDir, ProcDirBuilder, ProcSymBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number.\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// Root Inode ID.\n+const PROC_ROOT_INO: usize = 1;\n+/// Block size.\n+const BLOCK_SIZE: usize = 1024;\n+\n+pub struct ProcFS {\n+    sb: RwLock<SuperBlock>,\n+    root: RwLock<Option<Arc<dyn Inode>>>,\n+    inode_allocator: AtomicUsize,\n+}\n+\n+impl ProcFS {\n+    pub fn new() -> Arc<Self> {\n+        let procfs = {\n+            let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX);\n+            Arc::new(Self {\n+                sb: RwLock::new(sb),\n+                root: RwLock::new(None),\n+                inode_allocator: AtomicUsize::new(PROC_ROOT_INO),\n+            })\n+        };\n+\n+        let root = RootDirOps::new_inode(Arc::downgrade(&procfs));\n+        *procfs.root.write() = Some(root);\n+        procfs",
+          "body": "Using `Arc::new_cyclic` can simply the code.\r\n\r\n```rust\r\npub struct ProcFs {\r\n    sb: RwLock<SuperBlock>,\r\n    root: Arc<dyn Inode>,\r\n    inode_allocator: AtomicUsize,    \r\n}\r\n\r\nimpl ProcFS {\r\n    pub fn new() -> Arc<Self> {\r\n        Arc::new_cyclic(|weak_procfs| {\r\n            let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX);\r\n            let root = RootDirOps::new_inode(weak_procfs.clone());\r\n            Self {\r\n                sb: RwLock::new(sb),\r\n                root,\r\n                inode_allocator: AtomicUsize::new(PROC_ROOT_INO),\r\n            } \r\n        })\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 49,
+          "diff_hunk": "@@ -0,0 +1,129 @@\n+use alloc::string::{String, ToString};\n+use core::any::Any;\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::events::Observer;\n+use crate::fs::utils::{DirEntryVecExt, FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, process_table::PidEvent, Pid};\n+\n+use self::pid::PidDirOps;\n+use self::self_::SelfSymOps;\n+use self::template::{DirOps, ProcDir, ProcDirBuilder, ProcSymBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number.\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// Root Inode ID.\n+const PROC_ROOT_INO: usize = 1;\n+/// Block size.\n+const BLOCK_SIZE: usize = 1024;\n+\n+pub struct ProcFS {\n+    sb: RwLock<SuperBlock>,\n+    root: RwLock<Option<Arc<dyn Inode>>>,\n+    inode_allocator: AtomicUsize,\n+}\n+\n+impl ProcFS {\n+    pub fn new() -> Arc<Self> {\n+        let procfs = {\n+            let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX);\n+            Arc::new(Self {\n+                sb: RwLock::new(sb),\n+                root: RwLock::new(None),\n+                inode_allocator: AtomicUsize::new(PROC_ROOT_INO),\n+            })\n+        };\n+\n+        let root = RootDirOps::new_inode(Arc::downgrade(&procfs));\n+        *procfs.root.write() = Some(root);\n+        procfs\n+    }\n+\n+    pub(in crate::fs::procfs) fn alloc_id(&self) -> usize {\n+        let next_id = self.inode_allocator.fetch_add(1, Ordering::SeqCst);\n+        self.sb.write().files += 1;",
+          "body": "So the file count is inaccurate as it never decreases. If the file count is to be reported, it must be done accurately. Otherwise, we can choose to not report file count (at least for now). I think having a (small) missing feature is better than having a bug."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/template/dir.rs",
+          "line": 135,
+          "diff_hunk": "@@ -0,0 +1,225 @@\n+use alloc::string::String;\n+use core::any::Any;\n+use core::time::Duration;\n+use jinux_frame::vm::VmFrame;\n+\n+use crate::fs::utils::{\n+    DirEntryVec, DirentVisitor, FileSystem, Inode, InodeMode, InodeType, IoctlCmd, Metadata,\n+};\n+use crate::prelude::*;\n+\n+use super::{ProcFS, ProcInodeInfo};\n+\n+pub struct ProcDir<D: DirOps> {\n+    inner: D,\n+    this: Weak<ProcDir<D>>,\n+    parent: Option<Weak<dyn Inode>>,\n+    cached_children: RwLock<DirEntryVec<(String, Arc<dyn Inode>)>>,\n+    info: ProcInodeInfo,\n+}\n+\n+impl<D: DirOps> ProcDir<D> {\n+    pub fn new(\n+        dir: D,\n+        fs: Arc<dyn FileSystem>,\n+        parent: Option<Weak<dyn Inode>>,\n+        is_volatile: bool,\n+    ) -> Arc<Self> {\n+        let info = {\n+            let procfs = fs.downcast_ref::<ProcFS>().unwrap();\n+            let metadata = Metadata::new_dir(\n+                procfs.alloc_id(),\n+                InodeMode::from_bits_truncate(0o555),\n+                &fs.sb(),\n+            );\n+            ProcInodeInfo::new(metadata, Arc::downgrade(&fs), is_volatile)\n+        };\n+        Arc::new_cyclic(|weak_self| Self {\n+            inner: dir,\n+            this: weak_self.clone(),\n+            parent,\n+            cached_children: RwLock::new(DirEntryVec::new()),\n+            info,\n+        })\n+    }\n+\n+    pub fn this(&self) -> Arc<ProcDir<D>> {\n+        self.this.upgrade().unwrap()\n+    }\n+\n+    pub fn parent(&self) -> Option<Arc<dyn Inode>> {\n+        self.parent.as_ref().and_then(|p| p.upgrade())\n+    }\n+\n+    pub fn cached_children(&self) -> &RwLock<DirEntryVec<(String, Arc<dyn Inode>)>> {\n+        &self.cached_children\n+    }\n+}\n+\n+impl<D: DirOps + 'static> Inode for ProcDir<D> {\n+    fn len(&self) -> usize {\n+        self.info.metadata().size\n+    }\n+\n+    fn resize(&self, _new_size: usize) {}\n+\n+    fn metadata(&self) -> Metadata {\n+        self.info.metadata().clone()\n+    }\n+\n+    fn atime(&self) -> Duration {\n+        self.info.metadata().atime\n+    }\n+\n+    fn set_atime(&self, _time: Duration) {}\n+\n+    fn mtime(&self) -> Duration {\n+        self.info.metadata().mtime\n+    }\n+\n+    fn set_mtime(&self, _time: Duration) {}\n+\n+    fn read_page(&self, _idx: usize, _frame: &VmFrame) -> Result<()> {\n+        Err(Error::new(Errno::EISDIR))\n+    }\n+\n+    fn write_page(&self, _idx: usize, _frame: &VmFrame) -> Result<()> {\n+        Err(Error::new(Errno::EISDIR))\n+    }\n+\n+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {\n+        Err(Error::new(Errno::EISDIR))\n+    }\n+\n+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {\n+        Err(Error::new(Errno::EISDIR))\n+    }\n+\n+    fn mknod(&self, _name: &str, _type_: InodeType, _mode: InodeMode) -> Result<Arc<dyn Inode>> {\n+        Err(Error::new(Errno::EPERM))\n+    }\n+\n+    fn readdir_at(&self, mut offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {\n+        let try_readdir = |offset: &mut usize, visitor: &mut dyn DirentVisitor| -> Result<()> {\n+            // Read the two special entries.\n+            if *offset == 0 {\n+                let this_inode = self.this();\n+                visitor.visit(\n+                    \".\",\n+                    this_inode.info.metadata().ino as u64,\n+                    this_inode.info.metadata().type_,\n+                    *offset,\n+                )?;\n+                *offset += 1;\n+            }\n+            if *offset == 1 {\n+                let parent_inode = self.parent().unwrap_or(self.this());\n+                visitor.visit(\n+                    \"..\",\n+                    parent_inode.metadata().ino as u64,\n+                    parent_inode.metadata().type_,\n+                    *offset,\n+                )?;\n+                *offset += 1;\n+            }\n+\n+            // Read the normal child entries.\n+            self.inner.populate_children(self.this.clone());\n+            let cached_children = self.cached_children.read();\n+            for (idx, (name, child)) in cached_children\n+                .enumerate()\n+                .map(|(idx, (name, child))| (idx + 2, (name, child)))\n+            {\n+                if idx < *offset {\n+                    continue;\n+                }",
+          "body": "Better call `skip` when generating the iterator? And consider using `for_each` instead using a loop to make the code look better."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/inode.rs",
+          "line": 202,
+          "diff_hunk": "@@ -199,6 +199,10 @@ pub trait Inode: Any + Sync + Send {\n \n     fn fs(&self) -> Arc<dyn FileSystem>;\n \n+    fn is_volatile(&self) -> bool {",
+          "body": "It is important that this exact semantic of this new property is described.\r\n\r\nSince this property only matters when deciding whether the dentry for an inode should be inserted into dcache, I think a more obvious name would be `no_dcache`, which is more specific and precise than the word volatile.\r\n\r\n```rust\r\npub trait Inode {\r\n    /// Returns whether a VFS dentry for this inode should be put into the dentry cache.\r\n    ///\r\n    /// The dentry cache in the VFS layer can accelerate the lookup of inodes. So usually,\r\n    /// it is preferable to use the dentry cache. And thus, the default return value of this method\r\n    /// is `true`.\r\n    ///\r\n    /// But this caching can raise consistency issues in certain use cases. Specifically, the dentry\r\n    /// cache works on the assumption that all FS operations go through the dentry layer first.\r\n    /// This is why the dentry cache can reflect the up-to-date FS state. Yet, this assumption\r\n    /// may be broken. For example, an inode in procfs (say, `/proc/1/fd/2`) can \"disappear\" without\r\n    /// notice from the perspective of the dentry cache. So for such inodes, they are incompatible \r\n    /// with the dentry cache. And this method returns `false`.\r\n    ///\r\n    /// Note that if any ancestor directory of an inode has this method returns `false`, then \r\n    /// this inode would not be cached by the dentry cache, even when the method of this\r\n    /// inode returns `true`.\r\n    fn is_dentry_cachable(&self) -> bool {\r\n        true\r\n    }\r\n}\r\n```\r\n\r\nIf inodes need more boolean properties in the future, we can introduce a flag type for inodes."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/template/builder.rs",
+          "line": 163,
+          "diff_hunk": "@@ -0,0 +1,172 @@\n+use crate::fs::utils::{FileSystem, Inode};\n+use crate::prelude::*;\n+\n+use super::{\n+    dir::{DirOps, ProcDir},\n+    file::{FileOps, ProcFile},\n+    sym::{ProcSym, SymOps},\n+};\n+\n+pub struct ProcDirBuilder<O: DirOps> {\n+    // Mandatory field\n+    dir: O,\n+    // Optional fields\n+    optional_builder: Option<OptionalBuilder>,\n+}\n+\n+impl<O: DirOps> ProcDirBuilder<O> {\n+    pub fn new(dir: O) -> Self {\n+        let optional_builder: OptionalBuilder = Default::default();\n+        Self {\n+            dir,\n+            optional_builder: Some(optional_builder),\n+        }\n+    }\n+\n+    pub fn parent(self, parent: Weak<dyn Inode>) -> Self {\n+        self.optional_builder(|ob| ob.parent(parent))\n+    }\n+\n+    pub fn fs(self, fs: Arc<dyn FileSystem>) -> Self {\n+        self.optional_builder(|ob| ob.fs(fs))\n+    }\n+\n+    pub fn volatile(self) -> Self {\n+        self.optional_builder(|ob| ob.volatile())\n+    }\n+\n+    pub fn build(mut self) -> Result<Arc<ProcDir<O>>> {\n+        let (fs, parent, is_volatile) = self.optional_builder.take().unwrap().build()?;\n+        Ok(ProcDir::new(self.dir, fs, parent, is_volatile))\n+    }\n+\n+    fn optional_builder<F>(mut self, f: F) -> Self\n+    where\n+        F: FnOnce(OptionalBuilder) -> OptionalBuilder,\n+    {\n+        let optional_builder = self.optional_builder.take().unwrap();\n+        self.optional_builder = Some(f(optional_builder));\n+        self\n+    }\n+}\n+\n+pub struct ProcFileBuilder<O: FileOps> {\n+    // Mandatory field\n+    file: O,\n+    // Optional fields\n+    optional_builder: Option<OptionalBuilder>,\n+}\n+\n+impl<O: FileOps> ProcFileBuilder<O> {\n+    pub fn new(file: O) -> Self {\n+        let optional_builder: OptionalBuilder = Default::default();\n+        Self {\n+            file,\n+            optional_builder: Some(optional_builder),\n+        }\n+    }\n+\n+    pub fn parent(self, parent: Weak<dyn Inode>) -> Self {\n+        self.optional_builder(|ob| ob.parent(parent))\n+    }\n+\n+    pub fn volatile(self) -> Self {\n+        self.optional_builder(|ob| ob.volatile())\n+    }\n+\n+    pub fn build(mut self) -> Result<Arc<ProcFile<O>>> {\n+        let (fs, _, is_volatile) = self.optional_builder.take().unwrap().build()?;\n+        Ok(ProcFile::new(self.file, fs, is_volatile))\n+    }\n+\n+    fn optional_builder<F>(mut self, f: F) -> Self\n+    where\n+        F: FnOnce(OptionalBuilder) -> OptionalBuilder,\n+    {\n+        let optional_builder = self.optional_builder.take().unwrap();\n+        self.optional_builder = Some(f(optional_builder));\n+        self\n+    }\n+}\n+\n+pub struct ProcSymBuilder<O: SymOps> {\n+    // Mandatory field\n+    sym: O,\n+    // Optional fields\n+    optional_builder: Option<OptionalBuilder>,\n+}\n+\n+impl<O: SymOps> ProcSymBuilder<O> {\n+    pub fn new(sym: O) -> Self {\n+        let optional_builder: OptionalBuilder = Default::default();\n+        Self {\n+            sym,\n+            optional_builder: Some(optional_builder),\n+        }\n+    }\n+\n+    pub fn parent(self, parent: Weak<dyn Inode>) -> Self {\n+        self.optional_builder(|ob| ob.parent(parent))\n+    }\n+\n+    pub fn volatile(self) -> Self {\n+        self.optional_builder(|ob| ob.volatile())\n+    }\n+\n+    pub fn build(mut self) -> Result<Arc<ProcSym<O>>> {\n+        let (fs, _, is_volatile) = self.optional_builder.take().unwrap().build()?;\n+        Ok(ProcSym::new(self.sym, fs, is_volatile))\n+    }\n+\n+    fn optional_builder<F>(mut self, f: F) -> Self\n+    where\n+        F: FnOnce(OptionalBuilder) -> OptionalBuilder,\n+    {\n+        let optional_builder = self.optional_builder.take().unwrap();\n+        self.optional_builder = Some(f(optional_builder));\n+        self\n+    }\n+}\n+\n+#[derive(Default)]\n+struct OptionalBuilder {\n+    parent: Option<Weak<dyn Inode>>,\n+    fs: Option<Arc<dyn FileSystem>>,\n+    is_volatile: bool,\n+}\n+\n+impl OptionalBuilder {\n+    pub fn parent(mut self, parent: Weak<dyn Inode>) -> Self {\n+        self.parent = Some(parent);\n+        self\n+    }\n+\n+    pub fn fs(mut self, fs: Arc<dyn FileSystem>) -> Self {\n+        self.fs = Some(fs);\n+        self\n+    }\n+\n+    pub fn volatile(mut self) -> Self {\n+        self.is_volatile = true;\n+        self\n+    }\n+\n+    pub fn build(self) -> Result<(Arc<dyn FileSystem>, Option<Weak<dyn Inode>>, bool)> {\n+        if self.parent.is_none() && self.fs.is_none() {\n+            return_errno_with_message!(Errno::EINVAL, \"must have parent or fs\");\n+        }\n+        let fs = self\n+            .fs\n+            .unwrap_or_else(|| self.parent.as_ref().unwrap().upgrade().unwrap().fs());\n+        let is_volatile = {",
+          "body": "Emphasize that the volatile property is inherited."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/pid/mod.rs",
+          "line": 24,
+          "diff_hunk": "@@ -0,0 +1,71 @@\n+use crate::events::Observer;\n+use crate::fs::file_table::FdEvents;\n+use crate::fs::utils::{DirEntryVecExt, Inode};\n+use crate::prelude::*;\n+use crate::process::Process;\n+\n+use self::comm::CommFileOps;\n+use self::exe::ExeSymOps;\n+use self::fd::FdDirOps;\n+use super::template::{\n+    DirOps, FileOps, ProcDir, ProcDirBuilder, ProcFileBuilder, ProcSymBuilder, SymOps,\n+};\n+\n+mod comm;\n+mod exe;\n+mod fd;\n+\n+/// Represents the inode at `/proc/[pid]`.\n+pub struct PidDirOps(Arc<Process>);\n+\n+impl PidDirOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        let pid_inode = ProcDirBuilder::new(Self(process_ref.clone()))\n+            .parent(parent)",
+          "body": "Good to explain why pid directories must be volatile."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T03:18:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/vnode.rs",
+          "line": 95,
+          "diff_hunk": "@@ -59,14 +89,11 @@ impl Vnode {\n             return_errno!(Errno::EINVAL);\n         }\n         let inner = self.inner.write();\n-        let file_len = inner.inode.len();\n-        if offset + buf.len() > file_len {\n-            inner.page_cache.resize(offset + buf.len())?;\n+        if let Some(page_cache) = &inner.page_cache {\n+            // Before overwriting any data on the disk, we need to flush the dirty pages\n+            // within this range, if any, to the disk.\n+            page_cache.flush_range(offset..offset + buf.len());",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T03:18:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,129 @@\n+use alloc::string::{String, ToString};\n+use core::any::Any;\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::events::Observer;\n+use crate::fs::utils::{DirEntryVecExt, FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, process_table::PidEvent, Pid};\n+\n+use self::pid::PidDirOps;\n+use self::self_::SelfSymOps;\n+use self::template::{DirOps, ProcDir, ProcDirBuilder, ProcSymBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number.\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// Root Inode ID.\n+const PROC_ROOT_INO: usize = 1;\n+/// Block size.\n+const BLOCK_SIZE: usize = 1024;\n+\n+pub struct ProcFS {\n+    sb: RwLock<SuperBlock>,\n+    root: RwLock<Option<Arc<dyn Inode>>>,\n+    inode_allocator: AtomicUsize,\n+}\n+\n+impl ProcFS {\n+    pub fn new() -> Arc<Self> {\n+        let procfs = {\n+            let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX);\n+            Arc::new(Self {\n+                sb: RwLock::new(sb),\n+                root: RwLock::new(None),\n+                inode_allocator: AtomicUsize::new(PROC_ROOT_INO),\n+            })\n+        };\n+\n+        let root = RootDirOps::new_inode(Arc::downgrade(&procfs));\n+        *procfs.root.write() = Some(root);\n+        procfs",
+          "body": "Good suggestion, I am not very familiar with such usage of `Arc::new_cyclic`"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T03:19:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 49,
+          "diff_hunk": "@@ -0,0 +1,129 @@\n+use alloc::string::{String, ToString};\n+use core::any::Any;\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::events::Observer;\n+use crate::fs::utils::{DirEntryVecExt, FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, process_table::PidEvent, Pid};\n+\n+use self::pid::PidDirOps;\n+use self::self_::SelfSymOps;\n+use self::template::{DirOps, ProcDir, ProcDirBuilder, ProcSymBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number.\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// Root Inode ID.\n+const PROC_ROOT_INO: usize = 1;\n+/// Block size.\n+const BLOCK_SIZE: usize = 1024;\n+\n+pub struct ProcFS {\n+    sb: RwLock<SuperBlock>,\n+    root: RwLock<Option<Arc<dyn Inode>>>,\n+    inode_allocator: AtomicUsize,\n+}\n+\n+impl ProcFS {\n+    pub fn new() -> Arc<Self> {\n+        let procfs = {\n+            let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX);\n+            Arc::new(Self {\n+                sb: RwLock::new(sb),\n+                root: RwLock::new(None),\n+                inode_allocator: AtomicUsize::new(PROC_ROOT_INO),\n+            })\n+        };\n+\n+        let root = RootDirOps::new_inode(Arc::downgrade(&procfs));\n+        *procfs.root.write() = Some(root);\n+        procfs\n+    }\n+\n+    pub(in crate::fs::procfs) fn alloc_id(&self) -> usize {\n+        let next_id = self.inode_allocator.fetch_add(1, Ordering::SeqCst);\n+        self.sb.write().files += 1;",
+          "body": "Yes, the count of `files` seems to be buggy"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T03:21:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/template/dir.rs",
+          "line": 135,
+          "diff_hunk": "@@ -0,0 +1,225 @@\n+use alloc::string::String;\n+use core::any::Any;\n+use core::time::Duration;\n+use jinux_frame::vm::VmFrame;\n+\n+use crate::fs::utils::{\n+    DirEntryVec, DirentVisitor, FileSystem, Inode, InodeMode, InodeType, IoctlCmd, Metadata,\n+};\n+use crate::prelude::*;\n+\n+use super::{ProcFS, ProcInodeInfo};\n+\n+pub struct ProcDir<D: DirOps> {\n+    inner: D,\n+    this: Weak<ProcDir<D>>,\n+    parent: Option<Weak<dyn Inode>>,\n+    cached_children: RwLock<DirEntryVec<(String, Arc<dyn Inode>)>>,\n+    info: ProcInodeInfo,\n+}\n+\n+impl<D: DirOps> ProcDir<D> {\n+    pub fn new(\n+        dir: D,\n+        fs: Arc<dyn FileSystem>,\n+        parent: Option<Weak<dyn Inode>>,\n+        is_volatile: bool,\n+    ) -> Arc<Self> {\n+        let info = {\n+            let procfs = fs.downcast_ref::<ProcFS>().unwrap();\n+            let metadata = Metadata::new_dir(\n+                procfs.alloc_id(),\n+                InodeMode::from_bits_truncate(0o555),\n+                &fs.sb(),\n+            );\n+            ProcInodeInfo::new(metadata, Arc::downgrade(&fs), is_volatile)\n+        };\n+        Arc::new_cyclic(|weak_self| Self {\n+            inner: dir,\n+            this: weak_self.clone(),\n+            parent,\n+            cached_children: RwLock::new(DirEntryVec::new()),\n+            info,\n+        })\n+    }\n+\n+    pub fn this(&self) -> Arc<ProcDir<D>> {\n+        self.this.upgrade().unwrap()\n+    }\n+\n+    pub fn parent(&self) -> Option<Arc<dyn Inode>> {\n+        self.parent.as_ref().and_then(|p| p.upgrade())\n+    }\n+\n+    pub fn cached_children(&self) -> &RwLock<DirEntryVec<(String, Arc<dyn Inode>)>> {\n+        &self.cached_children\n+    }\n+}\n+\n+impl<D: DirOps + 'static> Inode for ProcDir<D> {\n+    fn len(&self) -> usize {\n+        self.info.metadata().size\n+    }\n+\n+    fn resize(&self, _new_size: usize) {}\n+\n+    fn metadata(&self) -> Metadata {\n+        self.info.metadata().clone()\n+    }\n+\n+    fn atime(&self) -> Duration {\n+        self.info.metadata().atime\n+    }\n+\n+    fn set_atime(&self, _time: Duration) {}\n+\n+    fn mtime(&self) -> Duration {\n+        self.info.metadata().mtime\n+    }\n+\n+    fn set_mtime(&self, _time: Duration) {}\n+\n+    fn read_page(&self, _idx: usize, _frame: &VmFrame) -> Result<()> {\n+        Err(Error::new(Errno::EISDIR))\n+    }\n+\n+    fn write_page(&self, _idx: usize, _frame: &VmFrame) -> Result<()> {\n+        Err(Error::new(Errno::EISDIR))\n+    }\n+\n+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {\n+        Err(Error::new(Errno::EISDIR))\n+    }\n+\n+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {\n+        Err(Error::new(Errno::EISDIR))\n+    }\n+\n+    fn mknod(&self, _name: &str, _type_: InodeType, _mode: InodeMode) -> Result<Arc<dyn Inode>> {\n+        Err(Error::new(Errno::EPERM))\n+    }\n+\n+    fn readdir_at(&self, mut offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {\n+        let try_readdir = |offset: &mut usize, visitor: &mut dyn DirentVisitor| -> Result<()> {\n+            // Read the two special entries.\n+            if *offset == 0 {\n+                let this_inode = self.this();\n+                visitor.visit(\n+                    \".\",\n+                    this_inode.info.metadata().ino as u64,\n+                    this_inode.info.metadata().type_,\n+                    *offset,\n+                )?;\n+                *offset += 1;\n+            }\n+            if *offset == 1 {\n+                let parent_inode = self.parent().unwrap_or(self.this());\n+                visitor.visit(\n+                    \"..\",\n+                    parent_inode.metadata().ino as u64,\n+                    parent_inode.metadata().type_,\n+                    *offset,\n+                )?;\n+                *offset += 1;\n+            }\n+\n+            // Read the normal child entries.\n+            self.inner.populate_children(self.this.clone());\n+            let cached_children = self.cached_children.read();\n+            for (idx, (name, child)) in cached_children\n+                .enumerate()\n+                .map(|(idx, (name, child))| (idx + 2, (name, child)))\n+            {\n+                if idx < *offset {\n+                    continue;\n+                }",
+          "body": "The index may not be continuous,  so the `n` of `skip` cannot be calculated before. And `for each` cannot return error.\r\n\r\nSo I decide to change the API of DirEntryVec from `enumerate ` to `idxes_and_entries`"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T03:21:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/utils/inode.rs",
+          "line": 202,
+          "diff_hunk": "@@ -199,6 +199,10 @@ pub trait Inode: Any + Sync + Send {\n \n     fn fs(&self) -> Arc<dyn FileSystem>;\n \n+    fn is_volatile(&self) -> bool {",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T03:22:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/template/builder.rs",
+          "line": 163,
+          "diff_hunk": "@@ -0,0 +1,172 @@\n+use crate::fs::utils::{FileSystem, Inode};\n+use crate::prelude::*;\n+\n+use super::{\n+    dir::{DirOps, ProcDir},\n+    file::{FileOps, ProcFile},\n+    sym::{ProcSym, SymOps},\n+};\n+\n+pub struct ProcDirBuilder<O: DirOps> {\n+    // Mandatory field\n+    dir: O,\n+    // Optional fields\n+    optional_builder: Option<OptionalBuilder>,\n+}\n+\n+impl<O: DirOps> ProcDirBuilder<O> {\n+    pub fn new(dir: O) -> Self {\n+        let optional_builder: OptionalBuilder = Default::default();\n+        Self {\n+            dir,\n+            optional_builder: Some(optional_builder),\n+        }\n+    }\n+\n+    pub fn parent(self, parent: Weak<dyn Inode>) -> Self {\n+        self.optional_builder(|ob| ob.parent(parent))\n+    }\n+\n+    pub fn fs(self, fs: Arc<dyn FileSystem>) -> Self {\n+        self.optional_builder(|ob| ob.fs(fs))\n+    }\n+\n+    pub fn volatile(self) -> Self {\n+        self.optional_builder(|ob| ob.volatile())\n+    }\n+\n+    pub fn build(mut self) -> Result<Arc<ProcDir<O>>> {\n+        let (fs, parent, is_volatile) = self.optional_builder.take().unwrap().build()?;\n+        Ok(ProcDir::new(self.dir, fs, parent, is_volatile))\n+    }\n+\n+    fn optional_builder<F>(mut self, f: F) -> Self\n+    where\n+        F: FnOnce(OptionalBuilder) -> OptionalBuilder,\n+    {\n+        let optional_builder = self.optional_builder.take().unwrap();\n+        self.optional_builder = Some(f(optional_builder));\n+        self\n+    }\n+}\n+\n+pub struct ProcFileBuilder<O: FileOps> {\n+    // Mandatory field\n+    file: O,\n+    // Optional fields\n+    optional_builder: Option<OptionalBuilder>,\n+}\n+\n+impl<O: FileOps> ProcFileBuilder<O> {\n+    pub fn new(file: O) -> Self {\n+        let optional_builder: OptionalBuilder = Default::default();\n+        Self {\n+            file,\n+            optional_builder: Some(optional_builder),\n+        }\n+    }\n+\n+    pub fn parent(self, parent: Weak<dyn Inode>) -> Self {\n+        self.optional_builder(|ob| ob.parent(parent))\n+    }\n+\n+    pub fn volatile(self) -> Self {\n+        self.optional_builder(|ob| ob.volatile())\n+    }\n+\n+    pub fn build(mut self) -> Result<Arc<ProcFile<O>>> {\n+        let (fs, _, is_volatile) = self.optional_builder.take().unwrap().build()?;\n+        Ok(ProcFile::new(self.file, fs, is_volatile))\n+    }\n+\n+    fn optional_builder<F>(mut self, f: F) -> Self\n+    where\n+        F: FnOnce(OptionalBuilder) -> OptionalBuilder,\n+    {\n+        let optional_builder = self.optional_builder.take().unwrap();\n+        self.optional_builder = Some(f(optional_builder));\n+        self\n+    }\n+}\n+\n+pub struct ProcSymBuilder<O: SymOps> {\n+    // Mandatory field\n+    sym: O,\n+    // Optional fields\n+    optional_builder: Option<OptionalBuilder>,\n+}\n+\n+impl<O: SymOps> ProcSymBuilder<O> {\n+    pub fn new(sym: O) -> Self {\n+        let optional_builder: OptionalBuilder = Default::default();\n+        Self {\n+            sym,\n+            optional_builder: Some(optional_builder),\n+        }\n+    }\n+\n+    pub fn parent(self, parent: Weak<dyn Inode>) -> Self {\n+        self.optional_builder(|ob| ob.parent(parent))\n+    }\n+\n+    pub fn volatile(self) -> Self {\n+        self.optional_builder(|ob| ob.volatile())\n+    }\n+\n+    pub fn build(mut self) -> Result<Arc<ProcSym<O>>> {\n+        let (fs, _, is_volatile) = self.optional_builder.take().unwrap().build()?;\n+        Ok(ProcSym::new(self.sym, fs, is_volatile))\n+    }\n+\n+    fn optional_builder<F>(mut self, f: F) -> Self\n+    where\n+        F: FnOnce(OptionalBuilder) -> OptionalBuilder,\n+    {\n+        let optional_builder = self.optional_builder.take().unwrap();\n+        self.optional_builder = Some(f(optional_builder));\n+        self\n+    }\n+}\n+\n+#[derive(Default)]\n+struct OptionalBuilder {\n+    parent: Option<Weak<dyn Inode>>,\n+    fs: Option<Arc<dyn FileSystem>>,\n+    is_volatile: bool,\n+}\n+\n+impl OptionalBuilder {\n+    pub fn parent(mut self, parent: Weak<dyn Inode>) -> Self {\n+        self.parent = Some(parent);\n+        self\n+    }\n+\n+    pub fn fs(mut self, fs: Arc<dyn FileSystem>) -> Self {\n+        self.fs = Some(fs);\n+        self\n+    }\n+\n+    pub fn volatile(mut self) -> Self {\n+        self.is_volatile = true;\n+        self\n+    }\n+\n+    pub fn build(self) -> Result<(Arc<dyn FileSystem>, Option<Weak<dyn Inode>>, bool)> {\n+        if self.parent.is_none() && self.fs.is_none() {\n+            return_errno_with_message!(Errno::EINVAL, \"must have parent or fs\");\n+        }\n+        let fs = self\n+            .fs\n+            .unwrap_or_else(|| self.parent.as_ref().unwrap().upgrade().unwrap().fs());\n+        let is_volatile = {",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T03:22:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/pid/mod.rs",
+          "line": 24,
+          "diff_hunk": "@@ -0,0 +1,71 @@\n+use crate::events::Observer;\n+use crate::fs::file_table::FdEvents;\n+use crate::fs::utils::{DirEntryVecExt, Inode};\n+use crate::prelude::*;\n+use crate::process::Process;\n+\n+use self::comm::CommFileOps;\n+use self::exe::ExeSymOps;\n+use self::fd::FdDirOps;\n+use super::template::{\n+    DirOps, FileOps, ProcDir, ProcDirBuilder, ProcFileBuilder, ProcSymBuilder, SymOps,\n+};\n+\n+mod comm;\n+mod exe;\n+mod fd;\n+\n+/// Represents the inode at `/proc/[pid]`.\n+pub struct PidDirOps(Arc<Process>);\n+\n+impl PidDirOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        let pid_inode = ProcDirBuilder::new(Self(process_ref.clone()))\n+            .parent(parent)",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T03:49:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/procfs/mod.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,129 @@\n+use alloc::string::{String, ToString};\n+use core::any::Any;\n+use core::sync::atomic::{AtomicUsize, Ordering};\n+\n+use crate::events::Observer;\n+use crate::fs::utils::{DirEntryVecExt, FileSystem, FsFlags, Inode, SuperBlock, NAME_MAX};\n+use crate::prelude::*;\n+use crate::process::{process_table, process_table::PidEvent, Pid};\n+\n+use self::pid::PidDirOps;\n+use self::self_::SelfSymOps;\n+use self::template::{DirOps, ProcDir, ProcDirBuilder, ProcSymBuilder, SymOps};\n+\n+mod pid;\n+mod self_;\n+mod template;\n+\n+/// Magic number.\n+const PROC_MAGIC: usize = 0x9fa0;\n+/// Root Inode ID.\n+const PROC_ROOT_INO: usize = 1;\n+/// Block size.\n+const BLOCK_SIZE: usize = 1024;\n+\n+pub struct ProcFS {\n+    sb: RwLock<SuperBlock>,\n+    root: RwLock<Option<Arc<dyn Inode>>>,\n+    inode_allocator: AtomicUsize,\n+}\n+\n+impl ProcFS {\n+    pub fn new() -> Arc<Self> {\n+        let procfs = {\n+            let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX);\n+            Arc::new(Self {\n+                sb: RwLock::new(sb),\n+                root: RwLock::new(None),\n+                inode_allocator: AtomicUsize::new(PROC_ROOT_INO),\n+            })\n+        };\n+\n+        let root = RootDirOps::new_inode(Arc::downgrade(&procfs));\n+        *procfs.root.write() = Some(root);\n+        procfs",
+          "body": "I tried, but the test failed, this is because the constructer of root inode assumes that the fs must be `Arc<ProcFS>`.\r\n\r\nI modified the constructer of root inode to `pub fn new_inode(fs: &Arc<ProcFS>) -> Arc<dyn Inode>`"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-04-03T06:41:27Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

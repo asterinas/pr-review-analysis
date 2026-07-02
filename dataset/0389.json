@@ -1,0 +1,202 @@
+{
+  "number": 389,
+  "title": "Add ktest framework",
+  "url": "https://github.com/asterinas/asterinas/pull/389",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2023-08-25T04:10:47Z",
+  "merged_at": "2023-11-09T05:22:34Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-02T23:40:02Z",
+      "body": "This is a great progress! The ktest framework definitely improves the user experience of writing and running unit tests. With that said, I believe that they are some important questions to be answered. See my detailed comments below.",
+      "comments": [
+        {
+          "path": "README.md",
+          "line": 83,
+          "diff_hunk": "@@ -73,9 +78,9 @@ Then we can use the tool to check access control policy.\n cargo component-check\n ```\n \n-### Syscall Test\n+### Integration Test\n \n-This command will build the syscall test binary and automatically run Jinux with the tests using QEMU.\n+This command will build the (gVisor's) syscall test binary and automatically run Jinux with the tests using QEMU.",
+          "body": "gVisor is not a technical detail. And in the future, we may integrate test cases from Linux Test Project. Let's not mention gVisor in the top-level README."
+        },
+        {
+          "path": "framework/jinux-frame/src/sync/atomic_bits.rs",
+          "line": 287,
+          "diff_hunk": "@@ -284,11 +284,11 @@ impl fmt::Debug for AtomicBits {\n     }\n }\n \n-#[cfg(test)]\n+#[cfg(all(ktest, any(ktest = \"all\", ktest = \"jinux-frame\")))]",
+          "body": "For the author of a crate (say, `my-crate`) who wants to use ktest, he or she has to write a cfg attribute in the following pattern.\r\n\r\n```rust\r\n#[cfg(all(ktest, any(ktest = \"all\", ktest = \"my-crate\")))]\r\nmod test {\r\n\r\n}\r\n```\r\n\r\nWriting this cfg attribute repeatedly is quite a pain in the ass. I think we should find a way to simplify the syntax and make the developers' lives a little bit easier. For example, we could let the `#[ktest]` macro emit more information (e.g., the crate full name) so that the ktest runner can use the extra information to filter test cases.\r\n\r\nBy the way, why can't the cfg attribute be simplified to the following? \r\n\r\n```rust\r\n#[cfg(any(ktest = \"all\", ktest = \"my-crate\"))]\r\nmod test {\r\n\r\n}\r\n```\r\n\r\n(Even if the simplified form is doable, I still think it is not concise enough)"
+        },
+        {
+          "path": "framework/jinux-frame/src/boot/mod.rs",
+          "line": 116,
+          "diff_hunk": "@@ -99,3 +99,24 @@ define_global_static_boot_arguments!(\n pub fn init() {\n     call_all_boot_init_callbacks();\n }\n+\n+/// Call the framework-user defined entrypoint of the actual kernel.\n+///\n+/// Any kernel that uses the jinux-frame crate should define a function named\n+/// `jinux_main` as the entrypoint.\n+pub fn call_jinux_main() -> ! {\n+    #[cfg(not(ktest))]\n+    unsafe {\n+        // The entry point of kernel code, which should be defined by the package that\n+        // uses jinux-frame.\n+        extern \"Rust\" {\n+            fn jinux_main() -> !;\n+        }\n+        jinux_main();",
+          "body": "The `jinux_main` function, which is implemented by the `kernel` crate, includes the initialization of `jinux-frame`, `jinux-std` and the Jinux components. In contrast, the current ktest branch only initializes `jinux-frame`. For some unit tests to function properly, `jinux-std` and the Jinux components should also be initialized. But this cannot be done trivially here as `jinux-frame` cannot depend on `jinux-std` or the Jinux Component System. We need to figure out a way to do this."
+        },
+        {
+          "path": "README.md",
+          "line": 81,
+          "diff_hunk": "@@ -56,11 +56,16 @@ make build\n make run\n ```\n \n-### Test  \n+### Unit Test  \n \n-We can run unit tests and integration tests if building succeeds.\n+We can run unit tests if building succeeds. This is powered by our [ktest](framework/libs/ktest) framework.\n ```bash\n-make test\n+make run KTEST=all\n+```\n+\n+You could also specify tests in a crate or a subset of tests to run, as long as you defined them well using cfg.\n+```bash\n+make run KTEST=jinux-frame,jinux-std",
+          "body": "Good to see the ability of selecting a specific set of crates for testing! But I have some reservations with this approach. As you state that \"Its goal is to provide a `cargo test`-like experience for any crates that depends on jinux-frame.\" I totally agree with this goal. But an important aspect of `cargo test` is that if you want to test an individual crate, you only compile the crate and its dependencies. But `make run KTEST=...` does not work this way; it still builds the entire kernel.\r\n\r\nSo what's the big deal? The thing is that we want to facilitate _modular development_. Ideally, a Jinux developer, for most of the time, should be able to focus on a single crate, component, or module that is directly related to its job at hand. He or she can change, build, and test it without worrying the rest of the kernel, whether they can compile or not. And you do not have to pay for the unnecessary time to build the stuff that you will not test.\r\n\r\nMore importantly, I foresee that some use cases where a crate may be tested separately from other crates. For example, a crate may require custom settings for the VM, e.g., a specific device. As another example, the unit tests of two crates (say, a file system and a block driver) may want to modify the same global resource (say, a block device). So they conflict with each other and thus cannot be run with `make run KTEST=all`.\r\n\r\nI am thinking if the following approach is possible. Given a crate that depends on `jinux-frame`, you `cargo ktest` under its directory, triggering the following steps:\r\n1. It builds the crate with an entry point (similar to the `kernel` crate) with all the initialization logic followed with the test running logic.\r\n2. It utilizes the builder and runner to generate a bootable image;\r\n3. It invokes QEMU to run the image.\r\n\r\nI think this approach would be more aligned with the vision of making `jinux-frame` an OS development framework. One can build and run whatever kernels or controllers or firmware or kernel-mode unit tests upon it.\r\n\r\nI can think of two downsides of this approach\r\n1. It requires a lot of refactoring effort, but I think it is worthwhile;\r\n2. It prolongs the kernel-wide testing process because each crate would have to generate a separate image. But I am not too worried with the extra test time because for most of the time, we test individual crates, not all crates.\r\n\r\nRegrading selective testing, selecting individual test cases (not individual crates) is on my wish list 😄 This feature request should be tracked in an issue."
+        },
+        {
+          "path": "framework/libs/ktest/src/lib.rs",
+          "line": 184,
+          "diff_hunk": "@@ -0,0 +1,175 @@\n+//! # The kernel mode testing framework of Jinux.\n+//!\n+//! `ktest` stands for kernel-mode testing framework. Its goal is to provide a\n+//! `cargo test`-like experience for any crates that depends on jinux-frame.\n+//!\n+//! All the tests written in the source tree of the crates will be run using the\n+//! `do_ktests!()` macro immediately after the initialization of jinux-frame.\n+//! Thus you can use any feature provided by the frame including the heap\n+//! allocator, etc.\n+//!\n+//! ## Usage\n+//!\n+//! To write a unit test for any crates, it is recommended to create a new test\n+//! module, e.g.:\n+//!\n+//! ```rust\n+//! #[cfg(all(ktest, any(ktest = \"all\", ktest = \"jinux-frame\")))]\n+//! mod test {\n+//!     use super::*;\n+//!\n+//!     #[ktest]\n+//!     fn trivial_assertion() {\n+//!         assert_eq!(0, 0);\n+//!     }\n+//! }\n+//! ```\n+//!\n+//! And also, any crates using the ktest framework should be linked with jinux-frame\n+//! and import the `ktest` crate:\n+//!\n+//! ```toml\n+//! # Cargo.toml\n+//! [dependencies]\n+//! ktest = { path = \"relative/path/to/ktest\" }\n+//! ```\n+//!\n+//! ```rust\n+//! // lib.rs\n+//!\n+//! // #[macro_use] is nessasary but the compiler will warn us that it is unused.\n+//! // Should be a comiler bug related with proc macros.\n+//! #[allow(unused_imports)]\n+//! #[macro_use]\n+//! extern crate ktest;\n+//! ```\n+//!\n+//! By the way, `#[ktest]` attribute along also works, but it hinders test control\n+//! using cfgs since plain attribute marked test will be executed in all test runs\n+//! no matter what cfgs are passed to the compiler. More importantly, using `#[ktest]`\n+//! without cfgs occupies binary real estate since the `.ktest_array` section is not\n+//! explicitly stripped in normal builds.\n+//!\n+//! Rust cfg is used to control the compilation of the test module. In cooperation\n+//! with the `ktest` framework, the Makefile will set the `RUSTFLAGS` environment\n+//! variable to pass the cfgs to all rustc invocations. To run the tests, you need\n+//! to pass a list of cfgs to the Makefile, e.g.:\n+//!\n+//! ```bash\n+//! make run KTEST=jinux-frame,jinux-std,align_ext,tdx-guest\n+//! ```\n+//!\n+//! It is flexible to specify the cfgs for running the tests. The cfg value is not\n+//! limited to crate names, enabling your imagination to configure running any subsets\n+//! of tests in any crates.\n+//!\n+//! Currently we do not support `#[should_panic]` attribute, and this feature will\n+//! be added in the future.\n+//!\n+//! Doctest is not taken into consideration yet, and the interface is subject to\n+//! change.\n+//!\n+//! ## How it works\n+//!\n+//! The `ktest` framework is implemented using the procedural macro feature of Rust.\n+//! The `ktest` attribute macro will generate a static fn pointer variable linked in\n+//! the `.ktest_array` section. The `do_ktests!()` macro will iterate over all the\n+//! static variables in the section and run the tests.\n+//!\n+\n+#![feature(proc_macro_span)]\n+\n+extern crate proc_macro2;\n+\n+use proc_macro::TokenStream;\n+use quote::quote;\n+use rand::{distributions::Alphanumeric, Rng};\n+use syn::{parse_macro_input, Ident, ItemFn};\n+\n+#[proc_macro_attribute]\n+pub fn ktest(_attr: TokenStream, item: TokenStream) -> TokenStream {\n+    // Assuming that the item has type `fn() -> ()`, otherwise panics.\n+    let input = parse_macro_input!(item as ItemFn);\n+    assert!(\n+        input.sig.inputs.is_empty(),\n+        \"ktest function should have no arguments\"\n+    );\n+    assert!(\n+        matches!(input.sig.output, syn::ReturnType::Default),\n+        \"ktest function should return `()`\"\n+    );\n+\n+    // Generate a random identifier to avoid name conflicts.\n+    let fn_id: String = rand::thread_rng()\n+        .sample_iter(&Alphanumeric)\n+        .take(8)\n+        .map(char::from)\n+        .collect();\n+\n+    let fn_name = &input.sig.ident;\n+    let fn_ktest_item_name = Ident::new(\n+        &format!(\"{}_ktest_item_{}\", &input.sig.ident, &fn_id),\n+        proc_macro2::Span::call_site(),\n+    );\n+\n+    let unnamed_ktest_item_struct = Ident::new(\n+        &format!(\"KtestItem{}\", &fn_id),\n+        proc_macro2::Span::call_site(),\n+    );\n+\n+    let span = proc_macro::Span::call_site();\n+    let source = span.source_file();\n+    let hint_str = format!(\"{}: {}()\", source.path().to_str().unwrap(), fn_name);\n+\n+    let register = quote! {\n+        #[repr(C)]\n+        struct #unnamed_ktest_item_struct {\n+            fn_: fn() -> (),\n+            hint: &'static str,\n+        }\n+        #[used]\n+        #[link_section = \".ktest_array\"]\n+        static #fn_ktest_item_name: #unnamed_ktest_item_struct = #unnamed_ktest_item_struct {\n+            fn_: #fn_name,\n+            hint: #hint_str,\n+        };\n+    };\n+\n+    let output = quote! {\n+        #input\n+\n+        #register\n+    };\n+\n+    TokenStream::from(output)\n+}\n+\n+#[proc_macro]\n+pub fn do_ktests(_item: TokenStream) -> TokenStream {\n+    let body = quote! {\n+        #[repr(C)]\n+        struct KtestItem {\n+            fn_: fn() -> (),\n+            hint: &'static str,\n+        };\n+        extern \"C\" {\n+            fn __ktest_array();\n+            fn __ktest_array_end();\n+        }\n+        let item_size = core::mem::size_of::<KtestItem>() as u64;\n+        let l = (__ktest_array_end as u64 - __ktest_array as u64) / item_size;\n+        crate::println!(\"Running {} tests\", l);\n+        for i in 0..l {\n+            unsafe {\n+                let address = (__ktest_array as u64 + item_size * i) as *const u64;\n+                let item = address as *const KtestItem;\n+                crate::print!(\"{} ...\", (*item).hint);\n+                ((*item).fn_)();",
+          "body": "Need to figure out a way to handle panics. There are two obvious options (maybe more): one is to unwind the stack, the other is to restart the kernel. This could be done in future PRs. This feature request should be tracked in an issue."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-03T03:37:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/sync/atomic_bits.rs",
+          "line": 287,
+          "diff_hunk": "@@ -284,11 +284,11 @@ impl fmt::Debug for AtomicBits {\n     }\n }\n \n-#[cfg(test)]\n+#[cfg(all(ktest, any(ktest = \"all\", ktest = \"jinux-frame\")))]",
+          "body": "The `ktest` cfg is a desperate choice since in jinux-frame where we choose to run the tests or call the kernel main, we cannot tell if \"there is any cfg key (ktest = ?)\" using attributes. I added another proc macro easing the pain.\r\n\r\n```rust\r\n#[if_cfg_ktest]\r\nmod test {\r\n\r\n}\r\n```\r\n\r\nThen only `all` and the name of the package can enable it."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-05T04:47:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/boot/mod.rs",
+          "line": 116,
+          "diff_hunk": "@@ -99,3 +99,24 @@ define_global_static_boot_arguments!(\n pub fn init() {\n     call_all_boot_init_callbacks();\n }\n+\n+/// Call the framework-user defined entrypoint of the actual kernel.\n+///\n+/// Any kernel that uses the jinux-frame crate should define a function named\n+/// `jinux_main` as the entrypoint.\n+pub fn call_jinux_main() -> ! {\n+    #[cfg(not(ktest))]\n+    unsafe {\n+        // The entry point of kernel code, which should be defined by the package that\n+        // uses jinux-frame.\n+        extern \"Rust\" {\n+            fn jinux_main() -> !;\n+        }\n+        jinux_main();",
+          "body": "Nevertheless we can do most of the unit testing works after frame initializes. Maybe we should take this feature request into account in the future."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-05T04:52:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "README.md",
+          "line": 81,
+          "diff_hunk": "@@ -56,11 +56,16 @@ make build\n make run\n ```\n \n-### Test  \n+### Unit Test  \n \n-We can run unit tests and integration tests if building succeeds.\n+We can run unit tests if building succeeds. This is powered by our [ktest](framework/libs/ktest) framework.\n ```bash\n-make test\n+make run KTEST=all\n+```\n+\n+You could also specify tests in a crate or a subset of tests to run, as long as you defined them well using cfg.\n+```bash\n+make run KTEST=jinux-frame,jinux-std",
+          "body": "We could amalgamate this feature request with #458, since both requests an overhaul for the build system.\r\n\r\nAnd, I found that generating a dummy kernel that only states `extern crate test_target;` **works** for ktest if we want to compile and test `test_target` only. Just need an automatic way to do this."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-06T00:17:25Z",
+      "body": "Good job on adding the support for unwinding! Address the minor issues in the comments below and we shall merge this PR to add the initial support for kernel unit testing!\r\n\r\n-----\r\n\r\nI want to discuss with you the FUTURE PLAN for the ktest framework.\r\n\r\nAfter more functionalities are added to ktest, I think the crate should be broken down it into three crates:\r\n1. The `ktest-types` crate includes the core types like `KtestItem`:\r\n2. The `ktest-proc-macro` crate that defines `if_cfg_ktest` and `ktest`, which depends on the `ktest-types`;\r\n3. The `ktest-core` crate is the \"privileged\" part of the Ktest framework. Importing `ktest-core` automatically imports `ktest-types` and `ktest-proc-macro`.\r\n \r\nThe `ktest-core` crate provides the main API of `collect_tests`, which differs from `do_ktests` in two key aspects:\r\n  * It is a function, not a proc macro. I see no fundamental reasons why `do_ktests!` must be implemented as proc macro. Functions, when possible, should always be preferred over proc macros.\r\n  * It returns an iterator for all test cases, not running them directly. I think this would be good in terms of separating the mechanisms (how to emit and collect test cases) from the policies (how to run and present unit test results). Separating mechanisms from policies is good because \r\n    * It brings more flexibility. For example, returning an iterator makes writing unit tests for the ktest framework itself easier. As another example, it allows the user to write more customized test executors (e.g., a pattern matching-based test filter). The executor logic can probably be written in safe Rust completely. So it can be moved out of the Framework. And as a good side effect, the executor logic can now depend on `jinux-std` and `jinux-comp-sys` to initialize Jinux std and component system probably.\r\n    * It decouples the ktest framework from its user. For example, the current form of ktest framework implicitly assumes that the user side (the jinux-frame) uses `unwinding` crate for panic handling by using `unwinding::panic::catch_unwind`. It also assumes that the panic information is expressed in `PanicInfo`, which is defined by jinux-frame.\r\n\r\nInterestingly, after the refactoring, the code becomes more clear. So clear that one interesting fact manifest it self: the `ktest-core` has nothing to do the kernel mode! All it does (at least for now) is collecting test cases using the compiler tricks. The executor logic and the panic handling logic are not the main added values of this crate, because they can be written without unsafe or proc macros.\r\n\r\nThis highlights the importance of adding to the ktest framework the _runner_ feature: for each target crate, the ktest runner generate a bootable kernel images for all test cases of the crate and then spawns a VM to run the test cases so that \r\n1. For each crate, its test cases of can have customized HW resources (e.g., providing more QEMU options and enabling the coresponding jinux drivers),\r\n2. For each crate, its test cases may be run in parallel (using `jinux-frame`'s multi-tasking facility).\r\n\r\nThe above two points are related to kernel, justifying the name of ktest.\r\n\r\nLast, I think ktest should not position itself as a library of Jinux framework (under `framework/libs`) because all things under `framework` are treated as the TCB for memory safety. But testing-related code will not be included in release artifacts, so it won't be a memory-safety problem in practice. We do not want to give people a false sense that ktest affects memory safety. Put `ktest` under the root directory.",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/qemu.rs",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,23 @@\n+//! QEMU isa debug device.",
+          "body": "isa = Instruction set architecture? Should use the capitalized form: ISA.\r\n\r\nThe, what is an ISA debug device? The term seems to be borrowed from QEMU. Could you give me a reference? Even this term is appropriate, I can't see the benefit of introducing this fancy term. For users' perspective, what matters is that he/she can use the API to exit the VM. The API does not expose any device-like interface. This device thing is more of an implementation detail. Maybe the \"QEMU ISA debug device\" thing should be attached to `let mut port = Port::new(0xf4);`."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/qemu.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,23 @@\n+//! QEMU isa debug device.\n+\n+/// The exit code of x86 QEMU isa debug device. In `qemu-system-x86_64` the\n+/// exit code will be `(code << 1) | 1`. So you could never let QEMU invoke\n+/// `exit(0)`. We also need to check if the exit code is returned by the\n+/// kernel, so we couldn't use 0 as exit_success because this may conflict\n+/// with QEMU return value 1, which indicates that QEMU itself fails.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+#[repr(u32)]\n+pub enum QemuExitCode {\n+    Success = 0x10,\n+    Failed = 0x20,\n+}\n+\n+pub fn exit_qemu(exit_code: QemuExitCode) -> ! {\n+    use x86_64::instructions::port::Port;\n+\n+    unsafe {",
+          "body": "As a rule, always write a comment to justify the use of unsafe."
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/qemu.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,23 @@\n+//! QEMU isa debug device.\n+\n+/// The exit code of x86 QEMU isa debug device. In `qemu-system-x86_64` the\n+/// exit code will be `(code << 1) | 1`. So you could never let QEMU invoke\n+/// `exit(0)`. We also need to check if the exit code is returned by the\n+/// kernel, so we couldn't use 0 as exit_success because this may conflict\n+/// with QEMU return value 1, which indicates that QEMU itself fails.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+#[repr(u32)]\n+pub enum QemuExitCode {\n+    Success = 0x10,\n+    Failed = 0x20,\n+}\n+\n+pub fn exit_qemu(exit_code: QemuExitCode) -> ! {\n+    use x86_64::instructions::port::Port;\n+\n+    unsafe {\n+        let mut port = Port::new(0xf4);\n+        port.write(exit_code as u32);",
+          "body": "So both `new` and `write` methods are unsafe? If not, the unsafe scope should be narrowed."
+        },
+        {
+          "path": "framework/jinux-frame/Cargo.toml",
+          "line": 27,
+          "diff_hunk": "@@ -6,24 +6,25 @@ edition = \"2021\"\n # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html\n \n [dependencies]\n+align_ext = { path = \"../libs/align_ext\" }\n+bit_field = \"0.10.1\"\n bitflags = \"1.3\"\n-cfg-if = \"1.0\"\n-spin = \"0.9.4\"\n-volatile = { version = \"0.4.5\", features = [\"unstable\"] }\n+bitvec = { version = \"1.0\", default-features = false, features = [\"alloc\"] }\n buddy_system_allocator = \"0.9.0\"\n-pod = { git = \"https://github.com/jinzhao-dev/pod\", rev = \"71e59ec\" }\n-align_ext = { path = \"../libs/align_ext\" }\n-ktest = { path = \"../libs/ktest\" }\n+cfg-if = \"1.0\"\n+inherit-methods-macro = { git = \"https://github.com/jinzhao-dev/inherit-methods-macro\", rev = \"98f7e3e\" }\n+int-to-c-enum = { path = \"../../services/libs/int-to-c-enum\" }\n intrusive-collections = \"0.9.5\"\n-log = \"0.4\"\n+ktest = { path = \"../libs/ktest\" }\n lazy_static = { version = \"1.0\", features = [\"spin_no_std\"] }\n-trapframe = { git = \"https://github.com/sdww0/trapframe-rs\", rev = \"e886763\" }\n-inherit-methods-macro = { git = \"https://github.com/jinzhao-dev/inherit-methods-macro\", rev = \"98f7e3e\" }\n-tdx-guest = { path = \"../libs/tdx-guest\", optional = true }\n-bitvec = { version = \"1.0\", default-features = false, features = [\"alloc\"] }\n+log = \"0.4\"\n+pod = { git = \"https://github.com/jinzhao-dev/pod\", rev = \"71e59ec\" }\n+spin = \"0.9.4\"\n static_assertions = \"1.1.0\"\n-int-to-c-enum = { path = \"../../services/libs/int-to-c-enum\" }\n-bit_field = \"0.10.1\"\n+tdx-guest = { path = \"../libs/tdx-guest\", optional = true }\n+trapframe = { git = \"https://github.com/sdww0/trapframe-rs\", rev = \"e886763\" }\n+unwinding = { version = \"0.2.1\", default-features = false, features = [\"fde-static\", \"hide-trace\", \"panic\", \"personality\", \"unwinder\"] }",
+          "body": "This crate is a life saver! I thought we have to import `libunwind`. Kudos for you to find the right tool!"
+        },
+        {
+          "path": "framework/jinux-frame/src/panicking.rs",
+          "line": 25,
+          "diff_hunk": "@@ -0,0 +1,38 @@\n+//! Panic support in Jinux Frame.\n+\n+use alloc::boxed::Box;\n+use alloc::string::{String, ToString};\n+\n+use crate::arch::qemu::{exit_qemu, QemuExitCode};\n+use crate::println;\n+\n+#[derive(Clone, Debug)]\n+pub struct PanicInfo {\n+    pub message: String,\n+    pub file: String,\n+    pub line: usize,\n+    pub col: usize,\n+}\n+\n+impl core::fmt::Display for PanicInfo {\n+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {\n+        writeln!(f, \"Panicked at {}:{}:{}\", self.file, self.line, self.col)?;\n+        writeln!(f, \"{}\", self.message)\n+    }\n+}\n+\n+#[panic_handler]\n+pub fn panic_handler(info: &core::panic::PanicInfo) -> ! {",
+          "body": "Hide the panic handler. It is not useful to the users of jinux-frame."
+        },
+        {
+          "path": "framework/jinux-frame/src/panicking.rs",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,38 @@\n+//! Panic support in Jinux Frame.",
+          "body": "For most of the Rust docs and commit messages, we don't need to mention Jinux. For example, it is clear from the context that this module is for Jinux's panic support, not any other OSes. So we do not need to add a piece of  redundant information."
+        },
+        {
+          "path": "framework/libs/ktest/src/lib.rs",
+          "line": 133,
+          "diff_hunk": "@@ -128,27 +133,43 @@ pub fn ktest(_attr: TokenStream, item: TokenStream) -> TokenStream {\n         proc_macro2::Span::call_site(),",
+          "body": "Defining the same structure repeatedly is a bit ugly. It should have been defined another crate so that both the proc macro crate and user crates can depend on it.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-06T00:22:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/boot/mod.rs",
+          "line": 116,
+          "diff_hunk": "@@ -99,3 +99,24 @@ define_global_static_boot_arguments!(\n pub fn init() {\n     call_all_boot_init_callbacks();\n }\n+\n+/// Call the framework-user defined entrypoint of the actual kernel.\n+///\n+/// Any kernel that uses the jinux-frame crate should define a function named\n+/// `jinux_main` as the entrypoint.\n+pub fn call_jinux_main() -> ! {\n+    #[cfg(not(ktest))]\n+    unsafe {\n+        // The entry point of kernel code, which should be defined by the package that\n+        // uses jinux-frame.\n+        extern \"Rust\" {\n+            fn jinux_main() -> !;\n+        }\n+        jinux_main();",
+          "body": "See my thoughts about FUTURE PLAN."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-06T00:25:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "README.md",
+          "line": 81,
+          "diff_hunk": "@@ -56,11 +56,16 @@ make build\n make run\n ```\n \n-### Test  \n+### Unit Test  \n \n-We can run unit tests and integration tests if building succeeds.\n+We can run unit tests if building succeeds. This is powered by our [ktest](framework/libs/ktest) framework.\n ```bash\n-make test\n+make run KTEST=all\n+```\n+\n+You could also specify tests in a crate or a subset of tests to run, as long as you defined them well using cfg.\n+```bash\n+make run KTEST=jinux-frame,jinux-std",
+          "body": "> We could amalgamate this feature request with https://github.com/jinzhao-dev/jinux/issues/458, since both requests an overhaul for the build system.\r\n\r\nAgree.\r\n\r\n> And, I found that generating a dummy kernel that only states extern crate test_target; works for ktest if we want to compile and test test_target only. Just need an automatic way to do this.\r\n\r\nInteresting."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-06T00:48:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/main.rs",
+          "line": 3,
+          "diff_hunk": "@@ -1,7 +1,7 @@\n #![no_std]\n #![no_main]\n-// The no_mangle macro need to remove the `forbid(unsafe_code)` macro. The bootloader needs the _start function\n-// to be no mangle so that it can jump into the entry point.\n+// The `no_mangle`` attribute for the `jinux_main` entrypoint requires the removal of safety check.",
+          "body": "remove the extra `"
+        },
+        {
+          "path": "README.md",
+          "line": 61,
+          "diff_hunk": "@@ -56,9 +56,22 @@ make build\n make run\n ```\n \n-### Unit Test  \n+### Unit Test\n \n-We can run unit tests if building succeeds. This is powered by our [ktest](framework/libs/ktest) framework.\n+#### User mode unit test",
+          "body": "\"User-mode unit tests\" is better."
+        },
+        {
+          "path": "tools/test/run_tests.py",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,52 @@\n+#!/usr/bin/python3\n+\n+# Use cargo metadata to get the manifest in json format.\n+def get_manifest():\n+    import json\n+    import subprocess\n+    manifest = subprocess.check_output(\n+        [\"cargo\", \"metadata\", \"--no-deps\", \"--format-version\", \"1\"]\n+    )\n+    return json.loads(manifest)\n+\n+# Run the user mode tests for the crates and exit if any test fails.\n+def run_usermode_tests(crates):\n+    import os\n+    import subprocess\n+    for crate in crates:\n+        print(\"Running tests for\", crate)\n+        result = subprocess.check_call([\"cargo\", \"test\", \"--manifest-path\", crate + \"/Cargo.toml\"])\n+        if result != 0:\n+            print(\"Test failed for\", crate)\n+            os.exit(result)\n+\n+# The member id returned by the cargo metadata command is\n+# `<package name> <package name> (path+file:///<absolute path to member>)`.\n+# We need a relative path as we specify them in `Cargo.toml`.\n+def member_id_to_crate_rel_path(member_id):\n+    import os\n+    annotation = member_id.split(\" \")[2]\n+    abs_path = annotation \\\n+        .replace(\"(\", \"\") \\\n+        .replace(\")\", \"\") \\\n+        .replace(\"path+file://\", \"\")\n+    return os.path.relpath(abs_path, os.getcwd())\n+\n+def main():\n+    import os\n+    manifest = get_manifest()\n+    usermode_testables = manifest[\"metadata\"][\"usermode_testable\"]\n+    ktest_testables = manifest[\"metadata\"][\"ktest_testable\"]\n+    untestables = manifest[\"metadata\"][\"untestable\"]\n+    # A sanity check to make sure we have registered all crates.\n+    all_members = sorted([member_id_to_crate_rel_path(p[\"id\"]) for p in manifest[\"packages\"]])\n+    test_members = sorted(usermode_testables + ktest_testables + untestables + [\".\"])\n+    if (all_members != test_members):\n+        print(\"Test members does not match all the workspace members in Cargo.toml. \"\n+                \"Please setup the testablity of all the crates in Cargo.toml correctly.\")",
+          "body": "I can't see the point of maintaining this list of ktest_testables. It is not really useful except to the completeness check of this tool.\r\n\r\nIn fact, I think writing a tool for the task of running user-mode tests is an overkill. Why not simply edit the root Makefile as follows?\r\n\r\n```Makefile\r\nUSERMODE_TESTABLE :=\r\n    runner \\\r\n    framework/libs/align_ext \\\r\n    framework/libs/ktest\r\n\r\ntest:\r\n    for dir in $(USERMODE_TESTABLE); do \\\r\n        (cd $$dir && cargo test); \\\r\n    done\r\n```\r\n\r\nIt saves you about 50 lines of code. More concise. And you do not have to explain in the README the new customized configuration values of the root `Cargo.toml`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-11-09T05:22:28Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

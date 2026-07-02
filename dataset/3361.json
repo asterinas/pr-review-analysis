@@ -1,0 +1,106 @@
+{
+  "number": 3361,
+  "title": "Mark ACPI region reclaimable for Multiboot",
+  "url": "https://github.com/asterinas/asterinas/pull/3361",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2026-06-10T03:54:31Z",
+  "merged_at": "2026-06-11T10:46:50Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T03:57:46Z",
+      "body": "## Pull request overview\n\nThis PR addresses ACPI table access faults under the Multiboot (v1) boot path when guest memory is small, by ensuring the kernel’s linear mapping accounts for the memory region containing the ACPI root tables even if it lies above the highest “usable” region.\n\n**Changes:**\n- In the Multiboot v1 memory map parsing, locate the ACPI root table address (via BIOS RSDP scan) and reclassify the containing reserved region as `Reclaimable` so it’s treated as physical memory for linear mapping bounds.\n- Add safety/FIXME comments documenting that BIOS RSDP probing is not sound under UEFI boots (both in the generic ACPI getter and the Multiboot helper).\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated 3 comments.\n\n| File | Description |\n| ---- | ----------- |\n| `ostd/src/arch/x86/kernel/acpi/mod.rs` | Adds explicit safety/FIXME documentation about BIOS RSDP probing vs UEFI. |\n| `ostd/src/arch/x86/boot/multiboot/mod.rs` | Adds ACPI root table discovery during Multiboot memory parsing and marks the containing reserved region as reclaimable to extend linear mapping. |\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/boot/multiboot/mod.rs",
+          "line": 105,
+          "diff_hunk": "@@ -78,13 +81,44 @@ fn parse_framebuffer_info(mb1_info: &MultibootLegacyInfo) -> Option<BootloaderFr\n fn parse_memory_regions(mb1_info: &MultibootLegacyInfo) -> MemoryRegionArray {\n     let mut regions = MemoryRegionArray::new();\n \n+    // The Multiboot protocol does not report ACPI regions explicitly.\n+    // An ACPI region may live above the highest usable memory region,\n+    // so it must still be counted as physical memory\n+    // and covered by the kernel page table's linear mapping.\n+    //\n+    // To avoid scanning the whole ACPI table graph\n+    // in this Multiboot path,\n+    // we make a simplifying assumption that all ACPI tables\n+    // are contained in the same reserved memory region\n+    // as the ACPI root table\n+    // and do not cross memory-region boundaries.\n+    //\n+    // Therefore, it is enough to locate the root table\n+    // and later mark the reserved region that contains it as reclaimable.\n+    // At this point, the boot page table is still active\n+    // and linearly maps physical addresses below 4 GiB,\n+    // so the ACPI root table found by the BIOS scan is accessible.\n+    //\n+    // FIXME: The ACPI specification does not guarantee\n+    // that all ACPI tables are contiguous.\n+    // See ACPI 6.4, Section 5.1,\n+    // \"Overview of the System Description Table Architecture\".\n+    // A full ACPI table graph scan may eventually be unavoidable.\n+    let acpi_root_table_address = find_acpi_root_table_address();\n+\n     // Add the regions in the multiboot protocol.\n     for entry in mb1_info.get_memory_map() {\n-        let region = MemoryRegion::new(\n-            entry.base_addr().try_into().unwrap(),\n-            entry.length().try_into().unwrap(),\n-            entry.memory_type(),\n-        );\n+        let base = entry.base_addr().try_into().unwrap();\n+        let len = entry.length().try_into().unwrap();\n+        let mut typ = entry.memory_type();\n+        if typ == MemoryRegionType::Reserved\n+            && acpi_root_table_address\n+                .is_some_and(|address| base <= address && address < base + len)\n+        {\n+            typ = MemoryRegionType::Reclaimable;\n+        }",
+          "body": "The address-range check uses `address < base + len`, which can overflow `usize` (wrap in release builds) and potentially misclassify the region type. Use `checked_add` (or similar) to compute the end safely before comparing."
+        },
+        {
+          "path": "ostd/src/arch/x86/boot/multiboot/mod.rs",
+          "line": 158,
+          "diff_hunk": "@@ -121,6 +155,30 @@ fn parse_memory_regions(mb1_info: &MultibootLegacyInfo) -> MemoryRegionArray {\n     regions.into_non_overlapping()\n }\n \n+fn find_acpi_root_table_address() -> Option<Paddr> {\n+    // SAFETY: `Rsdp::search_for_on_bios` is sound\n+    // if the system was booted through BIOS.\n+    //\n+    // FIXME: This call is not actually sound yet\n+    // because we do not distinguish UEFI boots from BIOS boots.\n+    // On UEFI systems,\n+    // the RSDP should be obtained from the EFI System Table's\n+    // configuration table.\n+    // Probing these BIOS-specific addresses on UEFI systems\n+    // may have unexpected side effects.\n+    // The current `get_acpi_tables` implementation\n+    // has the same limitation.\n+    let Ok(rsdp) = (unsafe { Rsdp::search_for_on_bios(AcpiMemoryHandler {}) }) else {\n+        return None;\n+    };\n+\n+    if rsdp.revision() == 0 {\n+        Some(rsdp.rsdt_address() as Paddr)\n+    } else {\n+        rsdp.xsdt_address().try_into().ok()\n+    }",
+          "body": "`find_acpi_root_table_address` can return `Some(0)` if the RSDT/XSDT address field is zero. That would incorrectly match the first memory region starting at 0 and may mark unrelated reserved memory as reclaimable. Treat a zero address as invalid and return `None` in that case."
+        },
+        {
+          "path": "ostd/src/arch/x86/boot/multiboot/mod.rs",
+          "line": 101,
+          "diff_hunk": "@@ -78,13 +81,44 @@ fn parse_framebuffer_info(mb1_info: &MultibootLegacyInfo) -> Option<BootloaderFr\n fn parse_memory_regions(mb1_info: &MultibootLegacyInfo) -> MemoryRegionArray {\n     let mut regions = MemoryRegionArray::new();\n \n+    // The Multiboot protocol does not report ACPI regions explicitly.\n+    // An ACPI region may live above the highest usable memory region,\n+    // so it must still be counted as physical memory\n+    // and covered by the kernel page table's linear mapping.\n+    //\n+    // To avoid scanning the whole ACPI table graph\n+    // in this Multiboot path,\n+    // we make a simplifying assumption that all ACPI tables\n+    // are contained in the same reserved memory region\n+    // as the ACPI root table\n+    // and do not cross memory-region boundaries.\n+    //\n+    // Therefore, it is enough to locate the root table\n+    // and later mark the reserved region that contains it as reclaimable.\n+    // At this point, the boot page table is still active\n+    // and linearly maps physical addresses below 4 GiB,\n+    // so the ACPI root table found by the BIOS scan is accessible.\n+    //",
+          "body": "This comment says the \"ACPI root table\" found by the BIOS scan is accessible under the boot page table. `Rsdp::search_for_on_bios` locates/maps the RSDP structure; the RSDT/XSDT it points to may be outside the <4GiB boot linear mapping. Consider rewording to avoid implying the root tables themselves are necessarily accessible here."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T13:26:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/boot/multiboot/mod.rs",
+          "line": 170,
+          "diff_hunk": "@@ -121,6 +155,30 @@ fn parse_memory_regions(mb1_info: &MultibootLegacyInfo) -> MemoryRegionArray {\n     regions.into_non_overlapping()\n }\n \n+fn find_acpi_root_table_address() -> Option<NonZeroUsize> {\n+    // SAFETY: `Rsdp::search_for_on_bios` is sound\n+    // if the system was booted through BIOS.\n+    //\n+    // FIXME: This call is not actually sound yet\n+    // because we do not distinguish UEFI boots from BIOS boots.\n+    // On UEFI systems,\n+    // the RSDP should be obtained from the EFI System Table's\n+    // configuration table.\n+    // Probing these BIOS-specific addresses on UEFI systems\n+    // may have unexpected side effects.\n+    // The current `get_acpi_tables` implementation\n+    // has the same limitation.",
+          "body": "Maybe there's no problem here since UEFI firmware cannot boot a multiboot kernel. And here this is multiboot specific. Am I wrong?"
+        },
+        {
+          "path": "ostd/src/arch/x86/kernel/acpi/mod.rs",
+          "line": 89,
+          "diff_hunk": "@@ -75,7 +75,18 @@ pub(crate) fn get_acpi_tables() -> Option<&'static AcpiTables<AcpiMemoryHandler>\n                 AcpiTables::from_rsdt(AcpiMemoryHandler {}, 1, addr).unwrap()\n             },\n             BootloaderAcpiArg::NotProvided => {\n-                // We search by ourselves if the bootloader decides not to provide a rsdp location.\n+                // SAFETY: `Rsdp::search_for_on_bios` is sound\n+                // if the system was booted through BIOS.\n+                //\n+                // FIXME: This call is not actually sound yet\n+                // because we do not distinguish UEFI boots from BIOS boots.\n+                // On UEFI systems,\n+                // the RSDP should be obtained from the EFI System Table's\n+                // configuration table.\n+                // Probing these BIOS-specific addresses on UEFI systems\n+                // may have unexpected side effects.\n+                // The current `find_acpi_root_table_address` implementation\n+                // has the same limitation.",
+          "body": "Perhaps a better solution is to ensure `BootloaderAcpiArg::NotProvided` never happens in `EARLY_INFO` if we are booted through UEFI. Seems not very hard. In contrast, the FIXME you write here is... way too verbose."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T07:09:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/boot/multiboot/mod.rs",
+          "line": 170,
+          "diff_hunk": "@@ -121,6 +155,30 @@ fn parse_memory_regions(mb1_info: &MultibootLegacyInfo) -> MemoryRegionArray {\n     regions.into_non_overlapping()\n }\n \n+fn find_acpi_root_table_address() -> Option<NonZeroUsize> {\n+    // SAFETY: `Rsdp::search_for_on_bios` is sound\n+    // if the system was booted through BIOS.\n+    //\n+    // FIXME: This call is not actually sound yet\n+    // because we do not distinguish UEFI boots from BIOS boots.\n+    // On UEFI systems,\n+    // the RSDP should be obtained from the EFI System Table's\n+    // configuration table.\n+    // Probing these BIOS-specific addresses on UEFI systems\n+    // may have unexpected side effects.\n+    // The current `get_acpi_tables` implementation\n+    // has the same limitation.",
+          "body": "I think you are right. After studying the [Multiboot specification](https://www.gnu.org/software/grub/manual/multiboot/multiboot.html#Specification), it appears that Multiboot is BIOS-oriented. While it does not explicitly state that it is BIOS-only, most of the specification's descriptions implicitly assume a BIOS environment. I have updated the documentation accordingly."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T07:09:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/kernel/acpi/mod.rs",
+          "line": 89,
+          "diff_hunk": "@@ -75,7 +75,18 @@ pub(crate) fn get_acpi_tables() -> Option<&'static AcpiTables<AcpiMemoryHandler>\n                 AcpiTables::from_rsdt(AcpiMemoryHandler {}, 1, addr).unwrap()\n             },\n             BootloaderAcpiArg::NotProvided => {\n-                // We search by ourselves if the bootloader decides not to provide a rsdp location.\n+                // SAFETY: `Rsdp::search_for_on_bios` is sound\n+                // if the system was booted through BIOS.\n+                //\n+                // FIXME: This call is not actually sound yet\n+                // because we do not distinguish UEFI boots from BIOS boots.\n+                // On UEFI systems,\n+                // the RSDP should be obtained from the EFI System Table's\n+                // configuration table.\n+                // Probing these BIOS-specific addresses on UEFI systems\n+                // may have unexpected side effects.\n+                // The current `find_acpi_root_table_address` implementation\n+                // has the same limitation.",
+          "body": "I have added a new variant, `ScanBios`, to `BootloaderAcpiArg` to distinguish between the two cases."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T08:28:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/boot/multiboot/mod.rs",
+          "line": 106,
+          "diff_hunk": "@@ -78,13 +81,44 @@ fn parse_framebuffer_info(mb1_info: &MultibootLegacyInfo) -> Option<BootloaderFr\n fn parse_memory_regions(mb1_info: &MultibootLegacyInfo) -> MemoryRegionArray {\n     let mut regions = MemoryRegionArray::new();\n \n+    // The Multiboot protocol does not report ACPI regions explicitly.\n+    // An ACPI region may live above the highest usable memory region,\n+    // so it must still be counted as physical memory\n+    // and covered by the kernel page table's linear mapping.\n+    //\n+    // To avoid scanning the whole ACPI table graph\n+    // in this Multiboot path,\n+    // we make a simplifying assumption that all ACPI tables\n+    // are contained in the same reserved memory region\n+    // as the ACPI root table\n+    // and do not cross memory-region boundaries.\n+    //\n+    // Therefore, it is enough to locate the root table\n+    // and later mark the reserved region that contains it as reclaimable.\n+    // At this point, the boot page table is still active\n+    // and linearly maps physical addresses below 4 GiB,\n+    // so the RSDP structure found by the BIOS scan is accessible.\n+    //\n+    // FIXME: The ACPI specification does not guarantee\n+    // that all ACPI tables are contiguous.\n+    // See ACPI 6.4, Section 5.1,\n+    // \"Overview of the System Description Table Architecture\".\n+    // A full ACPI table graph scan may eventually be unavoidable.",
+          "body": "This paragraph is verbose and wraps badly. Don't repeat yourself, and try to wrap to a length closest to, but not exceeding, 80 chars.\n\n```\n    // The Multiboot protocol does not report ACPI regions explicitly. An ACPI\n    // region may live above the highest usable physical memory memory region\n    // when the total memory size is below 2G. We therefore mark it as\n    // reclaimable to include it in the linear mappings to allow access.\n    //\n    // FIXME: The ACPI specification does not guarantee that all ACPI tables\n    // are contiguous and do not cross region boundaries. See ACPI 6.4, Section\n    // 5.1, \"Overview of the System Description Table Architecture\".\n    // A full ACPI table graph scan may eventually be unavoidable.\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-11T10:46:42Z",
+      "body": "LGTM! Thanks for the contribution.",
+      "comments": []
+    }
+  ]
+}

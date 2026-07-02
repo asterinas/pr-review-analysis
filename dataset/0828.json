@@ -1,0 +1,106 @@
+{
+  "number": 828,
+  "title": "Refine `WaitQueue` with fast path to return early",
+  "url": "https://github.com/asterinas/asterinas/pull/828",
+  "author": "liqinggd",
+  "state": "MERGED",
+  "created_at": "2024-05-10T09:04:07Z",
+  "merged_at": "2024-05-11T03:11:12Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T11:46:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/sync/wait.rs",
+          "line": 23,
+          "diff_hunk": "@@ -20,12 +20,14 @@ use crate::{\n /// wake up one or many waiter threads.\n pub struct WaitQueue {\n     wakers: SpinLock<VecDeque<Arc<Waker>>>,\n+    count: AtomicUsize,",
+          "body": "Use `AtomicU32` instead"
+        },
+        {
+          "path": "framework/aster-frame/src/sync/wait.rs",
+          "line": 129,
+          "diff_hunk": "@@ -111,28 +113,54 @@ impl WaitQueue {\n \n     /// Wake up one waiting thread.\n     pub fn wake_one(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);",
+          "body": "The `drop(wakers)` statement is more related to the code block above, instead of the code block below. So the revise following form is more clean.\r\n\r\n```rust\r\n            let mut wakers = self.wakers.lock_irq_disabled();\r\n            let Some(waker) = wakers.pop_front() else {\r\n                break;\r\n            };\r\n            self.count.fetch_sub(1, Ordering::Relaxed);\r\n            // Avoid holding lock when calling `wake_up`\r\n            drop(wakers);\r\n\r\n            if waker.wake_up() {\r\n                return;\r\n            }\r\n```\r\n\r\nThe same argument applies `wake_all`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-11T00:40:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/sync/wait.rs",
+          "line": 23,
+          "diff_hunk": "@@ -20,12 +20,14 @@ use crate::{\n /// wake up one or many waiter threads.\n pub struct WaitQueue {\n     wakers: SpinLock<VecDeque<Arc<Waker>>>,\n+    count: AtomicUsize,",
+          "body": "How do you like this:\r\n```suggestion\r\n    /// A copy of `wakers.lock().len()`, used for the lock-free fast path in [`Waker::wake_one`].\r\n    num_wakers: AtomicUsize,\r\n```"
+        },
+        {
+          "path": "framework/aster-frame/src/sync/wait.rs",
+          "line": 157,
+          "diff_hunk": "@@ -111,28 +113,54 @@ impl WaitQueue {\n \n     /// Wake up one waiting thread.\n     pub fn wake_one(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             if waker.wake_up() {\n-                return;\n+                break;\n             }\n         }\n     }\n \n     /// Wake up all waiting threads.\n     pub fn wake_all(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             waker.wake_up();\n         }\n     }\n \n     pub fn is_empty(&self) -> bool {\n-        self.wakers.lock_irq_disabled().is_empty()\n+        self.count.load(Ordering::Relaxed) == 0",
+          "body": "The trick part is that we need to fix the memory order to address the problem mentioned in https://github.com/torvalds/linux/blob/f4345f05c0dfc73c617e66f3b809edb8ddd41075/include/linux/wait.h#L95-L124.\r\n\r\nSo I think we need to make the following changes;\r\n```rust\r\n    fn is_empty(&self) -> bool {\r\n        self.count.fetch_add(0, Ordering::Release) == 0\r\n    }\r\n```\r\n```rust\r\n    fn enqueue(&self, waker: Arc<Waker>) {\r\n        self.wakers.lock_irq_disabled().push_back(waker);\r\n        let mut wakers = self.wakers.lock_irq_disabled();\r\n        wakers.push_back(waker);\r\n        self.count.fetch_add(1, Ordering::Acquire);\r\n    }\r\n```"
+        },
+        {
+          "path": "framework/aster-frame/src/sync/wait.rs",
+          "line": 157,
+          "diff_hunk": "@@ -111,28 +113,54 @@ impl WaitQueue {\n \n     /// Wake up one waiting thread.\n     pub fn wake_one(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             if waker.wake_up() {\n-                return;\n+                break;\n             }\n         }\n     }\n \n     /// Wake up all waiting threads.\n     pub fn wake_all(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             waker.wake_up();\n         }\n     }\n \n     pub fn is_empty(&self) -> bool {",
+          "body": "Actually, this is more of an internal API that should not be exposed, especially after this PR. But maybe we want to deal with it in a separate PR? "
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-11T02:40:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/sync/wait.rs",
+          "line": 157,
+          "diff_hunk": "@@ -111,28 +113,54 @@ impl WaitQueue {\n \n     /// Wake up one waiting thread.\n     pub fn wake_one(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             if waker.wake_up() {\n-                return;\n+                break;\n             }\n         }\n     }\n \n     /// Wake up all waiting threads.\n     pub fn wake_all(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             waker.wake_up();\n         }\n     }\n \n     pub fn is_empty(&self) -> bool {\n-        self.wakers.lock_irq_disabled().is_empty()\n+        self.count.load(Ordering::Relaxed) == 0",
+          "body": "Thanks for this comment, I think we should use the `Release-Acquire` memory ordering in the implementation of WaitQueue.\r\n\r\nhttps://en.cppreference.com/w/cpp/atomic/memory_order#Release-Acquire_ordering"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-11T02:48:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/sync/wait.rs",
+          "line": 157,
+          "diff_hunk": "@@ -111,28 +113,54 @@ impl WaitQueue {\n \n     /// Wake up one waiting thread.\n     pub fn wake_one(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             if waker.wake_up() {\n-                return;\n+                break;\n             }\n         }\n     }\n \n     /// Wake up all waiting threads.\n     pub fn wake_all(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             waker.wake_up();\n         }\n     }\n \n     pub fn is_empty(&self) -> bool {",
+          "body": "This PR is just a performance optimization,  so I choose to not making it an internal API."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-05-11T03:11:05Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-11T04:55:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/sync/wait.rs",
+          "line": 157,
+          "diff_hunk": "@@ -111,28 +113,54 @@ impl WaitQueue {\n \n     /// Wake up one waiting thread.\n     pub fn wake_one(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             if waker.wake_up() {\n-                return;\n+                break;\n             }\n         }\n     }\n \n     /// Wake up all waiting threads.\n     pub fn wake_all(&self) {\n-        while let Some(waker) = self.wakers.lock_irq_disabled().pop_front() {\n+        // Fast path\n+        if self.is_empty() {\n+            return;\n+        }\n+\n+        loop {\n+            let mut wakers = self.wakers.lock_irq_disabled();\n+            let Some(waker) = wakers.pop_front() else {\n+                break;\n+            };\n+            self.count.fetch_sub(1, Ordering::Relaxed);\n+\n             // Avoid holding lock when calling `wake_up`\n+            drop(wakers);\n             waker.wake_up();\n         }\n     }\n \n     pub fn is_empty(&self) -> bool {\n-        self.wakers.lock_irq_disabled().is_empty()\n+        self.count.load(Ordering::Relaxed) == 0",
+          "body": "No, I don't think this is correct. If it is correct, why should I write `self.count.fetch_add(0, Ordering::Release) == 0`, which looks pretty wired at first glance?\r\n\r\nThe exact point is that you need to make sure that **memory writes before `is_empty()` cannot be reordered after the emptiness check**, which means you need to have a `Release` operation on `is_empty()`, not `Acquire`.\r\n\r\nQuoted from the cppreference you've attached:\r\n - A load operation with this memory order performs the **acquire** operation on the affected memory location: **no reads or writes in the current thread can be reordered before this load**. \r\n - A store operation with this memory order performs the **release** operation: **no reads or writes in the current thread can be reordered after this store**.\r\n\r\nIf we use `fetch_add(0, Ordering::Release)` to load the counter, the compiler will know that we need a `Release` operation here, so it will insert a `mfence` instruction before the load (check the result of \"show assembly\" [in the Rust playground](https://play.rust-lang.org/?version=stable&mode=release&edition=2021&gist=ac7c8af3f2f3c9c24f7bc9a4efe910e7)):\r\n```asm\r\nplayground::load_acquire:\r\n\tmovq\tplayground::COUNTER0(%rip), %rax\r\n\tretq\r\n\r\nplayground::load_release:\r\n\tmfence\r\n\tmovq\tplayground::COUNTER0(%rip), %rax\r\n\tretq\r\n```\r\nThe `mfence` instruction is exactly what we need, and it is exactly what the [`smp_mb`](https://github.com/torvalds/linux/blob/cf87f46fd34d6c19283d9625a7822f20d90b64a4/arch/x86/include/asm/barrier.h#L22) function in the [Linux kernel implementation](https://github.com/torvalds/linux/blob/f4345f05c0dfc73c617e66f3b809edb8ddd41075/include/linux/wait.h#L95-L124) does. Without the `mfence` instruction, the stores (which update the result of the `cond()` check) can be reordered after the emptiness check, and we will miss a wake-up event in these scenarios.\r\n\r\nTo be honest, a wrong memory order may improve performance (by avoiding the overhead of the `mfence` statement). Meanwhile, this problem will only become apparent when we run heavy workloads on multiple processors. So we can leave a TODO here and be happy for a really long time, but it's still problematic, isn't it?\r\n\r\nI will revisit the memory order used in the `WaitQueue`/`Waker`/`Waiter` when I have some spare time, so you don't need to file another PR to fix this problem. (But of course you can if you want.)\r\n\r\n- A separate issue: #831"
+        }
+      ]
+    }
+  ]
+}

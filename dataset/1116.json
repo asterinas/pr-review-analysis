@@ -1,0 +1,111 @@
+{
+  "number": 1116,
+  "title": "Implement futex wait timeout",
+  "url": "https://github.com/asterinas/asterinas/pull/1116",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-08-01T11:13:47Z",
+  "merged_at": "2024-09-19T14:42:13Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-02T08:31:53Z",
+      "body": "Good job! Here are some comments for timer related logics.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 455,
+          "diff_hunk": "@@ -417,37 +445,44 @@ impl FutexWaiter {\n         Self {\n             is_woken: AtomicBool::new(false),\n             tid: current_thread!().tid(),\n-            wait_queue: WaitQueue::new(),\n+            pauser: Pauser::new(),\n         }\n     }\n \n-    pub fn wait(&self, timeout: Option<FutexTimeout>) {\n+    pub fn wait(&self, timeout: Option<FutexTimeout>) -> Result<()> {\n         let current_thread = current_thread!();\n         if current_thread.tid() != self.tid {\n-            return;\n+            return_errno_with_message!(Errno::EINVAL, \"\");",
+          "body": "Miss message, or use `return_errno!(Errno::EINVAL);` directly."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/futex.rs",
+          "line": 102,
+          "diff_hunk": "@@ -67,9 +97,19 @@ pub fn sys_futex(\n             )\n             .map(|nwakes| nwakes as _)\n         }\n-        _ => panic!(\"Unsupported futex operations\"),\n+        _ => {\n+            println!(\"futex op = {:?}\", futex_op);\n+            panic!(\"Unsupported futex operations\");",
+          "body": "Combine the `println` into `panic`."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/nanosleep.rs",
+          "line": 107,
+          "diff_hunk": "@@ -77,18 +84,39 @@ fn do_clock_nanosleep(\n     // current process. i.e., the signals that should be ignored will not interrupt sleeping thread.\n     let pauser = Pauser::new();\n \n-    let res = pauser.pause_until_or_timeout(|| None, &timeout);\n+    let current = current!();\n+    let timer_manager = {\n+        let clock_id = ClockId::try_from(clockid)?;\n+        match clock_id {\n+            ClockId::CLOCK_BOOTTIME => BootTimeClock::timer_manager(),\n+            ClockId::CLOCK_MONOTONIC => MonotonicClock::timer_manager(),\n+            ClockId::CLOCK_REALTIME => RealTimeClock::timer_manager(),\n+            // FIXME: We should better not expose this prof timer manager.\n+            ClockId::CLOCK_PROCESS_CPUTIME_ID => {\n+                current.timer_manager().prof_timer().timer_manager()\n+            }\n+            // FIXME: From the manual,\n+            // the CPU clock IDs returned by clock_getcpuclockid(3)\n+            // and pthread_getcpuclockid(3) can also be passed in clockid.\n+            // But it's not covered here.",
+          "body": "The related type is `DynamicClockInfo` in `clock_gettime.rs`, but it's ok to leave such clockid as a TODO here."
+        },
+        {
+          "path": "kernel/aster-nix/src/time/core/timer.rs",
+          "line": 164,
+          "diff_hunk": "@@ -159,6 +160,11 @@ impl TimerManager {\n         })\n     }\n \n+    /// Reads the current time\n+    pub fn read_time(&self) -> Duration {",
+          "body": "How abot use the API `pub fn is_valid_timeout(&self, timeout: Duration) -> bool` instead?"
+        },
+        {
+          "path": "kernel/aster-nix/src/time/wait.rs",
+          "line": 38,
+          "diff_hunk": "@@ -4,24 +4,84 @@ use core::time::Duration;\n \n use ostd::sync::{WaitQueue, Waiter};\n \n-use super::{clocks::JIFFIES_TIMER_MANAGER, timer::Timeout};\n+use super::{clocks::JIFFIES_TIMER_MANAGER, timer::Timeout, TimerManager};\n+use crate::prelude::*;\n \n /// A trait that provide the timeout related function for [`WaitQueue`]`.\n pub trait WaitTimeout {\n     /// Wait until some condition returns `Some(_)`, or a given timeout is reached. If\n     /// the condition does not becomes `Some(_)` before the timeout is reached, the\n     /// function will return `None`.\n+    ///\n+    /// The timeout is against the default JIFFIES clock.\n     fn wait_until_or_timeout<F, R>(&self, cond: F, timeout: &Duration) -> Option<R>\n+    where\n+        F: FnMut() -> Option<R>,\n+    {\n+        let timeout_against_clock = TimeoutAgainstClock::new(timeout);\n+        self.wait_until_or_timeout_against_clock(cond, &timeout_against_clock)\n+    }\n+\n+    /// Similar to [`WaitTimeout::wait_until_or_timeout`].\n+    ///\n+    /// The difference is that the timeout of this method is against the specified clock.\n+    fn wait_until_or_timeout_against_clock<F, R>(\n+        &self,\n+        cond: F,\n+        timeout_against_clock: &TimeoutAgainstClock,\n+    ) -> Option<R>\n     where\n         F: FnMut() -> Option<R>;\n }\n \n+/// A timeout value against a specified clock\n+pub struct TimeoutAgainstClock<'a> {",
+          "body": "I think this name is not very corret. This struct is not used to provide timeout message, it is used to create a timer for `Waker`. So how about calling it as something like `WakerTimerCreater`, and add a method `fn create_timer(waker: Waker) -> Timer`."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/futex.rs",
+          "line": 169,
+          "diff_hunk": "@@ -149,11 +166,22 @@ pub fn init() {\n }\n \n #[derive(Debug, Clone)]\n-pub struct FutexTimeout {}\n+pub enum FutexTimeout {",
+          "body": "I feel that this struct is redundant. Is there any methods to remove it?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-07T02:30:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/time/core/timer.rs",
+          "line": 164,
+          "diff_hunk": "@@ -159,6 +160,11 @@ impl TimerManager {\n         })\n     }\n \n+    /// Reads the current time\n+    pub fn read_time(&self) -> Duration {",
+          "body": "Do you mean provides `is_valid_timeout` on `TimerManager`, which has the same meaning as current `TimeoutAgainstClock::is_expired`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-07T02:39:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/time/core/timer.rs",
+          "line": 164,
+          "diff_hunk": "@@ -159,6 +160,11 @@ impl TimerManager {\n         })\n     }\n \n+    /// Reads the current time\n+    pub fn read_time(&self) -> Duration {",
+          "body": "Yes, in this way the logics can be hidden in `TimerManager`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-07T06:02:55Z",
+      "body": "LGTM! Note that the documents for futex methods are rough. Maybe can refine them in this PR or in #1114 .",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-25T15:24:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/time/wait.rs",
+          "line": 42,
+          "diff_hunk": "@@ -1,27 +1,96 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use core::time::Duration;\n+use core::{\n+    sync::atomic::{AtomicBool, Ordering},\n+    time::Duration,\n+};\n \n-use ostd::sync::{WaitQueue, Waiter};\n+use ostd::sync::{WaitQueue, Waiter, Waker};\n \n-use super::{clocks::JIFFIES_TIMER_MANAGER, timer::Timeout};\n+use super::{clocks::JIFFIES_TIMER_MANAGER, timer::Timeout, Timer, TimerManager};\n+use crate::prelude::*;\n \n /// A trait that provide the timeout related function for [`WaitQueue`]`.\n pub trait WaitTimeout {\n     /// Wait until some condition returns `Some(_)`, or a given timeout is reached. If\n     /// the condition does not becomes `Some(_)` before the timeout is reached, the\n     /// function will return `None`.\n+    ///\n+    /// The timeout is against the default JIFFIES clock.\n     fn wait_until_or_timeout<F, R>(&self, cond: F, timeout: &Duration) -> Option<R>\n+    where\n+        F: FnMut() -> Option<R>,\n+    {\n+        let timeout_against_clock = WakerTimerCreater::new(timeout);\n+        self.wait_until_or_timeout_against_clock(cond, &timeout_against_clock)\n+    }\n+\n+    /// Similar to [`WaitTimeout::wait_until_or_timeout`].\n+    ///\n+    /// The difference is that the timeout of this method is against the specified clock,\n+    /// which is defined in `timer_creater`.\n+    fn wait_until_or_timeout_against_clock<F, R>(\n+        &self,\n+        cond: F,\n+        timer_creater: &WakerTimerCreater,\n+    ) -> Option<R>\n     where\n         F: FnMut() -> Option<R>;\n }\n \n+/// A struct for creating [`Timer`] against a specific timer manager for [`Waker`].\n+pub struct WakerTimerCreater<'a> {",
+          "body": "I agree with the idea that something like `WakerTimerCreater` should be added. But its name and interface is a bit of confusing. This `WakerTimerCreater` name reads like three objects (similar to `RockPaperCissors`), not one. And from its public interface, the user cannot see why it has anything to do with waker or timer or creator: its constructor method does not take a waker or timer argument; its getter or setter method does not take a waker or timer argument; it has no method that can _create_ a timer. Overall, I think it is not a good abstraction.\r\n\r\nConsider the following revised form.\r\n\r\n```rust\r\n/// A helper structure to build timers from a specified timeout and timer manager.\r\npub struct TimerBuilder<'a> {\r\n    timeout: Timeout,\r\n    timer_manager: &'a TimerManager,\r\n}\r\n\r\nimpl<'a> TimerBuilder<'a> {\r\n    pub fn new(timeout: &Duration) -> Self {\r\n        todo!()\r\n    }\r\n\r\n    pub fn new_with_timer(timeout: Timeout, timer_manager: &'a TimerManager) -> Self {\r\n        todo!()\r\n    }\r\n\r\n    pub fn timeout(&self) -> &Timeout {\r\n        &self.timeout\r\n    }\r\n\r\n    pub fn timer_manager(&self) -> &TimerManager {\r\n        &self.timer_manager\r\n    }\r\n\r\n    /// Builds and sets a timer,\r\n    /// which will trigger `callback` when `self.timeout()` is reached.\r\n    pub fn fire(&self, callback: F) -> Arc<Timer>\r\n    where\r\n        F: Fn() + Send + Sync + 'static,\r\n    {\r\n        todo!()\r\n    }\r\n}\r\n\r\npub trait WaitTimeoutUnconditionl {\r\n    fn wait_or_timeout(&self, timeout: &Duration) -> Result<()> {\r\n        self.wait_or_timeout_against_clock(&TimerBuilder::new(timeout))\r\n    }\r\n\r\n    fn wait_or_timer_timeout(&self, timer_builder: &TimerBuilder) -> Result<()>;\r\n}\r\n\r\n\r\n```\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-19T14:42:07Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

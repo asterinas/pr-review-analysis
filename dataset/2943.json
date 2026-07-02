@@ -1,0 +1,120 @@
+{
+  "number": 2943,
+  "title": "Add Go std test on Asterinas NixOS",
+  "url": "https://github.com/asterinas/asterinas/pull/2943",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2026-01-30T12:27:22Z",
+  "merged_at": "2026-05-19T12:39:34Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-21T04:08:43Z",
+      "body": "Useful addition — Go stdlib integration coverage on Asterinas NixOS — and the new crate, matrix, and wiring mirror the existing `hello` suite cleanly. Two substantive issues to address before merging:\n\n1. **Silent API semantics change in the framework.** `run_cmd_and_expect` is redefined from literal-substring to `regex::Regex::is_match` with the same signature and name. Every existing caller still passes literal-looking strings, and some (e.g., `\"Exited (0)\"`, `\"docker.io/library/alpine\"`) now carry unintended regex semantics. The updated docstring is also inconsistent and references a nonexistent `run_cmd_and_expect_regex`. Recommend adding a separate `run_cmd_and_expect_regex` and keeping the substring behavior on `run_cmd_and_expect`.\n\n2. **Weak Go-test assertion.** `(?m)^(ok|\\?) .*$` with `is_match` passes if *any* line matches, without anchoring to the package being run. Combined with `?`-based fail-fast, a single failing package aborts the rest of the run and its identity is buried in per-command logs rather than surfaced in the top-level `FAIL: go` summary.\n\nSmaller items: stale \"4GB\" workflow comment, tight 60-min CI budget for the new Go matrix entry, unpinned Go version in `extra_config.nix`, ungrammatical module doc (`see if should be updated`), and a generic `fn go` test-function name.",
+      "comments": [
+        {
+          "path": "test/nixos/common/framework/src/session.rs",
+          "line": 197,
+          "diff_hunk": "@@ -191,7 +194,7 @@ impl Session {\n             Ok(unread) => {\n                 let cleaned_unread =\n                     String::from_utf8_lossy(&strip_ansi_escapes::strip(&unread)).to_string();\n-                if !cleaned_unread.contains(expected) {\n+                if !Regex::new(expected)?.is_match(&cleaned_unread) {",
+          "body": "**Silent API semantics change**: `run_cmd_and_expect` moves from literal-substring to regex without a name or signature change. Existing callers still pass literal-looking strings, some with regex metacharacters that now behave differently:\n\n- `tests/podman/src/main.rs:28` — `\"Exited (0)\"` now has a capture group.\n- `tests/podman/src/main.rs:25` — `\"docker.io/library/alpine\"`'s `.` matches any character.\n- `tests/hello/src/main.rs:18`, `tests/nix/src/main.rs:19`, `common/template/src/main.rs:19`, and `README.md` examples read as substring matchers at the call site.\n\nRecommended fix: keep substring semantics on `run_cmd_and_expect` (revert to `.contains(expected)`) and add a new `run_cmd_and_expect_regex` — which is already what the docstring example on line 182 calls. Simpler and preserves every current test's intent.\n\nPerf note: `Regex::new(expected)` compiles per call and recompiles inside `tests/go/src/main.rs`'s loop. Consider hoisting to a `&Regex` parameter."
+        },
+        {
+          "path": "test/nixos/common/framework/src/session.rs",
+          "line": 186,
+          "diff_hunk": "@@ -178,6 +178,9 @@ impl Session {\n     ///     // Verify system information\n     ///     nixos_shell.run_cmd_and_expect(\"cat /etc/os-release\", \"NixOS\")?;\n     ///\n+    ///     // Verify output matches regex\n+    ///     nixos_shell.run_cmd_and_expect_regex(\"echo 'Hello, World!'\", \"(?m)^H.*!$\")?;\n+    ///\n     ///     Ok(())\n     /// }\n     /// ```",
+          "body": "[**`rfc1574-summary`**](https://asterinas.github.io/book/to-contribute/coding-guidelines/rust-guidelines/language-items/comments-and-documentation.html#rfc1574-summary): Two problems:\n\n- Line 182 calls `run_cmd_and_expect_regex`, which doesn't exist on `Session`. If ever run as a doctest, this fails to compile.\n- Lines 173/176/179 still show literal-looking strings (`\"Hello\"`, `\"/etc/hostname\"`, `\"NixOS\"`). The prose says \"regex\" but the examples don't make metacharacter handling visible.\n\nIf the previous comment's fix is adopted (split into two methods), this docstring only needs the broken example line removed. Otherwise rewrite the docstring so at least one example uses a real metacharacter and point readers at `regex::escape` for literal matches."
+        },
+        {
+          "path": "test/nixos/tests/go/src/main.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,30 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The test suite for Go standard library tests on Asterinas NixOS.\n+//!\n+//! # Document maintenance\n+//!\n+//! An application's test suite and its \"Verified Usage\" section in Asterinas Book\n+//! should always be kept in sync.\n+//! So whenever you modify the test suite,\n+//! review the documentation and see if should be updated accordingly.\n+\n+use nixos_test_framework::*;\n+\n+nixos_test_main!();\n+\n+#[nixos_test]\n+fn go(nixos_shell: &mut Session) -> Result<(), Error> {\n+    let testcases = std::fs::read_to_string(\"src/testcases.txt\")?;\n+    for line in testcases.lines() {\n+        let line = line.trim();\n+        if line.is_empty() || line.starts_with(\"#\") {\n+            continue;\n+        }\n+\n+        let cmd = format!(\"go test -short {}\", line);\n+        nixos_shell.run_cmd_and_expect(&cmd, r\"(?m)^(ok|\\?) .*$\")?;",
+          "body": "**Assertion is weaker than it looks, and is undocumented**:\n\n1. No inline comment explains what `go test -short` output looks like on success (`ok <pkg> 0.12s`), on no-tests (`?   <pkg> [no test files]`), or on failure (`FAIL <pkg> 0.12s` preceded by `--- FAIL: TestFoo …`).\n2. The regex `(?m)^(ok|\\?) .*$` is opaque and not easy to decode.\n3. The pattern doesn't constrain the matched package — any `ok` / `?` line anywhere in the output satisfies it.\n4. Nit: `(?:ok|\\?)` avoids a throwaway capture group; trailing `.*$` is redundant with `(?m)^`.\n\nSuggested fix — anchors to the specific package, and documents the contract inline (format strings taken from Go's `cmd/go/internal/test/test.go`, fields are TAB-separated):\n\n```rust\n// `go test -short <pkg>` prints one summary line per package.\n// Source: src/cmd/go/internal/test/test.go. Fields are \\t-separated.\n//\n//   ok  \\t<pkg>\\t<time>[\\s<coverage>][\\s[no tests to run]]\n//   ok  \\t<pkg>\\t(cached)\n//   ?   \\t<pkg>\\t[no test files]\n//   FAIL\\t<pkg>\\t<time>                       (test failure; preceded\n//                                              by `--- FAIL: TestFoo`)\n//   FAIL\\t<pkg> [build failed]                (compile error; space,\n//                                              not tab, before `[`)\n//\n// Accept only \"ok\" / \"?\" lines for THIS package, and reject any\n// \"FAIL\" / \"--- FAIL:\" line anywhere, so stray output can't mask a\n// real failure.\nlet pkg = regex::escape(line);\nlet success = format!(r\"(?m)^(?:ok|\\?)\\s+{pkg}(?:\\s|$)\");\nlet failure = r\"(?m)^(?:FAIL\\b|--- FAIL:)\";\n\nnixos_shell.run_cmd_and_expect(&cmd, &success)?;\n```"
+        },
+        {
+          "path": "test/nixos/tests/go/src/main.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,30 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The test suite for Go standard library tests on Asterinas NixOS.\n+//!\n+//! # Document maintenance\n+//!\n+//! An application's test suite and its \"Verified Usage\" section in Asterinas Book\n+//! should always be kept in sync.\n+//! So whenever you modify the test suite,\n+//! review the documentation and see if should be updated accordingly.\n+\n+use nixos_test_framework::*;\n+\n+nixos_test_main!();\n+\n+#[nixos_test]\n+fn go(nixos_shell: &mut Session) -> Result<(), Error> {\n+    let testcases = std::fs::read_to_string(\"src/testcases.txt\")?;\n+    for line in testcases.lines() {\n+        let line = line.trim();\n+        if line.is_empty() || line.starts_with(\"#\") {\n+            continue;\n+        }\n+\n+        let cmd = format!(\"go test -short {}\", line);\n+        nixos_shell.run_cmd_and_expect(&cmd, r\"(?m)^(ok|\\?) .*$\")?;\n+    }",
+          "body": "**Fail-fast loses information**: `?` aborts on the first failure, so after a 45-minute run the developer sees only one broken package and must re-run to learn whether the rest are healthy. Also, `nixos_test_main!` reports only `FAIL: go`; the failing package name is buried in per-command logs.\n\nEither accumulate failures and fail at the end (remembering the list of failed packages in the returned error), or split into a handful of `#[nixos_test]` functions grouped by category (`go_core`, `go_net`, `go_runtime`) so the per-test panel surfaces which group broke."
+        },
+        {
+          "path": "test/nixos/tests/go/src/main.rs",
+          "line": 10,
+          "diff_hunk": "@@ -0,0 +1,30 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The test suite for Go standard library tests on Asterinas NixOS.\n+//!\n+//! # Document maintenance\n+//!\n+//! An application's test suite and its \"Verified Usage\" section in Asterinas Book\n+//! should always be kept in sync.\n+//! So whenever you modify the test suite,\n+//! review the documentation and see if should be updated accordingly.",
+          "body": "Grammar: \"see if should be updated\" → \"see if *it* should be updated\". Same typo lives in `tests/hello/src/main.rs`."
+        },
+        {
+          "path": "test/nixos/tests/go/src/main.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,30 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The test suite for Go standard library tests on Asterinas NixOS.\n+//!\n+//! # Document maintenance\n+//!\n+//! An application's test suite and its \"Verified Usage\" section in Asterinas Book\n+//! should always be kept in sync.\n+//! So whenever you modify the test suite,\n+//! review the documentation and see if should be updated accordingly.\n+\n+use nixos_test_framework::*;\n+\n+nixos_test_main!();\n+\n+#[nixos_test]\n+fn go(nixos_shell: &mut Session) -> Result<(), Error> {",
+          "body": "[**`descriptive-names`**](https://asterinas.github.io/book/to-contribute/coding-guidelines/general-guidelines/index.html#descriptive-names): `test_go` in the harness output doesn't convey what's tested. Prefer `go_stdlib` or `go_std_tests`, matching the module doc's \"Go standard library tests\"."
+        },
+        {
+          "path": "test/nixos/tests/development-tools-go/extra_config.nix",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "**Go version not pinned**: `pkgs.go` tracks nixpkgs. When Go bumps: stdlib coverage silently drops (new packages aren't in `testcases.txt`), `-skip='…'` entries may error on renamed tests, and bisection signal is polluted by upstream Go changes.\n\nPin explicitly (e.g., `pkgs.go_1_24`) and note the version at the top of `testcases.txt`. Ideally add a CI check that diffs `go list std` against `testcases.txt`.\n\nMinor nit: `config` and `lib` are destructured but unused — `{ pkgs, ... }:` is enough."
+        },
+        {
+          "path": ".github/workflows/test_nixos_minimal.yml",
+          "line": 28,
+          "diff_hunk": "@@ -17,6 +17,15 @@ jobs:\n     runs-on: ubuntu-latest\n     strategy:\n       fail-fast: false\n+      matrix:\n+        test:\n+          - name: hello\n+            disk_size: 6144\n+          - name: go\n+            disk_size: 8192\n+\n+    name: Test ${{ matrix.test.name }}\n+    timeout-minutes: 60",
+          "body": "**Timeout scope changed; budget may be thin for Go**: the previous `timeout-minutes: 30` scoped the QEMU run; the new 60-min job-level timeout also covers `free-disk-space`, checkout, docker pull, and `make nixos`. For the `go` entry (~60 active packages, some running tens of seconds each in QEMU), 60 min is tight and risks \"job timed out\" with no per-step diagnostic.\n\nEither re-introduce a step-level `timeout-minutes` on `run:` and raise the job timeout (e.g., 45 step / 75 job), or measure actual wall-time on a successful run and record it as justification.\n\nCosmetic: `name:` and `timeout-minutes:` read more naturally above `strategy:` — YAML order is flexible."
+        },
+        {
+          "path": ".github/workflows/test_nixos_minimal.yml",
+          "line": 21,
+          "diff_hunk": "@@ -17,6 +17,15 @@ jobs:\n     runs-on: ubuntu-latest\n     strategy:\n       fail-fast: false\n+      matrix:\n+        test:\n+          - name: hello\n+            disk_size: 6144\n+          - name: go\n+            disk_size: 8192\n+\n+    name: Test ${{ matrix.test.name }}\n+    timeout-minutes: 60\n     steps:\n       # In the subsequent tests, a relatively large disk (4GB) will be created to install AsterNixOS.",
+          "body": "[**`explain-why`**](https://asterinas.github.io/book/to-contribute/coding-guidelines/general-guidelines/index.html#explain-why): Stale. The matrix now provisions 6 GB (hello) and 8 GB (go); this comment is the justification for `free-disk-space@v3`, so future debuggers will look here first. Update \"4GB\" to \"up to 8 GiB\" (or rewrite to mention the range)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-18T07:02:15Z",
+      "body": "Thanks for the revision. The code looks mostly good. Just a few minor issues.",
+      "comments": [
+        {
+          "path": "test/nixos/tests/go/src/main.rs",
+          "line": 62,
+          "diff_hunk": "@@ -0,0 +1,67 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The test suite for Go standard library on Asterinas NixOS.\n+//!\n+//! Supplements the `Go` coverage in `development-tools`.\n+//!\n+//! See `test/nixos/README.md#documentation-maintenance` for sync requirements\n+//! between this test suite and the corresponding \"Verified Usage\" book section.\n+\n+use nixos_test_framework::*;\n+\n+nixos_test_main!();\n+\n+#[nixos_test]\n+fn go_stdlib(nixos_shell: &mut Session) -> Result<(), Error> {\n+    // `go test -short <pkg>` prints one summary line per package.\n+    // From Go Source: src/cmd/go/internal/test/test.go. Fields are TAB-separated.\n+    //\n+    //   ok  \\t<pkg>\\t<time>[\\s<coverage>][\\s[no tests to run]]\n+    //   ok  \\t<pkg>\\t(cached)\n+    //   ?   \\t<pkg>\\t[no test files]\n+    //   FAIL\\t<pkg>\\t<time>                        (test failure; preceded\n+    //                                               by `--- FAIL: TestFoo`)\n+    //   FAIL\\t<pkg> [build failed]                 (compile error; space,\n+    //                                               not tab, before `[`)\n+    //\n+    // Each invocation runs `go test -short <pkg>` for exactly one package,\n+    // so the test command prints only that package's result. A successful\n+    // run ends with an `ok` or `?` summary line; a failed run prints `FAIL`\n+    // and may include `--- FAIL:` details, but it does not also emit an\n+    // `ok` / `?` summary for the same invocation. Because of that,\n+    // matching the success summary line is sufficient here without also\n+    // anchoring the package name.\n+    let success_regex = Regex::new(r\"(?m)^(?:ok|\\?)\\s+\").map_err(|err| Error::Pty(err.into()))?;\n+\n+    let testcases =\n+        std::fs::read_to_string(\"src/testcases.txt\").map_err(|err| Error::Pty(err.into()))?;\n+    let mut failed_tests = Vec::new();\n+    for testcase in testcases\n+        .lines()\n+        .map(str::trim)\n+        .filter(|l| !l.is_empty() && !l.starts_with('#'))\n+    {\n+        let cmd = format!(\"go test -short {testcase}\");\n+        if nixos_shell\n+            .run_cmd_and_expect_regex(&cmd, &success_regex)\n+            .is_err()\n+        {\n+            failed_tests.push(testcase);\n+        }\n+    }\n+\n+    if !failed_tests.is_empty() {\n+        println!(\"=== Failed Go stdlib testcases ===\");\n+        for test in &failed_tests {\n+            println!(\"  - {test}\");\n+        }\n+        println!(\"==================================\");\n+\n+        return Err(Error::ExpectMismatch {\n+            expected: \"All selected Go stdlib testcases to pass\".to_string(),\n+            got: format!(\"Failed cases: {}\", failed_tests.join(\", \")),",
+          "body": "Why the error type is `ExpectMismatch`? I can't see that the test logic does pattern match for the \"All selected Go stdlib testcases to pass\" string."
+        },
+        {
+          "path": "test/nixos/tests/go/src/main.rs",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,67 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The test suite for Go standard library on Asterinas NixOS.\n+//!\n+//! Supplements the `Go` coverage in `development-tools`.\n+//!\n+//! See `test/nixos/README.md#documentation-maintenance` for sync requirements\n+//! between this test suite and the corresponding \"Verified Usage\" book section.\n+\n+use nixos_test_framework::*;\n+\n+nixos_test_main!();\n+\n+#[nixos_test]\n+fn go_stdlib(nixos_shell: &mut Session) -> Result<(), Error> {\n+    // `go test -short <pkg>` prints one summary line per package.\n+    // From Go Source: src/cmd/go/internal/test/test.go. Fields are TAB-separated.\n+    //\n+    //   ok  \\t<pkg>\\t<time>[\\s<coverage>][\\s[no tests to run]]\n+    //   ok  \\t<pkg>\\t(cached)\n+    //   ?   \\t<pkg>\\t[no test files]\n+    //   FAIL\\t<pkg>\\t<time>                        (test failure; preceded\n+    //                                               by `--- FAIL: TestFoo`)\n+    //   FAIL\\t<pkg> [build failed]                 (compile error; space,\n+    //                                               not tab, before `[`)\n+    //\n+    // Each invocation runs `go test -short <pkg>` for exactly one package,\n+    // so the test command prints only that package's result. A successful\n+    // run ends with an `ok` or `?` summary line; a failed run prints `FAIL`\n+    // and may include `--- FAIL:` details, but it does not also emit an\n+    // `ok` / `?` summary for the same invocation. Because of that,\n+    // matching the success summary line is sufficient here without also\n+    // anchoring the package name.\n+    let success_regex = Regex::new(r\"(?m)^(?:ok|\\?)\\s+\").map_err(|err| Error::Pty(err.into()))?;\n+\n+    let testcases =\n+        std::fs::read_to_string(\"src/testcases.txt\").map_err(|err| Error::Pty(err.into()))?;\n+    let mut failed_tests = Vec::new();\n+    for testcase in testcases\n+        .lines()\n+        .map(str::trim)\n+        .filter(|l| !l.is_empty() && !l.starts_with('#'))\n+    {\n+        let cmd = format!(\"go test -short {testcase}\");\n+        if nixos_shell\n+            .run_cmd_and_expect_regex(&cmd, &success_regex)\n+            .is_err()\n+        {\n+            failed_tests.push(testcase);\n+        }\n+    }\n+\n+    if !failed_tests.is_empty() {\n+        println!(\"=== Failed Go stdlib testcases ===\");\n+        for test in &failed_tests {\n+            println!(\"  - {test}\");\n+        }\n+        println!(\"==================================\");\n+\n+        return Err(Error::ExpectMismatch {",
+          "body": "The name of this enum is confusing. I think that your intention is: `run_cmd_and_expect_regex` fails because the actual string does not match the pattern. But in the test case, you manually construct this error value. Looking at it out of the `run_cmd_and_expect_regex` context, the enum variant name reads like \"I expect here to encounter a mismatch\", which has an opposite meaning. So I suggest that you think of a different name such as `UnexpectedOutput`."
+        },
+        {
+          "path": ".github/workflows/test_nixos_full.yml",
+          "line": 112,
+          "diff_hunk": "@@ -108,7 +108,8 @@ jobs:\n               { \"name\": \"multimedia\", \"disk_size\": 8192 },\n               { \"name\": \"communication\", \"disk_size\": 8192 },\n               { \"name\": \"file-management-and-terminal\", \"disk_size\": 8192 },\n-              { \"name\": \"ai-and-machine-learning\", \"disk_size\": 10240, \"timeout_minutes\": 45 }\n+              { \"name\": \"ai-and-machine-learning\", \"disk_size\": 10240, \"timeout_minutes\": 45 },\n+              { \"name\": \"go\", \"disk_size\": 8192, \"timeout_minutes\": 60 }",
+          "body": "Technically, Go belongs to the \"Development Tools\" category. So I suggest name this test suite `development-tools-go`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-18T09:15:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/nixos/tests/go/src/main.rs",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,67 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! The test suite for Go standard library on Asterinas NixOS.\n+//!\n+//! Supplements the `Go` coverage in `development-tools`.\n+//!\n+//! See `test/nixos/README.md#documentation-maintenance` for sync requirements\n+//! between this test suite and the corresponding \"Verified Usage\" book section.\n+\n+use nixos_test_framework::*;\n+\n+nixos_test_main!();\n+\n+#[nixos_test]\n+fn go_stdlib(nixos_shell: &mut Session) -> Result<(), Error> {\n+    // `go test -short <pkg>` prints one summary line per package.\n+    // From Go Source: src/cmd/go/internal/test/test.go. Fields are TAB-separated.\n+    //\n+    //   ok  \\t<pkg>\\t<time>[\\s<coverage>][\\s[no tests to run]]\n+    //   ok  \\t<pkg>\\t(cached)\n+    //   ?   \\t<pkg>\\t[no test files]\n+    //   FAIL\\t<pkg>\\t<time>                        (test failure; preceded\n+    //                                               by `--- FAIL: TestFoo`)\n+    //   FAIL\\t<pkg> [build failed]                 (compile error; space,\n+    //                                               not tab, before `[`)\n+    //\n+    // Each invocation runs `go test -short <pkg>` for exactly one package,\n+    // so the test command prints only that package's result. A successful\n+    // run ends with an `ok` or `?` summary line; a failed run prints `FAIL`\n+    // and may include `--- FAIL:` details, but it does not also emit an\n+    // `ok` / `?` summary for the same invocation. Because of that,\n+    // matching the success summary line is sufficient here without also\n+    // anchoring the package name.\n+    let success_regex = Regex::new(r\"(?m)^(?:ok|\\?)\\s+\").map_err(|err| Error::Pty(err.into()))?;\n+\n+    let testcases =\n+        std::fs::read_to_string(\"src/testcases.txt\").map_err(|err| Error::Pty(err.into()))?;\n+    let mut failed_tests = Vec::new();\n+    for testcase in testcases\n+        .lines()\n+        .map(str::trim)\n+        .filter(|l| !l.is_empty() && !l.starts_with('#'))\n+    {\n+        let cmd = format!(\"go test -short {testcase}\");\n+        if nixos_shell\n+            .run_cmd_and_expect_regex(&cmd, &success_regex)\n+            .is_err()\n+        {\n+            failed_tests.push(testcase);\n+        }\n+    }\n+\n+    if !failed_tests.is_empty() {\n+        println!(\"=== Failed Go stdlib testcases ===\");\n+        for test in &failed_tests {\n+            println!(\"  - {test}\");\n+        }\n+        println!(\"==================================\");\n+\n+        return Err(Error::ExpectMismatch {",
+          "body": "> The name of this enum is confusing. \r\n\r\nI split the semantics: output matching failures are now reported as `UnexpectedOutput`, while suite-level failures use a separate `TestFailure` variant."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-19T12:39:25Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

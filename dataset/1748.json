@@ -1,0 +1,46 @@
+{
+  "number": 1748,
+  "title": "Make `cargo osdk profile` more fine-grained",
+  "url": "https://github.com/asterinas/asterinas/pull/1748",
+  "author": "jellllly420",
+  "state": "MERGED",
+  "created_at": "2024-12-23T13:53:21Z",
+  "merged_at": "2025-02-13T08:01:40Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-24T02:30:26Z",
+      "body": "Good job! This change would make profiling more efficient and save our lives.\r\n\r\nI am concerning if we can use [piped outputs](https://users.rust-lang.org/t/capture-process-output-as-it-comes-in/83787/3) to enable synchronizations between the GDB process and OSDK. The first ad-hoc wait of 5 seconds can be a timed-out wait of GDB producing the first chunk of output.\r\n\r\nAnd also we don't want to make SIGINTs too often. If the core count is large (128 for example), `thread apply all` make produce much output and may not finish in 0.2 seconds. We can wait before the previous chunk of output is finished before sending further SIGINTs.\r\n\r\nSuch waiting will still incur some ad-hoc rules of waiting (`grep`ing the stdouts on the fly), but would be more robust.",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-25T07:10:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/commands/profile.rs",
+          "line": 121,
+          "diff_hunk": "@@ -55,31 +62,63 @@ fn do_collect_stack_traces(args: &ProfileArgs) {\n     let mut profile_buffer = ProfileBuffer::new();\n \n     println!(\"Profiling \\\"{}\\\" at \\\"{}\\\".\", file_path.display(), remote);\n+    // Use GDB to halt the remote, get stack traces, and resume\n+    let mut gdb_process = {\n+        let file_cmd = format!(\"file {}\", file_path.display());\n+        let target_cmd = format!(\"target remote {}\", remote);\n+        let backtrace_cmd_seq = vec![\n+            \"-ex\",\n+            \"thread apply all bt -frame-arguments presence -frame-info short-location\",\n+            \"-ex\",\n+            \"continue\",\n+        ];\n+\n+        let mut gdb_args = vec![\n+            \"-batch\",\n+            \"-ex\",\n+            \"set pagination 0\",\n+            \"-ex\",\n+            &file_cmd,\n+            \"-ex\",\n+            &target_cmd,\n+        ];\n+        gdb_args.append(&mut vec![backtrace_cmd_seq; *samples].concat());\n+\n+        Command::new(\"gdb\")\n+            .args(gdb_args)\n+            .stdout(Stdio::piped())\n+            .spawn()\n+            .expect(\"Failed to execute gdb\")\n+    };\n+\n+    let mut gdb_output = String::new();\n+    let gdb_stdout = gdb_process.stdout.take().unwrap();\n+    let mut gdb_output_reader = std::io::BufReader::new(gdb_stdout);\n     use indicatif::{ProgressIterator, ProgressStyle};\n     let style = ProgressStyle::default_bar().progress_chars(\"#>-\");\n     for _ in (0..*samples).progress_with_style(style) {\n-        // Use GDB to halt the remote, get stack traces, and resume\n-        let output = Command::new(\"gdb\")\n-            .args([\n-                \"-batch\",\n-                \"-ex\",\n-                \"set pagination 0\",\n-                \"-ex\",\n-                &format!(\"file {}\", file_path.display()),\n-                \"-ex\",\n-                &format!(\"target remote {}\", remote),\n-                \"-ex\",\n-                \"thread apply all bt -frame-arguments presence -frame-info short-location\",\n-            ])\n-            .output()\n-            .expect(\"Failed to execute gdb\");\n-\n-        for line in String::from_utf8_lossy(&output.stdout).lines() {\n-            profile_buffer.append_raw_line(line);\n+        let mut buf = String::new();\n+        loop {\n+            let _ = gdb_output_reader.read_line(&mut buf);\n+            gdb_output.push_str(&buf);\n+            if buf.ends_with(\"0x0000000000000000 in ?? ()\\n\") {\n+                break;\n+            }\n+            buf.clear();\n         }\n+        let _ = Command::new(\"kill\")\n+            .args([\"-INT\", &format!(\"{}\", gdb_process.id())])\n+            .spawn();\n+        thread::sleep(time::Duration::from_secs_f64(*interval));\n+    }\n+    // Sleep for a while until gdb process fully exits, otherwise we kill it explicitly.\n+    thread::sleep(time::Duration::from_secs_f64(5.0));\n+    if let Ok(None) = gdb_process.try_wait() {\n+        let _ = gdb_process.kill();\n+    }\n \n-        // Sleep between samples\n-        std::thread::sleep(std::time::Duration::from_secs_f64(*interval));\n+    for line in gdb_output.lines() {\n+        profile_buffer.append_raw_line(line);",
+          "body": "How about adding the lines to the `profile_buffer` in the sample loop at line 113 after sending INT? Keeping the raw output in the vector seems less space-efficient then the parsed format in `profile_buffer`. And it makes parsing and INTing parallel."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-25T08:01:23Z",
+      "body": "Looks mostly good to me. Albeit that the timed-out wait of child exit looks rather not too elegant but I found Rust very hard at doing it. Some related crates are either too old or too seldom used.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-13T08:01:33Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

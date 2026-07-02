@@ -1,0 +1,134 @@
+{
+  "number": 2581,
+  "title": "Read pty master should block if no pty slave is opened",
+  "url": "https://github.com/asterinas/asterinas/pull/2581",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2025-11-13T11:47:54Z",
+  "merged_at": "2025-11-18T01:48:32Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T03:06:36Z",
+      "body": "## Pull Request Overview\n\nThis PR fixes PTY (pseudoterminal) behavior to correctly handle reads from the master when no slave is open, and implements proper PTY locking functionality. The key issue was that after PR #2550, reading from a PTY master would incorrectly return EIO immediately when no slaves were open. The correct behavior is to block (or return EAGAIN in non-blocking mode) until a slave opens, and only return EIO if slaves were previously opened and then all closed.\n\n**Key Changes:**\n- Introduced `TtyFlags` structure to track PTY state (locked status and whether the peer end is closed)\n- Modified PTY locking to prevent slave opens when locked, and implemented `TIOCGPTLCK` ioctl\n- Added logic to switch line discipline from canonical to raw mode by flushing pending bytes\n\n### Reviewed Changes\n\nCopilot reviewed 11 out of 11 changed files in this pull request and generated 4 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/src/apps/scripts/process.sh | Added new test `pty/open_ptmx` to test suite |\r\n| test/src/apps/pty/open_ptmx.c | New test file validating PTY locking and master/slave I/O behavior |\r\n| kernel/src/fs/utils/ioctl.rs | Added `TIOCGPTLCK` ioctl, corrected `TIOCGPTPEER` value, updated documentation |\r\n| kernel/src/device/tty/flags.rs | New file implementing `TtyFlags` for tracking TTY state flags |\r\n| kernel/src/device/tty/mod.rs | Integrated `TtyFlags` into `Tty` struct, updated to use flags instead of driver methods |\r\n| kernel/src/device/tty/driver.rs | Changed `open()` to return `Result`, removed `is_closed()` method |\r\n| kernel/src/device/tty/n_tty.rs | Updated console driver to match new `TtyDriver` interface |\r\n| kernel/src/device/tty/line_discipline.rs | Added logic to flush `current_line` to `read_buffer` when switching to raw mode |\r\n| kernel/src/device/pty/driver.rs | Refactored to use `TtyFlags`, changed `opened_slaves` from `AtomicUsize` to `SpinLock<usize>` |\r\n| kernel/src/device/pty/file.rs | Added lock checking and proper flag management in `PtySlaveFile` open/close |\r\n| kernel/src/device/pty/master.rs | Implemented `TIOCGPTLCK`/`TIOCSPTLCK` ioctls, added lock checking for slave opens |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/flags.rs",
+          "line": 7,
+          "diff_hunk": "@@ -0,0 +1,44 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+/// TTY flags.\n+//\n+// Reference: <https://elixir.bootlin.com/linux/v6.17/source/include/linux/tty.h#L306>.",
+          "body": "The documentation comment uses `//` instead of `///` for the struct-level documentation. In Rust, struct documentation should use `///` (three slashes) or `/** */` for multi-line doc comments, not `//` (two slashes).\n```suggestion\n/// Reference: <https://elixir.bootlin.com/linux/v6.17/source/include/linux/tty.h#L306>.\n```"
+        },
+        {
+          "path": "kernel/src/device/tty/flags.rs",
+          "line": 42,
+          "diff_hunk": "@@ -0,0 +1,44 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+/// TTY flags.\n+//\n+// Reference: <https://elixir.bootlin.com/linux/v6.17/source/include/linux/tty.h#L306>.\n+pub struct TtyFlags {\n+    is_other_closed: AtomicBool,\n+    is_pty_locked: AtomicBool,\n+}\n+\n+impl TtyFlags {\n+    pub fn new() -> Self {\n+        Self {\n+            is_other_closed: AtomicBool::new(false),\n+            is_pty_locked: AtomicBool::new(false),\n+        }\n+    }\n+\n+    pub fn set_other_closed(&self) {\n+        self.is_other_closed.store(true, Ordering::Relaxed);\n+    }\n+\n+    pub fn clear_other_closed(&self) {\n+        self.is_other_closed.store(false, Ordering::Relaxed);\n+    }\n+\n+    pub fn is_other_closed(&self) -> bool {\n+        self.is_other_closed.load(Ordering::Relaxed)\n+    }\n+\n+    pub fn set_pty_locked(&self) {\n+        self.is_pty_locked.store(true, Ordering::Relaxed);\n+    }\n+\n+    pub fn clear_pty_locked(&self) {\n+        self.is_pty_locked.store(false, Ordering::Relaxed);\n+    }\n+\n+    pub fn is_pty_locked(&self) -> bool {\n+        self.is_pty_locked.load(Ordering::Relaxed)",
+          "body": "[nitpick] All atomic operations in `TtyFlags` use `Ordering::Relaxed`, which provides no synchronization guarantees between threads. While this may be acceptable for some flag operations, it could lead to visibility issues in concurrent scenarios. For example, when one thread sets `is_pty_locked` and another thread checks it, there's no guarantee the checking thread will see the updated value immediately. Consider using at least `Ordering::Acquire`/`Ordering::Release` semantics for read/write pairs, or `Ordering::SeqCst` if stronger guarantees are needed, especially since these flags affect security-sensitive operations like PTY locking.\n```suggestion\n        self.is_other_closed.store(true, Ordering::Release);\n    }\n\n    pub fn clear_other_closed(&self) {\n        self.is_other_closed.store(false, Ordering::Release);\n    }\n\n    pub fn is_other_closed(&self) -> bool {\n        self.is_other_closed.load(Ordering::Acquire)\n    }\n\n    pub fn set_pty_locked(&self) {\n        self.is_pty_locked.store(true, Ordering::Release);\n    }\n\n    pub fn clear_pty_locked(&self) {\n        self.is_pty_locked.store(false, Ordering::Release);\n    }\n\n    pub fn is_pty_locked(&self) -> bool {\n        self.is_pty_locked.load(Ordering::Acquire)\n```"
+        },
+        {
+          "path": "kernel/src/device/tty/line_discipline.rs",
+          "line": 248,
+          "diff_hunk": "@@ -239,6 +239,14 @@ impl LineDiscipline {\n \n     pub fn set_termios(&mut self, termios: CTermios) {\n         self.termios = termios;\n+\n+        // When switching to raw mode, any pending input bytes should become immediately available.\n+        // TODO: Define the correct behavior for pending bytes when switching back to canonical mode,\n+        // and handle the case where the read buffer is full.\n+        if !self.termios.is_canonical_mode() {\n+            let bytes = self.current_line.drain();\n+            self.read_buffer.push_slice(bytes);",
+          "body": "The call to `push_slice` on line 248 ignores the return value, which could result in silently dropping data if the read buffer is full. When switching from canonical to raw mode, if `current_line` has data and the `read_buffer` doesn't have enough space, some bytes from `current_line` will be lost without any indication to the caller. While the TODO comment acknowledges this limitation, consider either: (1) checking the return value and handling the full buffer case (e.g., by discarding old data to make room), or (2) ensuring this operation happens when the buffer is known to have space, or (3) documenting this as expected behavior.\n```suggestion\n            // Try to push all bytes into the read buffer. If not all fit, discard oldest data to make room.\n            let pushed = self.read_buffer.push_slice(bytes);\n            if pushed < bytes.len() {\n                // Discard oldest bytes to make room for the remainder.\n                let remaining = &bytes[pushed..];\n                let needed = remaining.len();\n                // Remove 'needed' bytes from the front of the buffer.\n                for _ in 0..needed {\n                    self.read_buffer.pop();\n                }\n                let _ = self.read_buffer.push_slice(remaining);\n                // NOTE: Oldest data in the buffer was discarded to make room for pending input.\n            }\n```"
+        },
+        {
+          "path": "test/src/apps/pty/open_ptmx.c",
+          "line": 65,
+          "diff_hunk": "@@ -0,0 +1,97 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <termios.h>\n+#include <pty.h>\n+#include <poll.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+#define DEV_PTMX \"/dev/ptmx\"\n+\n+int master;\n+int slave;\n+char slave_name[128];\n+\n+FN_SETUP(open_ptmx)\n+{\n+\tmaster = CHECK(open(DEV_PTMX, O_RDWR));\n+\tint slave_index;\n+\tCHECK(ioctl(master, TIOCGPTN, &slave_index));\n+\tmemset(slave_name, 0, sizeof(slave_name));\n+\tsprintf(slave_name, \"/dev/pts/%d\", slave_index);\n+}\n+END_SETUP()\n+\n+FN_TEST(read_write_before_open_slave)\n+{\n+\t// Set master nonblocking mode\n+\tint flags = TEST_SUCC(fcntl(master, F_GETFL, 0));\n+\tTEST_SUCC(fcntl(master, F_SETFL, flags | O_NONBLOCK));\n+\n+\tchar buf[1] = { 'a' };\n+\tTEST_ERRNO(read(master, buf, sizeof(buf)), EAGAIN);\n+\tTEST_SUCC(write(master, buf, 1));\n+}\n+END_TEST()\n+\n+FN_TEST(clear_lock_and_open_slave)\n+{\n+\tTEST_ERRNO(open(slave_name, O_RDWR), EIO);\n+\tTEST_ERRNO(ioctl(master, TIOCGPTPEER, NULL), EIO);\n+\n+\t// Unlock pty lock\n+\tint lock;\n+\tTEST_RES(ioctl(master, TIOCGPTLCK, &lock), lock == 1);\n+\tlock = 0;\n+\tTEST_SUCC(ioctl(master, TIOCSPTLCK, &lock));\n+\tTEST_RES(ioctl(master, TIOCGPTLCK, &lock), lock == 0);\n+\n+\tslave = TEST_SUCC(open(slave_name, O_RDWR));\n+\tint tmp_sfd = TEST_SUCC(ioctl(master, TIOCGPTPEER, NULL));\n+\tTEST_SUCC(close(tmp_sfd));\n+}\n+END_TEST()\n+\n+FN_TEST(read_write)\n+{\n+\t// Set master blocking mode\n+\tint flags = TEST_SUCC(fcntl(master, F_GETFL, 0));\n+\tTEST_SUCC(fcntl(master, F_SETFL, flags & (~O_NONBLOCK)));\n+",
+          "body": "[nitpick] The test passes `NULL` as the second argument to `ioctl(master, TIOCGPTPEER, NULL)`. According to the Linux man page for `ioctl_tty(2)`, `TIOCGPTPEER` expects an `int flags` argument specifying file descriptor flags like `O_RDWR`, `O_NOCTTY`, etc. Passing `NULL` (which is 0) means no flags are set, which might work but is not the typical usage. Consider passing explicit flags like `O_RDWR` to make the test more realistic and ensure the kernel implementation properly handles flag arguments (even though the current implementation has a TODO about this)."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-15T05:00:53Z",
+      "body": "Thanks for the fix! The changes look good. Just some minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/mod.rs",
+          "line": 115,
+          "diff_hunk": "@@ -106,6 +110,11 @@ impl<D> Tty<D> {\n     pub fn notify_hup(&self) {\n         self.pollee.notify(IoEvents::HUP);\n     }\n+\n+    /// Returns the TTY flags.\n+    pub fn tty_flags(&self) -> &TtyFlags {",
+          "body": "This should be `pub(super)`. In fact, all methods in this file, except `fn index()`, should be `pub(super)`."
+        },
+        {
+          "path": "kernel/src/device/tty/mod.rs",
+          "line": 279,
+          "diff_hunk": "@@ -266,6 +275,10 @@ impl<D: TtyDriver> FileIo for Tty<D> {\n     }\n \n     fn write(&self, reader: &mut VmReader, status_flags: StatusFlags) -> Result<usize> {\n+        if self.tty_flags.is_other_closed() {\n+            return_errno_with_message!(Errno::EIO, \"the pty master has been closed\");",
+          "body": "This error message should be the same as line 344.\r\n```rust\r\n\r\n            IoctlCmd::FIONREAD => {\r\n                if self.tty_flags.is_other_closed() {\r\n                    return_errno_with_message!(Errno::EIO, \"the TTY is closed\");\r\n                }\r\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 158,
+          "diff_hunk": "@@ -126,9 +134,31 @@ impl FileIo for PtyMaster {\n             | IoctlCmd::TIOCSWINSZ\n             | IoctlCmd::TIOCGPTN => return self.slave.ioctl(cmd, arg),\n             IoctlCmd::TIOCSPTLCK => {\n-                // TODO: Lock or unlock the pty.\n+                let val = current_userspace!().read_val::<i32>(arg)?;\n+                let flags = self.master_flags();\n+                if val == 0 {\n+                    flags.clear_pty_locked();\n+                } else {\n+                    flags.set_pty_locked();\n+                }\n+            }\n+            IoctlCmd::TIOCGPTLCK => {\n+                // Get pty lock state.\n+                let val = if self.master_flags().is_pty_locked() {\n+                    1\n+                } else {\n+                    0\n+                };\n+                current_userspace!().write_val(arg, &val)?;\n             }\n             IoctlCmd::TIOCGPTPEER => {\n+                if self.master_flags().is_pty_locked() {\n+                    return_errno_with_message!(\n+                        Errno::EIO,\n+                        \"pty slave cannot be opened because pty master is locked\"",
+          "body": "This will be checked in `PtySlaveFile::new`, so there is no need to check it here?"
+        },
+        {
+          "path": "kernel/src/device/pty/file.rs",
+          "line": 30,
+          "diff_hunk": "@@ -19,20 +17,40 @@ use crate::{\n pub(super) struct PtySlaveFile(Arc<PtySlave>);\n \n impl PtySlaveFile {\n-    pub(super) fn new(slave: Arc<PtySlave>) -> PtySlaveFile {\n-        slave\n-            .driver()\n-            .opened_slaves()\n-            .fetch_add(1, Ordering::Relaxed);\n+    pub(super) fn new(slave: Arc<PtySlave>) -> Result<PtySlaveFile> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.17/source/drivers/tty/pty.c#L220>.\n+\n+        // Holds the lock at first to avoid race condition.\n+        let mut opened_slaves = slave.driver().opened_slaves().lock();\n+\n+        let master_flags = slave.driver().tty_flags();\n+        if master_flags.is_pty_locked() || slave.tty_flags().is_other_closed() {\n+            return_errno_with_message!(\n+                Errno::EIO,\n+                \"pty slave cannot be opened because pty master is locked or closed\"",
+          "body": "```suggestion\r\n                \"a pty slave cannot be opened when the pty master is locked or closed\"\r\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/file.rs",
+          "line": 23,
+          "diff_hunk": "@@ -19,20 +17,40 @@ use crate::{\n pub(super) struct PtySlaveFile(Arc<PtySlave>);\n \n impl PtySlaveFile {\n-    pub(super) fn new(slave: Arc<PtySlave>) -> PtySlaveFile {\n-        slave\n-            .driver()\n-            .opened_slaves()\n-            .fetch_add(1, Ordering::Relaxed);\n+    pub(super) fn new(slave: Arc<PtySlave>) -> Result<PtySlaveFile> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.17/source/drivers/tty/pty.c#L220>.\n+\n+        // Holds the lock at first to avoid race condition.",
+          "body": "```suggestion\r\n        // Hold the lock at first to avoid race condition.\r\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/file.rs",
+          "line": 54,
+          "diff_hunk": "@@ -19,20 +17,40 @@ use crate::{\n pub(super) struct PtySlaveFile(Arc<PtySlave>);\n \n impl PtySlaveFile {\n-    pub(super) fn new(slave: Arc<PtySlave>) -> PtySlaveFile {\n-        slave\n-            .driver()\n-            .opened_slaves()\n-            .fetch_add(1, Ordering::Relaxed);\n+    pub(super) fn new(slave: Arc<PtySlave>) -> Result<PtySlaveFile> {\n+        // Reference: <https://elixir.bootlin.com/linux/v6.17/source/drivers/tty/pty.c#L220>.\n+\n+        // Holds the lock at first to avoid race condition.\n+        let mut opened_slaves = slave.driver().opened_slaves().lock();\n+\n+        let master_flags = slave.driver().tty_flags();\n+        if master_flags.is_pty_locked() || slave.tty_flags().is_other_closed() {\n+            return_errno_with_message!(\n+                Errno::EIO,\n+                \"pty slave cannot be opened because pty master is locked or closed\"\n+            );\n+        }\n+        master_flags.clear_other_closed();\n+\n+        *opened_slaves += 1;\n+        drop(opened_slaves);\n+\n         slave.driver().pollee().invalidate();\n-        PtySlaveFile(slave)\n+        Ok(PtySlaveFile(slave))\n     }\n }\n \n impl Drop for PtySlaveFile {\n     fn drop(&mut self) {\n         let driver = self.0.driver();\n-        driver.opened_slaves().fetch_sub(1, Ordering::Relaxed);\n+\n+        let mut opened_slaves = driver.opened_slaves().lock();\n+        *opened_slaves -= 1;\n+\n+        if *opened_slaves == 0 {\n+            driver.tty_flags().set_other_closed();\n+        }\n+\n         driver.pollee().notify(IoEvents::HUP);",
+          "body": "This can be:\r\n```rust\r\n\r\n        if *opened_slaves == 0 {\r\n            driver.tty_flags().set_other_closed();\r\n            driver.pollee().notify(IoEvents::HUP);\r\n        }\r\n```\r\n?"
+        },
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 146,
+          "diff_hunk": "@@ -126,9 +134,31 @@ impl FileIo for PtyMaster {\n             | IoctlCmd::TIOCSWINSZ\n             | IoctlCmd::TIOCGPTN => return self.slave.ioctl(cmd, arg),\n             IoctlCmd::TIOCSPTLCK => {\n-                // TODO: Lock or unlock the pty.\n+                let val = current_userspace!().read_val::<i32>(arg)?;\n+                let flags = self.master_flags();\n+                if val == 0 {\n+                    flags.clear_pty_locked();\n+                } else {\n+                    flags.set_pty_locked();\n+                }\n+            }\n+            IoctlCmd::TIOCGPTLCK => {\n+                // Get pty lock state.",
+          "body": "No need to have this comment here?"
+        },
+        {
+          "path": "test/src/apps/pty/open_ptmx.c",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,97 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <termios.h>\n+#include <pty.h>\n+#include <poll.h>\n+#include <sys/wait.h>\n+#include \"../test.h\"\n+\n+#define DEV_PTMX \"/dev/ptmx\"\n+\n+int master;\n+int slave;\n+char slave_name[128];\n+\n+FN_SETUP(open_ptmx)\n+{\n+\tmaster = CHECK(open(DEV_PTMX, O_RDWR));\n+\tint slave_index;\n+\tCHECK(ioctl(master, TIOCGPTN, &slave_index));\n+\tmemset(slave_name, 0, sizeof(slave_name));\n+\tsprintf(slave_name, \"/dev/pts/%d\", slave_index);\n+}\n+END_SETUP()\n+\n+FN_TEST(read_write_before_open_slave)\n+{\n+\t// Set master nonblocking mode\n+\tint flags = TEST_SUCC(fcntl(master, F_GETFL, 0));\n+\tTEST_SUCC(fcntl(master, F_SETFL, flags | O_NONBLOCK));\n+\n+\tchar buf[1] = { 'a' };\n+\tTEST_ERRNO(read(master, buf, sizeof(buf)), EAGAIN);\n+\tTEST_SUCC(write(master, buf, 1));\n+}\n+END_TEST()\n+\n+FN_TEST(clear_lock_and_open_slave)\n+{\n+\tTEST_ERRNO(open(slave_name, O_RDWR), EIO);\n+\tTEST_ERRNO(ioctl(master, TIOCGPTPEER, NULL), EIO);\n+\n+\t// Unlock pty lock\n+\tint lock;\n+\tTEST_RES(ioctl(master, TIOCGPTLCK, &lock), lock == 1);\n+\tlock = 0;\n+\tTEST_SUCC(ioctl(master, TIOCSPTLCK, &lock));\n+\tTEST_RES(ioctl(master, TIOCGPTLCK, &lock), lock == 0);\n+\n+\tslave = TEST_SUCC(open(slave_name, O_RDWR));\n+\tint tmp_sfd = TEST_SUCC(ioctl(master, TIOCGPTPEER, NULL));\n+\tTEST_SUCC(close(tmp_sfd));\n+}\n+END_TEST()\n+\n+FN_TEST(read_write)\n+{\n+\t// Set master blocking mode\n+\tint flags = TEST_SUCC(fcntl(master, F_GETFL, 0));\n+\tTEST_SUCC(fcntl(master, F_SETFL, flags & (~O_NONBLOCK)));\n+\n+\tpid_t pid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tchar buf[1] = { 0 };\n+\t\tCHECK_WITH(read(master, buf, sizeof(buf)),\n+\t\t\t   _ret == 1 && buf[0] == 'a');\n+\t\texit(EXIT_SUCCESS);\n+\t}\n+\n+\t// Set slave raw mode\n+\tstruct termios term;\n+\tCHECK(tcgetattr(slave, &term));\n+\tterm.c_lflag &= ~(ICANON | ECHO);\n+\tterm.c_cc[VMIN] = 1;\n+\tterm.c_cc[VTIME] = 0;\n+\tCHECK(tcsetattr(slave, TCSANOW, &term));",
+          "body": "These should use `TEST_SUCC`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-17T06:24:59Z",
+      "body": "Otherwise LGTM. Thanks for your contribution!",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/line_discipline.rs",
+          "line": 245,
+          "diff_hunk": "@@ -239,6 +239,14 @@ impl LineDiscipline {\n \n     pub fn set_termios(&mut self, termios: CTermios) {\n         self.termios = termios;\n+\n+        // When switching to raw mode, any pending input bytes should become immediately available.\n+        // TODO: Define the correct behavior for pending bytes when switching back to canonical mode,\n+        // and handle the case where the read buffer is full.",
+          "body": "The read buffer cannot be full because of:\r\nhttps://github.com/asterinas/asterinas/blob/c2d100f902a405ec055491703679d5f60d09bb2c/kernel/src/device/tty/line_discipline.rs#L232-L234\r\n\r\nActually we should define a `flush_line` method that performs:\r\nhttps://github.com/asterinas/asterinas/blob/c2d100f902a405ec055491703679d5f60d09bb2c/kernel/src/device/tty/line_discipline.rs#L145-L149\r\n?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-17T06:37:00Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T07:33:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/line_discipline.rs",
+          "line": 249,
+          "diff_hunk": "@@ -239,6 +237,19 @@ impl LineDiscipline {\n \n     pub fn set_termios(&mut self, termios: CTermios) {\n         self.termios = termios;\n+\n+        // When switching to raw mode, any pending input bytes should become immediately available.\n+        // Note that `unwrap()` below won't fail because we checked `is_full()` in `push_char`.\n+        // TODO: Define the correct behavior for pending bytes when switching back to canonical mode.\n+        if !self.termios.is_canonical_mode() {\n+            self.flush_line().unwrap();\n+        }\n+    }\n+\n+    /// Flushes the bytes in current line into read buffer.",
+          "body": "Honestly, I don't know if it's worth another push, but:\r\n```suggestion\r\n    /// Flushes the bytes in the current line into the read buffer.\r\n```"
+        }
+      ]
+    }
+  ]
+}

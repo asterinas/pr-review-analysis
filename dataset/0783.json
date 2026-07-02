@@ -1,0 +1,92 @@
+{
+  "number": 783,
+  "title": "Fix the logics for the coarse resolution clock IDs in VDSO.",
+  "url": "https://github.com/asterinas/asterinas/pull/783",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2024-04-24T03:46:43Z",
+  "merged_at": "2024-05-09T09:34:10Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-08T04:22:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/tsc.rs",
+          "line": 62,
+          "diff_hunk": "@@ -58,8 +58,8 @@ fn update_clocksource(timer: Arc<Timer>) {\n     clock.update();\n \n     // Update vdso data.\n-    if VDSO_DATA_UPDATE.is_completed() {\n-        VDSO_DATA_UPDATE.get().unwrap()(clock.last_instant(), clock.last_cycles());\n+    if VDSO_DATA_HIGH_RES_UPDATE.is_completed() {\n+        VDSO_DATA_HIGH_RES_UPDATE.get().unwrap()(clock.last_instant(), clock.last_cycles());",
+          "body": "This code snippet can be revised to the following form for improved efficiency.\r\n\r\n```rust\r\nif let Some(update_fn) = VDSO_DATA_HIGH_RES_UPDATE.get() {\r\n    update_fn(clock.last_instant(), clock.last_cycles());\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/comps/time/src/lib.rs",
+          "line": 24,
+          "diff_hunk": "@@ -21,7 +21,7 @@ mod rtc;\n mod tsc;\n \n pub const NANOS_PER_SECOND: u32 = 1_000_000_000;\n-pub static VDSO_DATA_UPDATE: Once<Arc<dyn Fn(Instant, u64) + Sync + Send>> = Once::new();\n+pub static VDSO_DATA_HIGH_RES_UPDATE: Once<Arc<dyn Fn(Instant, u64) + Sync + Send>> = Once::new();",
+          "body": "I suggest adding a `_FN` suffix to this variable name to make the type of this object clear from the name."
+        },
+        {
+          "path": "kernel/comps/time/src/clocksource.rs",
+          "line": 109,
+          "diff_hunk": "@@ -106,12 +106,12 @@ impl ClockSource {\n \n     /// Return the last instant recorded in the `ClockSource`.\n     pub fn last_instant(&self) -> Instant {\n-        return *self.last_instant.lock();\n+        return *self.last_instant.lock_irq_disabled();",
+          "body": "Currently, the two fields `last_instant` and `last_cycles` are protected by two separate spin locks.\r\n\r\n```rust\r\npub struct ClockSource {\r\n    // Immutable fields:\r\n    // ...\r\n    // Mutable fields:\r\n    last_instant: SpinLock<Instant>,\r\n    last_cycles: SpinLock<u64>,\r\n}\r\n```\r\n\r\nThis approach has two shortcomings.\r\n\r\nFirst, it is inefficient. The two fields are heavily read and seldomly updated. Using spin locks is not the most fitting in this situation.\r\n\r\nSecond, it is incorrect. The two fields should always be kept in sync with each other. But there are updated separately.\r\n\r\n```rust\r\n    pub(crate) fn update(&self) {\r\n        let instant_cycles = self.read_cycles();\r\n        let instant = self.calculate_instant(instant_cycles);\r\n        self.update_last_cycles(instant_cycles);\r\n        self.update_last_instant(&instant);\r\n    }\r\n```\r\n\r\nConsider two concurrent threads `ThreadA` and `ThreadB` calling this `update` method. The two threads obtain two sets of cycles and instant: (1) `cycles_a` and `instant_a`; (2) `cycles_b` and `instant_b`. As the two fields are locked separately, the state of the `ClockSource` might end up have inaccurate time `cycles_a` and `instant_b` (or `cycles_b` and `instant_a`).\r\n\r\nFor the same reason, having two getter methods, `last_instant()` and `last_cycles()`, does not seem to be a good idea, either. The caller has no way to ensure that the two separate calls to the two methods obtain a consistent pair of values.\r\n\r\nFor the reasons above, I suggest protecting the two fields with one single read-optimized lock. Currently, our only choice is `RwLock`. Probably, a better alternative is Linux sequential locks. There is also [a Rust crate](https://docs.rs/seqlock/latest/seqlock/). We should consider adding our own implementation of seqlocks to `aster-frame`."
+        },
+        {
+          "path": "kernel/aster-nix/src/vdso.rs",
+          "line": 294,
+          "diff_hunk": "@@ -197,51 +231,90 @@ impl Vdso {\n         }\n     }\n \n-    /// Return the vdso vmo.\n+    /// Return the VDSO vmo.\n     fn vmo(&self) -> Arc<Vmo> {\n         self.vmo.clone()\n     }\n \n-    fn update_instant(&self, instant: Instant, instant_cycles: u64) {\n-        self.data.lock().update_instant(instant, instant_cycles);\n+    fn update_high_res_instant(&self, instant: Instant, instant_cycles: u64) {\n+        self.data\n+            .lock()\n+            .update_high_res_instant(instant, instant_cycles);\n \n         // Update begins.\n+        let seq_lock = SEQ_LOCK.lock();\n         self.vmo.write_val(0x80, &1).unwrap();\n         self.vmo.write_val(0x88, &instant_cycles).unwrap();\n-        for clock_id in ALL_SUPPORTED_CLOCK_IDS {\n+        for clock_id in HIGH_RES_CLOCK_IDS {\n             self.update_vmo_instant(clock_id);\n         }\n         // Update finishes.\n         self.vmo.write_val(0x80, &0).unwrap();\n     }\n \n-    /// Update the requisite fields of the vdso data in the vmo.\n+    fn update_coarse_res_instant(&self, instant: Instant) {\n+        self.data.lock().update_coarse_res_instant(instant);\n+\n+        // Update begins.\n+        let seq_lock = SEQ_LOCK.lock();\n+        self.vmo.write_val(0x80, &1).unwrap();\n+        for clock_id in COARSE_RES_CLOCK_IDS {\n+            self.update_vmo_instant(clock_id);\n+        }\n+        // Update finishes.\n+        self.vmo.write_val(0x80, &0).unwrap();\n+    }\n+\n+    /// Update the requisite fields of the VDSO data in the vmo.\n     fn update_vmo_instant(&self, clockid: ClockID) {\n         let clock_index = clockid as usize;\n         let secs_offset = 0xA0 + clock_index * 0x10;\n-        let nanos_lshift_offset = 0xA8 + clock_index * 0x10;\n+        let nanos_info_offset = 0xA8 + clock_index * 0x10;\n         let data = self.data.lock();\n         self.vmo\n             .write_val(secs_offset, &data.basetime[clock_index].secs)\n             .unwrap();\n         self.vmo\n-            .write_val(\n-                nanos_lshift_offset,\n-                &data.basetime[clock_index].nanos_lshift,\n-            )\n+            .write_val(nanos_info_offset, &data.basetime[clock_index].nanos_info)\n             .unwrap();\n     }\n }\n \n-/// Update the `VdsoInstant` in Vdso.\n-fn update_vdso_instant(instant: Instant, instant_cycles: u64) {\n-    VDSO.get().unwrap().update_instant(instant, instant_cycles);\n+/// Update the `VdsoInstant` for clock IDs with high resolution in Vdso.\n+fn update_vdso_high_res_instant(instant: Instant, instant_cycles: u64) {\n+    let work_func = Box::new(move || {\n+        VDSO.get()\n+            .unwrap()\n+            .update_high_res_instant(instant, instant_cycles);\n+    });\n+\n+    // Updating involves writing operations to VMO, which will lock a `Mutex` and\n+    // should be put in the work queue.\n+    let work_item = Arc::new(WorkItem::new(work_func));\n+    submit_work_item(work_item, crate::thread::work_queue::WorkPriority::High);",
+          "body": "Could you try to avoid using a work queue to update the VDSO data? This approach is too heavy weight for such a frequent and simple operation. In addition, work items may be processed by work queues in arbitrary latencies. This is especially true considering all current task schedulers are naive and non-preemptive. In fact, even if our schedulers were good, we should NOT let updating time depend on task scheduling because scheduling itself must depend on accurate time accounting.\r\n\r\nOne more efficient approach to updating the VDSO data is to use `VmFrame` instead of `Vmo`. This can be done if we add some methods to `Vmo` that allows obtaining the backing `VmFrame`s of a `Vmo`.\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-08T07:17:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vdso.rs",
+          "line": 252,
+          "diff_hunk": "@@ -197,51 +231,90 @@ impl Vdso {\n         }\n     }\n \n-    /// Return the vdso vmo.\n+    /// Return the VDSO vmo.\n     fn vmo(&self) -> Arc<Vmo> {\n         self.vmo.clone()\n     }\n \n-    fn update_instant(&self, instant: Instant, instant_cycles: u64) {\n-        self.data.lock().update_instant(instant, instant_cycles);\n+    fn update_high_res_instant(&self, instant: Instant, instant_cycles: u64) {\n+        self.data\n+            .lock()\n+            .update_high_res_instant(instant, instant_cycles);\n \n         // Update begins.\n+        let seq_lock = SEQ_LOCK.lock();\n         self.vmo.write_val(0x80, &1).unwrap();\n         self.vmo.write_val(0x88, &instant_cycles).unwrap();\n-        for clock_id in ALL_SUPPORTED_CLOCK_IDS {\n+        for clock_id in HIGH_RES_CLOCK_IDS {\n             self.update_vmo_instant(clock_id);\n         }\n         // Update finishes.\n         self.vmo.write_val(0x80, &0).unwrap();",
+          "body": "Do not attempt to acquire `Mutex` (used inside `Vmo`) while holding a `SpinLock` (`SEQ_LOCK` here)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-08T07:33:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vdso.rs",
+          "line": 236,
+          "diff_hunk": "@@ -197,51 +231,90 @@ impl Vdso {\n         }\n     }\n \n-    /// Return the vdso vmo.\n+    /// Return the VDSO vmo.\n     fn vmo(&self) -> Arc<Vmo> {\n         self.vmo.clone()",
+          "body": "Writing naive, internal wrapper methods like `vmo` is an anti-pattern. There are two primary reasons.\r\n\r\n1. **Obscuring Intent:**  When methods are overly wrapped, it can become less clear what the actual functionality is and which method is responsible for what. As a reader, when I see a call of `self.vmo()`, I won't know whether the method returns a reference or an owned object without reading its documentation or implementation. (Please do not assume code must be read with an IDE). If I saw `self.vmo.clone()`, there wouldn't be any ambiguity.\r\n\r\n2. **Maintenance Overhead:** Each additional method in a codebase requires understanding, documentation, and maintenance. When you add wrapper methods that don’t contribute meaningful behavior, you're increasing the maintenance overhead unnecessarily. In this specific case of the `vmo` method, a worthless comment is added for a worthless method. And you know what, this method is not even used, ever.\r\n\r\nI find this anti-pattern occurs quite often in VDSO and time-related code. Please stop writing naive wrapper methods and fix the existing ones when you got the opportunity.\r\n\r\nIdeally, we want to write internal methods that add a new level of semantics so that the code is easier to understand and maintain. Such internal methods are truly useful and meaningful ones."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-08T12:06:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/clocksource.rs",
+          "line": 109,
+          "diff_hunk": "@@ -106,12 +106,12 @@ impl ClockSource {\n \n     /// Return the last instant recorded in the `ClockSource`.\n     pub fn last_instant(&self) -> Instant {\n-        return *self.last_instant.lock();\n+        return *self.last_instant.lock_irq_disabled();",
+          "body": "I get it. Sequential locks will be more suitable. For now I temporarily use `RwLock` and will switch to sequential locks once introducing them in a new PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-05-09T09:33:51Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

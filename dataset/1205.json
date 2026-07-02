@@ -1,0 +1,108 @@
+{
+  "number": 1205,
+  "title": "Enable handling page fault around",
+  "url": "https://github.com/asterinas/asterinas/pull/1205",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2024-08-19T03:52:32Z",
+  "merged_at": "2024-08-28T03:04:04Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-21T01:11:03Z",
+      "body": "@junyang-zh Could you review this PR? Thanks.",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-21T06:37:55Z",
+      "body": "I don't have a good overall feeling over the change. For page cache pages the `VmarMapOptions::need_do_pagefault_around` (a bad name) would address the prefetch policy, and for anonymous pages it addresses the page fault policy. Such a policy framework should be adaptive and expressive. We may want to directly offer a huge page when 1) the memory pressure is low and 2) the `Vmar` accepts a huge page on anonymous PFs. And we may want to prefetch several pages on the disk according to the access patterns. Ultimately we need a set of internal APIs that allows expressive policies. So the page cache module may decide the way it prefetches, not the VM module.\r\n\r\nThis PR as a temporary solution needs further justification too, about how it affects the overall performance. And we are planning to rework the file-backed memory, removing the VMO usage. The optimization may defer.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 298,
+          "diff_hunk": "@@ -291,6 +291,14 @@ impl CursorMut<'_> {\n         Ok(self.0.query().map(|item| item.try_into().unwrap())?)\n     }\n \n+    /// Traverses forward in the current level to the next PTE.\n+    ///\n+    /// If reached the end of a page table node, it leads itself up to the next page of the parent\n+    /// page if possible.\n+    pub fn move_forward(&mut self) {",
+          "body": "This API is not really usable as how far it moves forward depends on the level. The user should use `jump` to jump to a certain virtual address instead."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-23T03:32:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 298,
+          "diff_hunk": "@@ -291,6 +291,14 @@ impl CursorMut<'_> {\n         Ok(self.0.query().map(|item| item.try_into().unwrap())?)\n     }\n \n+    /// Traverses forward in the current level to the next PTE.\n+    ///\n+    /// If reached the end of a page table node, it leads itself up to the next page of the parent\n+    /// page if possible.\n+    pub fn move_forward(&mut self) {",
+          "body": "I am currently using `jump` for correction, but I find that `jump` seems somewhat less user-friendly in this traversal scenario. For instance, in the current code, I have to add an additional check to prevent `jump` from touching the boundary during the last iteration, which will trigger a panic. Is there a more elegant way to use `jump` at present? Or could the API behavior of `jump` when it goes beyond the boundary be changed?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-23T05:23:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 298,
+          "diff_hunk": "@@ -291,6 +291,14 @@ impl CursorMut<'_> {\n         Ok(self.0.query().map(|item| item.try_into().unwrap())?)\n     }\n \n+    /// Traverses forward in the current level to the next PTE.\n+    ///\n+    /// If reached the end of a page table node, it leads itself up to the next page of the parent\n+    /// page if possible.\n+    pub fn move_forward(&mut self) {",
+          "body": "You can introduce a `jump_forward` method or let the `jump` method return a `Result` instead. At your convenience."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-25T14:18:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/vm/vmar/vm_mapping.rs",
+          "line": 234,
+          "diff_hunk": "@@ -216,8 +223,52 @@ impl VmMapping {\n         not_present: bool,\n         write: bool,\n     ) -> Result<()> {\n+        const AROUND_PAGE_NUM: usize = 16;\n+        const AROUND_PAGE_MASK: usize = !(AROUND_PAGE_NUM * PAGE_SIZE - 1);\n+\n         let required_perm = if write { VmPerms::WRITE } else { VmPerms::READ };\n         self.check_perms(&required_perm)?;\n+\n+        if !write && self.vmo.is_some() {\n+            let inner = self.inner.lock();\n+            if inner.need_do_pagefault_around {",
+          "body": "Inserting the do-pagefault-around logic into this methods makes the function body too large. For readability, you want to encapsulate all do-pagefault-around code into a separate method or utility or structure."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-27T06:07:17Z",
+      "body": "Ok, I think this PR is reasonable. However I still insist that the name `VmMappings::need_do_pagefault_around` should be renamed as `handle_page_faults_around` or even replace it with `page_fault_handle_size: usize` (the number of pages to commit on a page fault).\r\n\r\nThe current name `need_do_pagefault_around` includes a dozen of grammatical errors if considered as a phrase. Obviously, you can't \"do\" page faults, which makes you feel as if you are raising the fault.",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-27T11:50:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 53,
+          "diff_hunk": "@@ -46,6 +49,8 @@ pub(super) struct VmMapping {\n     /// or are carried through to the underlying file for\n     /// file-backed shared mappings.\n     is_shared: bool,\n+    /// Whether the mapping needs to handle surrounding pages when handling page fault.\n+    need_handle_page_faults_around: bool,",
+          "body": "I suggest removing \"need\", just `handle_page_faults_around`. It is already an imperative and can be \"do\" for true and \"don't\" for false. Seems to be no other ambiguities found."
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 302,
+          "diff_hunk": "@@ -283,6 +297,47 @@ impl VmMapping {\n         }\n     }\n \n+    fn handle_page_faults_around(&self, page_fault_addr: Vaddr) -> Result<()> {\n+        const AROUND_PAGE_NUM: usize = 16;\n+        const AROUND_PAGE_MASK: usize = !(AROUND_PAGE_NUM * PAGE_SIZE - 1);",
+          "body": "\"Around\" is an adverb. Here I suggest \"`SURROUNDING_PAGE_ADDR_MASK`\" which is an adjective."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-28T03:02:45Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

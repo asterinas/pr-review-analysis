@@ -1,0 +1,175 @@
+{
+  "number": 2324,
+  "title": "Support `/proc/<pid>/mem`",
+  "url": "https://github.com/asterinas/asterinas/pull/2324",
+  "author": "vvvvsv",
+  "state": "CLOSED",
+  "created_at": "2025-08-10T13:09:32Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-11T06:20:30Z",
+      "body": "## Pull Request Overview\n\nThis PR adds support for `/proc/<pid>/mem` files to enable GDB debugging functionality. The changes make file modes configurable in procfs templates and implement memory access through the new mem files.\n\nKey changes:\n- Refactored procfs template builders to accept configurable file modes instead of hardcoded values\n- Added `/proc/<pid>/mem` and `/proc/<pid>/task/<tid>/mem` files that provide direct access to process memory\n- Updated existing procfs files to use appropriate Linux-compatible file modes\n\n### Reviewed Changes\n\nCopilot reviewed 10 out of 10 changed files in this pull request and generated 4 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| kernel/src/fs/procfs/template/builder.rs | Adds mode parameter to builders and updates OptionalBuilder to handle configurable modes |\r\n| kernel/src/fs/procfs/template/file.rs | Refactors FileOps trait to support read/write operations and makes mode configurable |\r\n| kernel/src/fs/procfs/template/dir.rs | Updates ProcDir constructor to accept mode parameter |\r\n| kernel/src/fs/procfs/template/sym.rs | Updates ProcSym constructor to accept mode parameter |\r\n| kernel/src/fs/procfs/pid/mem.rs | Implements new MemFileOps for process memory access |\r\n| kernel/src/fs/procfs/pid/mod.rs | Adds mem file to process directories |\r\n| kernel/src/fs/procfs/pid/task.rs | Adds mem file to task directories |\r\n| kernel/src/fs/procfs/pid/fd.rs | Updates file modes for fd-related files |\r\n| kernel/src/fs/procfs/pid/comm.rs | Updates file mode and adds write support |\r\n| kernel/src/fs/procfs/sys/kernel/pid_max.rs | Updates file mode and adds write support |\n</details>\n\n\n\n\n",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/template/file.rs",
+          "line": 96,
+          "diff_hunk": "@@ -101,5 +92,20 @@ impl<F: FileOps + 'static> Inode for ProcFile<F> {\n }\n \n pub trait FileOps: Sync + Send {\n-    fn data(&self) -> Result<Vec<u8>>;\n+    fn data(&self) -> Result<Vec<u8>> {\n+        Err(Error::new(Errno::EPERM))",
+          "body": "The default implementation of `data()` returns `EPERM` which may be confusing for callers. Consider using a more descriptive error like `ENOSYS` (function not implemented) or document that this is intentionally restrictive.\n```suggestion\n        Err(Error::new(Errno::ENOSYS))\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,43 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            .mode(InodeMode::from_bits_truncate(0o644))\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl FileOps for MemFileOps {\n+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let guard = self.0.lock_root_vmar();\n+        let vmar = guard.as_ref().ok_or(Error::new(Errno::ENOENT))?;\n+\n+        let mut reader = vmar.vm_space().reader(offset, writer.avail())?;",
+          "body": "Direct memory access through `/proc/<pid>/mem` should include permission checks to ensure only authorized processes can access the memory. Consider adding checks for ptrace permissions or process ownership."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,43 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            .mode(InodeMode::from_bits_truncate(0o644))\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl FileOps for MemFileOps {\n+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let guard = self.0.lock_root_vmar();\n+        let vmar = guard.as_ref().ok_or(Error::new(Errno::ENOENT))?;\n+\n+        let mut reader = vmar.vm_space().reader(offset, writer.avail())?;\n+        let len = writer.write_fallible(&mut reader)?;\n+        Ok(len)\n+    }\n+\n+    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {\n+        let guard = self.0.lock_root_vmar();\n+        let vmar = guard.as_ref().ok_or(Error::new(Errno::ENOENT))?;\n+\n+        let mut writer = vmar.vm_space().writer(offset, reader.remain())?;",
+          "body": "Writing to process memory through `/proc/<pid>/mem` should include permission checks to prevent unauthorized memory modification. Consider adding checks for ptrace permissions or process ownership."
+        },
+        {
+          "path": "kernel/src/fs/procfs/template/builder.rs",
+          "line": 225,
+          "diff_hunk": "@@ -193,6 +211,16 @@ impl OptionalBuilder {\n             is_volatile\n         };\n \n-        Ok((fs, self.parent, self.ino, is_volatile))\n+        Ok((fs, self.parent, self.ino, is_volatile, self.mode))\n+    }\n+\n+    fn new(mode: InodeMode) -> Self {\n+        Self {\n+            parent: None,\n+            fs: None,\n+            ino: None,\n+            is_volatile: false,\n+            mode,\n+        }\n     }",
+          "body": "[nitpick] The `new` method is defined after `build` method. Consider moving it before other methods or making it public if it's intended for external use, as the current placement is unconventional.\n```suggestion\n\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-11T06:38:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,43 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            .mode(InodeMode::from_bits_truncate(0o644))\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl FileOps for MemFileOps {\n+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let guard = self.0.lock_root_vmar();\n+        let vmar = guard.as_ref().ok_or(Error::new(Errno::ENOENT))?;\n+\n+        let mut reader = vmar.vm_space().reader(offset, writer.avail())?;",
+          "body": "The `open` syscall will do this permission check. Same below."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-11T07:42:21Z",
+      "body": "Thanks for adding the new procfs files!\r\n\r\nThis PR changes the modes of existing inodes or adds the modes for new inodes. I found  myself often confused when reasoning whether the proposed modes are correct or not. I suggest adding comments to all locations of modes, justifying the correctness of the value. Similarly to our practice of adding safety comments to every location of `unsafe`.\r\n\r\nIn addition, I would like to see some tests added for the new procfs paths. Consider unblocking relevant entries in the [blocklist](https://github.com/asterinas/asterinas/blob/597b0b5f25f91b8500894fa30b133aa415f7ccab/test/src/syscall/gvisor/blocklists/proc_test) or adding relevant LTP tests.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/template/builder.rs",
+          "line": 118,
+          "diff_hunk": "@@ -107,7 +115,7 @@ pub struct ProcSymBuilder<O: SymOps> {\n \n impl<O: SymOps> ProcSymBuilder<O> {\n     pub fn new(sym: O) -> Self {\n-        let optional_builder: OptionalBuilder = Default::default();\n+        let optional_builder = OptionalBuilder::new(InodeMode::from_bits_truncate(0o777));",
+          "body": "Why should symbolic links be writable and executable by default? This is surprising to me. If this is correct, could you add a comment to explain the reason. This could be really helpful to future readers."
+        },
+        {
+          "path": "kernel/src/fs/procfs/template/builder.rs",
+          "line": 217,
+          "diff_hunk": "@@ -193,6 +211,16 @@ impl OptionalBuilder {\n             is_volatile\n         };\n \n-        Ok((fs, self.parent, self.ino, is_volatile))\n+        Ok((fs, self.parent, self.ino, is_volatile, self.mode))\n+    }\n+\n+    fn new(mode: InodeMode) -> Self {",
+          "body": "Put constructor methods at the beginning of the implementation block. This placement is more natural."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/fd.rs",
+          "line": 106,
+          "diff_hunk": "@@ -102,6 +103,7 @@ impl FileSymOps {\n     pub fn new_inode(file: Arc<dyn FileLike>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n         ProcSymBuilder::new(Self(file))\n             .parent(parent)\n+            .mode(InodeMode::from_bits_truncate(0o700))",
+          "body": "Why should symbolic links be writable and executable by default? This is surprising to me. If this is correct, could you add a comment to explain the reason. This could be really helpful to future readers."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,43 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            .mode(InodeMode::from_bits_truncate(0o644))",
+          "body": "Why should `mem` files be readable to processes of the same group and to those all other processes? Apparently, this is a huge security nightmare."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-12T12:05:27Z",
+      "body": "Thanks for the revision. I admire your effort on looking up Linux's source code for confirming the right permission bits.",
+      "comments": [
+        {
+          "path": "test/src/apps/procfs/pid_mem.c",
+          "line": 28,
+          "diff_hunk": "@@ -0,0 +1,44 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../test.h\"\n+\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <sys/mman.h>\n+#include <string.h>\n+#include <errno.h>\n+\n+FN_TEST(pid_mem)\n+{\n+\tconst char *old_text = \"Hello#1, /proc/pid/mem!\";\n+\tconst char *new_text = \"Hello#2, /proc/pid/mem!\";\n+\n+\tvoid *addr = CHECK_WITH(mmap(NULL, 4096, PROT_READ | PROT_WRITE,\n+\t\t\t\t     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0),\n+\t\t\t\t_ret != MAP_FAILED);\n+\n+\tstrncpy(addr, old_text, strlen(old_text) + 1);\n+\n+\tchar mem_path[64];\n+\tpid_t pid = getpid();\n+\tsnprintf(mem_path, sizeof(mem_path), \"/proc/%d/mem\", pid);",
+          "body": "Use `/proc/self/mem` instead."
+        },
+        {
+          "path": "test/src/apps/procfs/pid_mem.c",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,44 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../test.h\"\n+\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <sys/mman.h>\n+#include <string.h>\n+#include <errno.h>\n+\n+FN_TEST(pid_mem)\n+{\n+\tconst char *old_text = \"Hello#1, /proc/pid/mem!\";\n+\tconst char *new_text = \"Hello#2, /proc/pid/mem!\";\n+\n+\tvoid *addr = CHECK_WITH(mmap(NULL, 4096, PROT_READ | PROT_WRITE,",
+          "body": "This is unnecessary. The `mem` file allows you to access any address. So you can define a target buffer statically.\r\n\r\n```c\r\n// Define a buffer that will be accessed through `/proc/self/mem`\r\n#define BUF_SIZE 1024\r\nstatic volatile char target_buf[BUF_SIZE] = { 0 };\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,44 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>\n+            .mode(InodeMode::from_bits_truncate(0o600))\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl FileOps for MemFileOps {\n+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let guard = self.0.lock_root_vmar();\n+        let vmar = guard.as_ref().ok_or(Error::new(Errno::ENOENT))?;\n+\n+        let mut reader = vmar.vm_space().reader(offset, writer.avail())?;",
+          "body": "The `reader` and `writer` methods of `VmSpace` will report error if they are called by any task other than the one that activates the `VmSpace`. In practice, this mean that only the _current_ task can only access the `VmSpace` of its own. But `/proc/<pid>/mem` may be accessed by a process other than `pid`. \r\n\r\nLuckily, this restriction can be removed as `VmSpace` also exposes the `activate` method. So theoretically, a task can switch to the page table of any other task. But we need to think carefully about the implications of doing so and extend the API carefully."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-22T03:30:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+use ostd::{\n+    mm::{io_util::HasVmReaderWriter, UFrame},\n+    task::disable_preempt,\n+};\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>\n+            .mode(InodeMode::from_bits_truncate(0o600))\n+            .build()\n+            .unwrap()\n+    }\n+\n+    fn access_at<F>(&self, offset: usize, len: usize, mut op: F) -> Result<usize>",
+          "body": "There are quite some corner cases when implementing this. Please carefully consider what will happen if:\r\n - short read happens (e.g., the first page exists but the second page does not exist);\r\n - the page has been mapped but the page hasn't been loaded into the memory;\r\n - the page cannot be written (e.g., it is mapped as read-only), *note the actual behavior may differ between shared/private mappings*;\r\n - maybe you can figure out more situations?\r\n\r\n---\r\n\r\n**EDIT:** The situation that I forgot to mention when posting the comment is that the page belongs to a COW mapping. There may be other situations of which I'm never aware. In any case, think more carefully about this."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 35,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+use ostd::{\n+    mm::{io_util::HasVmReaderWriter, UFrame},\n+    task::disable_preempt,\n+};\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>\n+            .mode(InodeMode::from_bits_truncate(0o600))\n+            .build()\n+            .unwrap()\n+    }\n+\n+    fn access_at<F>(&self, offset: usize, len: usize, mut op: F) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> Result<()>,\n+    {\n+        let range = offset.align_down(PAGE_SIZE)..(offset + len).align_up(PAGE_SIZE);",
+          "body": "`offset + len` may overflow.\r\n\r\n`align_up` may panic if `offset + len` is too large."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 38,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+use ostd::{\n+    mm::{io_util::HasVmReaderWriter, UFrame},\n+    task::disable_preempt,\n+};\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>\n+            .mode(InodeMode::from_bits_truncate(0o600))\n+            .build()\n+            .unwrap()\n+    }\n+\n+    fn access_at<F>(&self, offset: usize, len: usize, mut op: F) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> Result<()>,\n+    {\n+        let range = offset.align_down(PAGE_SIZE)..(offset + len).align_up(PAGE_SIZE);\n+\n+        let vmar_guard = self.0.lock_root_vmar();\n+        let vmar = vmar_guard.as_ref().ok_or(Error::new(Errno::ENOENT))?;",
+          "body": "Wrong error code. Let's figure out the correct error code by performing experiments and properly write the error message here:\r\n\r\n```\r\n> cat /proc/351166/stat\r\n351166 (a) Z 351165 351165 349720 34826 351165 4227148 38 0 0 0 0 0 0 0 20 0 1 0 13823004 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 1 0 0 17 15 0 0 0 0 0 0 0 0 0 0 0 0 0\r\n> sudo cat /proc/351166/mem\r\ncat: /proc/351166/mem: No such process\r\n```\r\n\r\n```suggestion\r\n        let vmar = vmar_guard.as_ref().ok_or_else(|| Error::with_message(Errno::ESRCH, \"the process has exited\"))?;\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+use ostd::{\n+    mm::{io_util::HasVmReaderWriter, UFrame},\n+    task::disable_preempt,\n+};\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>\n+            .mode(InodeMode::from_bits_truncate(0o600))\n+            .build()\n+            .unwrap()\n+    }\n+\n+    fn access_at<F>(&self, offset: usize, len: usize, mut op: F) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> Result<()>,\n+    {\n+        let range = offset.align_down(PAGE_SIZE)..(offset + len).align_up(PAGE_SIZE);\n+\n+        let vmar_guard = self.0.lock_root_vmar();\n+        let vmar = vmar_guard.as_ref().ok_or(Error::new(Errno::ENOENT))?;\n+        let preempt_guard = disable_preempt();\n+        let mut cursor = vmar.vm_space().cursor(&preempt_guard, &range)?;\n+        let mut current_va = range.start;\n+\n+        while current_va < range.end {\n+            cursor.jump(current_va)?;\n+            let (_, Some((frame, _))) = cursor.query()? else {\n+                return_errno_with_message!(Errno::EIO, \"Page not accessible\");",
+          "body": "```suggestion\r\n                return_errno_with_message!(Errno::EIO, \"the page is not accessible\");\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-22T03:34:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+use ostd::{\n+    mm::{io_util::HasVmReaderWriter, UFrame},\n+    task::disable_preempt,\n+};\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>\n+            .mode(InodeMode::from_bits_truncate(0o600))\n+            .build()\n+            .unwrap()\n+    }\n+\n+    fn access_at<F>(&self, offset: usize, len: usize, mut op: F) -> Result<usize>",
+          "body": "A non-privileged process can map `/etc/passwd` as read-only pages. Afterward, the process can modify `/etc/passwd` by writing to `/proc/self/mem`. That won't be funny, will it?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-22T16:07:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/mem.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,82 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use align_ext::AlignExt;\n+use ostd::{\n+    mm::{io_util::HasVmReaderWriter, UFrame},\n+    task::disable_preempt,\n+};\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{Inode, InodeMode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>\n+            .mode(InodeMode::from_bits_truncate(0o600))\n+            .build()\n+            .unwrap()\n+    }\n+\n+    fn access_at<F>(&self, offset: usize, len: usize, mut op: F) -> Result<usize>",
+          "body": "Thanks! I have addressed these issues in a new PR https://github.com/asterinas/asterinas/pull/2449. Please take a look."
+        }
+      ]
+    }
+  ]
+}

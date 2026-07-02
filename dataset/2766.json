@@ -1,0 +1,155 @@
+{
+  "number": 2766,
+  "title": "Fix many wrong error codes and other buggy behavior in various MM syscalls",
+  "url": "https://github.com/asterinas/asterinas/pull/2766",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-12-17T04:34:37Z",
+  "merged_at": "2025-12-29T11:43:00Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-24T06:39:01Z",
+      "body": "Thank you for significantly correcting the incorrect return values of the mm-related syscalls, and your changes are truly impressive! I have a few issues as follows.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 134,
+          "diff_hunk": "@@ -150,41 +126,83 @@ fn do_sys_mmap(\n     Ok(map_addr)\n }\n \n-fn check_option(addr: Vaddr, size: usize, option: &MMapOptions) -> Result<()> {\n-    if option.typ() == MMapType::File {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid mmap type\");\n+fn check_len(len: usize) -> Result<usize> {\n+    if len == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping length is zero\");\n+    }\n+\n+    if len > VMAR_CAP_ADDR {",
+          "body": "Check `len > VMAR_CAP_ADDR - VMAR_LOWEST_ADDR` here? Sometimes it can return early."
+        },
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 172,
+          "diff_hunk": "@@ -150,41 +126,83 @@ fn do_sys_mmap(\n     Ok(map_addr)\n }\n \n-fn check_option(addr: Vaddr, size: usize, option: &MMapOptions) -> Result<()> {\n-    if option.typ() == MMapType::File {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid mmap type\");\n+fn check_len(len: usize) -> Result<usize> {\n+    if len == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping length is zero\");\n+    }\n+\n+    if len > VMAR_CAP_ADDR {\n+        return_errno_with_message!(Errno::ENOMEM, \"the mapping length is too large\");\n+    }\n+\n+    Ok(len.align_up(PAGE_SIZE))\n+}\n+\n+fn check_addr(addr: Vaddr, len: usize, flags: MMapFlags) -> Result<()> {\n+    if !flags.is_fixed() {\n+        return Ok(());\n     }\n \n-    let map_end = addr.checked_add(size).ok_or(Errno::EINVAL)?;\n-    if option.flags().contains(MMapFlags::MAP_FIXED)\n-        && !(is_userspace_vaddr(addr) && is_userspace_vaddr(map_end - 1))\n+    if !addr.is_multiple_of(PAGE_SIZE) {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping address is not aligned\");\n+    }\n+\n+    if addr < VMAR_LOWEST_ADDR {\n+        return_errno_with_message!(Errno::EPERM, \"the mapping address is too low\");\n+    }\n+\n+    if addr > VMAR_CAP_ADDR - len {\n+        return_errno_with_message!(Errno::ENOMEM, \"the mapping address is too high\");\n+    }\n+\n+    Ok(())\n+}\n+\n+fn check_offset(offset: usize, len: usize, flags: MMapFlags) -> Result<()> {\n+    if !offset.is_multiple_of(PAGE_SIZE) {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping offset is not aligned\");\n+    }\n+\n+    if flags.contains(MMapFlags::MAP_ANONYMOUS) {\n+        return Ok(());\n+    }\n+\n+    if offset\n+        .checked_add(len)\n+        .is_none_or(|end| end >= isize::MAX as usize)",
+          "body": "I am not sure why using `isize::MAX` here since the manual does not clarify the EOVERFLOW condition clearly. However I tried the following process:\r\n\r\n```c\r\n#include <stdio.h>\r\n#include <sys/mman.h>\r\n#include <sys/types.h>\r\n#include <sys/stat.h>\r\n#include <fcntl.h>\r\n#include <unistd.h>\r\n#include <errno.h>\r\n#include <string.h>\r\n#include <stdint.h>\r\n#include <stddef.h> // For PTRDIFF_MAX\r\n\r\nint main() {\r\n    int fd;\r\n    off_t offset;\r\n    size_t len = 4096 * 2;\r\n\r\n    offset = PTRDIFF_MAX - PTRDIFF_MAX % 4096;\r\n\r\n    fd = open(\"/dev/zero\", O_RDONLY);\r\n    if (fd == -1) {\r\n        perror(\"open\");\r\n        return 1;\r\n    }\r\n\r\n    void *addr = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, offset);\r\n\r\n    if (addr == MAP_FAILED) {\r\n        perror(\"mmap failed\");\r\n        if (errno == EOVERFLOW) {\r\n            printf(\"SUCCESS: Received EOVERFLOW as expected!\\n\");\r\n        } else {\r\n            printf(\"FAILURE: Expected EOVERFLOW, but got errno %d\\n\", errno);\r\n        }\r\n    } else {\r\n        printf(\"FAILURE: mmap succeeded unexpectedly at address %p\\n\", addr);\r\n        munmap(addr, len);\r\n    }\r\n\r\n    close(fd);\r\n    return 0;\r\n}\r\n```\r\nThis program will success in Linux but get EOVERFLOW in our kernel. So maybe checking `is_none` here is enough?"
+        },
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 187,
+          "diff_hunk": "@@ -150,41 +126,83 @@ fn do_sys_mmap(\n     Ok(map_addr)\n }\n \n-fn check_option(addr: Vaddr, size: usize, option: &MMapOptions) -> Result<()> {\n-    if option.typ() == MMapType::File {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid mmap type\");\n+fn check_len(len: usize) -> Result<usize> {\n+    if len == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping length is zero\");\n+    }\n+\n+    if len > VMAR_CAP_ADDR {\n+        return_errno_with_message!(Errno::ENOMEM, \"the mapping length is too large\");\n+    }\n+\n+    Ok(len.align_up(PAGE_SIZE))\n+}\n+\n+fn check_addr(addr: Vaddr, len: usize, flags: MMapFlags) -> Result<()> {\n+    if !flags.is_fixed() {\n+        return Ok(());\n     }\n \n-    let map_end = addr.checked_add(size).ok_or(Errno::EINVAL)?;\n-    if option.flags().contains(MMapFlags::MAP_FIXED)\n-        && !(is_userspace_vaddr(addr) && is_userspace_vaddr(map_end - 1))\n+    if !addr.is_multiple_of(PAGE_SIZE) {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping address is not aligned\");\n+    }\n+\n+    if addr < VMAR_LOWEST_ADDR {\n+        return_errno_with_message!(Errno::EPERM, \"the mapping address is too low\");\n+    }\n+\n+    if addr > VMAR_CAP_ADDR - len {\n+        return_errno_with_message!(Errno::ENOMEM, \"the mapping address is too high\");\n+    }\n+\n+    Ok(())\n+}\n+\n+fn check_offset(offset: usize, len: usize, flags: MMapFlags) -> Result<()> {\n+    if !offset.is_multiple_of(PAGE_SIZE) {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping offset is not aligned\");\n+    }\n+\n+    if flags.contains(MMapFlags::MAP_ANONYMOUS) {\n+        return Ok(());\n+    }\n+\n+    if offset\n+        .checked_add(len)\n+        .is_none_or(|end| end >= isize::MAX as usize)\n     {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid mmap fixed address\");\n+        return_errno_with_message!(Errno::EOVERFLOW, \"the mapping offset overflows\");\n     }\n \n     Ok(())\n }\n \n-// Definition of MMap flags, conforming to the linux mmap interface:\n-// https://man7.org/linux/man-pages/man2/mmap.2.html\n+// Definition of mmap flags, conforming to the Linux mmap interface:\n+// <https://man7.org/linux/man-pages/man2/mmap.2.html>.\n //\n-// The first 4 bits of the flag value represents the type of memory map,\n-// while other bits are used as memory map flags.\n+// The first 4 bits of the flag value represents the type of the mapping,\n+// while other bits are used as the flags of the mapping.\n \n-// The map type mask\n+/// The mask for the mapping type.\n const MAP_TYPE: u32 = 0xf;",
+          "body": "Change this name to `MAP_TYPE_MASK`?"
+        },
+        {
+          "path": "test/src/apps/mmap/mmap_err.c",
+          "line": 74,
+          "diff_hunk": "@@ -52,6 +70,12 @@ FN_TEST(overflow_addr)\n \t\tTEST_ERRNO(mmap(valid_addr, len, PROT_READ,\n \t\t\t\tMAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0, 0),\n \t\t\t   ENOMEM);\n+\t\tTEST_ERRNO(mremap(valid_addr, len, PAGE_SIZE, 0), EINVAL);\n+\t\tTEST_ERRNO(mremap(valid_addr, PAGE_SIZE, len, 0), EINVAL);",
+          "body": "It seems that some tests will fail when running in Linux? For example I got:\r\n```\r\ntest_overflow_addr: `mremap(valid_addr, 4096, len, 0)` failed [got Cannot allocate memory, but expected Invalid argument]\r\n```\r\n\r\nDid I miss something?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T07:38:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 172,
+          "diff_hunk": "@@ -150,41 +126,83 @@ fn do_sys_mmap(\n     Ok(map_addr)\n }\n \n-fn check_option(addr: Vaddr, size: usize, option: &MMapOptions) -> Result<()> {\n-    if option.typ() == MMapType::File {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid mmap type\");\n+fn check_len(len: usize) -> Result<usize> {\n+    if len == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping length is zero\");\n+    }\n+\n+    if len > VMAR_CAP_ADDR {\n+        return_errno_with_message!(Errno::ENOMEM, \"the mapping length is too large\");\n+    }\n+\n+    Ok(len.align_up(PAGE_SIZE))\n+}\n+\n+fn check_addr(addr: Vaddr, len: usize, flags: MMapFlags) -> Result<()> {\n+    if !flags.is_fixed() {\n+        return Ok(());\n     }\n \n-    let map_end = addr.checked_add(size).ok_or(Errno::EINVAL)?;\n-    if option.flags().contains(MMapFlags::MAP_FIXED)\n-        && !(is_userspace_vaddr(addr) && is_userspace_vaddr(map_end - 1))\n+    if !addr.is_multiple_of(PAGE_SIZE) {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping address is not aligned\");\n+    }\n+\n+    if addr < VMAR_LOWEST_ADDR {\n+        return_errno_with_message!(Errno::EPERM, \"the mapping address is too low\");\n+    }\n+\n+    if addr > VMAR_CAP_ADDR - len {\n+        return_errno_with_message!(Errno::ENOMEM, \"the mapping address is too high\");\n+    }\n+\n+    Ok(())\n+}\n+\n+fn check_offset(offset: usize, len: usize, flags: MMapFlags) -> Result<()> {\n+    if !offset.is_multiple_of(PAGE_SIZE) {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping offset is not aligned\");\n+    }\n+\n+    if flags.contains(MMapFlags::MAP_ANONYMOUS) {\n+        return Ok(());\n+    }\n+\n+    if offset\n+        .checked_add(len)\n+        .is_none_or(|end| end >= isize::MAX as usize)",
+          "body": "> /dev/zero\r\n\r\nThe problem is that `/dev/zero` is special because it isn't a real file.\r\n\r\nThe offset for *real files* can be as large as `isize::MAX` (in 64-bit systems) or `usize::MAX * PAGE_SIZE` (in 32-bit systems).\r\n\r\nhttps://elixir.bootlin.com/linux/v6.19-rc2/source/mm/mmap.c#L427-L428\r\nhttps://elixir.bootlin.com/linux/v6.19-rc2/source/mm/mmap.c#L245-L262\r\n\r\nI think it's fine to follow a stricter restriction here. Currently, we don't support a per-file mmap offset limit.\r\n\r\nNot to mention, `mmap` for `/dev/zero` is not supported at all in Asterinas."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T07:48:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/src/apps/mmap/mmap_err.c",
+          "line": 74,
+          "diff_hunk": "@@ -52,6 +70,12 @@ FN_TEST(overflow_addr)\n \t\tTEST_ERRNO(mmap(valid_addr, len, PROT_READ,\n \t\t\t\tMAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0, 0),\n \t\t\t   ENOMEM);\n+\t\tTEST_ERRNO(mremap(valid_addr, len, PAGE_SIZE, 0), EINVAL);\n+\t\tTEST_ERRNO(mremap(valid_addr, PAGE_SIZE, len, 0), EINVAL);",
+          "body": "```\r\ntest_overflow_addr: `mremap(valid_addr, len, 4096, 0)` passed [got Invalid argument]\r\ntest_overflow_addr: `mremap(valid_addr, 4096, len, 0)` passed [got Invalid argument]\r\n```\r\n\r\nI think it's an issue of Linux kernel version... Linux 6.18 is happy with this test."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T07:49:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 134,
+          "diff_hunk": "@@ -150,41 +126,83 @@ fn do_sys_mmap(\n     Ok(map_addr)\n }\n \n-fn check_option(addr: Vaddr, size: usize, option: &MMapOptions) -> Result<()> {\n-    if option.typ() == MMapType::File {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid mmap type\");\n+fn check_len(len: usize) -> Result<usize> {\n+    if len == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping length is zero\");\n+    }\n+\n+    if len > VMAR_CAP_ADDR {",
+          "body": "I'm not sure if it's worth because `VMAR_LOWEST_ADDR` can be a sysctl. Therefore, the current implementation would avoid loading a global variable... (of course, for now, `VMAR_LOWEST_ADDR` is just a constant).\r\n\r\n```\r\n> cat /proc/sys/vm/mmap_min_addr\r\n65536\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T07:57:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 134,
+          "diff_hunk": "@@ -150,41 +126,83 @@ fn do_sys_mmap(\n     Ok(map_addr)\n }\n \n-fn check_option(addr: Vaddr, size: usize, option: &MMapOptions) -> Result<()> {\n-    if option.typ() == MMapType::File {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid mmap type\");\n+fn check_len(len: usize) -> Result<usize> {\n+    if len == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping length is zero\");\n+    }\n+\n+    if len > VMAR_CAP_ADDR {",
+          "body": "Thanks for the explanation! This makes sense, I'm fine with either way since it only influences some corner cases."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T07:58:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 172,
+          "diff_hunk": "@@ -150,41 +126,83 @@ fn do_sys_mmap(\n     Ok(map_addr)\n }\n \n-fn check_option(addr: Vaddr, size: usize, option: &MMapOptions) -> Result<()> {\n-    if option.typ() == MMapType::File {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid mmap type\");\n+fn check_len(len: usize) -> Result<usize> {\n+    if len == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping length is zero\");\n+    }\n+\n+    if len > VMAR_CAP_ADDR {\n+        return_errno_with_message!(Errno::ENOMEM, \"the mapping length is too large\");\n+    }\n+\n+    Ok(len.align_up(PAGE_SIZE))\n+}\n+\n+fn check_addr(addr: Vaddr, len: usize, flags: MMapFlags) -> Result<()> {\n+    if !flags.is_fixed() {\n+        return Ok(());\n     }\n \n-    let map_end = addr.checked_add(size).ok_or(Errno::EINVAL)?;\n-    if option.flags().contains(MMapFlags::MAP_FIXED)\n-        && !(is_userspace_vaddr(addr) && is_userspace_vaddr(map_end - 1))\n+    if !addr.is_multiple_of(PAGE_SIZE) {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping address is not aligned\");\n+    }\n+\n+    if addr < VMAR_LOWEST_ADDR {\n+        return_errno_with_message!(Errno::EPERM, \"the mapping address is too low\");\n+    }\n+\n+    if addr > VMAR_CAP_ADDR - len {\n+        return_errno_with_message!(Errno::ENOMEM, \"the mapping address is too high\");\n+    }\n+\n+    Ok(())\n+}\n+\n+fn check_offset(offset: usize, len: usize, flags: MMapFlags) -> Result<()> {\n+    if !offset.is_multiple_of(PAGE_SIZE) {\n+        return_errno_with_message!(Errno::EINVAL, \"the mapping offset is not aligned\");\n+    }\n+\n+    if flags.contains(MMapFlags::MAP_ANONYMOUS) {\n+        return Ok(());\n+    }\n+\n+    if offset\n+        .checked_add(len)\n+        .is_none_or(|end| end >= isize::MAX as usize)",
+          "body": "> The offset for real files can be as large as isize::MAX (in 64-bit systems) or usize::MAX * PAGE_SIZE (in 32-bit systems).\r\n\r\nThanks for the explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T08:07:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/src/apps/mmap/mmap_err.c",
+          "line": 74,
+          "diff_hunk": "@@ -52,6 +70,12 @@ FN_TEST(overflow_addr)\n \t\tTEST_ERRNO(mmap(valid_addr, len, PROT_READ,\n \t\t\t\tMAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0, 0),\n \t\t\t   ENOMEM);\n+\t\tTEST_ERRNO(mremap(valid_addr, len, PAGE_SIZE, 0), EINVAL);\n+\t\tTEST_ERRNO(mremap(valid_addr, PAGE_SIZE, len, 0), EINVAL);",
+          "body": "Well, I was running this within our Docker, and its Linux kernel version is a bit old (6.11.0). I was quite surprised to find that there are such differences in how different kernel versions handle the error numbers returned by syscalls. I suspect this is because these edge cases are not clearly defined in the man pages... (they are sometimes indeed ambiguous)\r\n\r\nSo should we standardize on a single Linux kernel version for our compatibility testing? Otherwise, we might end up in a strange situation where the behavior of some syscalls aligns with version A, while others align with version B. Of course this is unlikely to cause issues for most real-world applications so it may not be a problem."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T08:38:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/src/apps/mmap/mmap_err.c",
+          "line": 74,
+          "diff_hunk": "@@ -52,6 +70,12 @@ FN_TEST(overflow_addr)\n \t\tTEST_ERRNO(mmap(valid_addr, len, PROT_READ,\n \t\t\t\tMAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0, 0),\n \t\t\t   ENOMEM);\n+\t\tTEST_ERRNO(mremap(valid_addr, len, PAGE_SIZE, 0), EINVAL);\n+\t\tTEST_ERRNO(mremap(valid_addr, PAGE_SIZE, len, 0), EINVAL);",
+          "body": "This issue is likely caused by [3215eac (\"mm/mremap: refactor initial parameter sanity checks\")](https://github.com/torvalds/linux/commit/3215eaceca87625ac5ae4cc5dabfe88ba6e9b183), So, it's actually an intended change that moves the sanity checks to the beginning of the syscall. This commit is present since Linux 6.17.\n\n - Before this commit, the syscall [should fail here](https://github.com/torvalds/linux/blob/ccd1cdca5cd433c8a5dff78b69a79b31d9b77ee1/mm/mremap.c#L1746-L1747) so it reports `ENOMEM`.\n - After this commit, it fails [at the beginning](https://github.com/torvalds/linux/blob/ccd1cdca5cd433c8a5dff78b69a79b31d9b77ee1/mm/mremap.c#L1778-L1780), so it reports `EINVAL`.\n\n> So should we standardize on a single Linux kernel version for our compatibility testing?\n\nI think the most important benefit of doing this is the ability to perform CI tests. However, I'm not sure if it is considered too burdensome because developers tend to use different versions of Linux, which makes it difficult to run the tests on the specified version."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2025-12-26T02:19:42Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2025-12-26T06:35:30Z",
+      "body": "LGTM! Thanks for contribution.",
+      "comments": []
+    }
+  ]
+}

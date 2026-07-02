@@ -1,0 +1,82 @@
+{
+  "number": 3176,
+  "title": "Refactor empty-path handling for `*at` syscalls",
+  "url": "https://github.com/asterinas/asterinas/pull/3176",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2026-04-24T10:32:13Z",
+  "merged_at": "2026-05-06T05:04:14Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-24T13:10:21Z",
+      "body": "Thanks for the quick implementation.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/utimens.rs",
+          "line": 186,
+          "diff_hunk": "@@ -172,7 +173,7 @@ fn do_utimes(\n \n     let path = {\n         let fs_path = if let Some(pathname) = pathname.as_ref() {\n-            FsPath::from_fd_and_path(dirfd, pathname)?\n+            FsPath::from_fd_at(dirfd, pathname, EmptyPathStr::AllowIfFlag(flags.bits()))?\n         } else {\n             FsPath::from_fd(dirfd)?\n         };",
+          "body": "**`utimensat` NULL-pathname branch no longer rejects non-zero flags** (significant): The NULL-pathname short-circuit (`pathname_ptr == 0 && dirfd != AT_FDCWD`) skips `from_fd_at` and calls `FsPath::from_fd(dirfd)` directly, which consults no flags. In Linux, NULL pathname dispatches to `do_utimes_fd`, which rejects any non-zero `flags` with `EINVAL` (per Linux 6.x `fs/utimes.c` — the same file whose NULL-handling line range is already cited at `utimens.rs:163-164`). Adding `AT_EMPTY_PATH` to `UtimensFlags` in this PR widens the gap: `utimensat(validfd, NULL, times, AT_EMPTY_PATH)` now silently succeeds where Linux returns `EINVAL`. The same is true for `AT_SYMLINK_NOFOLLOW` with NULL pathname, which was a latent divergence already but is worth fixing together. Reject non-zero `flags` on the NULL branch to match `do_utimes_fd`.\n\nFix:\n\n```rust\nlet path = {\n    let fs_path = if let Some(pathname) = pathname.as_ref() {\n        FsPath::from_fd_at(dirfd, pathname, EmptyPathStr::AllowIfFlag(flags.bits()))?\n    } else {\n        // Matches Linux `do_utimes_fd`: no flags are accepted when pathname is NULL.\n        if !flags.is_empty() {\n            return_errno_with_message!(Errno::EINVAL, \"flags must be zero when pathname is NULL\");\n        }\n        FsPath::from_fd(dirfd)?\n    };\n    // ...\n};\n```"
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/resolver.rs",
+          "line": 877,
+          "diff_hunk": "@@ -747,14 +856,22 @@ impl<'a> FsPath<'a> {\n         })\n     }\n \n-    /// Creates a new `FsPath` from the given `dirfd` and `path`.\n+    /// Construct an `FsPath` from `(dirfd, path_str)`,\n+    /// applying the syscall-specific empty-path-string policy.\n     ///\n-    /// If the FD is not valid (i.e., it's negative and it's not [`AT_FDCWD`]) or the path is empty\n-    /// or too long, an error will be returned.\n-    pub fn from_fd_and_path(dirfd: RawFileDesc, path: &'a str) -> Result<Self> {\n+    /// An empty `path_str` is handled per the variant of `policy`;\n+    /// see [`EmptyPathStr`] for the full rule.\n+    pub fn from_fd_at(dirfd: RawFileDesc, path: &'a str, policy: EmptyPathStr) -> Result<Self> {\n         if path.is_empty() {\n-            return_errno_with_message!(Errno::ENOENT, \"the path is empty\")\n+            let allowed = matches!(policy, EmptyPathStr::Allow if dirfd != AT_FDCWD)\n+                || matches!(policy, EmptyPathStr::AllowIfFlag(f) if f & AT_EMPTY_PATH != 0);\n+            return if allowed {\n+                Self::from_fd(dirfd)\n+            } else {\n+                return_errno_with_message!(Errno::ENOENT, \"the path is empty\")\n+            };\n         }",
+          "body": "[**`minimize-nesting`**](https://asterinas.github.io/book/to-contribute/coding-guidelines/rust-guidelines/language-items/functions-and-methods.html#minimize-nesting) (minor): Two small readability nits in the empty-path branch. The two `matches!` arms scan `policy` twice where a single `match` covers all three variants exhaustively. And `return_errno_with_message!` already expands to `return Err(...)`, so wrapping it in `return if allowed { ... } else { ... };` is an odd `return`-expression whose `else` arm itself returns; an early-return guard reads more idiomatically.\n\nFix:\n\n```rust\nif path.is_empty() {\n    let allowed = match policy {\n        EmptyPathStr::Reject => false,\n        EmptyPathStr::AllowIfFlag(f) => f & AT_EMPTY_PATH != 0,\n        EmptyPathStr::Allow => dirfd != AT_FDCWD,\n    };\n    if !allowed {\n        return_errno_with_message!(Errno::ENOENT, \"the path is empty\");\n    }\n    return Self::from_fd(dirfd);\n}\n```"
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/resolver.rs",
+          "line": 863,
+          "diff_hunk": "@@ -747,14 +856,22 @@ impl<'a> FsPath<'a> {\n         })\n     }\n \n-    /// Creates a new `FsPath` from the given `dirfd` and `path`.\n+    /// Construct an `FsPath` from `(dirfd, path_str)`,\n+    /// applying the syscall-specific empty-path-string policy.\n     ///\n-    /// If the FD is not valid (i.e., it's negative and it's not [`AT_FDCWD`]) or the path is empty\n-    /// or too long, an error will be returned.\n-    pub fn from_fd_and_path(dirfd: RawFileDesc, path: &'a str) -> Result<Self> {\n+    /// An empty `path_str` is handled per the variant of `policy`;\n+    /// see [`EmptyPathStr`] for the full rule.",
+          "body": "[**`rfc1574-summary`**](https://asterinas.github.io/book/to-contribute/coding-guidelines/rust-guidelines/language-items/comments-and-documentation.html#rfc1574-summary) (minor): Summary line uses the imperative \"Construct\" where the sibling `from_fd` at line 847 correctly uses \"Creates\". While here, this is the primary entry point for every `*at` syscall, so the doc deserves an `# Errors` section listing the three failure modes (`ENOENT`, `ENAMETOOLONG`, and `EBADF` via `FileDesc::try_from`) rather than delegating everything to `EmptyPathStr`.\n\nFix:\n\n```rust\n/// Constructs an `FsPath` from `(dirfd, path_str)`,\n/// applying the syscall-specific empty-path-string `policy`.\n///\n/// An empty `path_str` is handled per the variant of `policy`;\n/// see [`EmptyPathStr`] for the full rule. A non-empty absolute `path`\n/// ignores `dirfd`; otherwise `dirfd` must be either [`AT_FDCWD`] or a\n/// valid file descriptor.\n///\n/// # Errors\n///\n/// - `ENOENT` if `path` is empty and `policy` does not permit it.\n/// - `ENAMETOOLONG` if `path.len() > PATH_MAX`.\n/// - `EBADF` if `dirfd` is negative and is not [`AT_FDCWD`].\n```"
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/resolver.rs",
+          "line": 27,
+          "diff_hunk": "@@ -24,6 +24,115 @@ use crate::{\n /// The file descriptor of the current working directory.\n pub const AT_FDCWD: RawFileDesc = -100;\n \n+/// The `AT_EMPTY_PATH` flag bit, ad defined by Linux.",
+          "body": "**Typo** (minor): \"ad defined\" should be \"as defined\".\n\nFix:\n\n```rust\n/// The `AT_EMPTY_PATH` flag bit, as defined by Linux.\n```"
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/resolver.rs",
+          "line": 67,
+          "diff_hunk": "@@ -24,6 +24,115 @@ use crate::{\n /// The file descriptor of the current working directory.\n pub const AT_FDCWD: RawFileDesc = -100;\n \n+/// The `AT_EMPTY_PATH` flag bit, ad defined by Linux.\n+pub const AT_EMPTY_PATH: u32 = 0x1000;\n+\n+/// Policy for how [`FsPath::from_fd_at`] treats an empty `path_str`.\n+///\n+/// [`FsPath::from_fd_at`] is the entry point that\n+/// every `*at` syscall uses to resolve its `(dirfd, path_str)` argument pair.\n+/// Whether an empty `path_str` should be rejected, conditionally accepted,\n+/// or always accepted depends on the specific syscall's Linux semantics.\n+/// This enum makes that decision explicit at every call site.\n+///\n+/// # Examples\n+///\n+/// One call per variant, showing the three patterns side by side:\n+///\n+/// ```ignore\n+/// // mkdirat — dentry op, a name is mandatory.\n+/// let fs_path = FsPath::from_fd_at(dirfd, &path_str, EmptyPathStr::Reject)?;\n+///\n+/// // faccessat2 — inode op with a `flags` argument; `\"\"` accepted\n+/// // only if the caller passed AT_EMPTY_PATH.\n+/// let fs_path = FsPath::from_fd_at(\n+///     dirfd,\n+///     &path_str,\n+///     EmptyPathStr::AllowIfFlag(flags.bits()),\n+/// )?;\n+///\n+/// // readlinkat — inode op with no `flags` argument; `\"\"` accepted\n+/// // only when `dirfd` is a real fd rather than `AT_FDCWD`.\n+/// let fs_path = FsPath::from_fd_at(dirfd, &path_str, EmptyPathStr::Allow)?;\n+/// ```\n+///\n+/// # Design Rationales\n+///\n+/// Two questions about a syscall determine which variant is correct:\n+///\n+/// 1. **Target.** Does the syscall operate on an *inode*\n+///    (the data or metadata behind `dirfd`)\n+///    or on a *directory entry* (a name inside a parent directory)?\n+///    An empty `path_str` means \"operate on `dirfd` directly\" —\n+///    eaningful only for inode ops,",
+          "body": "**Typo** (minor): Missing leading `m` — should be \"meaningful\".\n\nFix:\n\n```rust\n///    An empty `path_str` means \"operate on `dirfd` directly\" —\n///    meaningful only for inode ops,\n```"
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/resolver.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "[**`add-regression-tests`**](https://asterinas.github.io/book/to-contribute/coding-guidelines/testing-guidelines.html#add-regression-tests) (significant): No unit tests were added for the new `from_fd_at` + `EmptyPathStr` API, despite an existing `#[cfg(ktest)]` module in the same file covering `split_dirname_*` thoroughly. The three-variant policy × three dirfd kinds (AT_FDCWD, real fd, invalid negative) × (empty, non-empty) matrix is cheap to cover in-tree and would pin down the subtle rules — \"`Allow` still rejects when `dirfd == AT_FDCWD`\", \"`AllowIfFlag` inspects only the `AT_EMPTY_PATH` bit\" — against future regressions. A bit-mask typo or a flipped `!=` in either pattern guard would slip past all currently-enabled LTP tests (only `statx02` exercises an `AT_EMPTY_PATH` code path end-to-end).\n\nFix — add tests next to the existing ones in the ktest module:\n\n```rust\n#[ktest]\nfn fs_path_from_fd_at_policy_matrix() {\n    // Reject: empty always ENOENT\n    assert_eq!(\n        FsPath::from_fd_at(AT_FDCWD, \"\", EmptyPathStr::Reject).map_err(|e| e.error()),\n        Err(Errno::ENOENT)\n    );\n    assert_eq!(\n        FsPath::from_fd_at(3, \"\", EmptyPathStr::Reject).map_err(|e| e.error()),\n        Err(Errno::ENOENT)\n    );\n\n    // AllowIfFlag: only AT_EMPTY_PATH bit opts in\n    assert_eq!(\n        FsPath::from_fd_at(3, \"\", EmptyPathStr::AllowIfFlag(0)).map_err(|e| e.error()),\n        Err(Errno::ENOENT)\n    );\n    assert!(FsPath::from_fd_at(3, \"\", EmptyPathStr::AllowIfFlag(AT_EMPTY_PATH)).is_ok());\n    // Unrelated bits do not opt in.\n    assert_eq!(\n        FsPath::from_fd_at(3, \"\", EmptyPathStr::AllowIfFlag(0x100))\n            .map_err(|e| e.error()),\n        Err(Errno::ENOENT)\n    );\n\n    // Allow: rejected when dirfd == AT_FDCWD, permitted otherwise\n    assert_eq!(\n        FsPath::from_fd_at(AT_FDCWD, \"\", EmptyPathStr::Allow).map_err(|e| e.error()),\n        Err(Errno::ENOENT)\n    );\n    assert!(FsPath::from_fd_at(3, \"\", EmptyPathStr::Allow).is_ok());\n}\n\n#[ktest]\nfn fs_path_from_fd_at_rejects_too_long() {\n    let long = \"a\".repeat(PATH_MAX + 1);\n    assert_eq!(\n        FsPath::from_fd_at(AT_FDCWD, &long, EmptyPathStr::Reject).map_err(|e| e.error()),\n        Err(Errno::ENAMETOOLONG)\n    );\n}\n```"
+        },
+        {
+          "path": "test/initramfs/src/conformance/ltp/testcases/all.txt",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "**Coverage gap: most newly-enabled LTP tests don't exercise the changed code** (minor): The 16 newly-uncommented entries (`access02`, `access03`, `chmod03`, `chmod07`, `faccessat201`, `fchmod02`, `fchmod03`, `fchmod04`, `fchmodat02`, `fchmodat2_02`, `lstat02`, `lstat02_64`, `mknod02`, `mknod06`, `symlink03`, `unlink07`) appear (per the testing sub-agent's read of the LTP sources) to mostly cover unrelated validation paths (sticky-bit, ownership, ELOOP, ENAMETOOLONG); only the `Reject`-branch empty-path case (empty → `ENOENT`, the pre-PR behavior) is exercised, if any. The code paths this PR actually adds — `AT_EMPTY_PATH` on `fchownat`, `fstatat`, `statx` (only indirectly via the already-enabled `statx02`), `utimensat`, `linkat`'s oldname, and `execveat` — have no enabled LTP coverage. Consider enabling the relevant LTP tests that specifically cover AT_EMPTY_PATH (`execveat01`, `statx12`, `utimensat01` where they pass on Asterinas). If there are relevant Gvisor test cases, also enable them."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-27T05:40:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/conformance/ltp/testcases/all.txt",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "> Consider enabling the relevant LTP tests that specifically cover AT_EMPTY_PATH (`execveat01`, `statx12`, `utimensat01` where they pass on Asterinas).\r\n\r\nThese tests are not enabled because they still fail for reasons unrelated to `AT_EMPTY_PATH`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-06T05:04:04Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

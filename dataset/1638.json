@@ -1,0 +1,60 @@
+{
+  "number": 1638,
+  "title": "Clear `DF` flag during signal handling",
+  "url": "https://github.com/asterinas/asterinas/pull/1638",
+  "author": "tangruize",
+  "state": "MERGED",
+  "created_at": "2024-11-25T03:47:28Z",
+  "merged_at": "2024-11-26T02:50:58Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-25T06:21:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 183,
+          "diff_hunk": "@@ -177,6 +177,10 @@ pub fn handle_user_signal(\n         .inner\n         .gp_regs\n         .copy_from_raw(user_ctx.general_regs());\n+    // Clear the DF flag in RFLAGS for C function entry according to x86-64 calling convention.\n+    // Bit 10 is the DF flag.\n+    const X86_RFLAGS_DF: usize = 1 << 10;\n+    user_ctx.general_regs_mut().rflags &= !X86_RFLAGS_DF;",
+          "body": "I don't think that this is the right place to clear the flag.\r\n\r\nThe user context is where the user code enters into the kernel, giving the latter a chance to handle signals. The user context can be a call site of `syscall` or arbitrary location in user code when an interrupt or exception occurs. For both cases, it is not necessary, or even wrong, to clear DF when returning to the user space.\r\n\r\nFor example, let's say a user program is executing the `memcopy` function, which is copying data from a source buffer to a target buffer that may _overlap_. To prevent overriding data during x86 string copy, the DF flag is set to \"backward\". But at this moment, a timer interrupt occurs and a pending signal is handled. Before the kernel returns back to the original `memcopy` function, the flag is cleared (set to \"forward\") by this patch. The `memcopy` function will have its DF flag cleared _unexpectedly_, causing the copy logic go wrong.\r\n\r\nInstead, what should be done is to clear DF for the signal handler. Because it is the signal handler, a C function, that demands DF cleared according to the C calling convention.\r\n\r\n```rust\r\n    // 4. Set correct register values\r\n    user_ctx.set_instruction_pointer(handler_addr as _);\r\n    user_ctx.set_stack_pointer(stack_pointer as usize);\r\n    // parameters of signal handler\r\n    if flags.contains(SigActionFlags::SA_SIGINFO) {\r\n        user_ctx.set_arguments(sig_num, siginfo_addr as usize, ucontext_addr as usize);\r\n    } else {\r\n        user_ctx.set_arguments(sig_num, 0, 0);\r\n    }\r\n    // CPU architecture-dependent logic\r\n    cfg_if::cfg_if! {\r\n        if #[cfg(target_arch = \"x86_64\")] {\r\n            // Clear the DF flag in RFLAGS for C function entry according to x86-64 calling convention.\r\n            // Bit 10 is the DF flag.\r\n            const X86_RFLAGS_DF: usize = 1 << 10;\r\n            user_ctx.general_regs_mut().rflags &= !X86_RFLAGS_DF;\r\n        }\r\n    }\r\n\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-25T07:44:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/signal_c/signal_rflags_df.c",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <stdio.h>\n+#include <signal.h>\n+#include <unistd.h>\n+#include <stdlib.h>\n+#include <stdatomic.h>\n+#include <assert.h>\n+\n+volatile sig_atomic_t signaled = 0; // Volatile to avoid optimization issues\n+\n+void read_df_flag_and_assert(int expect)\n+{\n+\tunsigned long rflags;\n+\tasm volatile(\"pushfq\\n\\t\" // Push the RFLAGS register onto the stack\n+\t\t     \"popq %0\\n\\t\" // Pop it into a variable\n+\t\t     : \"=r\"(rflags)); // Output constraint\n+\tint df = (rflags >> 10) & 1; // The DF flag is the 10th bit of RFLAGS\n+\tassert(df == expect);\n+}\n+\n+void sigint_handler(int signum)\n+{\n+\tread_df_flag_and_assert(0);\n+\tsignaled = 1; // Update volatile variable to notify main\n+}\n+\n+int main()",
+          "body": "Add a comment to explain the intention of this test.\r\n\r\n```c\r\n// A regression test for the DF flag bug fixed in https://github.com/asterinas/asterinas/pull/1638.\r\nint main() {\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-25T09:04:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/signal_c/signal_rflags_df.c",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#include <stdio.h>\n+#include <signal.h>\n+#include <unistd.h>\n+#include <stdlib.h>\n+#include <stdatomic.h>\n+#include <assert.h>\n+\n+volatile sig_atomic_t signaled = 0; // Volatile to avoid optimization issues\n+\n+void read_df_flag_and_assert(int expect)\n+{\n+\tunsigned long rflags;\n+\tasm volatile(\"pushfq\\n\\t\" // Push the RFLAGS register onto the stack\n+\t\t     \"popq %0\\n\\t\" // Pop it into a variable\n+\t\t     : \"=r\"(rflags)); // Output constraint\n+\tint df = (rflags >> 10) & 1; // The DF flag is the 10th bit of RFLAGS\n+\tassert(df == expect);\n+}\n+\n+void sigint_handler(int signum)\n+{\n+\tread_df_flag_and_assert(0);\n+\tsignaled = 1; // Update volatile variable to notify main\n+}\n+\n+int main()",
+          "body": "I also modified the compile flags to enable dynamic linking, which triggers kernel panic if PR 1637 is regressed. I attempted to write a stricter test using `mmap` specifically for #1637, regardless of whether the build is dynamically or statically linked. However, the test does not trigger kernel panic when statically linked. The current test case is simpler but still effective."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-26T02:50:52Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,141 @@
+{
+  "number": 1930,
+  "title": "Check if we run a task on multiple CPUs",
+  "url": "https://github.com/asterinas/asterinas/pull/1930",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2025-03-21T05:36:54Z",
+  "merged_at": "2025-04-02T12:51:42Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-21T09:17:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 88,
+          "diff_hunk": "@@ -99,10 +109,14 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     // next task. Not dropping is just fine because the only consequence is that we delay the drop\n     // to the next task switching.\n \n+    // Set the previous running task to background.\n+    // See also `kernel_task_entry`.\n+    if let Some(current) = Task::current() {",
+          "body": "I believe you meant to clear the foreground flag of the _previous_ task, not the _current_ task. To do this, you need to access the `PREVIOUS_TASK_PTR` CPU-local variable."
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 95,
+          "diff_hunk": "@@ -99,10 +109,14 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     // next task. Not dropping is just fine because the only consequence is that we delay the drop",
+          "body": "In light of this PR where the pointer to the previous task, I think we should rethink this design decision. After context switching to the next task, we should always recover the `Arc<Task>` to the previous task and do the following:\r\n1. Reset the foreground flag of the previous one;\r\n2. Call the post scheduler callback handler;\r\n3. Drop the previous task."
+        },
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 61,
+          "diff_hunk": "@@ -55,6 +56,10 @@ pub struct Task {\n     #[expect(dead_code)]\n     kstack: KernelStack,\n \n+    /// This is to check if we would context switch to a running task.\n+    // TODO: use `#[cfg(debug_assertions)]` when the scheduler API is sound.\n+    foreground: AtomicBool,",
+          "body": "I don't think `foreground` is a good word. This will make people wonder what are foreground tasks and what are background ones. In the POSIX worlds, they are related to job control. By naming this field to `foreground`, we are introducing these potentially confusing concepts into the readers' mind.\r\n\r\nI suggest renaming the field and revising its comment as follows.\r\n\r\n```\r\n/// Indicates whether it is safe to switch to this task.\r\n///\r\n/// This flag is used to guard against the memory unsafe situation\r\n/// where a single task is scheduled to run on two CPUs simultaneously.\r\n/// This may happen if the injected task scheduler is buggy.\r\nsafe_to_switch: AtomicBool,\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-22T03:55:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 214,
+          "diff_hunk": "@@ -204,7 +209,8 @@ impl TaskOptions {\n         /// all task will entering this function\n         /// this function is mean to executing the task_fn in Task\n         extern \"C\" fn kernel_task_entry() -> ! {\n-            // See `switch_to_task` for why we need this.\n+            // See `switch_to_task` for why we need them.\n+            processor::set_prev_task_state();\n             crate::arch::irq::enable_local();",
+          "body": "I suggest combining these two lines into a single hook function. This prevents leaking implementation details from the `processor` module to the `task` module. Good for readability and maintainability.\r\n\r\n```rust\r\n// file: task/mod.rs\r\n\r\n        extern \"C\" fn kernel_task_entry() -> ! {\r\n            processor::on_task_entry();\r\n\r\n            ...\r\n        }\r\n\r\n// file: task/processor.rs\r\n\r\n/// A callback function that MUST be called on the very beginning of the entry point\r\n/// of a kernel thread.\r\npub(crate) fn on_task_entry() {\r\n    processor::set_prev_task_state();\r\n    crate::arch::irq::enable_local();\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 60,
+          "diff_hunk": "@@ -55,6 +56,10 @@ pub struct Task {\n     #[expect(dead_code)]\n     kstack: KernelStack,\n \n+    /// This is to check if we would context switch to a running task.\n+    // TODO: use `#[cfg(debug_assertions)]` when the scheduler API is sound.",
+          "body": "This comment implies that this check can be skipped for release builds. This is incorrect. Our safety guarantee must be held for both debug and release builds. And the soundness of our scheduler injection API relies on this check."
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 115,
+          "diff_hunk": "@@ -100,10 +103,35 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     // to the next task switching.\n \n     // See also `kernel_task_entry`.\n+    set_prev_task_state();\n     crate::arch::irq::enable_local();\n \n-    // The `next_task` was moved into `CURRENT_TASK_PTR` above, now restore its FPU state.\n     if let Some(current) = Task::current() {\n         current.restore_fpu_state();\n     }\n }\n+\n+/// Check the state of the next task before switching to it.\n+fn check_next_task_state(next_task: &Arc<Task>) {",
+          "body": "The names of the `check_next_task_state` and `set_prev_task_state` functions are too vague. It is unclear what exactly \"task state\" refer to. The first thing that comes to my mind is `TaskContext`, followed by a hell lot of other per-task \"states\".\r\n\r\nOur safety checks to ensure the invariant that _a task runs on at most one CPU at any given time spread_ across one field and two functions. And the current code does not articulate this key invariant at all. \r\n\r\nSo for improved readability, I suggest centralizing them into a single struct.\r\n\r\n```rust\r\n// file: task/processor.rs\r\n\r\npub struct Task {\r\n    // ...\r\n    \r\n    invariant: RunOnSingleCpuInvariant,\r\n}\r\n\r\nfn switch_to_task(next_task: Arc<Task>) {\r\n    \r\n    next_task.invariant.before_run();\r\n   \r\n    // do context switch...\r\n\r\n    let prev_task_ptr = PREVIOUS_TASK_PTR.load();\r\n        if !prev_task_ptr.is_null() {\r\n            let prev_ref = unsafe { &*prev_task_ptr };\r\n            prev_ref.invariant.after_run();\r\n        }\r\n    }\r\n}\r\n\r\n/// Enforces the invariant that _a task runs on at most one CPU at any given time_.\r\n/// \r\n/// Each `Task` should be attached to an instance of this type\r\n/// and call its methods properly before and after context switching.\r\npub struct RunOnSingleCpuInvariant {\r\n    is_running: AtomicBool\r\n}\r\n\r\nimpl RunOnSingleCpuInvariant {\r\n    pub fn new() -> Self { ... }\r\n    \r\n    /// A callback invoked before the associated task starts or resumes running\r\n    /// due to context switching.\r\n    pub fn before_run(&self) { ... }\r\n    \r\n    /// A callback invoked after the associated task finishes or pauses running\r\n    /// due to context switching.\r\n    pub fn after_run(&self) { ... }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-01T10:39:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 95,
+          "diff_hunk": "@@ -99,10 +109,14 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     // next task. Not dropping is just fine because the only consequence is that we delay the drop",
+          "body": "Currently, this PR chooses NOT to implement this strategy. I just realized that this strategy would be a must rather than an option because our current timing to drop the previous task is problematic. In the current codebase or this PR, we drop the previous task  _after_ disabling IRQ and _before_ doing context switch.\r\n\r\n```rust\r\npub(super) fn switch_to_task(next_task: Arc<Task>) {\r\n    ...\r\n\r\n    let irq_guard = crate::trap::disable_local();\r\n\r\n    if !old_prev.is_null() {\r\n        // drop is invoked in the atomic mode\r\n        drop(unsafe { Arc::from_raw(old_prev) });\r\n     }\r\n\r\n     ...\r\n\r\n    unsafe {\r\n        context_switch(current_task_ctx_ptr, next_task_ctx_ptr);\r\n    }\r\n\r\n    ...\r\n\r\n}\r\n```\r\n\r\nIn other words, `Task` is dropped in the atomic mode. But `Task` contains user-defined fields.\r\n\r\n```rust\r\npub struct Task {\r\n    func: ForceSync<Cell<Option<Box<dyn FnOnce() + Send>>>>,\r\n    data: Box<dyn Any + Send + Sync>,\r\n    local_data: ForceSync<Box<dyn Any + Send>>,\r\n    ...\r\n}\r\n```\r\n\r\nWe have no control over the drop logics of `func`, `data`, and `local_data`. So they may break the atomic mode.\r\n\r\nMy proposed strategy drops the previous task _after_ context switching when the local IRQ is enabled, rather than _before_ it. So it will not break the atomic mode."
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 105,
+          "diff_hunk": "@@ -101,11 +95,53 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     // next task. Not dropping is just fine because the only consequence is that we delay the drop\n     // to the next task switching.\n \n-    // See also `kernel_task_entry`.\n-    crate::arch::irq::enable_local();\n+    on_task_entry_or_resume();\n \n-    // The `next_task` was moved into `CURRENT_TASK_PTR` above, now restore its FPU state.\n     if let Some(current) = Task::current() {\n         current.restore_fpu_state();\n     }\n }\n+\n+fn drop_old_task_and_set_old_to(current_task_ptr: *const Task) {",
+          "body": "This \"old\" task does not fit in the league of our existing \"next\", \"current\", and \"previous\" tasks. I think that we should avoid mentioning the word \"old\" in the function name.\r\n\r\n\r\nFor clarity, I suggest refactoring the function as follows.\r\n\r\n```rust\r\nfn update_prev_task_ptr(new_prev: *const Task) {\r\n    // We cannot directly drop `current` at this point. Since we are running as\r\n    // `current`, we must avoid dropping `current`. Otherwise, the kernel stack\r\n    // may be unmapped, leading to instant failure.\r\n    let old_prev = PREVIOUS_TASK_PTR.load();\r\n\r\n    // Drop the old-previously running task.\r\n    if !old_prev.is_null() {\r\n        // SAFETY: The pointer is set by `switch_to_task` and is guaranteed to be\r\n        // built with `Arc::into_raw`.\r\n        drop(unsafe { Arc::from_raw(old_prev) });\r\n    }\r\n    PREVIOUS_TASK_PTR.store(new_prev);\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 108,
+          "diff_hunk": "@@ -101,11 +95,53 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     // next task. Not dropping is just fine because the only consequence is that we delay the drop\n     // to the next task switching.\n \n-    // See also `kernel_task_entry`.\n-    crate::arch::irq::enable_local();\n+    on_task_entry_or_resume();\n \n-    // The `next_task` was moved into `CURRENT_TASK_PTR` above, now restore its FPU state.\n     if let Some(current) = Task::current() {\n         current.restore_fpu_state();\n     }\n }\n+\n+fn drop_old_task_and_set_old_to(current_task_ptr: *const Task) {\n+    // We cannot directly drop `current` at this point. Since we are running as\n+    // `current`, we must avoid dropping `current`. Otherwise, the kernel stack\n+    // may be unmapped, leading to instant failure.",
+          "body": "These comments become invalid after moving into this function. It is unclear what `current` refers to as there is no `current` variable in the scope."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T05:49:15Z",
+      "body": "Great work. I just noticed that we might want to mark `on_task_entry_or_resume` as an unsafe method, since `enable_irq` is theoretically an unsafe method that can break atomic mode. (We haven't marked it as unsafe yet, but we should, probably as part of fix #1120, see https://github.com/asterinas/asterinas/issues/1120#issuecomment-2748696592).",
+      "comments": [
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 124,
+          "diff_hunk": "@@ -96,16 +90,60 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n         context_switch(current_task_ctx_ptr, next_task_ctx_ptr);\n     }\n \n-    // Now it's fine to drop `prev_task`. However, we choose not to do this because it is not\n-    // always possible. For example, `context_switch` can switch directly to the entry point of the\n-    // next task. Not dropping is just fine because the only consequence is that we delay the drop\n-    // to the next task switching.\n-\n-    // See also `kernel_task_entry`.\n-    crate::arch::irq::enable_local();\n+    on_task_entry_or_resume();\n \n-    // The `next_task` was moved into `CURRENT_TASK_PTR` above, now restore its FPU state.\n     if let Some(current) = Task::current() {\n         current.restore_fpu_state();\n     }\n }\n+\n+fn update_prev_task_ptr(current_task_ptr: *const Task) {\n+    #[cfg(debug_assertions)]\n+    {\n+        let old_prev = PREVIOUS_TASK_PTR.load();\n+        debug_assert!(old_prev.is_null());\n+    }\n+    PREVIOUS_TASK_PTR.store(current_task_ptr);\n+}\n+\n+fn before_switching_to(next_task: &Task, irq_guard: &DisabledLocalIrqGuard) {\n+    // Ensure that the mapping to the kernel stack is valid.\n+    next_task.kstack.flush_tlb(irq_guard);\n+\n+    // Ensure that we are not switching to a task that is already running.\n+    while next_task\n+        .switched_to_cpu\n+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)\n+        .is_err()\n+    {\n+        log::warn!(\"Switching to a task already running in the foreground\");\n+        core::hint::spin_loop();\n+    }\n+}\n+\n+pub(super) fn on_task_entry_or_resume() {",
+          "body": "This should be an `unsafe fn` because this method can only be called once after each context switch. Otherwise there will be soundness problems. (For example, it may enable the IRQ while some IRQ guards are present)."
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 76,
+          "diff_hunk": "@@ -58,33 +61,24 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n         BOOTSTRAP_CONTEXT.as_mut_ptr()\n     };\n \n-    let next_task_ctx_ptr = next_task.ctx().get().cast_const();\n+    update_prev_task_ptr(current_task_ptr);\n \n-    // Change the current task to the next task.\n-    //\n-    // We cannot directly drop `current` at this point. Since we are running as\n-    // `current`, we must avoid dropping `current`. Otherwise, the kernel stack\n-    // may be unmapped, leading to instant failure.\n-    let old_prev = PREVIOUS_TASK_PTR.load();\n-    PREVIOUS_TASK_PTR.store(current_task_ptr);\n+    before_switching_to(&next_task, &irq_guard);\n+\n+    let next_task_ctx_ptr = next_task.ctx().get().cast_const();\n \n-    next_task.kstack.flush_tlb(&irq_guard);\n     CURRENT_TASK_PTR.store(Arc::into_raw(next_task));\n \n+    // This must be done after storing `CURRENT_TASK_PTR` since the caller\n+    // should see `Task::current()` as `next_task`.\n     if let Some(handler) = POST_SCHEDULE_HANDLER.get() {\n+        // FIXME: It is not safe to unwind here, as `CURRENT_TASK_PTR` and\n+        // `PREVIOUS_TASK_PTR` are contaminated.",
+          "body": "You can now do this in `on_task_entry_or_resume`?"
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 124,
+          "diff_hunk": "@@ -96,16 +90,60 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n         context_switch(current_task_ctx_ptr, next_task_ctx_ptr);\n     }\n \n-    // Now it's fine to drop `prev_task`. However, we choose not to do this because it is not\n-    // always possible. For example, `context_switch` can switch directly to the entry point of the\n-    // next task. Not dropping is just fine because the only consequence is that we delay the drop\n-    // to the next task switching.\n-\n-    // See also `kernel_task_entry`.\n-    crate::arch::irq::enable_local();\n+    on_task_entry_or_resume();\n \n-    // The `next_task` was moved into `CURRENT_TASK_PTR` above, now restore its FPU state.\n     if let Some(current) = Task::current() {\n         current.restore_fpu_state();\n     }\n }\n+\n+fn update_prev_task_ptr(current_task_ptr: *const Task) {\n+    #[cfg(debug_assertions)]\n+    {\n+        let old_prev = PREVIOUS_TASK_PTR.load();\n+        debug_assert!(old_prev.is_null());\n+    }\n+    PREVIOUS_TASK_PTR.store(current_task_ptr);\n+}\n+\n+fn before_switching_to(next_task: &Task, irq_guard: &DisabledLocalIrqGuard) {\n+    // Ensure that the mapping to the kernel stack is valid.\n+    next_task.kstack.flush_tlb(irq_guard);\n+\n+    // Ensure that we are not switching to a task that is already running.\n+    while next_task\n+        .switched_to_cpu\n+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)\n+        .is_err()\n+    {\n+        log::warn!(\"Switching to a task already running in the foreground\");\n+        core::hint::spin_loop();\n+    }\n+}\n+\n+pub(super) fn on_task_entry_or_resume() {",
+          "body": "Why not name the method as `after_switching_to`?"
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 104,
+          "diff_hunk": "@@ -96,16 +90,60 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n         context_switch(current_task_ctx_ptr, next_task_ctx_ptr);\n     }\n \n-    // Now it's fine to drop `prev_task`. However, we choose not to do this because it is not\n-    // always possible. For example, `context_switch` can switch directly to the entry point of the\n-    // next task. Not dropping is just fine because the only consequence is that we delay the drop\n-    // to the next task switching.\n-\n-    // See also `kernel_task_entry`.\n-    crate::arch::irq::enable_local();\n+    on_task_entry_or_resume();\n \n-    // The `next_task` was moved into `CURRENT_TASK_PTR` above, now restore its FPU state.\n     if let Some(current) = Task::current() {\n         current.restore_fpu_state();\n     }\n }\n+\n+fn update_prev_task_ptr(current_task_ptr: *const Task) {\n+    #[cfg(debug_assertions)]\n+    {\n+        let old_prev = PREVIOUS_TASK_PTR.load();\n+        debug_assert!(old_prev.is_null());",
+          "body": "I recently learned that the statement in `debug_assert!` does not run at all on release builds, see [the doc](https://doc.rust-lang.org/std/macro.debug_assert.html) and [the code](https://doc.rust-lang.org/src/core/macros/mod.rs.html#332).\r\n> An optimized build will not execute debug_assert! statements unless -C debug-assertions is passed to the compiler. This makes debug_assert! useful for checks that are too expensive to be present in a release build but may be helpful during development.\r\n\r\nThis is indeed surprising to me (I thought the statement is executed but the result is ignored before). But if so, we can simplify the code as `debug_assert!(PREVIOUS_TASK_PTR.load().is_null())`."
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 117,
+          "diff_hunk": "@@ -96,16 +90,60 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n         context_switch(current_task_ctx_ptr, next_task_ctx_ptr);\n     }\n \n-    // Now it's fine to drop `prev_task`. However, we choose not to do this because it is not\n-    // always possible. For example, `context_switch` can switch directly to the entry point of the\n-    // next task. Not dropping is just fine because the only consequence is that we delay the drop\n-    // to the next task switching.\n-\n-    // See also `kernel_task_entry`.\n-    crate::arch::irq::enable_local();\n+    on_task_entry_or_resume();\n \n-    // The `next_task` was moved into `CURRENT_TASK_PTR` above, now restore its FPU state.\n     if let Some(current) = Task::current() {\n         current.restore_fpu_state();\n     }\n }\n+\n+fn update_prev_task_ptr(current_task_ptr: *const Task) {\n+    #[cfg(debug_assertions)]\n+    {\n+        let old_prev = PREVIOUS_TASK_PTR.load();\n+        debug_assert!(old_prev.is_null());\n+    }\n+    PREVIOUS_TASK_PTR.store(current_task_ptr);\n+}\n+\n+fn before_switching_to(next_task: &Task, irq_guard: &DisabledLocalIrqGuard) {\n+    // Ensure that the mapping to the kernel stack is valid.\n+    next_task.kstack.flush_tlb(irq_guard);\n+\n+    // Ensure that we are not switching to a task that is already running.\n+    while next_task\n+        .switched_to_cpu\n+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)\n+        .is_err()\n+    {\n+        log::warn!(\"Switching to a task already running in the foreground\");\n+        core::hint::spin_loop();\n+    }\n+}\n+\n+pub(super) fn on_task_entry_or_resume() {\n+    // Release the previous task.\n+    let prev = PREVIOUS_TASK_PTR.load();\n+    let prev = if !prev.is_null() {\n+        PREVIOUS_TASK_PTR.store(core::ptr::null());",
+          "body": "Insert a blank line below this line?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-02T12:50:18Z",
+      "body": "@junyang-zh Great work! I am immensely satisfied with the final form! It looks beautiful! And most importantly, it is correct.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-02T12:51:32Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

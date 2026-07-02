@@ -1,0 +1,206 @@
+{
+  "number": 1831,
+  "title": "Fix timeout mechanism in `wait_events`",
+  "url": "https://github.com/asterinas/asterinas/pull/1831",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-02-13T07:55:08Z",
+  "merged_at": "2025-02-23T15:11:05Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-17T08:30:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 301,
+          "diff_hunk": "@@ -267,77 +268,57 @@ impl<O> PollAdaptor<O> {\n \n /// A poller that can be used to wait for some events.\n pub struct Poller {\n-    poller: PollAdaptor<EventCounter>,\n+    poller: PollHandle,\n     waiter: Waiter,\n }\n \n impl Poller {\n     /// Constructs a new poller to wait for interesting events.\n     pub fn new() -> Self {\n-        let (waiter, event_counter) = EventCounter::new_pair();\n+        let (waiter, waker) = Waiter::new_pair();\n \n         Self {\n-            poller: PollAdaptor::with_observer(event_counter),\n+            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),\n             waiter,\n         }\n     }\n \n     /// Returns a mutable reference of [`PollHandle`].\n     pub fn as_handle_mut(&mut self) -> &mut PollHandle {\n-        self.poller.as_handle_mut()\n+        &mut self.poller\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Pauses until the condition is met due to new events.\n+    ///\n+    /// The condition is checked whenever new events occur after the last pause (or after the\n+    /// [`Poller`] is created if this is the first pause).\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.poller.observer().read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// This method will return whatever `cond()` returns if it returns `Some(_)`. Otherwise, this\n+    /// method will return [`EINTR`] if interrupted by signals or [`ETIME`] on timeout.\n+    ///\n+    /// [`EINTR`]: crate::error::Errno::EINTR\n+    /// [`ETIME`]: crate::error::Errno::ETIME\n+    pub fn pause_until<'a, F, R>(&self, cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "`Poller` is used to wait for certain I/O events. Introducing this API makes the `Poller` more complicated. For example, the API user must ensure that the events they care about are consistent with the closure `cond` check. Therefore, I'm wondering if we can keep the `Poller` API as simple as it was before.\r\n\r\nUpon revisiting the issue, I realized that the problem lies in calling `poller.wait(timeout)` in a loop without updating the `timeout`. Instead, the `timeout` should be set initially, rather than being passed as a parameter every time we call wait.\r\n\r\nHow do you feel about the following API?\r\n\r\n```rust\r\nimpl Poller {\r\n    /// Creates a new Poller.\r\n    ///\r\n    /// If a timeout is set, the `Poller` will ensure that the total wait time when calling `Poller.wait` does not exceed the given timeout.\r\n    pub fn new(timeout: Option<&Duration>) -> Self {\r\n        // .....\r\n    }\r\n\r\n    // The wait method will no longer accept a timeout parameter.\r\n    pub fn wait(&self) -> Result<()>\r\n}\r\n```\r\n\r\nThen the user can use `Poller` just in the former way.\r\n\r\n```rust\r\nlet poller = Poller::new(timeout);\r\nloop {\r\n    // ......\r\n    poller.wait();\r\n}\r\n\r\n```\r\n\r\nThe `Poller` will internally maintain the timeout value, thereby addressing the original issue."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-17T09:17:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 301,
+          "diff_hunk": "@@ -267,77 +268,57 @@ impl<O> PollAdaptor<O> {\n \n /// A poller that can be used to wait for some events.\n pub struct Poller {\n-    poller: PollAdaptor<EventCounter>,\n+    poller: PollHandle,\n     waiter: Waiter,\n }\n \n impl Poller {\n     /// Constructs a new poller to wait for interesting events.\n     pub fn new() -> Self {\n-        let (waiter, event_counter) = EventCounter::new_pair();\n+        let (waiter, waker) = Waiter::new_pair();\n \n         Self {\n-            poller: PollAdaptor::with_observer(event_counter),\n+            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),\n             waiter,\n         }\n     }\n \n     /// Returns a mutable reference of [`PollHandle`].\n     pub fn as_handle_mut(&mut self) -> &mut PollHandle {\n-        self.poller.as_handle_mut()\n+        &mut self.poller\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Pauses until the condition is met due to new events.\n+    ///\n+    /// The condition is checked whenever new events occur after the last pause (or after the\n+    /// [`Poller`] is created if this is the first pause).\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.poller.observer().read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// This method will return whatever `cond()` returns if it returns `Some(_)`. Otherwise, this\n+    /// method will return [`EINTR`] if interrupted by signals or [`ETIME`] on timeout.\n+    ///\n+    /// [`EINTR`]: crate::error::Errno::EINTR\n+    /// [`ETIME`]: crate::error::Errno::ETIME\n+    pub fn pause_until<'a, F, R>(&self, cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "> The `Poller` will internally maintain the timeout value\r\n\r\nHow can we do this elegantly and efficiently? If we use the `{wait,pause}_until_or_timeout` APIs properly, they will create an alarm internally and cancel the alarm only when the timeout actually happens. So it would not suffer from any problems. The exact same principle makes sense and works for `poller.wait()`.\r\n\r\nFor the suggested APIs, `Poller` wants to maintain the timeout value itself. So it has to create multiple alarms, one for each `poller.wait()` call, and cancel the alarm when `poller.wait()` ends, and then query the current time and update the timeout value. This is just duplicating the logic that is already handled properly within the `{wait,pause}_until_or_timeout` APIs. So I don't see much point here.\r\n\r\nI won't say that efficiency is a big problem, because it is rare to see `poller.wait()` called many times. However, the unelegancy is that the timing/alarm logic is unnecessarily duplicated. What do you think about this problem, or do you have other suggestions for the implementation of `Poller::wait()`?\r\n\r\n> For example, the API user must ensure that the events they care about are consistent with the closure `cond` check.\r\n\r\nMy feeling is that if the caller cannot write a reasonable `cond`, the caller is probably already making a mistake.\r\n\r\nIf the caller is not able to write a proper `cond`, it means that the caller does not have the ability to judge whether the event it is waiting for has happened or not. Then how can it determine whether the event has happened _before_ it creates the poller and calls `Poller::poll`? If the event occurrence races with the call to `Poller::poll`, I think things can easily go wrong.\r\n\r\nDo you have a concrete example of why `Poller::wait` is more flexible than `Poller::pause_until`? If so, does this example also mean that we should have `Waiter::wait`/`Waiter::pause` in addition to `Waiter::wait_until` and `Waiter::pause_until`? I believe the underlying mechanisms are very similar."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-17T09:59:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 301,
+          "diff_hunk": "@@ -267,77 +268,57 @@ impl<O> PollAdaptor<O> {\n \n /// A poller that can be used to wait for some events.\n pub struct Poller {\n-    poller: PollAdaptor<EventCounter>,\n+    poller: PollHandle,\n     waiter: Waiter,\n }\n \n impl Poller {\n     /// Constructs a new poller to wait for interesting events.\n     pub fn new() -> Self {\n-        let (waiter, event_counter) = EventCounter::new_pair();\n+        let (waiter, waker) = Waiter::new_pair();\n \n         Self {\n-            poller: PollAdaptor::with_observer(event_counter),\n+            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),\n             waiter,\n         }\n     }\n \n     /// Returns a mutable reference of [`PollHandle`].\n     pub fn as_handle_mut(&mut self) -> &mut PollHandle {\n-        self.poller.as_handle_mut()\n+        &mut self.poller\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Pauses until the condition is met due to new events.\n+    ///\n+    /// The condition is checked whenever new events occur after the last pause (or after the\n+    /// [`Poller`] is created if this is the first pause).\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.poller.observer().read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// This method will return whatever `cond()` returns if it returns `Some(_)`. Otherwise, this\n+    /// method will return [`EINTR`] if interrupted by signals or [`ETIME`] on timeout.\n+    ///\n+    /// [`EINTR`]: crate::error::Errno::EINTR\n+    /// [`ETIME`]: crate::error::Errno::ETIME\n+    pub fn pause_until<'a, F, R>(&self, cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "> Do you have a concrete example of why `Poller::wait` is more flexible than `Poller::pause_until`? If so, does this example also mean that we should have Waiter::wait/Waiter::pause in addition to `Waiter::wait_until` and `Waiter::pause_until`? I believe the underlying mechanisms are very similar.\r\n\r\nI just think `Poller::wait` is cleaner. Take the vsock code you changed as an example:\r\n\r\n```plain\r\n- if let Err(e) = poller.wait(None) {\r\n+ if let Err(e) = poller.pause_until(|| connecting.is_connected().then_some(()), None) {\r\n```\r\n\r\nThe original code does not need to check `connecting.is_connected()` because it wouldn't be woken up by `IoEvents` other than `IoEvents::IN`. However, with the following change in this PR, any `IoEvents` can wake up the `Poller`, so an additional check `connecting.is_connected().then_some(())` has to be done, which I find less satisfactory.\r\n\r\n```rust\r\nimpl Observer<IoEvents> for Waker {\r\n    fn on_events(&self, _events: &IoEvents) {\r\n        self.wake_up();\r\n    }\r\n}\r\n```\r\n\r\nI don't argue that `pause_until`/`wait_until` is always better than `pause/wait`, but the additional check makes me feel not very clean.\r\n\r\n> I won't say that efficiency is a big problem, because it is rare to see `poller.wait()` called many times. However, the unelegancy is that the timing/alarm logic is unnecessarily duplicated. What do you think about this problem, or do you have other suggestions for the implementation of `Poller::wait()`?\r\n\r\nThis point makes sense. We don't want duplicate code. And I now agree that we shouldn't call `poller.wait()` in a loop. I haven't found any better solutions yet."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-17T10:50:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 301,
+          "diff_hunk": "@@ -267,77 +268,57 @@ impl<O> PollAdaptor<O> {\n \n /// A poller that can be used to wait for some events.\n pub struct Poller {\n-    poller: PollAdaptor<EventCounter>,\n+    poller: PollHandle,\n     waiter: Waiter,\n }\n \n impl Poller {\n     /// Constructs a new poller to wait for interesting events.\n     pub fn new() -> Self {\n-        let (waiter, event_counter) = EventCounter::new_pair();\n+        let (waiter, waker) = Waiter::new_pair();\n \n         Self {\n-            poller: PollAdaptor::with_observer(event_counter),\n+            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),\n             waiter,\n         }\n     }\n \n     /// Returns a mutable reference of [`PollHandle`].\n     pub fn as_handle_mut(&mut self) -> &mut PollHandle {\n-        self.poller.as_handle_mut()\n+        &mut self.poller\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Pauses until the condition is met due to new events.\n+    ///\n+    /// The condition is checked whenever new events occur after the last pause (or after the\n+    /// [`Poller`] is created if this is the first pause).\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.poller.observer().read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// This method will return whatever `cond()` returns if it returns `Some(_)`. Otherwise, this\n+    /// method will return [`EINTR`] if interrupted by signals or [`ETIME`] on timeout.\n+    ///\n+    /// [`EINTR`]: crate::error::Errno::EINTR\n+    /// [`ETIME`]: crate::error::Errno::ETIME\n+    pub fn pause_until<'a, F, R>(&self, cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "> However, with the following change in this PR, any `IoEvents` can wake up the `Poller`\r\n\r\nWell, no. We also used to write something like:\r\nhttps://github.com/asterinas/asterinas/blob/bf96f673dc958cc9a7846fa890eca7a50bab496a/kernel/src/process/signal/poll.rs#L337-L341\r\n\r\nThe actual check is done in the following code snippet, which is not touched by this PR:\r\nhttps://github.com/asterinas/asterinas/blob/bf96f673dc958cc9a7846fa890eca7a50bab496a/kernel/src/events/subject.rs#L85\r\n\r\n> Take the vsock code you changed as an example\r\n\r\nI checked our current APIs for `Waiter`. We currently have a `Waiter::pause_timeout` method, so theoretically we could also have a closure-free `Poller::pause` method. Simply add a new method `Poller::pause` that calls `Waiter::pause_timeout`.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/bf96f673dc958cc9a7846fa890eca7a50bab496a/kernel/src/process/signal/pause.rs#L101\r\n\r\nBut... I don't really have enough sense to judge which way is good, because the VSOCK code is not very clean from my perspective, and it has some additional problems, such as\r\nhttps://github.com/asterinas/asterinas/blob/bf96f673dc958cc9a7846fa890eca7a50bab496a/kernel/src/net/socket/vsock/stream/connected.rs#L30-L31\r\n\r\nIf we fix this problem, there will easily be race conditions if we don't bring back the `is_connected()` condition check. Well, the race conditions simply won't occur in the current codebase, but it does encourage me to include the `is_connected` condition check. For example, the user may send something to fill the input buffer before `Poller::poll`, so no one sees the `IoEvent::IN`. Therefore, we need to check `is_connected` to know if the connection has been established instead of relying on the `IoEvent::IN`."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-18T02:32:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 301,
+          "diff_hunk": "@@ -267,77 +268,57 @@ impl<O> PollAdaptor<O> {\n \n /// A poller that can be used to wait for some events.\n pub struct Poller {\n-    poller: PollAdaptor<EventCounter>,\n+    poller: PollHandle,\n     waiter: Waiter,\n }\n \n impl Poller {\n     /// Constructs a new poller to wait for interesting events.\n     pub fn new() -> Self {\n-        let (waiter, event_counter) = EventCounter::new_pair();\n+        let (waiter, waker) = Waiter::new_pair();\n \n         Self {\n-            poller: PollAdaptor::with_observer(event_counter),\n+            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),\n             waiter,\n         }\n     }\n \n     /// Returns a mutable reference of [`PollHandle`].\n     pub fn as_handle_mut(&mut self) -> &mut PollHandle {\n-        self.poller.as_handle_mut()\n+        &mut self.poller\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Pauses until the condition is met due to new events.\n+    ///\n+    /// The condition is checked whenever new events occur after the last pause (or after the\n+    /// [`Poller`] is created if this is the first pause).\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.poller.observer().read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// This method will return whatever `cond()` returns if it returns `Some(_)`. Otherwise, this\n+    /// method will return [`EINTR`] if interrupted by signals or [`ETIME`] on timeout.\n+    ///\n+    /// [`EINTR`]: crate::error::Errno::EINTR\n+    /// [`ETIME`]: crate::error::Errno::ETIME\n+    pub fn pause_until<'a, F, R>(&self, cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "> I checked our current APIs for `Waiter`. We currently have a `Waiter::pause_timeout` method, so theoretically we could also have a closure-free `Poller::pause` method. Simply add a new method `Poller::pause` that calls `Waiter::pause_timeout`.\r\n\r\nBut `Waiter::pause_timeout` does not have a retry logic, so it cannot replace the usage of `Waiter::pause_until_or_timeout`, right? So it cannot be used for the Vsock example here. If it can, using the closure-free API will be clean for me.\r\n\r\n> But... I don't really have enough sense to judge which way is good, because the VSOCK code is not very clean from my perspective, and it has some additional problems, such as\r\n\r\nYes. The VSODK code has not been maintained for a long time because it hasn't been actively used, and our CI hasn't tested it. Although there are tests, they haven't been enabled in the CI. Of course, we don't need to fix these issues in this PR for now.\r\n\r\nSince the change is reasonable and I can't think up a better API design, the current API is acceptable to me.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-18T03:03:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 301,
+          "diff_hunk": "@@ -267,77 +268,57 @@ impl<O> PollAdaptor<O> {\n \n /// A poller that can be used to wait for some events.\n pub struct Poller {\n-    poller: PollAdaptor<EventCounter>,\n+    poller: PollHandle,\n     waiter: Waiter,\n }\n \n impl Poller {\n     /// Constructs a new poller to wait for interesting events.\n     pub fn new() -> Self {\n-        let (waiter, event_counter) = EventCounter::new_pair();\n+        let (waiter, waker) = Waiter::new_pair();\n \n         Self {\n-            poller: PollAdaptor::with_observer(event_counter),\n+            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),\n             waiter,\n         }\n     }\n \n     /// Returns a mutable reference of [`PollHandle`].\n     pub fn as_handle_mut(&mut self) -> &mut PollHandle {\n-        self.poller.as_handle_mut()\n+        &mut self.poller\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Pauses until the condition is met due to new events.\n+    ///\n+    /// The condition is checked whenever new events occur after the last pause (or after the\n+    /// [`Poller`] is created if this is the first pause).\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.poller.observer().read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// This method will return whatever `cond()` returns if it returns `Some(_)`. Otherwise, this\n+    /// method will return [`EINTR`] if interrupted by signals or [`ETIME`] on timeout.\n+    ///\n+    /// [`EINTR`]: crate::error::Errno::EINTR\n+    /// [`ETIME`]: crate::error::Errno::ETIME\n+    pub fn pause_until<'a, F, R>(&self, cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "The `'a` lifetime seems to be useless? "
+        },
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 377,
+          "diff_hunk": "@@ -381,34 +362,29 @@ pub trait Pollable {\n         F: FnMut() -> Result<R>,\n     {\n         // Fast path: Return immediately if the operation gives a result.\n-        match try_op() {\n-            Err(err) if err.error() == Errno::EAGAIN => (),\n-            result => return result,\n-        }\n+        match_res_not_eagain!(try_op(), result => return result);\n \n         // Fast path: Return immediately if the timeout is zero.\n         if timeout.is_some_and(|duration| duration.is_zero()) {\n             return_errno_with_message!(Errno::ETIME, \"the timeout expired\");\n         }\n \n-        // Wait until the event happens.\n+        // Create the poller and try to perform the operation again if necessary.\n         let mut poller = Poller::new();\n-        if self.poll(mask, Some(poller.as_handle_mut())).is_empty() {\n-            poller.wait(timeout)?;\n+        if !self.poll(mask, Some(poller.as_handle_mut())).is_empty() {\n+            // This is necessary for correctness in case of race conditions and should rarely be\n+            // reached in practice.\n+            match_res_not_eagain!(try_op(), result => return result);",
+          "body": "Why the check is necessary? When we call `poller.pause_until` in the following line, the check will also be done at first, right?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-20T07:03:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 301,
+          "diff_hunk": "@@ -267,77 +268,57 @@ impl<O> PollAdaptor<O> {\n \n /// A poller that can be used to wait for some events.\n pub struct Poller {\n-    poller: PollAdaptor<EventCounter>,\n+    poller: PollHandle,\n     waiter: Waiter,\n }\n \n impl Poller {\n     /// Constructs a new poller to wait for interesting events.\n     pub fn new() -> Self {\n-        let (waiter, event_counter) = EventCounter::new_pair();\n+        let (waiter, waker) = Waiter::new_pair();\n \n         Self {\n-            poller: PollAdaptor::with_observer(event_counter),\n+            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),\n             waiter,\n         }\n     }\n \n     /// Returns a mutable reference of [`PollHandle`].\n     pub fn as_handle_mut(&mut self) -> &mut PollHandle {\n-        self.poller.as_handle_mut()\n+        &mut self.poller\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Pauses until the condition is met due to new events.\n+    ///\n+    /// The condition is checked whenever new events occur after the last pause (or after the\n+    /// [`Poller`] is created if this is the first pause).\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.poller.observer().read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// This method will return whatever `cond()` returns if it returns `Some(_)`. Otherwise, this\n+    /// method will return [`EINTR`] if interrupted by signals or [`ETIME`] on timeout.\n+    ///\n+    /// [`EINTR`]: crate::error::Errno::EINTR\n+    /// [`ETIME`]: crate::error::Errno::ETIME\n+    pub fn pause_until<'a, F, R>(&self, cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "> So it cannot be used for the Vsock example here.\r\n\r\nFor the VSOCK example, if we prefer not to have the condition, then we have no retry logic, so we can use `pause_timeout`.\r\n\r\nBut again, I don't think `pause_timeout` is a good API because it is very easy to abuse (see the argument above why `poller.wait` _without `cond`_ is not a good API). More seriously, it has a FIXME:\r\nhttps://github.com/asterinas/asterinas/blob/eca88697dd5d326481cce22a26e0aa91335843b4/kernel/src/process/signal/pause.rs#L94-L96\r\n\r\nSo I think the best way is still to leave the code as it is.\r\n\r\n### Another design\r\n\r\nThis discussion makes me think whether or not we want `TimeoutWaiter` (which is essentially a `Waiter` plus a `Timer`), and it will allow us to write things like:\r\n```rust\r\nlet waiter = TimeoutWaiter::new(timeout);\r\nloop {\r\n    // ......\r\n    waiter.wait();\r\n}\r\n```\r\n\r\nI found that it can be useful. For example, it allows the caller to query the remaining time in the timer after the execution has been interrupted by signals. This is useful for updating the timeout in userspace.\r\n\r\nHowever, I found it to be fundamentally incompatible with our `Waiter`/`Waker` design, because it breaks an important invariant that we've worked hard to ensure: `Waiter`/`Waker` can never lose wake-up events. This means that if `Waker::wake` returns true, it guarantees that the event will be consumed by `Waiter`. This invariant is important for implementing a proper `WaitQueue`/`Mutex`. (Otherwise, if someone unlocks a mutex, but no waiters waiting to lock the mutex receive the unlock event, bad things will happen).\r\n\r\nThe problem is that if we require users to manually write things like `loop { /* ... */ waiter.wait(); }`, it is quite difficult to ensure that things like the following are inserted correctly. If they don't, wake-up events can be lost if timeout and events occur at the same time.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/eca88697dd5d326481cce22a26e0aa91335843b4/ostd/src/sync/wait.rs#L223-L227\r\n\r\nThis is NOT a concern for changing the `Poller` APIs to allow `loop { /* ... */ poller.wait(); }`. This is because we always notify ALL observers (module an `IoEvents` filter) instead of just waking up the first one. I'm just wondering if we can make the APIs for `Poller` and `Waiter` consistent with each other."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-20T07:06:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 377,
+          "diff_hunk": "@@ -381,34 +362,29 @@ pub trait Pollable {\n         F: FnMut() -> Result<R>,\n     {\n         // Fast path: Return immediately if the operation gives a result.\n-        match try_op() {\n-            Err(err) if err.error() == Errno::EAGAIN => (),\n-            result => return result,\n-        }\n+        match_res_not_eagain!(try_op(), result => return result);\n \n         // Fast path: Return immediately if the timeout is zero.\n         if timeout.is_some_and(|duration| duration.is_zero()) {\n             return_errno_with_message!(Errno::ETIME, \"the timeout expired\");\n         }\n \n-        // Wait until the event happens.\n+        // Create the poller and try to perform the operation again if necessary.\n         let mut poller = Poller::new();\n-        if self.poll(mask, Some(poller.as_handle_mut())).is_empty() {\n-            poller.wait(timeout)?;\n+        if !self.poll(mask, Some(poller.as_handle_mut())).is_empty() {\n+            // This is necessary for correctness in case of race conditions and should rarely be\n+            // reached in practice.\n+            match_res_not_eagain!(try_op(), result => return result);",
+          "body": "Right. That's a good point. This point also means that if we want the most efficient implementation using the new APIs, we're going to have to write something like this:\r\n```rust\r\n        // Create the poller and register to wait for the events.\r\n        let mut poller = Poller::new();\r\n        let mut no_events = self.poll(mask, Some(poller.as_handle_mut())).is_empty();\r\n\r\n        // Wait until the event occurs and the operation succeeds.\r\n        poller.pause_until(\r\n            || {\r\n                // `no_events` can be true in the first iteration, which means that we've already\r\n                // checked the events but there is none, so it's fine to just start the waiting.\r\n                if no_events {\r\n                    no_events = false;\r\n                    return None;\r\n                }\r\n\r\n                match try_op() {\r\n                    Err(err) if err.error() == Errno::EAGAIN => None,\r\n                    result => return Some(result),\r\n                }\r\n            },\r\n            timeout,\r\n        )?\r\n```\r\n\r\nThis is ugly and wired (and can be easily broken by changing the `pause_until` implementation). Or, if we don't do this, we have `try_op -> check_io_events -> try_op -> wait` in the first iteration, but the second `try_op` is simply not necessary since we just checked the I/O events."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-20T09:54:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 301,
+          "diff_hunk": "@@ -267,77 +268,57 @@ impl<O> PollAdaptor<O> {\n \n /// A poller that can be used to wait for some events.\n pub struct Poller {\n-    poller: PollAdaptor<EventCounter>,\n+    poller: PollHandle,\n     waiter: Waiter,\n }\n \n impl Poller {\n     /// Constructs a new poller to wait for interesting events.\n     pub fn new() -> Self {\n-        let (waiter, event_counter) = EventCounter::new_pair();\n+        let (waiter, waker) = Waiter::new_pair();\n \n         Self {\n-            poller: PollAdaptor::with_observer(event_counter),\n+            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),\n             waiter,\n         }\n     }\n \n     /// Returns a mutable reference of [`PollHandle`].\n     pub fn as_handle_mut(&mut self) -> &mut PollHandle {\n-        self.poller.as_handle_mut()\n+        &mut self.poller\n     }\n \n-    /// Waits until some interesting events happen since the last wait or until the timeout\n-    /// expires.\n+    /// Pauses until the condition is met due to new events.\n+    ///\n+    /// The condition is checked whenever new events occur after the last pause (or after the\n+    /// [`Poller`] is created if this is the first pause).\n     ///\n-    /// The waiting process can be interrupted by a signal.\n-    pub fn wait(&self, timeout: Option<&Duration>) -> Result<()> {\n-        self.poller.observer().read(&self.waiter, timeout)?;\n-        Ok(())\n+    /// This method will return whatever `cond()` returns if it returns `Some(_)`. Otherwise, this\n+    /// method will return [`EINTR`] if interrupted by signals or [`ETIME`] on timeout.\n+    ///\n+    /// [`EINTR`]: crate::error::Errno::EINTR\n+    /// [`ETIME`]: crate::error::Errno::ETIME\n+    pub fn pause_until<'a, F, R>(&self, cond: F, timeout: Option<&Duration>) -> Result<R>",
+          "body": "> But again, I don't think pause_timeout is a good API because it is very easy to abuse (see the argument above why poller.wait without cond is not a good API)\r\n\r\nYes, I agree with this point. I scan the codebase and found this API only used in `futex_wait`. If the API has only one usage, it's probably not a good abstraction. So we may consider removing the API totally in the future."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-20T09:56:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/poll.rs",
+          "line": 377,
+          "diff_hunk": "@@ -381,34 +362,29 @@ pub trait Pollable {\n         F: FnMut() -> Result<R>,\n     {\n         // Fast path: Return immediately if the operation gives a result.\n-        match try_op() {\n-            Err(err) if err.error() == Errno::EAGAIN => (),\n-            result => return result,\n-        }\n+        match_res_not_eagain!(try_op(), result => return result);\n \n         // Fast path: Return immediately if the timeout is zero.\n         if timeout.is_some_and(|duration| duration.is_zero()) {\n             return_errno_with_message!(Errno::ETIME, \"the timeout expired\");\n         }\n \n-        // Wait until the event happens.\n+        // Create the poller and try to perform the operation again if necessary.\n         let mut poller = Poller::new();\n-        if self.poll(mask, Some(poller.as_handle_mut())).is_empty() {\n-            poller.wait(timeout)?;\n+        if !self.poll(mask, Some(poller.as_handle_mut())).is_empty() {\n+            // This is necessary for correctness in case of race conditions and should rarely be\n+            // reached in practice.\n+            match_res_not_eagain!(try_op(), result => return result);",
+          "body": "Ahhhh, yes, the more efficient code does introduce some noise, which isn't very ideal. Solving this issue appears to be quite non-trivial at the moment."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-21T05:31:07Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-21T13:11:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 97,
+          "diff_hunk": "@@ -75,16 +87,14 @@ pub fn handle_pending_signal(\n             restorer_addr,\n             mask,\n         } => {\n-            if let Some(syscall_number) = syscall_number\n-                && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize\n+            #[cfg(target_arch = \"x86_64\")]\n+            if let Some(syscall_number) = syscall_restart\n+                && flags.contains(SigActionFlags::SA_RESTART)\n             {\n-                if flags.contains(SigActionFlags::SA_RESTART) {\n-                    user_ctx.set_syscall_num(syscall_number);\n-                    user_ctx.set_instruction_pointer(user_ctx.instruction_pointer() - 2);\n-                } else {\n-                    user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);\n-                }\n+                user_ctx.set_syscall_num(syscall_number);\n+                user_ctx.set_instruction_pointer(user_ctx.instruction_pointer() - 2);\n             }\n+            // TODO: Other architectures may have different system call instruction lengths.",
+          "body": "Good job on fixing this bug!\r\n\r\nI took the liberty of finding our the length of the \"syscall\" instruction on risc-v. And for ARM, I suggest that we fail loudly so that the the \"future\" we don't have to debug this known TODO.\r\n\r\n```rust\r\n            if let Some(syscall_number) = syscall_restart\r\n                && flags.contains(SigActionFlags::SA_RESTART)\r\n            {\r\n                user_ctx.set_syscall_num(syscall_number);\r\n                \r\n                let syscall_inst_addr = {\r\n                    let syscall_inst_len = cfg_if! {\r\n                        if #[cfg(target_arch = \"x86_64\")] {\r\n                            2 // SYSCALL\r\n                        } else if #[cfg(target_arch = \"riscv64\")] {\r\n                            4 // ECALL \r\n                        } else {\r\n                            todo!()\r\n                        }\r\n                    };\r\n                    let next_inst_addr = user_ctx.instruction_pointer();\r\n                    next_inst_addr - syscall_inst_len\r\n                };\r\n                user_ctx.set_instruction_pointer(syscall_inst_addr);\r\n            }\r\n```\r\n\r\nOf course. I didn't test the code on RISC-V. So if you feel uncertain, the RISC-V branch can be replaced with a `todo!()`, too."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-23T13:24:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 97,
+          "diff_hunk": "@@ -75,16 +87,14 @@ pub fn handle_pending_signal(\n             restorer_addr,\n             mask,\n         } => {\n-            if let Some(syscall_number) = syscall_number\n-                && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize\n+            #[cfg(target_arch = \"x86_64\")]\n+            if let Some(syscall_number) = syscall_restart\n+                && flags.contains(SigActionFlags::SA_RESTART)\n             {\n-                if flags.contains(SigActionFlags::SA_RESTART) {\n-                    user_ctx.set_syscall_num(syscall_number);\n-                    user_ctx.set_instruction_pointer(user_ctx.instruction_pointer() - 2);\n-                } else {\n-                    user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);\n-                }\n+                user_ctx.set_syscall_num(syscall_number);\n+                user_ctx.set_instruction_pointer(user_ctx.instruction_pointer() - 2);\n             }\n+            // TODO: Other architectures may have different system call instruction lengths.",
+          "body": "Previously, I just added a TODO because this seems to be an optional feature. Most userspace programs will work even if the `SA_RESTART` mechanism is not implemented.\r\n\r\nIf we want to go further and promote this as a feature that must be implemented for all architectures, I do not think adding `todo!()` is a perfect idea. It will cause runtime errors, but for this case a runtime error seems like overkill. A compile-time error is more desirable, see the current implementation for details."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-23T15:11:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 97,
+          "diff_hunk": "@@ -75,16 +87,14 @@ pub fn handle_pending_signal(\n             restorer_addr,\n             mask,\n         } => {\n-            if let Some(syscall_number) = syscall_number\n-                && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize\n+            #[cfg(target_arch = \"x86_64\")]\n+            if let Some(syscall_number) = syscall_restart\n+                && flags.contains(SigActionFlags::SA_RESTART)\n             {\n-                if flags.contains(SigActionFlags::SA_RESTART) {\n-                    user_ctx.set_syscall_num(syscall_number);\n-                    user_ctx.set_instruction_pointer(user_ctx.instruction_pointer() - 2);\n-                } else {\n-                    user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);\n-                }\n+                user_ctx.set_syscall_num(syscall_number);\n+                user_ctx.set_instruction_pointer(user_ctx.instruction_pointer() - 2);\n             }\n+            // TODO: Other architectures may have different system call instruction lengths.",
+          "body": "It looks perfect!"
+        }
+      ]
+    }
+  ]
+}

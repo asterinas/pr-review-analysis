@@ -7,13 +7,13 @@ effort to develop comprehensive code style guidelines for the Asterinas project.
 
 ## Dataset
 
-A pre-collected snapshot of the dataset (1,853 PRs) is available on the
-[`dataset_20260221`](https://github.com/asterinas/pr-review-analysis/tree/dataset_20260221)
+A pre-collected snapshot of the dataset (2,213 PRs) is available on the
+[`dataset_20260701`](https://github.com/asterinas/pr-review-analysis/tree/dataset_20260701)
 branch. To use it locally:
 
 ```bash
-git fetch origin dataset_20260221
-git checkout dataset_20260221 -- dataset/ analysis.json summary.json
+git fetch origin dataset_20260701
+git checkout dataset_20260701 -- dataset/ analysis.json summary.json summary.md
 ```
 
 This lets you skip the collection step and jump straight to analysis or

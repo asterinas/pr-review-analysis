@@ -1,0 +1,424 @@
+{
+  "number": 2449,
+  "title": "Support accessing user spaces of other processes",
+  "url": "https://github.com/asterinas/asterinas/pull/2449",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-09-22T16:07:09Z",
+  "merged_at": "2025-10-15T08:34:33Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "PENDING",
+      "submitted_at": "",
+      "body": "",
+      "comments": []
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-22T16:07:56Z",
+      "body": "## Pull Request Overview\n\nThis PR enables accessing the user spaces of other processes by implementing memory access interfaces that work across process boundaries without requiring the target VmSpace to be activated on the current CPU. The implementation supports reading from and writing to VMARs belonging to different processes while properly handling page faults, COW operations, and memory mapping states.\n\n- Adds cross-process memory access capabilities to VMAR and VmSpace\n- Implements `/proc/[pid]/mem` and `/proc/[pid]/task/[tid]/mem` file interfaces\n- Refactors init stack reading to support multi-page access for `/proc/[pid]/cmdline` and `/proc/[pid]/environ`\n\n### Reviewed Changes\n\nCopilot reviewed 14 out of 14 changed files in this pull request and generated 2 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| kernel/src/vm/vmar/mod.rs | Adds core cross-process memory access methods `read_maybe_remote` and `write_maybe_remote` |\r\n| kernel/src/fs/procfs/pid/task/mem.rs | Implements `/proc/[pid]/mem` file operations for process memory access |\r\n| kernel/src/process/process_vm/init_stack/mod.rs | Refactors init stack reading to support multi-page access and track argv/envp ranges |\r\n| ostd/src/mm/vm_space.rs | Adds page table address accessor and TLB flush optimization |\r\n| ostd/src/mm/tlb.rs | Updates TLB flushing to conditionally flush based on current page table |\r\n| test/src/apps/procfs/pid_mem.c | Adds regression test for `/proc/[pid]/mem` functionality |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 408,
+          "diff_hunk": "@@ -374,12 +398,22 @@ fn generate_random_for_aux_vec() -> [u8; 16] {\n     rand_val\n }\n \n+fn clone_once<T: Clone>(src: &Once<T>) -> Once<T> {\n+    let dst = Once::new();\n+    if let Some(val) = src.get() {\n+        dst.call_once(|| val.clone());\n+    }\n+    dst\n+}\n+",
+          "body": "The `clone_once` function is defined but never used in the visible diff. This appears to be dead code that should be removed.\n```suggestion\n\n```"
+        },
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 27,
+          "diff_hunk": "@@ -13,14 +13,18 @@\n //! so the content reading from init stack may not be the same as the process init status.\n //!\n \n-use core::sync::atomic::{AtomicUsize, Ordering};\n+use core::{\n+    ops::Range,\n+    sync::atomic::{AtomicUsize, Ordering},\n+};\n \n use align_ext::AlignExt;\n use aster_rights::Full;\n use ostd::{\n-    mm::{io_util::HasVmReaderWriter, vm_space::VmQueriedItem, VmIo, MAX_USERSPACE_VADDR},\n+    mm::{vm_space::VmQueriedItem, VmIo, MAX_USERSPACE_VADDR},\n     task::disable_preempt,\n };\n+use spin::Once;",
+          "body": "The `spin::Once` import is unused since the `clone_once` function that would use it appears to be dead code. This import should be removed.\n```suggestion\n\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-24T00:34:30Z",
+      "body": "Thanks for your work. I only skimmed the first commit quickly. But I believe the changes are still quite problematic.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 713,
+          "diff_hunk": "@@ -690,6 +705,114 @@ impl Vmar_ {\n         &self.vm_space\n     }\n \n+    fn read_maybe_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            let read_bytes = reader.read_fallible(writer)?;",
+          "body": "Page faults here will cause dead locks if we're accessing the current VMAR using `read_remote`. We can't lock the same VMAR twice."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 713,
+          "diff_hunk": "@@ -690,6 +705,114 @@ impl Vmar_ {\n         &self.vm_space\n     }\n \n+    fn read_maybe_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            let read_bytes = reader.read_fallible(writer)?;",
+          "body": "I believe this still does not handle short reads or writes correctly. Consider the case if it returns `Err((Error::PageFault, num_bytes))`."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 774,
+          "diff_hunk": "@@ -690,6 +705,114 @@ impl Vmar_ {\n         &self.vm_space\n     }\n \n+    fn read_maybe_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            let read_bytes = reader.read_fallible(writer)?;\n+\n+            Ok(read_bytes)\n+        };\n+\n+        self.access_maybe_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    fn write_maybe_remote(&self, vaddr: Vaddr, reader: &mut VmReader) -> Result<usize> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            let written_bytes = writer.write_fallible(reader)?;\n+\n+            Ok(written_bytes)\n+        };\n+\n+        self.access_maybe_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the VMAR using `op`.\n+    ///\n+    /// The `VmSpace` corresponding to the VMAR is not required be activated on\n+    /// the current CPU. If any page in the range is not mapped or does not have\n+    /// the required page flags, a page fault will be handled to try to make the\n+    /// page accessible.\n+    fn access_maybe_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> Result<usize>,\n+    {\n+        let range = {\n+            let Some(end) = vaddr.checked_add(len) else {\n+                return_errno_with_message!(Errno::EINVAL, \"address overflow\");\n+            };\n+            if !is_userspace_vaddr(vaddr) || !is_userspace_vaddr(end - 1) {\n+                return_errno_with_message!(Errno::EINVAL, \"invalid user space address\");\n+            }\n+            vaddr.align_down(PAGE_SIZE)..end.align_up(PAGE_SIZE)\n+        };\n+\n+        let preempt_guard = disable_preempt();\n+        let vmspace = self.vm_space();\n+        let mut cursor = vmspace.cursor(&preempt_guard, &range)?;\n+        let mut current_va = range.start;\n+        let mut bytes = 0;\n+\n+        while current_va < range.end {\n+            cursor.jump(current_va)?;\n+            let (_, mut item) = cursor.query()?;\n+\n+            if item\n+                .as_ref()\n+                .is_none_or(|item| !item.prop().flags.contains(required_page_flags))\n+            {\n+                drop(cursor);",
+          "body": "Need to `drop(preempt_guard)`. `handle_page_fault` cannot be called with preemption disabled."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 800,
+          "diff_hunk": "@@ -690,6 +705,114 @@ impl Vmar_ {\n         &self.vm_space\n     }\n \n+    fn read_maybe_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            let read_bytes = reader.read_fallible(writer)?;\n+\n+            Ok(read_bytes)\n+        };\n+\n+        self.access_maybe_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    fn write_maybe_remote(&self, vaddr: Vaddr, reader: &mut VmReader) -> Result<usize> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            let written_bytes = writer.write_fallible(reader)?;\n+\n+            Ok(written_bytes)\n+        };\n+\n+        self.access_maybe_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the VMAR using `op`.\n+    ///\n+    /// The `VmSpace` corresponding to the VMAR is not required be activated on\n+    /// the current CPU. If any page in the range is not mapped or does not have\n+    /// the required page flags, a page fault will be handled to try to make the\n+    /// page accessible.\n+    fn access_maybe_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> Result<usize>,\n+    {\n+        let range = {\n+            let Some(end) = vaddr.checked_add(len) else {\n+                return_errno_with_message!(Errno::EINVAL, \"address overflow\");\n+            };\n+            if !is_userspace_vaddr(vaddr) || !is_userspace_vaddr(end - 1) {\n+                return_errno_with_message!(Errno::EINVAL, \"invalid user space address\");\n+            }\n+            vaddr.align_down(PAGE_SIZE)..end.align_up(PAGE_SIZE)\n+        };\n+\n+        let preempt_guard = disable_preempt();\n+        let vmspace = self.vm_space();\n+        let mut cursor = vmspace.cursor(&preempt_guard, &range)?;\n+        let mut current_va = range.start;\n+        let mut bytes = 0;\n+\n+        while current_va < range.end {\n+            cursor.jump(current_va)?;\n+            let (_, mut item) = cursor.query()?;\n+\n+            if item\n+                .as_ref()\n+                .is_none_or(|item| !item.prop().flags.contains(required_page_flags))\n+            {\n+                drop(cursor);\n+                let page_fault_info = PageFaultInfo {\n+                    address: current_va,\n+                    required_perms: required_page_flags.into(),\n+                };\n+                if self.handle_page_fault(&page_fault_info).is_err() {\n+                    if bytes == 0 {\n+                        return_errno_with_message!(Errno::EIO, \"the page is not accessible\");\n+                    } else {\n+                        return Ok(bytes);\n+                    }\n+                };\n+                cursor = vmspace.cursor(&preempt_guard, &(current_va..range.end))?;\n+                (_, item) = cursor.query()?;\n+            }\n+\n+            let item = item.unwrap();\n+            debug_assert!(item.prop().flags.contains(required_page_flags));\n+\n+            match item {\n+                VmQueriedItem::MappedRam { frame, .. } => {\n+                    let skip_offset = if current_va == range.start {\n+                        vaddr - range.start\n+                    } else {\n+                        0\n+                    };\n+                    bytes += op(frame, skip_offset)?;",
+          "body": "`op` cannot be called with preemption disabled. `read_fallible` can trigger page faults, which may require disk I/O."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 805,
+          "diff_hunk": "@@ -690,6 +705,114 @@ impl Vmar_ {\n         &self.vm_space\n     }\n \n+    fn read_maybe_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            let read_bytes = reader.read_fallible(writer)?;\n+\n+            Ok(read_bytes)\n+        };\n+\n+        self.access_maybe_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    fn write_maybe_remote(&self, vaddr: Vaddr, reader: &mut VmReader) -> Result<usize> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            let written_bytes = writer.write_fallible(reader)?;\n+\n+            Ok(written_bytes)\n+        };\n+\n+        self.access_maybe_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the VMAR using `op`.\n+    ///\n+    /// The `VmSpace` corresponding to the VMAR is not required be activated on\n+    /// the current CPU. If any page in the range is not mapped or does not have\n+    /// the required page flags, a page fault will be handled to try to make the\n+    /// page accessible.\n+    fn access_maybe_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> Result<usize>,\n+    {\n+        let range = {\n+            let Some(end) = vaddr.checked_add(len) else {\n+                return_errno_with_message!(Errno::EINVAL, \"address overflow\");\n+            };\n+            if !is_userspace_vaddr(vaddr) || !is_userspace_vaddr(end - 1) {\n+                return_errno_with_message!(Errno::EINVAL, \"invalid user space address\");\n+            }\n+            vaddr.align_down(PAGE_SIZE)..end.align_up(PAGE_SIZE)\n+        };\n+\n+        let preempt_guard = disable_preempt();\n+        let vmspace = self.vm_space();\n+        let mut cursor = vmspace.cursor(&preempt_guard, &range)?;\n+        let mut current_va = range.start;\n+        let mut bytes = 0;\n+\n+        while current_va < range.end {\n+            cursor.jump(current_va)?;\n+            let (_, mut item) = cursor.query()?;\n+\n+            if item\n+                .as_ref()\n+                .is_none_or(|item| !item.prop().flags.contains(required_page_flags))\n+            {\n+                drop(cursor);\n+                let page_fault_info = PageFaultInfo {\n+                    address: current_va,\n+                    required_perms: required_page_flags.into(),\n+                };\n+                if self.handle_page_fault(&page_fault_info).is_err() {\n+                    if bytes == 0 {\n+                        return_errno_with_message!(Errno::EIO, \"the page is not accessible\");\n+                    } else {\n+                        return Ok(bytes);\n+                    }\n+                };\n+                cursor = vmspace.cursor(&preempt_guard, &(current_va..range.end))?;\n+                (_, item) = cursor.query()?;\n+            }\n+\n+            let item = item.unwrap();\n+            debug_assert!(item.prop().flags.contains(required_page_flags));\n+\n+            match item {\n+                VmQueriedItem::MappedRam { frame, .. } => {\n+                    let skip_offset = if current_va == range.start {\n+                        vaddr - range.start\n+                    } else {\n+                        0\n+                    };\n+                    bytes += op(frame, skip_offset)?;\n+                }\n+                VmQueriedItem::MappedIoMem { .. } => {\n+                    return_errno_with_message!(\n+                        Errno::EOPNOTSUPP,\n+                        \"Accessing remote MMIO memory is not supported currently\"",
+          "body": "```suggestion\r\n                        \"accessing remote MMIO memory is not supported currently\"\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 851,
+          "diff_hunk": "@@ -723,7 +846,9 @@ impl Vmar_ {\n                 rss_delta.add(vm_mapping.rss_type(), num_copied as isize);\n             }\n \n-            cur_cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());\n+            cur_cursor\n+                .flusher()\n+                .issue_tlb_flush(TlbFlushOp::for_all(), cur_vmspace);",
+          "body": "I believe our current strategy is to flush TLBs on each CPU regardless whether the current page table is activated on the target CPU. So this change does not seem to make any sense to me."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 708,
+          "diff_hunk": "@@ -690,6 +705,114 @@ impl Vmar_ {\n         &self.vm_space\n     }\n \n+    fn read_maybe_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {",
+          "body": "I think `read_remote`/`write_remote` is good enough. Remote operations should be usable locally by default, although it may not very efficient."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-24T00:37:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 754,
+          "diff_hunk": "@@ -690,6 +705,114 @@ impl Vmar_ {\n         &self.vm_space\n     }\n \n+    fn read_maybe_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            let read_bytes = reader.read_fallible(writer)?;\n+\n+            Ok(read_bytes)\n+        };\n+\n+        self.access_maybe_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    fn write_maybe_remote(&self, vaddr: Vaddr, reader: &mut VmReader) -> Result<usize> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            let written_bytes = writer.write_fallible(reader)?;\n+\n+            Ok(written_bytes)\n+        };\n+\n+        self.access_maybe_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the VMAR using `op`.\n+    ///\n+    /// The `VmSpace` corresponding to the VMAR is not required be activated on\n+    /// the current CPU. If any page in the range is not mapped or does not have\n+    /// the required page flags, a page fault will be handled to try to make the\n+    /// page accessible.\n+    fn access_maybe_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> Result<usize>,\n+    {\n+        let range = {\n+            let Some(end) = vaddr.checked_add(len) else {\n+                return_errno_with_message!(Errno::EINVAL, \"address overflow\");\n+            };\n+            if !is_userspace_vaddr(vaddr) || !is_userspace_vaddr(end - 1) {",
+          "body": "This still overflows (or underflows, if you like) if `vaddr == 0 && len == 0`."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-28T15:03:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 851,
+          "diff_hunk": "@@ -723,7 +846,9 @@ impl Vmar_ {\n                 rss_delta.add(vm_mapping.rss_type(), num_copied as isize);\n             }\n \n-            cur_cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());\n+            cur_cursor\n+                .flusher()\n+                .issue_tlb_flush(TlbFlushOp::for_all(), cur_vmspace);",
+          "body": "Our current strategy is to flush TLBs on the CPUs where the vmspace is activated. The current CPU flushes its own TLB only if `target_cpus` includes it.\r\n\r\nTherefore, this change indeed does not make any sense, I have removed it.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/899db770f62234e89590ce1ae35067f7082107a5/ostd/src/mm/tlb.rs#L84-L101"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-30T02:29:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 851,
+          "diff_hunk": "@@ -723,7 +846,9 @@ impl Vmar_ {\n                 rss_delta.add(vm_mapping.rss_type(), num_copied as isize);\n             }\n \n-            cur_cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());\n+            cur_cursor\n+                .flusher()\n+                .issue_tlb_flush(TlbFlushOp::for_all(), cur_vmspace);",
+          "body": "> Our current strategy is to flush TLBs on the CPUs where the vmspace is activated. The current CPU flushes its own TLB only if `target_cpus` includes it.\r\n\r\nYes. I had the wrong impression because I forgot the exact details, but interestingly, my conclusion seems to be right."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-30T03:09:27Z",
+      "body": "Thanks for the revision! The current version looks almost perfect. The following comments are minor adjustments to the code style.\r\n\r\n> I have followed Linux’s implementation to address your concerns.\r\n\r\nOnce again, there is no room for our novel ideas. That's unfortunate :(",
+      "comments": [
+        {
+          "path": "kernel/src/fs/procfs/pid/task/environ.rs",
+          "line": 29,
+          "diff_hunk": "@@ -28,13 +28,10 @@ impl FileOps for EnvironFileOps {\n             // Returns 0 characters for zombie process.\n             Vec::new()",
+          "body": "Remove the logic about the zombie processes, which suffers from race conditions.\r\n```rust\r\n        let envp_output = if self.0.status().is_zombie() {\r\n            // Returns 0 characters for zombie process.\r\n            Vec::new()\r\n```\r\n\r\nInstead, thanks to `read_remote`, we can now do this:\r\n```rust\r\n    match read_remote(...) {\r\n        // The file is empty for zombie processes.\r\n        Err(err) if err.error() == Errno::ESCRH => Ok(Vec::new()),\r\n    }\r\n```"
+        },
+        {
+          "path": "ostd/src/mm/vm_space.rs",
+          "line": 633,
+          "diff_hunk": "@@ -629,6 +629,16 @@ pub enum VmQueriedItem {\n     },\n }\n \n+impl VmQueriedItem {\n+    /// The property of the mapped item.",
+          "body": "```suggestion\r\n    /// Returns the page property of the mapped item.\r\n```"
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 339,
+          "diff_hunk": "@@ -202,6 +214,145 @@ impl ProcessVm {\n     }\n }\n \n+impl ProcessVm {\n+    /// Reads memory from the process user space.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    pub fn read_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            reader.read_fallible(writer)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    /// Writes memory to the process user space.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    pub fn write_remote(&self, vaddr: Vaddr, reader: &mut VmReader) -> Result<usize> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            writer.write_fallible(reader)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the process user space using `op`.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    /// If any page in the range is not mapped or does not have the required page\n+    /// flags, a page fault will be handled to try to make the page accessible.\n+    fn access_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> core::result::Result<usize, (ostd::Error, usize)>,\n+    {\n+        if len == 0 {\n+            return Ok(0);\n+        }\n+\n+        let range = {\n+            let Some(end) = vaddr.checked_add(len) else {\n+                return_errno_with_message!(Errno::EINVAL, \"address overflow\");\n+            };\n+            if !is_userspace_vaddr(vaddr) || !is_userspace_vaddr(end - 1) {\n+                return_errno_with_message!(Errno::EINVAL, \"invalid user space address\");\n+            }\n+            vaddr.align_down(PAGE_SIZE)..end.align_up(PAGE_SIZE)\n+        };\n+\n+        let mut current_va = range.start;\n+        let mut bytes = 0;\n+\n+        while current_va < range.end {\n+            let mut item = self.query_page(current_va, None)?;\n+\n+            if item\n+                .as_ref()\n+                .is_none_or(|item| !item.prop().flags.contains(required_page_flags))\n+            {\n+                let vmar_guard = self.lock_root_vmar();\n+                let vmar = vmar_guard\n+                    .as_ref()\n+                    .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the process has exited\"))?;\n+\n+                let page_fault_info = PageFaultInfo {\n+                    address: current_va,\n+                    required_perms: required_page_flags.into(),\n+                };\n+                if vmar.handle_page_fault(&page_fault_info).is_err() {\n+                    if bytes == 0 {\n+                        return_errno_with_message!(Errno::EIO, \"the page is not accessible\");\n+                    } else {\n+                        return Ok(bytes);\n+                    }\n+                };\n+\n+                item = self.query_page(current_va, Some(vmar_guard))?;\n+            }\n+\n+            let item = item.unwrap();\n+            debug_assert!(item.prop().flags.contains(required_page_flags));\n+\n+            match item {\n+                VmQueriedItem::MappedRam { frame, .. } => {\n+                    let skip_offset = if current_va == range.start {\n+                        vaddr - range.start\n+                    } else {\n+                        0\n+                    };\n+                    match op(frame, skip_offset) {\n+                        Ok(n) => bytes += n,\n+                        Err((err, n)) if bytes + n == 0 => return Err(Error::from(err)),\n+                        Err((_, n)) => return Ok(bytes + n),\n+                    }\n+                }\n+                VmQueriedItem::MappedIoMem { .. } => {\n+                    return_errno_with_message!(\n+                        Errno::EOPNOTSUPP,\n+                        \"accessing remote MMIO memory is not supported currently\"\n+                    );\n+                }\n+            }\n+\n+            current_va += PAGE_SIZE;\n+        }\n+\n+        Ok(bytes)\n+    }\n+\n+    fn query_page(\n+        &self,\n+        vaddr: Vaddr,\n+        vmar_guard: Option<ProcessVmarGuard>,\n+    ) -> Result<Option<VmQueriedItem>> {",
+          "body": "I think you can return the VMAR guard so we don't have to lock the VMAR twice when handling the page fault?\r\n\r\nThis is not really a big deal because the efficiency here does not matter. I'm just a bit curious about if we can do this."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mod.rs",
+          "line": 89,
+          "diff_hunk": "@@ -82,6 +83,7 @@ impl DirOps for TidDirOps {\n             \"exe\" => ExeSymOps::new_inode(self.process_ref.clone(), this_ptr),\n             \"fd\" => FdDirOps::new_inode(self.thread_ref.clone(), this_ptr),\n             \"oom_score_adj\" => OomScoreAdjFileOps::new_inode(self.process_ref.clone(), this_ptr),\n+            \"mem\" => MemFileOps::new_inode(self.process_ref.clone(), this_ptr),",
+          "body": "Sort the files."
+        },
+        {
+          "path": "test/src/apps/procfs/pid_mem.c",
+          "line": 36,
+          "diff_hunk": "@@ -0,0 +1,134 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <sys/mman.h>\n+#include <sys/stat.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include <stdint.h>\n+#include <string.h>\n+\n+#include \"../test.h\"\n+\n+#define PAGE_SIZE 4096\n+#define ORIG_STR \"ORIGINAL\"\n+#define NEW_STR \"MODIFIED\"\n+#define FILE_NAME \"testfile\"\n+\n+FN_TEST(proc_mem_remote)\n+{\n+\tint fd = TEST_SUCC(open(FILE_NAME, O_RDWR | O_CREAT | O_TRUNC, 0600));\n+\tTEST_SUCC(ftruncate(fd, PAGE_SIZE));\n+\tTEST_SUCC(write(fd, ORIG_STR, strlen(ORIG_STR) + 1));\n+\tTEST_SUCC(close(fd));\n+\n+\tint pipe_c2p[2], pipe_p2c[2];\n+\tTEST_SUCC(pipe(pipe_c2p));\n+\tTEST_SUCC(pipe(pipe_p2c));\n+\n+\tpid_t child = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\t// ===== Child =====\n+\t\tTEST_SUCC(close(pipe_c2p[0]));",
+          "body": "Do not use `TEST*` in the child process. The errors won't be reported. Use `CHECK` instead.\r\n\r\nEmphasize the fact by doing so:\r\n```c\r\npid_t child = TEST_SUCC(fork());\r\nif (child == 0) {\r\n    // ===== Child =====\r\n    // ...\r\n}\r\n\r\n// ===== Parent =====\r\n// ...\r\n```"
+        },
+        {
+          "path": "test/src/apps/procfs/pid_mem.c",
+          "line": 131,
+          "diff_hunk": "@@ -0,0 +1,134 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <sys/mman.h>\n+#include <sys/stat.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include <stdint.h>\n+#include <string.h>\n+\n+#include \"../test.h\"\n+\n+#define PAGE_SIZE 4096\n+#define ORIG_STR \"ORIGINAL\"\n+#define NEW_STR \"MODIFIED\"\n+#define FILE_NAME \"testfile\"\n+\n+FN_TEST(proc_mem_remote)\n+{\n+\tint fd = TEST_SUCC(open(FILE_NAME, O_RDWR | O_CREAT | O_TRUNC, 0600));\n+\tTEST_SUCC(ftruncate(fd, PAGE_SIZE));\n+\tTEST_SUCC(write(fd, ORIG_STR, strlen(ORIG_STR) + 1));\n+\tTEST_SUCC(close(fd));\n+\n+\tint pipe_c2p[2], pipe_p2c[2];\n+\tTEST_SUCC(pipe(pipe_c2p));\n+\tTEST_SUCC(pipe(pipe_p2c));\n+\n+\tpid_t child = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\t// ===== Child =====\n+\t\tTEST_SUCC(close(pipe_c2p[0]));\n+\t\tTEST_SUCC(close(pipe_p2c[1]));\n+\n+\t\tint fd = TEST_SUCC(open(FILE_NAME, O_RDONLY));\n+\t\tvoid *addr =\n+\t\t\tCHECK_WITH(mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_PRIVATE, fd, 0),\n+\t\t\t\t   _ret != MAP_FAILED);\n+\t\tTEST_SUCC(write(pipe_c2p[1], &addr, sizeof(addr)));\n+\n+\t\t// Wait for parent to read and write.\n+\t\tchar ack;\n+\t\tTEST_SUCC(read(pipe_p2c[0], &ack, 1));\n+\n+\t\t// Check that the memory was modified by the parent.\n+\t\tTEST_RES(memcmp(addr, NEW_STR, strlen(NEW_STR)), _ret == 0);\n+\n+\t\t// Check that the file was not modified.\n+\t\tchar filebuf[64] = { 0 };\n+\t\tTEST_SUCC(lseek(fd, 0, SEEK_SET));\n+\t\tTEST_SUCC(read(fd, filebuf, sizeof(filebuf)));\n+\t\tTEST_RES(strncmp(filebuf, ORIG_STR, strlen(ORIG_STR)),\n+\t\t\t _ret == 0);\n+\n+\t\tTEST_SUCC(munmap(addr, PAGE_SIZE));\n+\t\tTEST_SUCC(close(fd));\n+\t\tTEST_SUCC(close(pipe_c2p[1]));\n+\t\tTEST_SUCC(close(pipe_p2c[0]));\n+\t\texit(EXIT_SUCCESS);\n+\t} else {\n+\t\t// ===== Parent =====\n+\t\tTEST_SUCC(close(pipe_c2p[1]));\n+\t\tTEST_SUCC(close(pipe_p2c[0]));\n+\n+\t\tvoid *child_vaddr;\n+\t\tTEST_SUCC(read(pipe_c2p[0], &child_vaddr, sizeof(child_vaddr)));\n+\n+\t\tchar mempath[256];\n+\t\tsnprintf(mempath, sizeof(mempath), \"/proc/%d/mem\", (int)child);\n+\t\tint proc_mem_fd = TEST_SUCC(open(mempath, O_RDWR));\n+\n+\t\t// Read from child's memory via /proc/pid/mem.\n+\t\t// This will trigger a read page fault on the child process.\n+\t\tTEST_SUCC(lseek(proc_mem_fd, (off_t)child_vaddr, SEEK_SET));\n+\t\tchar readbuf[64] = { 0 };\n+\t\tTEST_SUCC(read(proc_mem_fd, readbuf, sizeof(readbuf)));\n+\t\tTEST_RES(strncmp(readbuf, ORIG_STR, strlen(ORIG_STR)),\n+\t\t\t _ret == 0);\n+\n+\t\t// Write to child's memory via /proc/pid/mem.\n+\t\t// This will trigger a write page fault and perform COW on the child process.\n+\t\tTEST_SUCC(lseek(proc_mem_fd, (off_t)child_vaddr, SEEK_SET));\n+\t\tTEST_SUCC(write(proc_mem_fd, NEW_STR, strlen(NEW_STR) + 1));\n+\t\tTEST_SUCC(close(proc_mem_fd));\n+\n+\t\tTEST_SUCC(write(pipe_p2c[1], \"X\", 1));\n+\n+\t\tint status;\n+\t\tTEST_RES(wait4(child, &status, 0, NULL),\n+\t\t\t _ret == child && WIFEXITED(status) &&\n+\t\t\t\t WEXITSTATUS(status) == EXIT_SUCCESS);\n+\n+\t\tTEST_SUCC(close(pipe_c2p[0]));\n+\t\tTEST_SUCC(close(pipe_p2c[1]));\n+\t\tTEST_SUCC(unlink(FILE_NAME));\n+\t}\n+}\n+END_TEST()\n+\n+FN_TEST(proc_mem_local)\n+{\n+\tint fd = TEST_SUCC(open(FILE_NAME, O_RDWR | O_CREAT | O_TRUNC, 0600));\n+\tTEST_SUCC(ftruncate(fd, PAGE_SIZE));\n+\tTEST_SUCC(write(fd, ORIG_STR, strlen(ORIG_STR) + 1));\n+\tTEST_SUCC(close(fd));\n+\n+\tfd = TEST_SUCC(open(FILE_NAME, O_RDONLY));\n+\tvoid *addr1 =\n+\t\tCHECK_WITH(mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0),\n+\t\t\t   _ret != MAP_FAILED);\n+\tvoid *addr2 = CHECK_WITH(mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,\n+\t\t\t\t      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0),\n+\t\t\t\t _ret != MAP_FAILED);\n+\n+\tint proc_mem_fd = TEST_SUCC(open(\"/proc/self/mem\", O_RDWR));\n+\tTEST_SUCC(lseek(proc_mem_fd, (off_t)addr1, SEEK_SET));\n+\t// This `read` will first trigger a page fault on `addr1` to load the\n+\t// corresponding file page into memory. Then it will trigger a write\n+\t// page fault on `addr2` to copy the content of that file page.\n+\tTEST_SUCC(read(proc_mem_fd, addr2, PAGE_SIZE));\n+\tTEST_RES(strncmp(addr2, ORIG_STR, strlen(ORIG_STR)), _ret == 0);\n+\n+\tclose(fd);\n+\tclose(proc_mem_fd);\n+\tmunmap(addr1, PAGE_SIZE);\n+\tmunmap(addr2, PAGE_SIZE);",
+          "body": "Apply `TEST_SUCC` to them."
+        },
+        {
+          "path": "test/src/apps/procfs/pid_mem.c",
+          "line": 115,
+          "diff_hunk": "@@ -0,0 +1,134 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <sys/mman.h>\n+#include <sys/stat.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include <stdint.h>\n+#include <string.h>\n+\n+#include \"../test.h\"\n+\n+#define PAGE_SIZE 4096\n+#define ORIG_STR \"ORIGINAL\"\n+#define NEW_STR \"MODIFIED\"\n+#define FILE_NAME \"testfile\"\n+\n+FN_TEST(proc_mem_remote)\n+{\n+\tint fd = TEST_SUCC(open(FILE_NAME, O_RDWR | O_CREAT | O_TRUNC, 0600));\n+\tTEST_SUCC(ftruncate(fd, PAGE_SIZE));\n+\tTEST_SUCC(write(fd, ORIG_STR, strlen(ORIG_STR) + 1));\n+\tTEST_SUCC(close(fd));\n+\n+\tint pipe_c2p[2], pipe_p2c[2];\n+\tTEST_SUCC(pipe(pipe_c2p));\n+\tTEST_SUCC(pipe(pipe_p2c));\n+\n+\tpid_t child = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\t// ===== Child =====\n+\t\tTEST_SUCC(close(pipe_c2p[0]));\n+\t\tTEST_SUCC(close(pipe_p2c[1]));\n+\n+\t\tint fd = TEST_SUCC(open(FILE_NAME, O_RDONLY));\n+\t\tvoid *addr =\n+\t\t\tCHECK_WITH(mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_PRIVATE, fd, 0),\n+\t\t\t\t   _ret != MAP_FAILED);\n+\t\tTEST_SUCC(write(pipe_c2p[1], &addr, sizeof(addr)));\n+\n+\t\t// Wait for parent to read and write.\n+\t\tchar ack;\n+\t\tTEST_SUCC(read(pipe_p2c[0], &ack, 1));\n+\n+\t\t// Check that the memory was modified by the parent.\n+\t\tTEST_RES(memcmp(addr, NEW_STR, strlen(NEW_STR)), _ret == 0);\n+\n+\t\t// Check that the file was not modified.\n+\t\tchar filebuf[64] = { 0 };\n+\t\tTEST_SUCC(lseek(fd, 0, SEEK_SET));\n+\t\tTEST_SUCC(read(fd, filebuf, sizeof(filebuf)));\n+\t\tTEST_RES(strncmp(filebuf, ORIG_STR, strlen(ORIG_STR)),\n+\t\t\t _ret == 0);\n+\n+\t\tTEST_SUCC(munmap(addr, PAGE_SIZE));\n+\t\tTEST_SUCC(close(fd));\n+\t\tTEST_SUCC(close(pipe_c2p[1]));\n+\t\tTEST_SUCC(close(pipe_p2c[0]));\n+\t\texit(EXIT_SUCCESS);\n+\t} else {\n+\t\t// ===== Parent =====\n+\t\tTEST_SUCC(close(pipe_c2p[1]));\n+\t\tTEST_SUCC(close(pipe_p2c[0]));\n+\n+\t\tvoid *child_vaddr;\n+\t\tTEST_SUCC(read(pipe_c2p[0], &child_vaddr, sizeof(child_vaddr)));\n+\n+\t\tchar mempath[256];\n+\t\tsnprintf(mempath, sizeof(mempath), \"/proc/%d/mem\", (int)child);\n+\t\tint proc_mem_fd = TEST_SUCC(open(mempath, O_RDWR));\n+\n+\t\t// Read from child's memory via /proc/pid/mem.\n+\t\t// This will trigger a read page fault on the child process.\n+\t\tTEST_SUCC(lseek(proc_mem_fd, (off_t)child_vaddr, SEEK_SET));\n+\t\tchar readbuf[64] = { 0 };\n+\t\tTEST_SUCC(read(proc_mem_fd, readbuf, sizeof(readbuf)));\n+\t\tTEST_RES(strncmp(readbuf, ORIG_STR, strlen(ORIG_STR)),\n+\t\t\t _ret == 0);\n+\n+\t\t// Write to child's memory via /proc/pid/mem.\n+\t\t// This will trigger a write page fault and perform COW on the child process.\n+\t\tTEST_SUCC(lseek(proc_mem_fd, (off_t)child_vaddr, SEEK_SET));\n+\t\tTEST_SUCC(write(proc_mem_fd, NEW_STR, strlen(NEW_STR) + 1));\n+\t\tTEST_SUCC(close(proc_mem_fd));\n+\n+\t\tTEST_SUCC(write(pipe_p2c[1], \"X\", 1));\n+\n+\t\tint status;\n+\t\tTEST_RES(wait4(child, &status, 0, NULL),\n+\t\t\t _ret == child && WIFEXITED(status) &&\n+\t\t\t\t WEXITSTATUS(status) == EXIT_SUCCESS);\n+\n+\t\tTEST_SUCC(close(pipe_c2p[0]));\n+\t\tTEST_SUCC(close(pipe_p2c[1]));\n+\t\tTEST_SUCC(unlink(FILE_NAME));\n+\t}\n+}\n+END_TEST()\n+\n+FN_TEST(proc_mem_local)\n+{\n+\tint fd = TEST_SUCC(open(FILE_NAME, O_RDWR | O_CREAT | O_TRUNC, 0600));\n+\tTEST_SUCC(ftruncate(fd, PAGE_SIZE));\n+\tTEST_SUCC(write(fd, ORIG_STR, strlen(ORIG_STR) + 1));\n+\tTEST_SUCC(close(fd));\n+\n+\tfd = TEST_SUCC(open(FILE_NAME, O_RDONLY));\n+\tvoid *addr1 =\n+\t\tCHECK_WITH(mmap(NULL, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd, 0),\n+\t\t\t   _ret != MAP_FAILED);",
+          "body": "We can use `TEST_SUCC(mmap())` in the parent process because `TEST_SUCC` checks `errno` to determine whether the system call succeeds. Therefore, repeating `_ret != MAP_FAILED` may not be necessary."
+        },
+        {
+          "path": "test/src/apps/procfs/pid_mem.c",
+          "line": 85,
+          "diff_hunk": "@@ -0,0 +1,134 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <stdlib.h>\n+#include <unistd.h>\n+#include <fcntl.h>\n+#include <sys/mman.h>\n+#include <sys/stat.h>\n+#include <sys/types.h>\n+#include <sys/wait.h>\n+#include <stdint.h>\n+#include <string.h>\n+\n+#include \"../test.h\"\n+\n+#define PAGE_SIZE 4096\n+#define ORIG_STR \"ORIGINAL\"\n+#define NEW_STR \"MODIFIED\"\n+#define FILE_NAME \"testfile\"\n+\n+FN_TEST(proc_mem_remote)\n+{\n+\tint fd = TEST_SUCC(open(FILE_NAME, O_RDWR | O_CREAT | O_TRUNC, 0600));\n+\tTEST_SUCC(ftruncate(fd, PAGE_SIZE));\n+\tTEST_SUCC(write(fd, ORIG_STR, strlen(ORIG_STR) + 1));\n+\tTEST_SUCC(close(fd));\n+\n+\tint pipe_c2p[2], pipe_p2c[2];\n+\tTEST_SUCC(pipe(pipe_c2p));\n+\tTEST_SUCC(pipe(pipe_p2c));\n+\n+\tpid_t child = TEST_SUCC(fork());\n+\tif (child == 0) {\n+\t\t// ===== Child =====\n+\t\tTEST_SUCC(close(pipe_c2p[0]));\n+\t\tTEST_SUCC(close(pipe_p2c[1]));\n+\n+\t\tint fd = TEST_SUCC(open(FILE_NAME, O_RDONLY));\n+\t\tvoid *addr =\n+\t\t\tCHECK_WITH(mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,\n+\t\t\t\t\tMAP_PRIVATE, fd, 0),\n+\t\t\t\t   _ret != MAP_FAILED);\n+\t\tTEST_SUCC(write(pipe_c2p[1], &addr, sizeof(addr)));\n+\n+\t\t// Wait for parent to read and write.\n+\t\tchar ack;\n+\t\tTEST_SUCC(read(pipe_p2c[0], &ack, 1));\n+\n+\t\t// Check that the memory was modified by the parent.\n+\t\tTEST_RES(memcmp(addr, NEW_STR, strlen(NEW_STR)), _ret == 0);\n+\n+\t\t// Check that the file was not modified.\n+\t\tchar filebuf[64] = { 0 };\n+\t\tTEST_SUCC(lseek(fd, 0, SEEK_SET));\n+\t\tTEST_SUCC(read(fd, filebuf, sizeof(filebuf)));\n+\t\tTEST_RES(strncmp(filebuf, ORIG_STR, strlen(ORIG_STR)),\n+\t\t\t _ret == 0);\n+\n+\t\tTEST_SUCC(munmap(addr, PAGE_SIZE));\n+\t\tTEST_SUCC(close(fd));\n+\t\tTEST_SUCC(close(pipe_c2p[1]));\n+\t\tTEST_SUCC(close(pipe_p2c[0]));\n+\t\texit(EXIT_SUCCESS);\n+\t} else {\n+\t\t// ===== Parent =====\n+\t\tTEST_SUCC(close(pipe_c2p[1]));\n+\t\tTEST_SUCC(close(pipe_p2c[0]));\n+\n+\t\tvoid *child_vaddr;\n+\t\tTEST_SUCC(read(pipe_c2p[0], &child_vaddr, sizeof(child_vaddr)));\n+\n+\t\tchar mempath[256];\n+\t\tsnprintf(mempath, sizeof(mempath), \"/proc/%d/mem\", (int)child);\n+\t\tint proc_mem_fd = TEST_SUCC(open(mempath, O_RDWR));\n+\n+\t\t// Read from child's memory via /proc/pid/mem.\n+\t\t// This will trigger a read page fault on the child process.\n+\t\tTEST_SUCC(lseek(proc_mem_fd, (off_t)child_vaddr, SEEK_SET));\n+\t\tchar readbuf[64] = { 0 };\n+\t\tTEST_SUCC(read(proc_mem_fd, readbuf, sizeof(readbuf)));\n+\t\tTEST_RES(strncmp(readbuf, ORIG_STR, strlen(ORIG_STR)),\n+\t\t\t _ret == 0);\n+\n+\t\t// Write to child's memory via /proc/pid/mem.",
+          "body": "`child` -> `the child`, `parent` -> `the parent` in Line 46, 77, 85."
+        },
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 262,
+          "diff_hunk": "@@ -229,16 +245,23 @@ struct InitStackWriter {\n }\n \n impl InitStackWriter {\n-    fn write(mut self) -> Result<()> {\n+    /// Writes the content to the init stack.\n+    ///\n+    /// Returns the range of argv and envp in the init stack.\n+    fn write(mut self) -> Result<(Range<Vaddr>, Range<Vaddr>)> {\n         // FIXME: Some OSes may put the first page of executable file here\n         // for interpreting elf headers.\n \n         let argc = self.argv.len() as u64;\n \n         // Write envp string\n+        let envp_end = self.pos();\n         let envp_pointers = self.write_envp_strings()?;\n+        let envp_start = self.pos();\n         // Write argv string\n+        let argv_end = self.pos();\n         let argv_pointers = self.write_argv_strings()?;\n+        let argv_start = self.pos();",
+          "body": "Add blank lines below line 260 and line 264."
+        },
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 449,
+          "diff_hunk": "@@ -409,100 +435,27 @@ impl InitStackReader<'_> {\n     }\n \n     /// Reads argv from the process init stack\n-    pub fn argv(&self) -> Result<Vec<CString>> {\n-        let argc = self.argc()? as usize;\n-        // The reading offset in the initial stack is:\n-        // the initial stack bottom address + the size of `argc` in memory\n-        let read_offset = self.init_stack_bottom() + size_of::<usize>();\n+    pub fn argv(&self) -> Result<Vec<u8>> {\n+        let mut buffer = vec![0u8; self.argv_range.end - self.argv_range.start];\n \n-        let mut argv = Vec::with_capacity(argc);\n-        let page_base_addr = read_offset.align_down(PAGE_SIZE);\n-\n-        let vm_space = self.vmar.unwrap().vm_space();\n-        let preempt_guard = disable_preempt();\n-        let mut cursor = vm_space.cursor(\n-            &preempt_guard,\n-            &(page_base_addr..page_base_addr + PAGE_SIZE),\n+        self.process_vm.read_remote(\n+            self.argv_range.start,\n+            &mut VmWriter::from(&mut buffer[..]).to_fallible(),\n         )?;\n-        let (_, Some(VmQueriedItem::MappedRam { frame, .. })) = cursor.query()? else {\n-            return_errno_with_message!(Errno::EACCES, \"the page is not accessible\");\n-        };\n-        drop(cursor);\n-        drop(preempt_guard);\n-\n-        let mut arg_ptr_reader = frame.reader();\n-        arg_ptr_reader.skip(read_offset - page_base_addr);\n-        for _ in 0..argc {\n-            let arg = {\n-                let arg_ptr = arg_ptr_reader.read_val::<Vaddr>()?;\n-\n-                let arg_offset = arg_ptr\n-                    .checked_sub(page_base_addr)\n-                    .filter(|off| *off < PAGE_SIZE)\n-                    .ok_or_else(|| Error::with_message(Errno::EINVAL, \"argv is corrupted\"))?;\n-                let mut arg_reader = frame.reader().to_fallible();\n-                arg_reader\n-                    .skip(arg_offset)\n-                    .read_cstring_until_nul(MAX_LEN_STRING_ARG)?\n-                    .ok_or_else(|| Error::with_message(Errno::EINVAL, \"argv is corrupted\"))?\n-            };\n-            argv.push(arg);\n-        }\n \n-        Ok(argv)\n+        Ok(buffer)\n     }\n \n     /// Reads envp from the process",
+          "body": "Maybe make the doc comments of `argv`/`envp` consistent (although it's not a problem introduced by this PR).\r\n\r\nBesides, add the final period."
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 317,
+          "diff_hunk": "@@ -202,6 +214,145 @@ impl ProcessVm {\n     }\n }\n \n+impl ProcessVm {\n+    /// Reads memory from the process user space.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    pub fn read_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            reader.read_fallible(writer)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    /// Writes memory to the process user space.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    pub fn write_remote(&self, vaddr: Vaddr, reader: &mut VmReader) -> Result<usize> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            writer.write_fallible(reader)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the process user space using `op`.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    /// If any page in the range is not mapped or does not have the required page\n+    /// flags, a page fault will be handled to try to make the page accessible.\n+    fn access_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> Result<usize>\n+    where\n+        F: FnMut(UFrame, usize) -> core::result::Result<usize, (ostd::Error, usize)>,\n+    {\n+        if len == 0 {\n+            return Ok(0);\n+        }\n+\n+        let range = {\n+            let Some(end) = vaddr.checked_add(len) else {\n+                return_errno_with_message!(Errno::EINVAL, \"address overflow\");\n+            };\n+            if !is_userspace_vaddr(vaddr) || !is_userspace_vaddr(end - 1) {\n+                return_errno_with_message!(Errno::EINVAL, \"invalid user space address\");\n+            }\n+            vaddr.align_down(PAGE_SIZE)..end.align_up(PAGE_SIZE)\n+        };\n+\n+        let mut current_va = range.start;\n+        let mut bytes = 0;\n+\n+        while current_va < range.end {\n+            let mut item = self.query_page(current_va, None)?;\n+\n+            if item\n+                .as_ref()\n+                .is_none_or(|item| !item.prop().flags.contains(required_page_flags))\n+            {\n+                let vmar_guard = self.lock_root_vmar();\n+                let vmar = vmar_guard\n+                    .as_ref()\n+                    .ok_or_else(|| Error::with_message(Errno::ESRCH, \"the process has exited\"))?;\n+\n+                let page_fault_info = PageFaultInfo {\n+                    address: current_va,\n+                    required_perms: required_page_flags.into(),\n+                };\n+                if vmar.handle_page_fault(&page_fault_info).is_err() {\n+                    if bytes == 0 {\n+                        return_errno_with_message!(Errno::EIO, \"the page is not accessible\");\n+                    } else {\n+                        return Ok(bytes);\n+                    }\n+                };\n+\n+                item = self.query_page(current_va, Some(vmar_guard))?;\n+            }\n+\n+            let item = item.unwrap();\n+            debug_assert!(item.prop().flags.contains(required_page_flags));\n+\n+            match item {\n+                VmQueriedItem::MappedRam { frame, .. } => {\n+                    let skip_offset = if current_va == range.start {\n+                        vaddr - range.start\n+                    } else {\n+                        0\n+                    };\n+                    match op(frame, skip_offset) {\n+                        Ok(n) => bytes += n,\n+                        Err((err, n)) if bytes + n == 0 => return Err(Error::from(err)),",
+          "body": "```suggestion\r\n                        Err((err, 0)) if bytes == 0 => return Err(err.into()),\r\n```"
+        },
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "Conceptually, I think these `SpinLock`s can be removed. They will only be used when initializing the process memory layout and will be immutable afterwards.\r\n\r\nThis PR does not need to address this since it's out of the scope. This is just a note. Do you have any ideas?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-30T03:26:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "> initializing the process memory layout\r\n\r\nThese `SpinLock`s are used mutably when `execve`-family syscalls are invoked. `execve` needs to re-initialize the  process memory layout."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-01T00:41:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "Oh, yes! What is the behavior if someone tries to access `cmdline`/`environ` while executing `execve()` concurrently? There are possibilities where the behavior doesn't matter, but I'm not sure."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-01T00:45:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 257,
+          "diff_hunk": "@@ -202,6 +214,145 @@ impl ProcessVm {\n     }\n }\n \n+impl ProcessVm {\n+    /// Reads memory from the process user space.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    pub fn read_remote(&self, vaddr: Vaddr, writer: &mut VmWriter) -> Result<usize> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            reader.read_fallible(writer)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    /// Writes memory to the process user space.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    pub fn write_remote(&self, vaddr: Vaddr, reader: &mut VmReader) -> Result<usize> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            writer.write_fallible(reader)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the process user space using `op`.\n+    ///\n+    /// The corresponding `VmSpace` is not required be activated on the current CPU.\n+    /// If any page in the range is not mapped or does not have the required page\n+    /// flags, a page fault will be handled to try to make the page accessible.\n+    fn access_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> Result<usize>",
+          "body": "Perhaps this method should return a `core::Result::Result<usize, (Error, usize)>` to avoid misuse. For example, it seems that you forgot to check whether the return value is the expected length when implementing the `environ` and `cmdline` files?\r\n\r\nAdditionally, document the behavior."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-06T12:32:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "> What is the behavior if someone tries to access `cmdline`/`environ` while executing `execve()` concurrently?\r\n\r\nOn Asterinas, accessing `cmdline`/`environ` will takes a snapshot of the address range of `argv`, and then reads based on that snapshot. Linux seems to do the same.\r\n\r\nhttps://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L291-L307\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-08T05:22:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -202,6 +214,162 @@ impl ProcessVm {\n     }\n }\n \n+impl ProcessVm {\n+    /// Reads memory from the process user space until one of the conditions is met:\n+    /// 1. The writer has no available space.\n+    /// 2. Reading from the process user space or writing to the writer encounters some error.\n+    ///\n+    /// On success, the number of bytes read is returned;\n+    /// On error, both the error and the number of bytes read so far are returned.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    pub fn read_remote(\n+        &self,\n+        vaddr: Vaddr,\n+        writer: &mut VmWriter,\n+    ) -> core::result::Result<usize, (Error, usize)> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            reader.read_fallible(writer)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    /// Writes memory to the process user space until one of the conditions is met:\n+    /// 1. The reader has no remaining data.\n+    /// 2. Reading from the reader or writing to the process user space encounters some error.\n+    ///\n+    /// On success, the number of bytes written is returned;\n+    /// On error, both the error and the number of bytes written so far are returned.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    pub fn write_remote(\n+        &self,\n+        vaddr: Vaddr,\n+        reader: &mut VmReader,\n+    ) -> core::result::Result<usize, (Error, usize)> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            writer.write_fallible(reader)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the process user space using `op`.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    /// If any page in the range is not mapped or does not have the required page\n+    /// flags, a page fault will be handled to try to make the page accessible.\n+    fn access_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> core::result::Result<usize, (Error, usize)>\n+    where\n+        F: FnMut(UFrame, usize) -> core::result::Result<usize, (ostd::Error, usize)>,\n+    {\n+        if len == 0 {\n+            return Ok(0);\n+        }\n+\n+        let range = {\n+            let Some(end) = vaddr.checked_add(len) else {\n+                return Err((Error::with_message(Errno::EINVAL, \"address overflow\"), 0));\n+            };\n+            if !is_userspace_vaddr(vaddr) || !is_userspace_vaddr(end - 1) {\n+                return Err((\n+                    Error::with_message(Errno::EINVAL, \"invalid user space address\"),\n+                    0,\n+                ));\n+            }\n+            vaddr.align_down(PAGE_SIZE)..end.align_up(PAGE_SIZE)\n+        };\n+\n+        let mut current_va = range.start;\n+        let mut bytes = 0;\n+\n+        while current_va < range.end {\n+            let vmar_guard = self.lock_root_vmar();\n+            let vmar = vmar_guard.as_ref().ok_or_else(|| {\n+                (\n+                    Error::with_message(Errno::ESRCH, \"the process has exited\"),\n+                    bytes,\n+                )",
+          "body": "This is a bit ugly. Maybe add some helper methods?\r\n```rust\r\n    let range = check_userspace_page_range(vaddr_len).map_err(|err| (err, 0))?;\r\n\r\n    let mut current_va = range.start;\r\n    let mut bytes = 0;\r\n\r\n    while current_va < range.end {\r\n        let frame = self\r\n            .query_page_with_required_flags(required_page_flags)\r\n            .map_err(|err| (err, bytes))?;\r\n\r\n        let skip_offset = if current_va == range.start {\r\n            vaddr - range.start\r\n        } else {\r\n            0\r\n        };\r\n        match op(frame, skip_offset) {\r\n            Ok(n) => bytes += n,\r\n            Err((err, n)) => return Err((err.into(), bytes + n)),\r\n        }\r\n\r\n        current_va += PAGE_SIZE;\r\n    }\r\n```"
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 248,
+          "diff_hunk": "@@ -202,6 +214,162 @@ impl ProcessVm {\n     }\n }\n \n+impl ProcessVm {\n+    /// Reads memory from the process user space until one of the conditions is met:\n+    /// 1. The writer has no available space.\n+    /// 2. Reading from the process user space or writing to the writer encounters some error.\n+    ///\n+    /// On success, the number of bytes read is returned;\n+    /// On error, both the error and the number of bytes read so far are returned.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    pub fn read_remote(\n+        &self,\n+        vaddr: Vaddr,\n+        writer: &mut VmWriter,\n+    ) -> core::result::Result<usize, (Error, usize)> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            reader.read_fallible(writer)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    /// Writes memory to the process user space until one of the conditions is met:\n+    /// 1. The reader has no remaining data.\n+    /// 2. Reading from the reader or writing to the process user space encounters some error.",
+          "body": "The first sentence in the Rust doc comments is rendered as a summary line. It needs to shorter. Move the concrete conditions to a separate paragraph."
+        },
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 419,
+          "diff_hunk": "@@ -377,132 +399,65 @@ fn generate_random_for_aux_vec() -> [u8; 16] {\n /// A reader to parse the content of an `InitStack`.\n pub struct InitStackReader<'a> {\n     base: Vaddr,\n-    vmar: ProcessVmarGuard<'a>,\n+    process_vm: &'a ProcessVm,\n     /// The mapping address of the `InitStack`.\n     map_addr: usize,\n+    argv_range: Range<Vaddr>,\n+    envp_range: Range<Vaddr>,\n }\n \n impl InitStackReader<'_> {\n-    /// Reads argc from the process init stack\n+    /// Reads argc from the process init stack.\n     pub fn argc(&self) -> Result<u64> {\n-        let stack_base = self.init_stack_bottom();\n-        let page_base_addr = stack_base.align_down(PAGE_SIZE);\n-\n-        let vm_space = self.vmar.unwrap().vm_space();\n-        let preempt_guard = disable_preempt();\n-        let mut cursor = vm_space.cursor(\n-            &preempt_guard,\n-            &(page_base_addr..page_base_addr + PAGE_SIZE),\n-        )?;\n-        let (_, Some(VmQueriedItem::MappedRam { frame, .. })) = cursor.query()? else {\n-            return_errno_with_message!(Errno::EACCES, \"the page is not accessible\");\n-        };\n-        drop(cursor);\n-        drop(preempt_guard);\n+        let mut buffer = [0u8; 8];\n+\n+        match self.process_vm.read_remote(\n+            self.init_stack_bottom(),\n+            &mut VmWriter::from(&mut buffer[..]).to_fallible(),\n+        ) {\n+            Ok(bytes) if bytes == buffer.len() => {}\n+            Ok(_) => return_errno_with_message!(Errno::EIO, \"Failed to read full argc\"),",
+          "body": "- This is `Err(_)` case. Use `?` operator directly.\r\n- Besides, `Errno::EIO` seems to be repeated too many times in various files. Let's fix the error inside the `access_remote` implementation.\r\n- And please start the error message with lower case letters, e.g., \"the page is not accessible\"."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mem.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,51 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{mkmod, Inode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref), mkmod!(u+rw))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>",
+          "body": "So this needs to be updated to a link like https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/cpuinfo.c#L25"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mem.rs",
+          "line": 45,
+          "diff_hunk": "@@ -0,0 +1,51 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{mkmod, Inode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref), mkmod!(u+rw))\n+            .parent(parent)\n+            // Reference: <https://github.com/torvalds/linux/blob/0ff41df1cb268fc69e703a08a57ee14ae967d0ca/fs/proc/base.c#L3341>\n+            .build()\n+            .unwrap()\n+    }\n+}\n+\n+impl FileOps for MemFileOps {\n+    fn data(&self) -> Result<Vec<u8>> {\n+        unreachable!()\n+    }\n+\n+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        match self.0.vm().read_remote(offset, writer) {\n+            Ok(bytes) => Ok(bytes),\n+            Err((err, 0)) if err.error() == Errno::EACCES => {\n+                return_errno_with_message!(Errno::EIO, \"user space not accessible\");\n+            }\n+            Err((err, 0)) => Err(err),\n+            Err((_, bytes)) => Ok(bytes),\n+        }\n+    }\n+\n+    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {\n+        match self.0.vm().write_remote(offset, reader) {\n+            Ok(bytes) => Ok(bytes),\n+            Err((err, 0)) if err.error() == Errno::EACCES => {\n+                return_errno_with_message!(Errno::EIO, \"user space not accessible\");",
+          "body": "This should be avoided by moving the error code fix to `access_remote`."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/cmdline.rs",
+          "line": 33,
+          "diff_hunk": "@@ -24,18 +24,10 @@ impl CmdlineFileOps {\n \n impl FileOps for CmdlineFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let cmdline_output = if self.0.status().is_zombie() {\n-            // Returns 0 characters for zombie process.\n-            Vec::new()\n-        } else {\n-            let Ok(argv_cstrs) = self.0.init_stack_reader().argv() else {\n-                return Ok(Vec::new());\n-            };\n-            argv_cstrs\n-                .into_iter()\n-                .flat_map(|c_str| c_str.into_bytes_with_nul().into_iter())\n-                .collect()\n-        };\n-        Ok(cmdline_output)\n+        Ok(self\n+            .0\n+            .init_stack_reader()\n+            .argv()\n+            .unwrap_or_else(|_| Vec::new()))",
+          "body": "I think having some comments here will help.\r\n```rust\r\n    // According to Linux behavior, return an empty string if an error occurs (which is likely\r\n    // because the process is a zombie process).\r\n```\r\n\r\nSame to `EnvironFileOps`."
+        },
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "Strictly speaking, our implementation may leak sensitive information when executing a SUID binary if we can trigger a race condition. However, this problem may not occur in the Linux implementation because it shares all MM arguments, including the positions of the command line, environment variables, the stack, and the heap, with `CLONE_VM`.\r\n\r\nIn other words, these arguments should belong to `Arc<Vmar>` rather than` ProcessVM`. The `execve()` system call creates a new `Arc<Vmar>` with new arguments. Therefore, race conditions will not expose sensitive information incorrectly in the new VMAR with outdated arguments in the old VMAR.\r\n\r\nI doubt this PR can do much because it's an unrelated existing problem, as I mentioned earlier in https://github.com/asterinas/asterinas/pull/1999#issuecomment-2785010961."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-12T10:31:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "> In other words, these arguments should belong to `Arc<Vmar>` rather than` ProcessVM`.\r\n\r\n> it's an unrelated existing problem, as I mentioned earlier in [#1999 (comment)](https://github.com/asterinas/asterinas/pull/1999#issuecomment-2785010961).\r\n\r\nAgree. Seems it is better to keep these `SpinLock`s still in `InitStack`, and move the entire `InitStack` struct into `Vmar`."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-13T02:37:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "> Seems it is better to keep these SpinLocks still in InitStack, and move the entire InitStack struct into Vmar.\r\n\r\nQuick question: will this PR move `InitStack` from `ProcessVm` to `Arc<Vmar>`? While working on #2459, I’ve already addressed the CLONE_FILES and CLONE_SIGHAND semantics around execve, since the current behavior is incorrect. The CLONE_VM handling across execve is also wrong; as noted in https://github.com/asterinas/asterinas/pull/1999#issuecomment-2785010961, both the heap and init_stack should be shared when cloning with CLONE_VM and unshared on execve. If this PR is going to touch that code path, I’ll leave `ProcessVm` unchanged in #2459 to avoid conflicts."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-13T02:45:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "> will this PR move `InitStack` from `ProcessVm` to `Arc<Vmar>`?\r\n\r\nI don't want to move `InitStack` into `Vmar` in this PR, since that is a separate issue."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-13T02:48:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/init_stack/mod.rs",
+          "line": 114,
+          "diff_hunk": "@@ -110,6 +113,8 @@ pub struct InitStack {\n     /// After initialized, `pos` points to the user stack pointer(rsp)\n     /// of the process.\n     pos: Arc<AtomicUsize>,\n+    argv_range: SpinLock<Range<Vaddr>>,\n+    envp_range: SpinLock<Range<Vaddr>>,",
+          "body": "> I don't want to move InitStack into Vmar in this PR, since that is a separate issue.\r\n\r\nOk, then I will deal with this issue in #2459."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-13T07:45:53Z",
+      "body": "Thanks for addressing the comments! I only notice some style issues now.",
+      "comments": [
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 269,
+          "diff_hunk": "@@ -202,6 +215,154 @@ impl ProcessVm {\n     }\n }\n \n+impl ProcessVm {\n+    /// Reads memory from the process user space.\n+    ///\n+    /// This method reads until one of the conditions is met:\n+    /// 1. The writer has no available space.\n+    /// 2. Reading from the process user space or writing to the writer encounters some error.\n+    ///\n+    /// On success, the number of bytes read is returned;\n+    /// On error, both the error and the number of bytes read so far are returned.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    pub fn read_remote(\n+        &self,\n+        vaddr: Vaddr,\n+        writer: &mut VmWriter,\n+    ) -> core::result::Result<usize, (Error, usize)> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            reader.read_fallible(writer)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    /// Writes memory to the process user space.\n+    ///\n+    /// This method writes until one of the conditions is met:\n+    /// 1. The reader has no remaining data.\n+    /// 2. Reading from the reader or writing to the process user space encounters some error.\n+    ///\n+    /// On success, the number of bytes written is returned;\n+    /// On error, both the error and the number of bytes written so far are returned.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    pub fn write_remote(\n+        &self,\n+        vaddr: Vaddr,\n+        reader: &mut VmReader,\n+    ) -> core::result::Result<usize, (Error, usize)> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            writer.write_fallible(reader)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the process user space using `op`.",
+          "body": "```suggestion\r\n    /// Accesses memory at `vaddr..vaddr+len` within the process user space using `op`.\r\n```"
+        },
+        {
+          "path": "kernel/src/process/process_vm/mod.rs",
+          "line": 354,
+          "diff_hunk": "@@ -202,6 +215,154 @@ impl ProcessVm {\n     }\n }\n \n+impl ProcessVm {\n+    /// Reads memory from the process user space.\n+    ///\n+    /// This method reads until one of the conditions is met:\n+    /// 1. The writer has no available space.\n+    /// 2. Reading from the process user space or writing to the writer encounters some error.\n+    ///\n+    /// On success, the number of bytes read is returned;\n+    /// On error, both the error and the number of bytes read so far are returned.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    pub fn read_remote(\n+        &self,\n+        vaddr: Vaddr,\n+        writer: &mut VmWriter,\n+    ) -> core::result::Result<usize, (Error, usize)> {\n+        let len = writer.avail();\n+        let read = |frame: UFrame, skip_offset: usize| {\n+            let mut reader = frame.reader();\n+            reader.skip(skip_offset);\n+            reader.read_fallible(writer)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::R, read)\n+    }\n+\n+    /// Writes memory to the process user space.\n+    ///\n+    /// This method writes until one of the conditions is met:\n+    /// 1. The reader has no remaining data.\n+    /// 2. Reading from the reader or writing to the process user space encounters some error.\n+    ///\n+    /// On success, the number of bytes written is returned;\n+    /// On error, both the error and the number of bytes written so far are returned.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    pub fn write_remote(\n+        &self,\n+        vaddr: Vaddr,\n+        reader: &mut VmReader,\n+    ) -> core::result::Result<usize, (Error, usize)> {\n+        let len = reader.remain();\n+        let write = |frame: UFrame, skip_offset: usize| {\n+            let mut writer = frame.writer();\n+            writer.skip(skip_offset);\n+            writer.write_fallible(reader)\n+        };\n+\n+        self.access_remote(vaddr, len, PageFlags::W, write)\n+    }\n+\n+    /// Access memory at `vaddr..vaddr+len` within the process user space using `op`.\n+    ///\n+    /// The `VmSpace` of the process is not required be activated on the current CPU.\n+    /// If any page in the range is not mapped or does not have the required page\n+    /// flags, a page fault will be handled to try to make the page accessible.\n+    fn access_remote<F>(\n+        &self,\n+        vaddr: Vaddr,\n+        len: usize,\n+        required_page_flags: PageFlags,\n+        mut op: F,\n+    ) -> core::result::Result<usize, (Error, usize)>\n+    where\n+        F: FnMut(UFrame, usize) -> core::result::Result<usize, (ostd::Error, usize)>,\n+    {\n+        if len == 0 {\n+            return Ok(0);\n+        }\n+\n+        let range = check_userspace_page_range(vaddr, len).map_err(|err| (err, 0))?;\n+\n+        let mut current_va = range.start;\n+        let mut bytes = 0;\n+\n+        while current_va < range.end {\n+            let frame = self\n+                .query_frame_with_required_flags(current_va, required_page_flags)\n+                .map_err(|err| (err, bytes))?;\n+\n+            let skip_offset = if current_va == range.start {\n+                vaddr - range.start\n+            } else {\n+                0\n+            };\n+            match op(frame, skip_offset) {\n+                Ok(n) => bytes += n,\n+                Err((err, n)) => return Err((err.into(), bytes + n)),\n+            }\n+\n+            current_va += PAGE_SIZE;\n+        }\n+\n+        Ok(bytes)\n+    }\n+\n+    fn query_frame_with_required_flags(\n+        &self,\n+        vaddr: Vaddr,\n+        required_page_flags: PageFlags,\n+    ) -> Result<UFrame> {\n+        let vmar_guard = self.lock_root_vmar();\n+        let Some(vmar) = vmar_guard.as_ref() else {\n+            return_errno_with_message!(Errno::ESRCH, \"the process has exited\");\n+        };\n+\n+        let mut item = self.query_page(vaddr, vmar)?;\n+\n+        if item\n+            .as_ref()\n+            .is_none_or(|item| !item.prop().flags.contains(required_page_flags))\n+        {\n+            let page_fault_info = PageFaultInfo {\n+                address: vaddr,\n+                required_perms: required_page_flags.into(),\n+            };\n+            vmar.handle_page_fault(&page_fault_info)\n+                .map_err(|_| Error::with_message(Errno::EIO, \"the page is not accessible\"))?;\n+\n+            item = self.query_page(vaddr, vmar)?;\n+        }\n+\n+        let item = item.unwrap();\n+        debug_assert!(item.prop().flags.contains(required_page_flags));\n+\n+        match item {\n+            VmQueriedItem::MappedRam { frame, .. } => Ok(frame),\n+            VmQueriedItem::MappedIoMem { .. } => {\n+                return_errno_with_message!(\n+                    Errno::EOPNOTSUPP,\n+                    \"accessing remote MMIO memory is not supported currently\"\n+                );\n+            }\n+        }\n+    }\n+\n+    fn query_page(&self, vaddr: Vaddr, vmar: &Vmar<Full>) -> Result<Option<VmQueriedItem>> {",
+          "body": "> query_frame_with_required_flags\r\n> query_page\r\n\r\nQuery frame or page?"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/cmdline.rs",
+          "line": 28,
+          "diff_hunk": "@@ -24,18 +24,12 @@ impl CmdlineFileOps {\n \n impl FileOps for CmdlineFileOps {\n     fn data(&self) -> Result<Vec<u8>> {\n-        let cmdline_output = if self.0.status().is_zombie() {\n-            // Returns 0 characters for zombie process.\n-            Vec::new()\n-        } else {\n-            let Ok(argv_cstrs) = self.0.init_stack_reader().argv() else {\n-                return Ok(Vec::new());\n-            };\n-            argv_cstrs\n-                .into_iter()\n-                .flat_map(|c_str| c_str.into_bytes_with_nul().into_iter())\n-                .collect()\n-        };\n-        Ok(cmdline_output)\n+        // According to Linux behavior, return an empty string if an error occurs\n+        // (which is likely because the process is a zombie process).",
+          "body": "Shouldn't this comment be moved near to `unwrap_or_else`?"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mem.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,45 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{mkmod, Inode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.\n+pub struct MemFileOps(Arc<Process>);\n+\n+impl MemFileOps {\n+    pub fn new_inode(process_ref: Arc<Process>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {\n+        ProcFileBuilder::new(Self(process_ref), mkmod!(u+rw))\n+            .parent(parent)\n+            // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3347>",
+          "body": "Shouldn't this comment be moved above `mkmod!`?"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/mem.rs",
+          "line": 12,
+          "diff_hunk": "@@ -0,0 +1,45 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    fs::{\n+        procfs::template::{FileOps, ProcFileBuilder},\n+        utils::{mkmod, Inode},\n+    },\n+    prelude::*,\n+    Process,\n+};\n+\n+/// Represents the inode at either `/proc/[pid]/mem` or `/proc/[pid]/task/[tid]/mem`.",
+          "body": "Please use a consistent style:\r\nhttps://github.com/asterinas/asterinas/blob/7b212a6a258a814ccf82b9d80ae93bbdd261ba5c/kernel/src/fs/procfs/pid/task/exe.rs#L12-L13"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-14T11:18:46Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-15T06:04:56Z",
+      "body": "LGTM! Thanks for your contribution.",
+      "comments": []
+    }
+  ]
+}

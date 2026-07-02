@@ -1,0 +1,133 @@
+{
+  "number": 3114,
+  "title": "Implement BLKSSZGET ioctl",
+  "url": "https://github.com/asterinas/asterinas/pull/3114",
+  "author": "Fischer0522",
+  "state": "MERGED",
+  "created_at": "2026-04-10T03:43:43Z",
+  "merged_at": "2026-06-13T09:28:55Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-10T03:46:11Z",
+      "body": "## Pull request overview\n\nAdds Linux-compatible `BLKSSZGET` ioctl support for block devices (needed by parts of `xfstests`), implemented similarly to the existing `BLKGETSIZE64` handler and documented in the compatibility coverage.\n\n**Changes:**\n- Define `BLKSSZGET` ioctl and handle it in the block device `ioctl()` implementation by writing `SECTOR_SIZE` to the user pointer.\n- Add a TODO noting future per-device logical block size support (Linux-like behavior).\n- Update the ioctl compatibility coverage doc to include `BLKSSZGET`.\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated no comments.\n\n| File | Description |\n| ---- | ----------- |\n| `kernel/src/device/registry/block.rs` | Adds `BLKSSZGET` ioctl definition and implements its handling for block devices. |\n| `book/src/kernel/linux-compatibility/syscall-flag-coverage/file-descriptor-and-io-control/ioctl.scml` | Documents `BLKSSZGET` as supported for block-device ioctl coverage. |\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-15T11:11:39Z",
+      "body": "It is kind of weird to see such a long review for such a short PR...",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 56,
+          "diff_hunk": "@@ -48,10 +49,11 @@ pub(super) fn init_in_first_process(path_resolver: &PathResolver) -> Result<()>\n }\n \n mod ioctl_defs {\n-    use crate::util::ioctl::{OutData, ioc};\n+    use crate::util::ioctl::{NoData, OutData, ioc};\n \n     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h>\n     pub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);\n+    pub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x1268, NoData);",
+          "body": "**Prefer the modern `ioc!` form**: `BLKSSZGET` is defined in Linux's `fs.h` as [`_IO(0x12, 104)`](https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h#L272):\n\n```c\n#define BLKSSZGET  _IO(0x12,104)/* get block device sector size */\n```\n\nSo we should also define it in the modern ioctl encoding:\n\n```rust\npub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);\n```\n\nBesides matching the neighbouring entry, this is easier for a reader to verify against the C definition without having to reconstruct `0x1268 = (0x12 << 8) | 104` in their head.\n\n**Document the \"`_IO` but actually writes data\" Linux quirk**:\n\n```rust\n/// Gets the sector size of the underlying block device.\n///\n/// # Linux quirk\n///\n/// Linux defines this number as follows:\n///\n/// ```c\n/// #define BLKSSZGET  _IO(0x12,104)/* get block device sector size */\n/// ```\n///\n/// The data direction and size bits of this number DO NOT reflect \n/// the real behaviors of this ioctl.\n///\n/// To conform with Linux's encoding, our definition uses `NoData`,\n/// but in principle it should have been `OutData<i32>`.\npub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);\n```"
+        },
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 150,
+          "diff_hunk": "@@ -139,6 +141,16 @@ impl FileIo for OpenBlockFile {\n         use ioctl_defs::*;\n \n         dispatch_ioctl!(match raw_ioctl {\n+            _cmd @ BlkGetSectorSize => {\n+                // TODO: Query the per-device logical block size from block device\n+                // metadata instead of using the hardcoded `SECTOR_SIZE`.\n+                // BLKSSZGET is encoded as `_IO` (no data) in Linux, but actually writes\n+                // an `int` to the user pointer. We use `NoData` to match the encoding and\n+                // write manually.\n+                let sector_size = SECTOR_SIZE as i32;",
+          "body": "**Returning 512 breaks O_DIRECT on ext2 and thus the xfstests motivation**: `BLKSSZGET` is the value userspace (xfstests, LTP `preadv03`/`pwritev03`, `tst_device.c`) uses to compute O_DIRECT alignment. Asterinas's ext2 hardcodes a 4 KiB filesystem block and `Ext2Inode::read_direct_at` / `write_direct_at` reject any non-block-aligned offset/length with `EINVAL` (`kernel/src/fs/fs_impls/ext2/inode.rs:718-725`). Concretely, the typical xfstests pattern is:\n\n```c\nint lbs;\nioctl(dev_fd, BLKSSZGET, &lbs);          // -> 512 with this PR\nposix_memalign(&buf, lbs, lbs);          // 512-aligned buffer\npread(file_fd, buf, lbs, 0);             // with O_DIRECT: EINVAL from ext2\n```\n\nSo every O_DIRECT test will fail at the first `pread`/`pwrite`, and the ioctl — although correctly plumbed — does not unblock xfstests as claimed in the PR description.\n\nThe cleanest fix is to make `BLKSSZGET` return the larger of the device's hardware sector size and the effective minimum I/O granularity the kernel actually enforces on top of it. Since ext2 mandates 4 KiB, returning `max(SECTOR_SIZE, 4096) = 4096` (or, equivalently, `BLOCK_SIZE`) matches what userspace must actually align to. This mirrors what Linux's block layer does via `queue_logical_block_size()` when a filesystem or stacking driver raises the effective LBS.\n\nThree options worth weighing:\n1. **Hardcode 4 KiB here** with a comment pointing at the ext2 alignment requirement. Fast, unblocks xfstests, but a lie about the underlying virtio-blk device.\n2. **Query the block device's logical block size** (already TODO'd) and independently raise it to `BLOCK_SIZE` when the device is consumed by ext2. This is the direction Linux takes.\n3. **Relax `read_direct_at` / `write_direct_at`** to accept `SECTOR_SIZE`-aligned I/O and do the internal block-level fan-out. This preserves the honest semantics of `BLKSSZGET` but is a larger change.\n\nWhichever path is chosen, shipping 512 today makes the ioctl actively misleading for its stated consumer; a follow-up that just adds the `max(SECTOR_SIZE, BLOCK_SIZE)` clamp here would be enough to make the xfstests claim true."
+        },
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 56,
+          "diff_hunk": "@@ -48,10 +49,11 @@ pub(super) fn init_in_first_process(path_resolver: &PathResolver) -> Result<()>\n }\n \n mod ioctl_defs {\n-    use crate::util::ioctl::{OutData, ioc};\n+    use crate::util::ioctl::{NoData, OutData, ioc};\n \n     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h>\n     pub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);\n+    pub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x1268, NoData);",
+          "body": "**Add doc comments to both aliases and contrast them with `st_blksize`**: `BLKGETSIZE64` and `BLKSSZGET` have deceptively similar names — both are \"get something size\" on a block device — and on top of that there is a *third* nearby concept, `struct stat::st_blksize`, which is yet another \"block size\" that userspace regularly consults. Readers of this file have no quick way to tell them apart. Crucially, had the \"return value is the O_DIRECT alignment granularity\" property been written down for `BLKSSZGET`, the ext2-alignment bug flagged in the previous comment would likely have been caught at implementation time rather than at review — proper semantics documentation is load-bearing here, not decoration.\n\nA concrete suggestion:\n\n```rust\n/// `BLKGETSIZE64` — total size of the block device in bytes.\n///\n/// The reported value is the raw capacity of the underlying device, independent of\n/// any filesystem mounted on top of it or of the partition table. It is the value\n/// that tools such as `blockdev --getsize64` or `lsblk -b` report.\n///\n/// Do not confuse with `struct stat::st_size` on a block device node, which, in\n/// Linux, also reports the total device size — the two happen to agree for a whole\n/// disk, but `BLKGETSIZE64` is the canonical query and is the one userspace uses\n/// on partitions and loop devices.\npub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);\n\n/// `BLKSSZGET` — logical block (sector) size of the block device, in bytes.\n///\n/// This is the smallest unit of I/O the device can address, and — importantly —\n/// it is the **minimum alignment required for O_DIRECT I/O** on files backed by\n/// this device (both buffer address and offset must be a multiple of this value).\n/// Benchmarks and filesystem tests (e.g. `xfstests`, LTP `preadv03`/`pwritev03`)\n/// rely on this ioctl to size O_DIRECT buffers. If the effective alignment\n/// enforced by the filesystem layered on top (e.g. ext2's 4 KiB block) is larger\n/// than the hardware sector, this ioctl must return that larger value — otherwise\n/// user programs will align correctly for the device but still hit `EINVAL` at\n/// the filesystem.\n///\n/// Do not confuse with `struct stat::st_blksize`, reported by `fstat(2)`. The two\n/// are related but distinct:\n///\n/// - `BLKSSZGET` is a *correctness* query: the device-layer minimum I/O granularity.\n///   Violating it causes O_DIRECT and raw block-device I/O to fail with `EINVAL`.\n/// - `st_blksize` is a *performance* hint: the \"preferred\" I/O block size for\n///   buffered reads/writes. Violating it is slower but not an error.\n///\n/// For a raw block device, `st_blksize` is typically set to `BLKSSZGET`'s value\n/// (or a small multiple thereof); for a regular file, it is the filesystem's\n/// I/O block size.\npub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);\n```\n\nWriting these down makes the `BLKGETSIZE64` / `BLKSSZGET` / `st_blksize` distinction impossible to miss, and — per the previous comment — pins down the \"must match the effective O_DIRECT alignment\" contract that the current implementation violates."
+        },
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "**Wire in LTP tests that query `BLKSSZGET` before issuing O_DIRECT**: The ext2-alignment bug flagged above would have been caught by any test that actually uses the returned value to align a subsequent direct I/O. LTP already has two such tests that follow exactly this pattern and would exercise the contract end-to-end:\n\n- [`testcases/kernel/syscalls/preadv/preadv03.c`](https://github.com/linux-test-project/ltp/blob/master/testcases/kernel/syscalls/preadv/preadv03.c) — opens a block device, calls `SAFE_IOCTL(dev_fd, BLKSSZGET, &ret)`, then issues `O_DIRECT` `preadv` at that alignment and asserts success.\n- [`testcases/kernel/syscalls/pwritev/pwritev03.c`](https://github.com/linux-test-project/ltp/blob/master/testcases/kernel/syscalls/pwritev/pwritev03.c) — the symmetric case for `pwritev`.\n\nWith the PR's current 512-byte return, both tests would fail on ext2-backed block devices (the `preadv`/`pwritev` calls return `EINVAL` from the 4 KiB alignment check). With the fix suggested in the comment above (`max(SECTOR_SIZE, BLOCK_SIZE)`), they would pass. So these are near-perfect regression tests for the behaviour this PR is trying to deliver.\n\nConcrete suggestion:\n\n1. Add an LTP runner entry (or a small curated subset) to the test harness — something like `test/src/apps/ltp/preadv03.rs` / a Makefile line under `test/syscall/`, mirroring how existing LTP binaries are pulled in (grep the tree for `ltp` / `linux-test-project` to see the current plumbing).\n2. At minimum, include `preadv03` and `pwritev03`; `ioctl_loop05` is a useful stretch goal but depends on loop-device support.\n\nIf full LTP integration is out of scope for this PR, a minimal C program mirroring `preadv03`'s flow (`open` → `BLKSSZGET` → `posix_memalign` → `O_DIRECT pread`) placed under `test/` would already catch the bug; point the follow-up at pulling in LTP proper later."
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-28T03:57:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "I tried to enable related test cases (`preadv03.c`, `pwritev03.c`). But these cases failed because currently the block device doesn't support `lseek`, and this situation is mentioned in #3212.\r\nThe error msg is :\r\n```\r\nmkfs.ext2: lseek(0, 2): Invalid argument\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T02:51:22Z",
+      "body": "The PR looks mostly good. Just two minor issues.",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 74,
+          "diff_hunk": "@@ -65,10 +66,15 @@ pub(super) fn init_in_first_process(path_resolver: &PathResolver) -> Result<()>\n }\n \n mod ioctl_defs {\n-    use crate::util::ioctl::{OutData, ioc};\n+    use crate::util::ioctl::{NoData, OutData, ioc};\n \n     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h>\n+\n+    /// Returns the device size in bytes (`BLKGETSIZE64`).\n     pub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);",
+          "body": "Remove from the comment `BLKGETSIZE64`, which is a piece of redundant info as it already appears in `ioc!(BLKGETSIZE64, ...)`."
+        },
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 89,
+          "diff_hunk": "@@ -65,10 +66,15 @@ pub(super) fn init_in_first_process(path_resolver: &PathResolver) -> Result<()>\n }\n \n mod ioctl_defs {\n-    use crate::util::ioctl::{OutData, ioc};\n+    use crate::util::ioctl::{NoData, OutData, ioc};\n \n     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h>\n+\n+    /// Returns the device size in bytes (`BLKGETSIZE64`).\n     pub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);\n+\n+    /// Returns the logical sector size of the block device (`BLKSSZGET`).\n+    pub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);",
+          "body": "I suggest persisting the following knowledge into our code as a doc comment:\n\n```rust\n/// Returns the logical sector size of the block device\n///\n/// This is the smallest unit of I/O the device can address, and — importantly —\n/// it is the **minimum alignment required for O_DIRECT I/O** on files backed by\n/// this device (both buffer address and offset must be a multiple of this value).\n/// Benchmarks and filesystem tests (e.g. `xfstests`, LTP `preadv03`/`pwritev03`)\n/// rely on this ioctl to size O_DIRECT buffers. If the effective alignment\n/// enforced by the filesystem layered on top (e.g. ext2's 4 KiB block) is larger\n/// than the hardware sector, this ioctl must return that larger value — otherwise\n/// user programs will align correctly for the device but still hit `EINVAL` at\n/// the filesystem.\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T02:53:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "Ok. Thanks for trying."
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T04:28:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 89,
+          "diff_hunk": "@@ -65,10 +66,15 @@ pub(super) fn init_in_first_process(path_resolver: &PathResolver) -> Result<()>\n }\n \n mod ioctl_defs {\n-    use crate::util::ioctl::{OutData, ioc};\n+    use crate::util::ioctl::{NoData, OutData, ioc};\n \n     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h>\n+\n+    /// Returns the device size in bytes (`BLKGETSIZE64`).\n     pub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);\n+\n+    /// Returns the logical sector size of the block device (`BLKSSZGET`).\n+    pub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);",
+          "body": "Done."
+        }
+      ]
+    },
+    {
+      "reviewer": "Fischer0522",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T04:28:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 74,
+          "diff_hunk": "@@ -65,10 +66,15 @@ pub(super) fn init_in_first_process(path_resolver: &PathResolver) -> Result<()>\n }\n \n mod ioctl_defs {\n-    use crate::util::ioctl::{OutData, ioc};\n+    use crate::util::ioctl::{NoData, OutData, ioc};\n \n     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h>\n+\n+    /// Returns the device size in bytes (`BLKGETSIZE64`).\n     pub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);",
+          "body": "Done."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-13T09:28:46Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,132 @@
+{
+  "number": 2342,
+  "title": "Optimize the usage of `FsResolver` during initialization",
+  "url": "https://github.com/asterinas/asterinas/pull/2342",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-08-16T03:30:32Z",
+  "merged_at": "2025-08-26T06:36:59Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-20T11:46:24Z",
+      "body": "I am using this PR as an opportunity to rethink the way that our kernel initialization logic is organized and done. As evidenced by the number of comments below, it is clear that this PR touches a topic that is more complex than it first appears. I suggest extracting the first commit in a separate PR so that this PR can focus on kernel initialization refactoring.\r\n\r\nTo summarize, I find that individual subsystem or module may need to do some initialization work in one or more of the three contexts: the bootstrap context, the task context, and the process context. So I propose the following approach to kernel initialization.\r\n\r\nEach module may have one or more of these initialization hooks.\r\n\r\n```rust\r\n// file: src/kernel/some_module/mod.rs\r\n\r\npub(super) fn init() { ... }\r\n\r\npub(super) fn init_within_task_ctx() { ... }\r\n\r\npub(super) fn init_within_process_ctx() { ... }\r\n```\r\n\r\nThe initialization hooks of all modules will be invoked recursively at the earliest, appropriate moment during the kernel initialization:\r\n* `init` hooks are invoked during the so-called bootstrap context, which is right after OSTD hands over the control to the kernel, when the code cannot block.\r\n* `init_within_task_ctx` hooks are invoked in the first kernel task (i.e., the \"idle\" task).\r\n* `init_within_process_ctx` hooks are invoked in the first process (i.e., the \"init\" process), right before entering the user space for the first time.\r\n",
+      "comments": [
+        {
+          "path": "kernel/src/vdso.rs",
+          "line": 226,
+          "diff_hunk": "@@ -222,16 +221,14 @@ impl Vdso {\n             // Write VDSO data to VDSO VMO.\n             vdso_vmo.write_bytes(0x80, vdso_data.as_bytes()).unwrap();\n \n-            let vdso_lib_vmo = {\n-                let vdso_path = FsPath::new(AT_FDCWD, \"/lib/x86_64-linux-gnu/vdso64.so\").unwrap();\n-                let fs_resolver = FsResolver::new();\n-                let vdso_lib = fs_resolver.lookup(&vdso_path).unwrap();\n-                vdso_lib.inode().page_cache().unwrap()\n-            };\n-            let mut vdso_text = Box::new([0u8; PAGE_SIZE]);\n-            vdso_lib_vmo.read_bytes(0, &mut *vdso_text).unwrap();\n+            // TODO: This is a temporary workaround. We should use the self-compiled VDSO library\n+            // and store it directly in the kernel in the future.\n+            let vdso_context = include_bytes!(env!(\"VDSO_LIBRARY_PATH\"));",
+          "body": "I suggest renaming it to `vdso_lib` to be consistent with the subsequent comment of `// Write VDSO library to VDSO VMO.`\r\n\r\nAlso, introducing a build dependency from the environment is a big deal. It should not be buried inside a function. Make it a static variable to enhance its visibility and significance.\r\n\r\n```rust\r\n// TODO: ...\r\nstatic VDSO_LIB: &'static [u8] = include_bytes!(env!(\"VDSO_LIBRARY_PATH\")); \r\n\r\nimpl Vdso {\r\n    fn new() -> Self {\r\n         ...\r\n\r\n         vdso_vmo\r\n                .write_bytes(0x4000, &VDSO_LIB[..PAGE_SIZE])\r\n                .unwrap();        \r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/vdso.rs",
+          "line": 225,
+          "diff_hunk": "@@ -222,16 +221,14 @@ impl Vdso {\n             // Write VDSO data to VDSO VMO.\n             vdso_vmo.write_bytes(0x80, vdso_data.as_bytes()).unwrap();\n \n-            let vdso_lib_vmo = {\n-                let vdso_path = FsPath::new(AT_FDCWD, \"/lib/x86_64-linux-gnu/vdso64.so\").unwrap();\n-                let fs_resolver = FsResolver::new();\n-                let vdso_lib = fs_resolver.lookup(&vdso_path).unwrap();\n-                vdso_lib.inode().page_cache().unwrap()\n-            };\n-            let mut vdso_text = Box::new([0u8; PAGE_SIZE]);\n-            vdso_lib_vmo.read_bytes(0, &mut *vdso_text).unwrap();\n+            // TODO: This is a temporary workaround. We should use the self-compiled VDSO library\n+            // and store it directly in the kernel in the future.",
+          "body": "The comment is kind of confusing. I rewrite it to improve clarity.\r\n\r\n```rust\r\n// TODO: Remove this dependency of a Linux's prebuilt VDSO library.\r\n// Asterinas can implement VDSO library independently.\r\n// As long as our VDSO provides the same symbols as Linux does,\r\n// the libc will work just fine.\r\n```"
+        },
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 78,
+          "diff_hunk": "@@ -73,6 +73,7 @@ pub mod syscall;\n pub mod thread;\n pub mod time;\n mod util;\n+#[cfg(target_arch = \"x86_64\")]\n pub(crate) mod vdso;",
+          "body": "```rust\r\n// TODO: Add VDSO support for more CPU architectures\r\n#[cfg(target_arch = \"x86_64\")]\r\npub(crate) mod vdso;\r\n```"
+        },
+        {
+          "path": "Makefile",
+          "line": 116,
+          "diff_hunk": "@@ -111,6 +112,10 @@ else ifeq ($(OSDK_TARGET_ARCH), loongarch64)\n SCHEME = loongarch\n endif\n \n+ifeq ($(OSDK_TARGET_ARCH), x86_64)\n+VDSO_LIBRARY_PATH = $(realpath test/build/initramfs/lib/x86_64-linux-gnu/vdso64.so)",
+          "body": "Now that `vdso64.so` is no longer loaded at run time, this file should be completely removed from the initramfs.\r\n\r\nWe should treat this VDSO library as a build dependency. Add a new target to download VDSO binaries from our Github repo in the Makefile. Also, pre-install the VDSO binaries inside the Docker image so that most developers (those who use the Docker image) and the CI won't have to download the VDSO binaries repeatedly."
+        },
+        {
+          "path": "kernel/src/fs/mod.rs",
+          "line": 54,
+          "diff_hunk": "@@ -51,7 +51,7 @@ fn start_block_device(device_name: &str) -> Result<Arc<dyn BlockDevice>> {\n     }\n }\n \n-pub fn lazy_init() {\n+pub fn init_filesystems() {",
+          "body": "Originally, the `fs` module has only one initialization function called `lazy_init`. The mental model is clear and simple: just call `lazy_init` at a late stage during kernel initialization. This single initialization function takes care all initialization logic.\r\n\r\nBut this PR introduces two initialization functions: `init_filesystems` and `lazy_init`. It is unclear what are the differences between them. It is unclear when `init_filesystems` should be called. It is unclear why `init_filesystems` is not simply called `init` and what is the subtle point that the name `init_filesystems` tries to make.\r\n\r\nAnother angel to see why `init_filesystems` is a bad name is that it discloses implementation details. Does the caller of this function need to know that what it does is initializing individual FSes? If yes, then it should be called `init_filesystems`. But I don't think so. The name leaks unnecessary details to the caller. This is not a good thing for maintainability."
+        },
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 118,
+          "diff_hunk": "@@ -106,15 +103,19 @@ pub fn init(initramfs_buf: &[u8]) -> Result<()> {\n         }\n     }\n     // Mount DevFS\n-    let dev_path = fs.lookup(&FsPath::try_from(\"/dev\")?)?;\n+    let dev_path = fs_resolver.lookup(&FsPath::try_from(\"/dev\")?)?;\n     dev_path.mount(RamFS::new())?;\n \n     println!(\"[kernel] rootfs is ready\");\n     Ok(())\n }\n \n-pub fn mount_fs_at(fs: Arc<dyn FileSystem>, fs_path: &FsPath) -> Result<()> {\n-    let target_path = FsResolver::new().lookup(fs_path)?;\n+pub fn mount_fs_at(\n+    fs: Arc<dyn FileSystem>,\n+    fs_resolver: &FsResolver,\n+    fs_path: &FsPath,",
+          "body": "Move `fs_resolver` to the third argument because logically, the purpose of `fs_resolver` is to interpret the `fs_path` argument. So its importance is less than `fs_path`."
+        },
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 158,
+          "diff_hunk": "@@ -134,12 +136,25 @@ fn ap_init() {\n \n fn init_thread() {\n     println!(\"[kernel] Spawn init thread\");\n+    fs::init_filesystems();\n+\n+    // TODO: After introducing the mount namespace, use an initial mount namespace to create\n+    // the `FsResolver`, and the initial mount namespace should be passed to the first process.\n+    init_root_mount();\n+    let fs_resolver = FsResolver::new();\n+    fs::rootfs::init(\n+        boot_info().initramfs.expect(\"No initramfs found!\"),\n+        &fs_resolver,\n+    )\n+    .unwrap();\n+    device::init(&fs_resolver).unwrap();\n+\n     // Work queue should be initialized before interrupt is enabled,\n     // in case any irq handler uses work queue as bottom half\n     thread::work_queue::init();\n     #[cfg(target_arch = \"x86_64\")]\n     net::lazy_init();\n-    fs::lazy_init();\n+    fs::lazy_init(&fs_resolver);\n     ipc::init();",
+          "body": "There are several `init` functions called in the init process. Some of them are named `lazy_init`; some are simply called `init`. I suggest renaming all of them to `init_within_task_ctx` to emphasize the fact that they must be called within the task context at an earliest possible timing."
+        },
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 137,
+          "diff_hunk": "@@ -134,12 +136,25 @@ fn ap_init() {\n \n fn init_thread() {",
+          "body": "Rename this function to `idle_thread`. The name `init_thread` might make people think it is the init process."
+        },
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 160,
+          "diff_hunk": "@@ -134,12 +136,25 @@ fn ap_init() {\n \n fn init_thread() {\n     println!(\"[kernel] Spawn init thread\");\n+    fs::init_filesystems();\n+\n+    // TODO: After introducing the mount namespace, use an initial mount namespace to create\n+    // the `FsResolver`, and the initial mount namespace should be passed to the first process.\n+    init_root_mount();\n+    let fs_resolver = FsResolver::new();\n+    fs::rootfs::init(\n+        boot_info().initramfs.expect(\"No initramfs found!\"),\n+        &fs_resolver,\n+    )\n+    .unwrap();\n+    device::init(&fs_resolver).unwrap();\n+\n     // Work queue should be initialized before interrupt is enabled,\n     // in case any irq handler uses work queue as bottom half\n     thread::work_queue::init();\n     #[cfg(target_arch = \"x86_64\")]\n     net::lazy_init();\n-    fs::lazy_init();\n+    fs::lazy_init(&fs_resolver);\n     ipc::init();\n     // driver::pci::virtio::block::block_device_test();\n     let thread = ThreadOptions::new(|| {",
+          "body": "What is purpose of spawning a kernel thread to print \"Hello World\"? This logic should have been removed long ago. Do me a favor by removing the outdated code in this PR."
+        },
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 150,
+          "diff_hunk": "@@ -134,12 +136,25 @@ fn ap_init() {\n \n fn init_thread() {\n     println!(\"[kernel] Spawn init thread\");\n+    fs::init_filesystems();\n+\n+    // TODO: After introducing the mount namespace, use an initial mount namespace to create\n+    // the `FsResolver`, and the initial mount namespace should be passed to the first process.\n+    init_root_mount();\n+    let fs_resolver = FsResolver::new();\n+    fs::rootfs::init(\n+        boot_info().initramfs.expect(\"No initramfs found!\"),\n+        &fs_resolver,\n+    )\n+    .unwrap();\n+    device::init(&fs_resolver).unwrap();",
+          "body": "I don't understand why this FS-related initialization logic should be put in the kernel-wide initialization function.\r\n\r\n```rust\r\n    fs::init_filesystems();\r\n\r\n    // TODO: After introducing the mount namespace, use an initial mount namespace to create\r\n    // the `FsResolver`, and the initial mount namespace should be passed to the first process.\r\n    init_root_mount();\r\n    let fs_resolver = FsResolver::new();\r\n    fs::rootfs::init(\r\n        boot_info().initramfs.expect(\"No initramfs found!\"),\r\n        &fs_resolver,\r\n    )\r\n    .unwrap();\r\n    device::init(&fs_resolver).unwrap();\r\n```\r\n\r\nThese lines of code -- FS, mounts, devices --- are all under the FS subsystem. Why not hide them inside the original `fs::lazy_init`?"
+        },
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 123,
+          "diff_hunk": "@@ -120,7 +120,7 @@ impl FileIo for PtyMaster {\n                 // TODO: Deal with `open()` flags.\n                 let slave = {\n                     let slave_name = {\n-                        let devpts_path = super::DEV_PTS.get().unwrap().abs_path();\n+                        let devpts_path = \"/dev/pts\";",
+          "body": "Hardcoding the path is not right. Theoretically, devtmpfs may be mounted at any locations."
+        },
+        {
+          "path": "kernel/src/lib.rs",
+          "line": 157,
+          "diff_hunk": "@@ -134,12 +136,25 @@ fn ap_init() {\n \n fn init_thread() {\n     println!(\"[kernel] Spawn init thread\");\n+    fs::init_filesystems();\n+\n+    // TODO: After introducing the mount namespace, use an initial mount namespace to create\n+    // the `FsResolver`, and the initial mount namespace should be passed to the first process.\n+    init_root_mount();\n+    let fs_resolver = FsResolver::new();\n+    fs::rootfs::init(\n+        boot_info().initramfs.expect(\"No initramfs found!\"),\n+        &fs_resolver,\n+    )\n+    .unwrap();\n+    device::init(&fs_resolver).unwrap();\n+\n     // Work queue should be initialized before interrupt is enabled,\n     // in case any irq handler uses work queue as bottom half\n     thread::work_queue::init();\n     #[cfg(target_arch = \"x86_64\")]\n     net::lazy_init();\n-    fs::lazy_init();\n+    fs::lazy_init(&fs_resolver);",
+          "body": "I think most complex initialization logic such as creating device inodes and mounting non-root FSes should be moved into the main function of the init process (not the so-called \"init\" thread, which is the idle task). \r\n\r\n```rust\r\npub fn create_new_user_task(\r\n    user_ctx: Arc<UserContext>,\r\n    thread_ref: Arc<Thread>,\r\n    thread_local: ThreadLocal,\r\n    // Add a new argument\r\n    is_init_process: bool,\r\n) -> Task {\r\n    fn user_task_entry() {\r\n        ...\r\n\r\n        let ctx = Context {\r\n            process: current_process.as_ref(),\r\n            thread_local: current_thread_local,\r\n            posix_thread: current_posix_thread,\r\n            thread: current_thread.as_ref(),\r\n            task: &current_task,\r\n        };\r\n\r\n        // Add kernel initialization logic that must be done in the process context\r\n        if is_init_process {\r\n            crate::init_within_process_ctx(&ctx);\r\n        }\r\n\r\n        while !current_thread.is_exited() {\r\n            ...\r\n            let return_reason = user_mode.execute(has_kernel_event_fn)\r\n            ...\r\n        }\r\n\r\n    }\r\n    ...\r\n}\r\n```\r\n\r\nThe operations done in such complex initialization logic, such as creating inodes and mounting FSes, are usually triggered by the user space. So fundamentally, the code in these operations is likely to access resources that are only available in the process context. For example, all mount operations should include permission checks, which need to access process credentials. We don't have such checks now, but we will have them in the future. The fact that all `Path::mount` or other FS operations triggered by `fs::lazy_init` can succeed is merely a coincidence. The same arguments can be made for creating device inodes. "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-26T02:36:15Z",
+      "body": "The changes look most good. Just two minor issues. Thanks!",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/builder.rs",
+          "line": 109,
+          "diff_hunk": "@@ -104,6 +106,11 @@ impl PosixThreadBuilder {\n         self\n     }\n \n+    pub(in crate::process) fn set_init_process(mut self) -> Self {",
+          "body": "All builder methods should be named as \"properties\", not as \"actions\". So this method should NOT be named `set_init_process`, but `is_init_process`."
+        },
+        {
+          "path": "kernel/src/fs/file_table.rs",
+          "line": 56,
+          "diff_hunk": "@@ -54,13 +52,12 @@ impl FileTable {\n             let mode = InodeMode::S_IWUSR;\n             fs_resolver.open(&tty_path, flags, mode.bits()).unwrap()\n         };\n-        table.put(FileTableEntry::new(Arc::new(stdin), FdFlags::empty()));\n-        table.put(FileTableEntry::new(Arc::new(stdout), FdFlags::empty()));\n-        table.put(FileTableEntry::new(Arc::new(stderr), FdFlags::empty()));\n-        Self {\n-            table,\n-            subject: Subject::new(),\n-        }\n+        self.table\n+            .put(FileTableEntry::new(Arc::new(stdin), FdFlags::empty()));",
+          "body": "Either the semantics or the implementation of this method is flawed. Before this method is called, the file table could have any number of file descriptors. So appending three entries to such a file table may not necessarily set the stdin, stdout, and stderr FDs.\r\n\r\nI think you should remove `set_stdio` from `FileTable` and implement the same logic in the parent module's `init_in_first_process` function, which is the only caller of this function. The context of this caller guarantees that the file table is empty initially."
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-26T03:08:43Z",
+      "body": "## Pull Request Overview\n\nThis PR optimizes the usage of `FsResolver` during kernel initialization by reorganizing initialization phases and deferring certain file system operations to userspace. The changes prepare the codebase for future mount namespace support.\n\n- Restructures initialization into three phases: early init, first kernel thread init, and first process init\n- Moves initramfs file tree building and `/dev` mounting from kernel boot to init task\n- Defers ext2 and exfat mounting to userspace while retaining kernel-managed `/dev` initialization\n\n### Reviewed Changes\n\nCopilot reviewed 22 out of 22 changed files in this pull request and generated 1 comment.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| kernel/src/lib.rs | Restructures initialization flow into three phases and creates the first kernel thread |\r\n| kernel/src/fs/mod.rs | Moves filesystem mounting operations to first process initialization |\r\n| kernel/src/fs/rootfs.rs | Moves initramfs unpacking to first kernel thread and adds FsResolver parameter |\r\n| kernel/src/fs/file_table.rs | Removes stdio initialization from FileTable constructor |\r\n| kernel/src/device/mod.rs | Updates device initialization to accept FsResolver parameter |\r\n| kernel/src/process/posix_thread/builder.rs | Adds init process flag to thread builder |\r\n| kernel/src/thread/task.rs | Adds init process detection and initialization call |\r\n| kernel/src/vdso.rs | Renames init function for first process initialization |\r\n| kernel/src/thread/work_queue/mod.rs | Renames init function for first kernel thread initialization |\r\n| kernel/src/ipc/* | Renames init functions for first kernel thread initialization |\r\n| kernel/src/net/* | Renames init functions for first kernel thread initialization |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/builder.rs",
+          "line": 133,
+          "diff_hunk": "@@ -119,9 +127,10 @@ impl PosixThreadBuilder {\n             sig_queues,\n             sched_policy,\n             fpu_context,\n+            is_init_process,\n         } = self;\n \n-        let file_table = file_table.unwrap_or_else(|| RwArc::new(FileTable::new_with_stdio()));\n+        let file_table = file_table.unwrap_or_else(|| RwArc::new(FileTable::new()));",
+          "body": "This change removes stdio initialization for all threads, not just the init process. Non-init processes will now start without stdin/stdout/stderr, which could break existing functionality. Consider only removing stdio initialization for the init process specifically.\n```suggestion\n        let file_table = file_table.unwrap_or_else(|| {\n            if is_init_process {\n                RwArc::new(FileTable::new())\n            } else {\n                RwArc::new(FileTable::with_stdio())\n            }\n        });\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-08-26T06:36:50Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

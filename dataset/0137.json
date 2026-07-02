@@ -1,0 +1,100 @@
+{
+  "number": 137,
+  "title": "Refactor frame allocator and trapframe",
+  "url": "https://github.com/asterinas/asterinas/pull/137",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2023-03-08T10:05:40Z",
+  "merged_at": "2023-03-14T07:22:49Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-09T03:15:37Z",
+      "body": "Well done. The code of Framework is greatly simplified. There are some issues that I would like to discuss with you.",
+      "comments": [
+        {
+          "path": "src/framework/jinux-frame/src/mm/frame_allocator.rs",
+          "line": 11,
+          "diff_hunk": "@@ -1,78 +1,58 @@\n use alloc::vec::Vec;\n-use spin::Mutex;\n+use buddy_system_allocator::FrameAllocator;\n+use limine::{LimineMemmapEntry, LimineMemoryMapEntryType};\n+use log::info;\n+use spin::{Mutex, Once};\n \n use crate::{config::PAGE_SIZE, vm::Paddr};\n \n use super::address::PhysAddr;\n \n-use lazy_static::lazy_static;\n+static  FRAME_ALLOCATOR: Once<Mutex<FrameAllocator>> = Once::new();",
+          "body": "Remove the extra space in \"static  FRAME_ALLOCATOR\". "
+        },
+        {
+          "path": "src/framework/jinux-frame/src/mm/frame_allocator.rs",
+          "line": 97,
+          "diff_hunk": "@@ -92,11 +72,27 @@ impl PhysFrame {\n \n impl Drop for PhysFrame {\n     fn drop(&mut self) {\n-        FRAME_ALLOCATOR.lock().dealloc(self.start_pa);\n+        if self.need_dealloc {\n+            FRAME_ALLOCATOR.get().unwrap().lock().dealloc(self.frame_index, 1);\n+        }\n     }\n }\n \n-pub(crate) fn init(start: usize, size: usize) {\n-    FRAME_ALLOCATOR.lock().current = start;\n-    FRAME_ALLOCATOR.lock().end = start + size;\n-}\n+pub(crate) fn init(regions: &Vec<&LimineMemmapEntry>) {\n+    let mut allocator = FrameAllocator::<32>::new();\n+    for region in regions.iter() {\n+        if region.typ == LimineMemoryMapEntryType::Usable {\n+            assert_eq!(region.base % PAGE_SIZE as u64, 0);\n+            assert_eq!(region.len % PAGE_SIZE as u64, 0);\n+            let start = region.base as usize / PAGE_SIZE;\n+            let end = start + region.len as usize / PAGE_SIZE;\n+            allocator.add_frame(start, end);\n+            info!(\n+                \"Found usable region, start:{:x}, end:{:x}\",\n+                region.base,\n+                region.base + region.len\n+            );\n+        }\n+    }\n+    FRAME_ALLOCATOR.call_once(||Mutex::new(allocator));",
+          "body": "Add a space between \"||\" and \"Mutex::new(allocator)\".\r\n\r\nI think this format issue should have been identified and fixed by rustfmt. Did you run rustfmt before submitting the code?"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/mm/frame_allocator.rs",
+          "line": 18,
+          "diff_hunk": "@@ -1,78 +1,58 @@\n use alloc::vec::Vec;\n-use spin::Mutex;\n+use buddy_system_allocator::FrameAllocator;\n+use limine::{LimineMemmapEntry, LimineMemoryMapEntryType};\n+use log::info;\n+use spin::{Mutex, Once};\n \n use crate::{config::PAGE_SIZE, vm::Paddr};\n \n use super::address::PhysAddr;\n \n-use lazy_static::lazy_static;\n+static  FRAME_ALLOCATOR: Once<Mutex<FrameAllocator>> = Once::new();\n \n-lazy_static! {\n-    static ref FRAME_ALLOCATOR: Mutex<FreeListAllocator> = Mutex::new(FreeListAllocator {\n-        current: 0,\n-        end: 0,\n-        free_list: Vec::new(),\n-    });\n-}\n-\n-trait FrameAllocator {\n-    fn alloc(&mut self) -> Option<usize>;\n-    fn dealloc(&mut self, value: usize);\n-}\n-\n-pub struct FreeListAllocator {\n-    current: usize,\n-    end: usize,\n-    free_list: Vec<usize>,\n-}\n-\n-impl FreeListAllocator {\n-    fn alloc(&mut self) -> Option<usize> {\n-        let mut ret = 0;\n-        if let Some(x) = self.free_list.pop() {\n-            ret = x;\n-        } else if self.current < self.end {\n-            ret = self.current;\n-            self.current += PAGE_SIZE;\n-        };\n-        Some(ret)\n-    }\n-\n-    fn dealloc(&mut self, value: usize) {\n-        assert!(!self.free_list.contains(&value));\n-        self.free_list.push(value);\n-    }\n-}\n \n #[derive(Debug, Clone)]\n // #[repr(transparent)]\n pub struct PhysFrame {\n-    start_pa: usize,\n+    frame_index: usize,\n+    need_dealloc: bool,",
+          "body": "How about emulating C-style bitfields by using the most significant bit in `frame_index` to indicate whether it is allocated? The most significant four bits in `frame_index` are guaranteed to be unused. This trick reduces the size of `PhysFrame` by 50%, but is still fairly easy to implement."
+        },
+        {
+          "path": "src/boot/src/main.rs",
+          "line": 28,
+          "diff_hunk": "@@ -18,8 +18,14 @@ const COMMON_ARGS: &[&str] = &[\n     \"virtio-keyboard-pci\",\n     \"-serial\",\n     \"mon:stdio\",\n+    \"-monitor\",\n+    \"vc\",\n     \"-display\",\n     \"none\",\n+    \"-d\",\n+    \"in_asm,int,page,mmu,strace\",\n+    \"-D\",\n+    \"qemu.log\",",
+          "body": "This is acceptable for now. But whether QEMU log should be outputted should be configurable at runtime. One option is to allow the program to accept more command-line arguments and pass them to QEMU, as shown below.\r\n\r\n```\r\n./boot <kernel_path> [--no-run] [-- <qemu_args>]\r\n```"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/lib.rs",
+          "line": 46,
+          "diff_hunk": "@@ -41,8 +41,9 @@ pub use device::serial::receive_char;\n pub use limine::LimineModuleRequest;\n pub use mm::address::{align_down, align_up, is_aligned, virt_to_phys};\n pub use mm::page_table::translate_not_offset_virtual_address;\n-pub use trap::{allocate_irq, IrqAllocateHandle, TrapFrame};\n+pub use trap::{allocate_irq, IrqAllocateHandle};\n use trap::{IrqCallbackHandle, IrqLine};\n+pub use trapframe::TrapFrame;",
+          "body": "Is it safe to expose `TrapFrame` to unprivileged Services?"
+        },
+        {
+          "path": "src/framework/jinux-frame/src/cpu.rs",
+          "line": 98,
+          "diff_hunk": "@@ -96,131 +95,68 @@ unsafe impl Pod for TrapInformation {}\n unsafe impl Pod for CpuContext {}\n unsafe impl Pod for FpRegs {}\n \n-impl From<SyscallFrame> for CpuContext {\n-    fn from(syscall: SyscallFrame) -> Self {\n-        Self {\n-            gp_regs: GpRegs {\n-                r8: syscall.caller.r8,\n-                r9: syscall.caller.r9,\n-                r10: syscall.caller.r10,\n-                r11: syscall.caller.r11,\n-                r12: syscall.callee.r12,\n-                r13: syscall.callee.r13,\n-                r14: syscall.callee.r14,\n-                r15: syscall.callee.r15,\n-                rdi: syscall.caller.rdi,\n-                rsi: syscall.caller.rsi,\n-                rbp: syscall.callee.rbp,\n-                rbx: syscall.callee.rbx,\n-                rdx: syscall.caller.rdx,\n-                rax: syscall.caller.rax,\n-                rcx: syscall.caller.rcx,\n-                rsp: syscall.callee.rsp,\n-                rip: syscall.caller.rcx,\n-                rflag: 0,\n-            },\n-            fs_base: 0,\n-            fp_regs: FpRegs::default(),\n-            trap_information: TrapInformation::default(),\n-        }\n-    }\n-}\n-\n-impl Into<SyscallFrame> for CpuContext {\n-    fn into(self) -> SyscallFrame {\n-        SyscallFrame {\n-            caller: CallerRegs {\n-                rax: self.gp_regs.rax,\n-                rcx: self.gp_regs.rcx,\n-                rdx: self.gp_regs.rdx,\n-                rsi: self.gp_regs.rsi,\n-                rdi: self.gp_regs.rdi,\n-                r8: self.gp_regs.r8,\n-                r9: self.gp_regs.r9,\n-                r10: self.gp_regs.r10,\n-                r11: self.gp_regs.r11,\n-            },\n-            callee: CalleeRegs {\n-                rsp: self.gp_regs.rsp,\n-                rbx: self.gp_regs.rbx,\n-                rbp: self.gp_regs.rbp,\n-                r12: self.gp_regs.r12,\n-                r13: self.gp_regs.r13,\n-                r14: self.gp_regs.r14,\n-                r15: self.gp_regs.r15,\n-            },\n-        }\n-    }\n-}\n-\n-impl From<TrapFrame> for CpuContext {\n-    fn from(trap: TrapFrame) -> Self {\n+impl From<UserContext> for CpuContext {",
+          "body": "`UserContext` and `CpuContext` look quite alike. Is it possible to somehow merge the two into one? Or change the memory layout of `CpuContext`, which is under our control, so that is it more aligned with that of `UserContext`, making the conversion between them simpler and more efficient?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-13T14:08:41Z",
+      "body": "Good job on reusing the trapframe crate to simplify the code, removing 2K+ LoC. I think we are very close to finish this PR. There are only a handful of minor issues.",
+      "comments": [
+        {
+          "path": "src/boot/src/main.rs",
+          "line": 31,
+          "diff_hunk": "@@ -16,30 +16,24 @@ const COMMON_ARGS: &[&str] = &[\n     \"virtio-blk-pci,bus=pci.0,addr=0x6,drive=x0\",\n     \"-device\",\n     \"virtio-keyboard-pci\",\n+    \"-monitor\",\n+    \"vc\",\n     \"-serial\",\n     \"mon:stdio\",\n     \"-display\",\n     \"none\",\n ];\n \n-const RUN_ARGS: &[&str] = &[\"-s\"];\n+const RUN_ARGS: &[&str] = &[];\n const TEST_ARGS: &[&str] = &[];\n const TEST_TIMEOUT_SECS: u64 = 30;\n fn main() -> anyhow::Result<()> {\n-    let mut args = std::env::args().skip(1);\n+    let mut run_args = std::env::args().skip(1);",
+          "body": "Give it a more accurate name. The name `run_args` is confusing. I am afraid that even `args` is better than `run_args`..."
+        },
+        {
+          "path": "src/boot/src/main.rs",
+          "line": 66,
+          "diff_hunk": "@@ -74,7 +64,8 @@ fn main() -> anyhow::Result<()> {\n     if binary_kind.is_test() {\n         args.append(&mut TEST_ARGS.to_vec());\n         run_cmd.args(args);",
+          "body": "Rename `run_cmd` to `qemu_cmd` to be more accurate.\r\n\r\nRename `args` to `qemu_args`."
+        },
+        {
+          "path": "src/boot/src/main.rs",
+          "line": 30,
+          "diff_hunk": "@@ -16,30 +16,24 @@ const COMMON_ARGS: &[&str] = &[\n     \"virtio-blk-pci,bus=pci.0,addr=0x6,drive=x0\",\n     \"-device\",\n     \"virtio-keyboard-pci\",\n+    \"-monitor\",\n+    \"vc\",\n     \"-serial\",\n     \"mon:stdio\",\n     \"-display\",\n     \"none\",\n ];\n \n-const RUN_ARGS: &[&str] = &[\"-s\"];\n+const RUN_ARGS: &[&str] = &[];\n const TEST_ARGS: &[&str] = &[];\n const TEST_TIMEOUT_SECS: u64 = 30;",
+          "body": "Add a blank line."
+        },
+        {
+          "path": "src/boot/src/main.rs",
+          "line": 21,
+          "diff_hunk": "@@ -16,30 +16,24 @@ const COMMON_ARGS: &[&str] = &[\n     \"virtio-blk-pci,bus=pci.0,addr=0x6,drive=x0\",\n     \"-device\",\n     \"virtio-keyboard-pci\",\n+    \"-monitor\",\n+    \"vc\",",
+          "body": "Add a blank line before `const COMMON_ARGS`."
+        },
+        {
+          "path": "src/framework/jinux-frame/src/task/task.rs",
+          "line": 49,
+          "diff_hunk": "@@ -28,65 +36,17 @@ extern \"C\" {\n     pub(crate) fn context_switch(cur: *mut TaskContext, nxt: *const TaskContext);\n }\n \n-fn context_switch_to_user_space() {\n-    let task = Task::current();\n-    let switch_space_task = SWITCH_TO_USER_SPACE_TASK.get();\n-    if task.inner_exclusive_access().is_from_trap {\n-        *switch_space_task.trap_frame() = *task.trap_frame();\n-        unsafe {\n-            trap_switch_to_user_space(\n-                &task.user_space.as_ref().unwrap().cpu_ctx,\n-                switch_space_task.trap_frame(),\n-            );\n-        }\n-    } else {\n-        *switch_space_task.syscall_frame() = *task.syscall_frame();\n-        unsafe {\n-            syscall_switch_to_user_space(\n-                &task.user_space.as_ref().unwrap().cpu_ctx,\n-                switch_space_task.syscall_frame(),\n-            );\n-        }\n-    }\n-}\n-\n-lazy_static! {\n-    /// This variable is mean to switch to user space and then switch back in `UserMode.execute`\n-    ///\n-    /// When context switch to this task, there is no need to set the current task\n-    pub(crate) static ref SWITCH_TO_USER_SPACE_TASK : Cell<Task> =\n-        Cell::new({\n-        let task = Task{\n-            func: Box::new(context_switch_to_user_space),\n-            data: Box::new(None::<u8>),\n-            user_space: None,\n-            task_inner: Mutex::new(TaskInner {\n-                    task_status: TaskStatus::Runnable,\n-                    ctx: TaskContext::default(),\n-                    is_from_trap:false,\n-                }),\n-            exit_code: usize::MAX,\n-            kstack: KernelStack::new(),\n-            link: LinkedListAtomicLink::new(),\n-        };\n-        task.task_inner.lock().task_status = TaskStatus::Runnable;\n-        task.task_inner.lock().ctx.rip = context_switch_to_user_space as usize;\n-        task.task_inner.lock().ctx.regs.rsp = (task.kstack.frame.end_pa().unwrap().kvaddr().0\n-            - size_of::<usize>()\n-            - size_of::<SyscallFrame>()) as u64;\n-        task\n-    });\n-}\n-\n pub struct KernelStack {\n     frame: VmFrameVec,\n }\n \n impl KernelStack {\n     pub fn new() -> Self {\n         Self {\n-            frame: VmFrameVec::allocate(&VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE))\n-                .expect(\"out of memory\"),\n+            frame: VmFrameVec::allocate(\n+                &VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE).is_contiguous(true),\n+            )\n+            .expect(\"out of memory\"),",
+          "body": "Actually, you can choose to make the `KernelStack::new` function fallible by making it returning `Result`. And let the creator of a kernel thread to decide whether the failure of allocating a kernel stack is acceptable or not. I think this is acceptable as `Task::spawn` is fallible."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-03-14T07:22:43Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

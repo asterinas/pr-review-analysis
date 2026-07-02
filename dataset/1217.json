@@ -1,0 +1,100 @@
+{
+  "number": 1217,
+  "title": "Fix lock acquiring and releasing of fcntl",
+  "url": "https://github.com/asterinas/asterinas/pull/1217",
+  "author": "grief8",
+  "state": "MERGED",
+  "created_at": "2024-08-22T07:13:07Z",
+  "merged_at": "2024-08-29T09:06:01Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-23T11:51:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 97,
+          "diff_hunk": "@@ -89,8 +90,12 @@ impl FileTable {\n         };\n \n         let min_free_fd = get_min_free_fd();\n-        let entry = FileTableEntry::new(file, flags);\n+        let entry = FileTableEntry::new(file.clone(), flags);\n         self.table.put_at(min_free_fd, entry);\n+\n+        if let Some(inode_file) = file.downcast_ref::<InodeHandle>() {\n+            inode_file.release_range_locks();",
+          "body": "Could you show me the reference that says range locks should be released when a fd is duplicated?"
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 131,
+          "diff_hunk": "@@ -122,7 +127,15 @@ impl FileTable {\n             self.notify_fd_events(&events);\n             entry.as_ref().unwrap().notify_fd_events(&events);\n         }\n-        entry.map(|e| e.file)\n+\n+        if let Some(file) = entry.map(|e| e.file) {",
+          "body": "There are essentially three separation checks for `entry.is_some()`.\r\n\r\nThe first one:\r\n\r\n```rust\r\nif entry.is_some() {\r\n```\r\n\r\nThe second one\r\n\r\n```rust\r\nentry.map(|e| e.file)\r\n```\r\n\r\nAnd now the new third one:\r\n\r\n```rust\r\nif let Some(file) = \r\n```\r\n\r\nThe three checks should be combined into one by returning early.\r\n\r\n```rust\r\n    pub fn close_file(&mut self, fd: FileDesc) -> Option<Arc<dyn FileLike>> {\r\n        let removed_entry = self.table.remove(fd as usize);\r\n        let Some(closed_file) = removed_entry else {\r\n            return None;\r\n        }\r\n\r\n        if let Some(closed_inode_file) = closed_file.downcast_ref::<InodeHandle>() {\r\n            closed_inode_file.release_range_locks();\r\n        }\r\n        Some(closed_file)\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 155,
+          "diff_hunk": "@@ -137,7 +150,10 @@ impl FileTable {\n             let events = FdEvents::Close(fd);\n             self.notify_fd_events(&events);\n             entry.notify_fd_events(&events);\n-            closed_files.push(entry.file);\n+            closed_files.push(entry.file.clone());\n+            if let Some(inode_file) = entry.file.downcast_ref::<InodeHandle>() {\n+                inode_file.release_range_locks();",
+          "body": "For improved clarity, rename `entry` to `removed_entry` and do `inode_file` to `closed_inode_file`."
+        }
+      ]
+    },
+    {
+      "reviewer": "grief8",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-28T09:36:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 131,
+          "diff_hunk": "@@ -122,7 +127,15 @@ impl FileTable {\n             self.notify_fd_events(&events);\n             entry.as_ref().unwrap().notify_fd_events(&events);\n         }\n-        entry.map(|e| e.file)\n+\n+        if let Some(file) = entry.map(|e| e.file) {",
+          "body": "Thank you for your suggestion! After combining the `notify` logic, we have \r\n```rust\r\npub fn close_file(&mut self, fd: FileDesc) -> Option<Arc<dyn FileLike>> {\r\n        if let Some(removed_entry) = self.table.remove(fd as usize) {\r\n            let events = FdEvents::Close(fd);\r\n            self.notify_fd_events(&events);\r\n            removed_entry.notify_fd_events(&events);\r\n\r\n            let closed_file = removed_entry.file;\r\n            if let Some(closed_inode_file) = closed_file.downcast_ref::<InodeHandle>() {\r\n                closed_inode_file.release_range_locks();\r\n            }\r\n            return Some(closed_file);\r\n        }\r\n        None\r\n    }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "grief8",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-28T09:43:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 97,
+          "diff_hunk": "@@ -89,8 +90,12 @@ impl FileTable {\n         };\n \n         let min_free_fd = get_min_free_fd();\n-        let entry = FileTableEntry::new(file, flags);\n+        let entry = FileTableEntry::new(file.clone(), flags);\n         self.table.put_at(min_free_fd, entry);\n+\n+        if let Some(inode_file) = file.downcast_ref::<InodeHandle>() {\n+            inode_file.release_range_locks();",
+          "body": "This is a mistake, I think. The duplicated file descriptors should inherit the locks. The following text elaborates that these lock operations are performed through the same file descriptor or its copies.\r\n\r\n> Open file description locks placed via the same open file\r\n>       description (i.e., via the same file descriptor, or via a\r\n>       duplicate of the file descriptor created by [fork(2)](https://man7.org/linux/man-pages/man2/fork.2.html), [dup(2)](https://man7.org/linux/man-pages/man2/dup.2.html),\r\n>       fcntl() F_DUPFD, and so on) are always compatible: if a new lock\r\n>       is placed on an already locked region, then the existing lock is\r\n>       converted to the new lock type.  (Such conversions may result in\r\n>       splitting, shrinking, or coalescing with an existing lock as\r\n>       discussed above.)"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-28T11:50:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 131,
+          "diff_hunk": "@@ -122,7 +127,15 @@ impl FileTable {\n             self.notify_fd_events(&events);\n             entry.as_ref().unwrap().notify_fd_events(&events);\n         }\n-        entry.map(|e| e.file)\n+\n+        if let Some(file) = entry.map(|e| e.file) {",
+          "body": "Do you know what I call the return-early-on-error technique? See a [recent explanation here](https://github.com/asterinas/asterinas/pull/1211#discussion_r1725182104). And after reading it, you will understand why the above code is not as readable as it can be."
+        }
+      ]
+    },
+    {
+      "reviewer": "grief8",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-29T02:17:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 131,
+          "diff_hunk": "@@ -122,7 +127,15 @@ impl FileTable {\n             self.notify_fd_events(&events);\n             entry.as_ref().unwrap().notify_fd_events(&events);\n         }\n-        entry.map(|e| e.file)\n+\n+        if let Some(file) = entry.map(|e| e.file) {",
+          "body": "I think I have understood it now. And I simplify it by `?` as Rust Clippy instructed.  \r\n```rust\r\n    pub fn close_file(&mut self, fd: FileDesc) -> Option<Arc<dyn FileLike>> {\r\n        let removed_entry = self.table.remove(fd as usize)?;\r\n\r\n        let events = FdEvents::Close(fd);\r\n        self.notify_fd_events(&events);\r\n        removed_entry.notify_fd_events(&events);\r\n\r\n        let closed_file = removed_entry.file;\r\n        if let Some(closed_inode_file) = closed_file.downcast_ref::<InodeHandle>() {\r\n            closed_inode_file.release_range_locks();\r\n        }\r\n        Some(closed_file)\r\n    }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-29T09:05:54Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

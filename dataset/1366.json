@@ -1,0 +1,228 @@
+{
+  "number": 1366,
+  "title": "Improve `ostd::cpu` and implement syscall `sched_get/set_affinity`.",
+  "url": "https://github.com/asterinas/asterinas/pull/1366",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-09-23T03:53:54Z",
+  "merged_at": "2024-10-26T14:06:41Z",
+  "reviews": [
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-30T08:59:55Z",
+      "body": "Sorry for the delay. I'm OK with most of the proposed changes. From a high level, there is only one thing I'm not sure, that is, the manual page of `sched_setaffinity` said,\r\n> If the thread specified by *pid* is not currently running on one of the CPUs specified in *mask*, then that thread is migrated to one of the CPUs specified in *mask*.\r\n\r\nand our current trival scheduler and the coming CFS in #1192 don't involve task migrations (neither proactive nor passive). Maybe you should add a TODO or FIXME there for purpose of integrity.",
+      "comments": [
+        {
+          "path": "kernel/src/sched/priority_scheduler.rs",
+          "line": 272,
+          "diff_hunk": "@@ -268,7 +269,7 @@ trait PreemptSchedInfo {\n \n     fn priority(&self) -> Priority;\n \n-    fn cpu_affinity(&self) -> SpinLockGuard<CpuSet, PreemptDisabled>;\n+    fn cpu_affinity(&self) -> CpuSet;",
+          "body": "Returning an owned `CpuSet` means we will use the affinity at this time to do CPU selection. I wonder if this will lead to a kind of TOCTOU bug, or there are actually no users of `sched_setaffinity` who set others' affinity?\r\n\r\nFor the `priority` method, my concern is the same. Maybe we should never allow this kind of early fetching of the inner value of an atomic field here?"
+        },
+        {
+          "path": "kernel/src/thread/mod.rs",
+          "line": 110,
+          "diff_hunk": "@@ -77,52 +85,72 @@ impl Thread {\n \n     /// Runs this thread at once.\n     pub fn run(&self) {\n-        self.set_status(ThreadStatus::Running);\n+        self.status.store(ThreadStatus::Running, Ordering::Release);\n         self.task.upgrade().unwrap().run();\n     }\n \n-    pub(super) fn exit(&self) {\n-        self.set_status(ThreadStatus::Exited);\n+    /// Returns whether the thread is exited.\n+    pub fn is_exited(&self) -> bool {\n+        self.status.load(Ordering::Acquire).is_exited()\n     }\n \n-    /// Returns the reference to the atomic status.\n-    pub fn atomic_status(&self) -> &AtomicThreadStatus {\n-        &self.status\n+    /// Returns whether the thread is stopped.\n+    pub fn is_stopped(&self) -> bool {\n+        self.status.load(Ordering::Acquire).is_stopped()\n     }\n \n-    /// Returns the current status.\n-    pub fn status(&self) -> ThreadStatus {\n-        self.status.load(Ordering::Acquire)\n+    /// Stops the thread if it is running.\n+    ///\n+    /// If the previous status is not [`ThreadStatus::Running`], this function\n+    /// returns [`None`]. Otherwise, it sets the status to\n+    /// [`ThreadStatus::Stopped`] and returns [`Some(())`].\n+    ///\n+    /// This function only sets the status to [`ThreadStatus::Stopped`],\n+    /// without initiating a reschedule.\n+    pub fn stop(&self) -> Option<()> {",
+          "body": "I wonder why we prefer `Option` to `Result` here, We may offer the caller more information like what the status before is with a `Result`. Same for the other status transition methods."
+        },
+        {
+          "path": "ostd/src/cpu/set.rs",
+          "line": 16,
+          "diff_hunk": "@@ -0,0 +1,277 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module contains the implementation of the CPU set and atomic CPU set.\n+\n+use core::sync::atomic::{AtomicU64, Ordering};\n+\n+use smallvec::SmallVec;\n+use static_assertions::const_assert_eq;\n+\n+use super::{num_cpus, CpuId};\n+\n+/// A subset of all CPUs in the system.\n+#[derive(Clone, Debug, Default)]\n+pub struct CpuSet {\n+    // A bitset representing the CPUs in the system.\n+    bits: SmallVec<[InnerPart; NR_PARTS_NO_ALLOC]>,",
+          "body": "If I understand, the use of `SmallVec` is for performance, right? I noticed it involves some unsafe things. I suggest we may use it when we observe a performance bottleneck here. But please let me know if it's not the case. Same for `AtomicCpuSet`."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-30T09:41:37Z",
+      "body": "This PR looks mostly good to me!",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 38,
+          "diff_hunk": "@@ -21,6 +21,70 @@ use crate::{\n     arch::boot::smp::get_num_processors, task::DisabledPreemptGuard, trap::DisabledLocalIrqGuard,\n };\n \n+/// The ID of a CPU in the system.\n+///\n+/// If converting from/to an integer, the integer must start from 0 and be less\n+/// than the number of CPUs.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct CpuId(u32);\n+\n+/// An error indicating that the CPU does not exist.\n+#[derive(Debug)]\n+pub struct NonexistentCPU(pub usize);\n+\n+impl CpuId {\n+    /// Returns the CPU ID of the bootstrap processor (BSP).\n+    pub const fn bsp() -> Self {\n+        CpuId(0)\n+    }\n+\n+    /// Converts the CPU ID to an `usize`.\n+    pub const fn as_usize(self) -> usize {",
+          "body": "Use `&self` seems to be enough."
+        },
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 33,
+          "diff_hunk": "@@ -21,6 +21,70 @@ use crate::{\n     arch::boot::smp::get_num_processors, task::DisabledPreemptGuard, trap::DisabledLocalIrqGuard,\n };\n \n+/// The ID of a CPU in the system.\n+///\n+/// If converting from/to an integer, the integer must start from 0 and be less\n+/// than the number of CPUs.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct CpuId(u32);\n+\n+/// An error indicating that the CPU does not exist.\n+#[derive(Debug)]\n+pub struct NonexistentCPU(pub usize);",
+          "body": "I can't see the meaning of introduing  `NonexistentCPU`. Maybe you need a new Error type like `Error::NonexistentCPU` instead of a new type?"
+        },
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 82,
+          "diff_hunk": "@@ -21,6 +21,70 @@ use crate::{\n     arch::boot::smp::get_num_processors, task::DisabledPreemptGuard, trap::DisabledLocalIrqGuard,\n };\n \n+/// The ID of a CPU in the system.\n+///\n+/// If converting from/to an integer, the integer must start from 0 and be less\n+/// than the number of CPUs.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct CpuId(u32);\n+\n+/// An error indicating that the CPU does not exist.\n+#[derive(Debug)]\n+pub struct NonexistentCPU(pub usize);\n+\n+impl CpuId {\n+    /// Returns the CPU ID of the bootstrap processor (BSP).\n+    pub const fn bsp() -> Self {\n+        CpuId(0)\n+    }\n+\n+    /// Converts the CPU ID to an `usize`.\n+    pub const fn as_usize(self) -> usize {\n+        self.0 as usize\n+    }\n+\n+    /// Converts the CPU ID to an `u32`.\n+    pub const fn as_u32(self) -> u32 {\n+        self.0\n+    }\n+}\n+\n+impl TryFrom<usize> for CpuId {\n+    type Error = NonexistentCPU;\n+\n+    fn try_from(value: usize) -> Result<Self, Self::Error> {\n+        if value < num_cpus() {\n+            Ok(CpuId(value as u32))\n+        } else {\n+            Err(NonexistentCPU(value))\n+        }\n+    }\n+}\n+\n+impl TryFrom<u32> for CpuId {\n+    type Error = NonexistentCPU;\n+\n+    fn try_from(value: u32) -> Result<Self, Self::Error> {\n+        if (value as usize) < num_cpus() {\n+            Ok(CpuId(value))\n+        } else {\n+            Err(NonexistentCPU(value as usize))\n+        }\n+    }\n+}\n+\n+impl From<CpuId> for usize {\n+    fn from(id: CpuId) -> usize {\n+        id.0 as usize\n+    }\n+}\n+\n+impl From<CpuId> for u32 {\n+    fn from(id: CpuId) -> u32 {\n+        id.0\n+    }\n+}",
+          "body": "These methods seem to be redundant with `CpuId::as_u32` and `CpuId::as_usize`. Leaving only `From` trait methods should be enough."
+        },
+        {
+          "path": "ostd/src/cpu/set.rs",
+          "line": 107,
+          "diff_hunk": "@@ -92,11 +92,13 @@ impl CpuSet {\n     }\n \n     /// Iterates over the CPUs in the set.\n-    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {\n+    pub fn iter(&self) -> impl Iterator<Item = CpuId> + '_ {\n         self.bits.iter().enumerate().flat_map(|(part_idx, &part)| {\n             (0..BITS_PER_PART).filter_map(move |bit_idx| {\n                 if (part & (1 << bit_idx)) != 0 {\n-                    Some((part_idx * BITS_PER_PART + bit_idx) as u32)\n+                    let id = part_idx * BITS_PER_PART + bit_idx;\n+                    // Safety: The CPU ID is guaranteed to be existent if in the set.\n+                    Some(CpuId(id as u32))",
+          "body": "This safety is strange. Because there's no unsafe here."
+        },
+        {
+          "path": "kernel/src/syscall/sched_affinity.rs",
+          "line": 59,
+          "diff_hunk": "@@ -0,0 +1,132 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::{cmp, mem};\n+\n+use ostd::cpu::{num_cpus, CpuId, CpuSet};\n+\n+use super::SyscallReturn;\n+use crate::{prelude::*, process::posix_thread::thread_table, thread::Tid};\n+\n+pub fn sys_sched_getaffinity(\n+    tid: Tid,\n+    cpuset_size: usize,\n+    cpu_set_ptr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let cpu_set = match tid {\n+        0 => ctx.thread.atomic_cpu_affinity().load(),\n+        _ => match thread_table::get_thread(tid) {\n+            Some(thread) => thread.atomic_cpu_affinity().load(),\n+            None => return Err(Error::with_message(Errno::ESRCH, \"thread does not exist\")),\n+        },\n+    };\n+\n+    let bytes_written = write_cpu_set_to(ctx.get_user_space(), &cpu_set, cpuset_size, cpu_set_ptr)?;\n+\n+    Ok(SyscallReturn::Return(bytes_written as isize))\n+}\n+\n+pub fn sys_sched_setaffinity(\n+    tid: Tid,\n+    cpuset_size: usize,\n+    cpu_set_ptr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let user_cpu_set = read_cpu_set_from(ctx.get_user_space(), cpuset_size, cpu_set_ptr)?;\n+\n+    match tid {\n+        0 => ctx.thread.atomic_cpu_affinity().store(&user_cpu_set),\n+        _ => match thread_table::get_thread(tid) {\n+            Some(thread) => {\n+                thread.atomic_cpu_affinity().store(&user_cpu_set);\n+            }\n+            None => return Err(Error::with_message(Errno::ESRCH, \"thread does not exist\")),\n+        },\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+// Linux uses `DECLARE_BITMAP` for `cpu_set_t`, inside which each part is a\n+// `long`. We use the same scheme to ensure byte endianness compatibility.\n+type Part = u64;\n+const SIZE_OF_PART: usize = mem::size_of::<Part>();\n+const CPUS_IN_PART: usize = SIZE_OF_PART * 8;\n+",
+          "body": "The `Part` and the subsequent read/write operations are somewhat difficult to understand. \r\n\r\nWould it be possible to define a struct `CCpuSet` that represents `cpu_set_t` for copying to and from user space? We would only need to implement the conversion between `CCpuSet` and `CpuSet`."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-01T04:30:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 82,
+          "diff_hunk": "@@ -21,6 +21,70 @@ use crate::{\n     arch::boot::smp::get_num_processors, task::DisabledPreemptGuard, trap::DisabledLocalIrqGuard,\n };\n \n+/// The ID of a CPU in the system.\n+///\n+/// If converting from/to an integer, the integer must start from 0 and be less\n+/// than the number of CPUs.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct CpuId(u32);\n+\n+/// An error indicating that the CPU does not exist.\n+#[derive(Debug)]\n+pub struct NonexistentCPU(pub usize);\n+\n+impl CpuId {\n+    /// Returns the CPU ID of the bootstrap processor (BSP).\n+    pub const fn bsp() -> Self {\n+        CpuId(0)\n+    }\n+\n+    /// Converts the CPU ID to an `usize`.\n+    pub const fn as_usize(self) -> usize {\n+        self.0 as usize\n+    }\n+\n+    /// Converts the CPU ID to an `u32`.\n+    pub const fn as_u32(self) -> u32 {\n+        self.0\n+    }\n+}\n+\n+impl TryFrom<usize> for CpuId {\n+    type Error = NonexistentCPU;\n+\n+    fn try_from(value: usize) -> Result<Self, Self::Error> {\n+        if value < num_cpus() {\n+            Ok(CpuId(value as u32))\n+        } else {\n+            Err(NonexistentCPU(value))\n+        }\n+    }\n+}\n+\n+impl TryFrom<u32> for CpuId {\n+    type Error = NonexistentCPU;\n+\n+    fn try_from(value: u32) -> Result<Self, Self::Error> {\n+        if (value as usize) < num_cpus() {\n+            Ok(CpuId(value))\n+        } else {\n+            Err(NonexistentCPU(value as usize))\n+        }\n+    }\n+}\n+\n+impl From<CpuId> for usize {\n+    fn from(id: CpuId) -> usize {\n+        id.0 as usize\n+    }\n+}\n+\n+impl From<CpuId> for u32 {\n+    fn from(id: CpuId) -> u32 {\n+        id.0\n+    }\n+}",
+          "body": "Um, no. `CpuId::as_u32` and `CpuId::as_usize` are constant functions that are allowed in constructors. There's no `const` version of `From` yet. So sadly they should be kept like this."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-01T04:39:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/priority_scheduler.rs",
+          "line": 272,
+          "diff_hunk": "@@ -268,7 +269,7 @@ trait PreemptSchedInfo {\n \n     fn priority(&self) -> Priority;\n \n-    fn cpu_affinity(&self) -> SpinLockGuard<CpuSet, PreemptDisabled>;\n+    fn cpu_affinity(&self) -> CpuSet;",
+          "body": "Maybe this TOCTOU is kind of an innocuous behavior since `sched_setaffinity` (if indeed implemented the right behavior in the future) will initiate a migration. My concern is that a lock may lead to performance degradation, since the scheduler will acquire additional locks during selection."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-01T04:47:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/set.rs",
+          "line": 16,
+          "diff_hunk": "@@ -0,0 +1,277 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module contains the implementation of the CPU set and atomic CPU set.\n+\n+use core::sync::atomic::{AtomicU64, Ordering};\n+\n+use smallvec::SmallVec;\n+use static_assertions::const_assert_eq;\n+\n+use super::{num_cpus, CpuId};\n+\n+/// A subset of all CPUs in the system.\n+#[derive(Clone, Debug, Default)]\n+pub struct CpuSet {\n+    // A bitset representing the CPUs in the system.\n+    bits: SmallVec<[InnerPart; NR_PARTS_NO_ALLOC]>,",
+          "body": "Yes it is for performance. Also `CpuSet` is used on remote function calls so it is better to be fast. We have many dependencies that includes \"unsafe\" usage but I think it's quite a question if all the dependencies that uses unsafe code for implementation can't be trusted. Had it lead to serious vulnerability incidents in the past? It looks like that it can be trusted."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-01T06:52:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 38,
+          "diff_hunk": "@@ -21,6 +21,70 @@ use crate::{\n     arch::boot::smp::get_num_processors, task::DisabledPreemptGuard, trap::DisabledLocalIrqGuard,\n };\n \n+/// The ID of a CPU in the system.\n+///\n+/// If converting from/to an integer, the integer must start from 0 and be less\n+/// than the number of CPUs.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct CpuId(u32);\n+\n+/// An error indicating that the CPU does not exist.\n+#[derive(Debug)]\n+pub struct NonexistentCPU(pub usize);\n+\n+impl CpuId {\n+    /// Returns the CPU ID of the bootstrap processor (BSP).\n+    pub const fn bsp() -> Self {\n+        CpuId(0)\n+    }\n+\n+    /// Converts the CPU ID to an `usize`.\n+    pub const fn as_usize(self) -> usize {",
+          "body": "All conversions have a convention to consume the original value. And `CpuId` is `Copy` so I think it brings no inconvenience."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-01T07:24:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/sched_affinity.rs",
+          "line": 59,
+          "diff_hunk": "@@ -0,0 +1,132 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::{cmp, mem};\n+\n+use ostd::cpu::{num_cpus, CpuId, CpuSet};\n+\n+use super::SyscallReturn;\n+use crate::{prelude::*, process::posix_thread::thread_table, thread::Tid};\n+\n+pub fn sys_sched_getaffinity(\n+    tid: Tid,\n+    cpuset_size: usize,\n+    cpu_set_ptr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let cpu_set = match tid {\n+        0 => ctx.thread.atomic_cpu_affinity().load(),\n+        _ => match thread_table::get_thread(tid) {\n+            Some(thread) => thread.atomic_cpu_affinity().load(),\n+            None => return Err(Error::with_message(Errno::ESRCH, \"thread does not exist\")),\n+        },\n+    };\n+\n+    let bytes_written = write_cpu_set_to(ctx.get_user_space(), &cpu_set, cpuset_size, cpu_set_ptr)?;\n+\n+    Ok(SyscallReturn::Return(bytes_written as isize))\n+}\n+\n+pub fn sys_sched_setaffinity(\n+    tid: Tid,\n+    cpuset_size: usize,\n+    cpu_set_ptr: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    let user_cpu_set = read_cpu_set_from(ctx.get_user_space(), cpuset_size, cpu_set_ptr)?;\n+\n+    match tid {\n+        0 => ctx.thread.atomic_cpu_affinity().store(&user_cpu_set),\n+        _ => match thread_table::get_thread(tid) {\n+            Some(thread) => {\n+                thread.atomic_cpu_affinity().store(&user_cpu_set);\n+            }\n+            None => return Err(Error::with_message(Errno::ESRCH, \"thread does not exist\")),\n+        },\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+// Linux uses `DECLARE_BITMAP` for `cpu_set_t`, inside which each part is a\n+// `long`. We use the same scheme to ensure byte endianness compatibility.\n+type Part = u64;\n+const SIZE_OF_PART: usize = mem::size_of::<Part>();\n+const CPUS_IN_PART: usize = SIZE_OF_PART * 8;\n+",
+          "body": "Yes it is possible. But given that `cpu_set_t` is an intimidatingly long fix-sized 1024 bit array, I suppose that the current implementation is the most efficient approach (doing less reads/writes to userspace) and supports more than 1024 CPUs."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-01T07:53:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/priority_scheduler.rs",
+          "line": 272,
+          "diff_hunk": "@@ -268,7 +269,7 @@ trait PreemptSchedInfo {\n \n     fn priority(&self) -> Priority;\n \n-    fn cpu_affinity(&self) -> SpinLockGuard<CpuSet, PreemptDisabled>;\n+    fn cpu_affinity(&self) -> CpuSet;",
+          "body": "You are right. If `sched_setaffinity` can trigger migration, there won't be any problem. I'm now with the owned version."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-01T08:12:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/set.rs",
+          "line": 16,
+          "diff_hunk": "@@ -0,0 +1,277 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module contains the implementation of the CPU set and atomic CPU set.\n+\n+use core::sync::atomic::{AtomicU64, Ordering};\n+\n+use smallvec::SmallVec;\n+use static_assertions::const_assert_eq;\n+\n+use super::{num_cpus, CpuId};\n+\n+/// A subset of all CPUs in the system.\n+#[derive(Clone, Debug, Default)]\n+pub struct CpuSet {\n+    // A bitset representing the CPUs in the system.\n+    bits: SmallVec<[InnerPart; NR_PARTS_NO_ALLOC]>,",
+          "body": ">  I think it's quite a question if all the dependencies that uses unsafe code for implementation can't be trusted.\r\n\r\nI think, which you may disagree, logically, any unsafe code not maintained by us should be seen as vulnerable and we should be careful. But I'm not against the use of this kind of dependencies if we have to.\r\n\r\n> Had it lead to serious vulnerability incidents in the past? It looks like that it can be trusted.\r\n\r\nIf you mean the `smallvec` crate, the answer may be \"no\" except for two known CVEs. And it's kind of widly used in Rust community. So I'm OK with the usage if you insist since you know far more than me about `CpuSet`'s use cases.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-02T04:38:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/set.rs",
+          "line": 16,
+          "diff_hunk": "@@ -0,0 +1,277 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module contains the implementation of the CPU set and atomic CPU set.\n+\n+use core::sync::atomic::{AtomicU64, Ordering};\n+\n+use smallvec::SmallVec;\n+use static_assertions::const_assert_eq;\n+\n+use super::{num_cpus, CpuId};\n+\n+/// A subset of all CPUs in the system.\n+#[derive(Clone, Debug, Default)]\n+pub struct CpuSet {\n+    // A bitset representing the CPUs in the system.\n+    bits: SmallVec<[InnerPart; NR_PARTS_NO_ALLOC]>,",
+          "body": "We are already using `smallvec` for `XArray`. In the future we may implement dynamically sized `CpuSet` without heap allocation to replace it since the `CpuSet` can always have a fixed size after booting. I think it is a matter of expediency to use `smallvec` for `CpuSet` for now."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-26T13:53:36Z",
+      "body": "I am fine with the PR, except for one small issue.",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/mod.rs",
+          "line": 38,
+          "diff_hunk": "@@ -21,6 +21,70 @@ use crate::{\n     arch::boot::smp::get_num_processors, task::DisabledPreemptGuard, trap::DisabledLocalIrqGuard,\n };\n \n+/// The ID of a CPU in the system.\n+///\n+/// If converting from/to an integer, the integer must start from 0 and be less\n+/// than the number of CPUs.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n+pub struct CpuId(u32);\n+\n+/// An error indicating that the CPU does not exist.\n+#[derive(Debug)]\n+pub struct NonexistentCPU(pub usize);\n+\n+impl CpuId {\n+    /// Returns the CPU ID of the bootstrap processor (BSP).\n+    pub const fn bsp() -> Self {\n+        CpuId(0)\n+    }\n+\n+    /// Converts the CPU ID to an `usize`.\n+    pub const fn as_usize(self) -> usize {",
+          "body": "Using `self` is cool here."
+        },
+        {
+          "path": "ostd/src/cpu/set.rs",
+          "line": 145,
+          "diff_hunk": "@@ -0,0 +1,278 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module contains the implementation of the CPU set and atomic CPU set.\n+\n+use core::sync::atomic::{AtomicU64, Ordering};\n+\n+use smallvec::SmallVec;\n+use static_assertions::const_assert_eq;\n+\n+use super::{num_cpus, CpuId};\n+\n+/// A subset of all CPUs in the system.\n+#[derive(Clone, Debug, Default)]\n+pub struct CpuSet {\n+    // A bitset representing the CPUs in the system.\n+    bits: SmallVec<[InnerPart; NR_PARTS_NO_ALLOC]>,\n+}\n+\n+type InnerPart = u64;\n+\n+const BITS_PER_PART: usize = core::mem::size_of::<InnerPart>() * 8;\n+const NR_PARTS_NO_ALLOC: usize = 2;\n+\n+const fn part_idx(cpu_id: CpuId) -> usize {\n+    cpu_id.as_usize() / BITS_PER_PART\n+}\n+\n+const fn bit_idx(cpu_id: CpuId) -> usize {\n+    cpu_id.as_usize() % BITS_PER_PART\n+}\n+\n+const fn parts_for_cpus(num_cpus: usize) -> usize {\n+    num_cpus.div_ceil(BITS_PER_PART)\n+}\n+\n+impl CpuSet {\n+    /// Creates a new `CpuSet` with all CPUs in the system.\n+    pub fn new_full() -> Self {\n+        let mut ret = Self::with_capacity_val(num_cpus(), !0);\n+        ret.clear_nonexistent_cpu_bits();\n+        ret\n+    }\n+\n+    /// Creates a new `CpuSet` with no CPUs in the system.\n+    pub fn new_empty() -> Self {\n+        Self::with_capacity_val(num_cpus(), 0)\n+    }\n+\n+    /// Adds a CPU to the set.\n+    pub fn add(&mut self, cpu_id: CpuId) {\n+        let part_idx = part_idx(cpu_id);\n+        let bit_idx = bit_idx(cpu_id);\n+        if part_idx >= self.bits.len() {\n+            self.bits.resize(part_idx + 1, 0);\n+        }\n+        self.bits[part_idx] |= 1 << bit_idx;\n+    }\n+\n+    /// Removes a CPU from the set.\n+    pub fn remove(&mut self, cpu_id: CpuId) {\n+        let part_idx = part_idx(cpu_id);\n+        let bit_idx = bit_idx(cpu_id);\n+        if part_idx < self.bits.len() {\n+            self.bits[part_idx] &= !(1 << bit_idx);\n+        }\n+    }\n+\n+    /// Returns true if the set contains the specified CPU.\n+    pub fn contains(&self, cpu_id: CpuId) -> bool {\n+        let part_idx = part_idx(cpu_id);\n+        let bit_idx = bit_idx(cpu_id);\n+        part_idx < self.bits.len() && (self.bits[part_idx] & (1 << bit_idx)) != 0\n+    }\n+\n+    /// Returns the number of CPUs in the set.\n+    pub fn count(&self) -> usize {\n+        self.bits\n+            .iter()\n+            .map(|part| part.count_ones() as usize)\n+            .sum()\n+    }\n+\n+    /// Returns true if the set is empty.\n+    pub fn is_empty(&self) -> bool {\n+        self.bits.iter().all(|part| *part == 0)\n+    }\n+\n+    /// Adds all CPUs to the set.\n+    pub fn add_all(&mut self) {\n+        self.bits.fill(!0);\n+        self.clear_nonexistent_cpu_bits();\n+    }\n+\n+    /// Removes all CPUs from the set.\n+    pub fn clear(&mut self) {\n+        self.bits.fill(0);\n+    }\n+\n+    /// Iterates over the CPUs in the set.\n+    ///\n+    /// The order of the iteration is guaranteed to be in ascending order.\n+    pub fn iter(&self) -> impl Iterator<Item = CpuId> + '_ {\n+        self.bits.iter().enumerate().flat_map(|(part_idx, &part)| {\n+            (0..BITS_PER_PART).filter_map(move |bit_idx| {\n+                if (part & (1 << bit_idx)) != 0 {\n+                    let id = part_idx * BITS_PER_PART + bit_idx;\n+                    Some(CpuId(id as u32))\n+                } else {\n+                    None\n+                }\n+            })\n+        })\n+    }\n+\n+    /// Only for internal use. The set cannot contain non-existent CPUs.\n+    fn with_capacity_val(num_cpus: usize, val: InnerPart) -> Self {\n+        let num_parts = parts_for_cpus(num_cpus);\n+        let mut bits = SmallVec::with_capacity(num_parts);\n+        bits.resize(num_parts, val);\n+        Self { bits }\n+    }\n+\n+    fn clear_nonexistent_cpu_bits(&mut self) {\n+        let num_cpus = num_cpus();\n+        if num_cpus % BITS_PER_PART != 0 {\n+            let num_parts = parts_for_cpus(num_cpus);\n+            self.bits[num_parts - 1] &= (1 << (num_cpus % BITS_PER_PART)) - 1;\n+        }\n+    }\n+}\n+\n+impl From<CpuId> for CpuSet {\n+    fn from(cpu_id: CpuId) -> Self {\n+        let mut set = Self::new_empty();\n+        set.add(cpu_id);\n+        set\n+    }\n+}\n+\n+/// A subset of all CPUs in the system with atomic operations.\n+///\n+/// It provides atomic operations for each CPU in the system. When the\n+/// operation contains multiple CPUs, the ordering is not guaranteed.\n+pub struct AtomicCpuSet {\n+    bits: SmallVec<[AtomicInnerPart; NR_PARTS_NO_ALLOC]>,",
+          "body": "Re-export `SmallVec` as `ostd::sync::SmallVec` and let `aster-nix` implement `AtomicCpuSet`."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-26T14:00:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/cpu/set.rs",
+          "line": 145,
+          "diff_hunk": "@@ -0,0 +1,278 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! This module contains the implementation of the CPU set and atomic CPU set.\n+\n+use core::sync::atomic::{AtomicU64, Ordering};\n+\n+use smallvec::SmallVec;\n+use static_assertions::const_assert_eq;\n+\n+use super::{num_cpus, CpuId};\n+\n+/// A subset of all CPUs in the system.\n+#[derive(Clone, Debug, Default)]\n+pub struct CpuSet {\n+    // A bitset representing the CPUs in the system.\n+    bits: SmallVec<[InnerPart; NR_PARTS_NO_ALLOC]>,\n+}\n+\n+type InnerPart = u64;\n+\n+const BITS_PER_PART: usize = core::mem::size_of::<InnerPart>() * 8;\n+const NR_PARTS_NO_ALLOC: usize = 2;\n+\n+const fn part_idx(cpu_id: CpuId) -> usize {\n+    cpu_id.as_usize() / BITS_PER_PART\n+}\n+\n+const fn bit_idx(cpu_id: CpuId) -> usize {\n+    cpu_id.as_usize() % BITS_PER_PART\n+}\n+\n+const fn parts_for_cpus(num_cpus: usize) -> usize {\n+    num_cpus.div_ceil(BITS_PER_PART)\n+}\n+\n+impl CpuSet {\n+    /// Creates a new `CpuSet` with all CPUs in the system.\n+    pub fn new_full() -> Self {\n+        let mut ret = Self::with_capacity_val(num_cpus(), !0);\n+        ret.clear_nonexistent_cpu_bits();\n+        ret\n+    }\n+\n+    /// Creates a new `CpuSet` with no CPUs in the system.\n+    pub fn new_empty() -> Self {\n+        Self::with_capacity_val(num_cpus(), 0)\n+    }\n+\n+    /// Adds a CPU to the set.\n+    pub fn add(&mut self, cpu_id: CpuId) {\n+        let part_idx = part_idx(cpu_id);\n+        let bit_idx = bit_idx(cpu_id);\n+        if part_idx >= self.bits.len() {\n+            self.bits.resize(part_idx + 1, 0);\n+        }\n+        self.bits[part_idx] |= 1 << bit_idx;\n+    }\n+\n+    /// Removes a CPU from the set.\n+    pub fn remove(&mut self, cpu_id: CpuId) {\n+        let part_idx = part_idx(cpu_id);\n+        let bit_idx = bit_idx(cpu_id);\n+        if part_idx < self.bits.len() {\n+            self.bits[part_idx] &= !(1 << bit_idx);\n+        }\n+    }\n+\n+    /// Returns true if the set contains the specified CPU.\n+    pub fn contains(&self, cpu_id: CpuId) -> bool {\n+        let part_idx = part_idx(cpu_id);\n+        let bit_idx = bit_idx(cpu_id);\n+        part_idx < self.bits.len() && (self.bits[part_idx] & (1 << bit_idx)) != 0\n+    }\n+\n+    /// Returns the number of CPUs in the set.\n+    pub fn count(&self) -> usize {\n+        self.bits\n+            .iter()\n+            .map(|part| part.count_ones() as usize)\n+            .sum()\n+    }\n+\n+    /// Returns true if the set is empty.\n+    pub fn is_empty(&self) -> bool {\n+        self.bits.iter().all(|part| *part == 0)\n+    }\n+\n+    /// Adds all CPUs to the set.\n+    pub fn add_all(&mut self) {\n+        self.bits.fill(!0);\n+        self.clear_nonexistent_cpu_bits();\n+    }\n+\n+    /// Removes all CPUs from the set.\n+    pub fn clear(&mut self) {\n+        self.bits.fill(0);\n+    }\n+\n+    /// Iterates over the CPUs in the set.\n+    ///\n+    /// The order of the iteration is guaranteed to be in ascending order.\n+    pub fn iter(&self) -> impl Iterator<Item = CpuId> + '_ {\n+        self.bits.iter().enumerate().flat_map(|(part_idx, &part)| {\n+            (0..BITS_PER_PART).filter_map(move |bit_idx| {\n+                if (part & (1 << bit_idx)) != 0 {\n+                    let id = part_idx * BITS_PER_PART + bit_idx;\n+                    Some(CpuId(id as u32))\n+                } else {\n+                    None\n+                }\n+            })\n+        })\n+    }\n+\n+    /// Only for internal use. The set cannot contain non-existent CPUs.\n+    fn with_capacity_val(num_cpus: usize, val: InnerPart) -> Self {\n+        let num_parts = parts_for_cpus(num_cpus);\n+        let mut bits = SmallVec::with_capacity(num_parts);\n+        bits.resize(num_parts, val);\n+        Self { bits }\n+    }\n+\n+    fn clear_nonexistent_cpu_bits(&mut self) {\n+        let num_cpus = num_cpus();\n+        if num_cpus % BITS_PER_PART != 0 {\n+            let num_parts = parts_for_cpus(num_cpus);\n+            self.bits[num_parts - 1] &= (1 << (num_cpus % BITS_PER_PART)) - 1;\n+        }\n+    }\n+}\n+\n+impl From<CpuId> for CpuSet {\n+    fn from(cpu_id: CpuId) -> Self {\n+        let mut set = Self::new_empty();\n+        set.add(cpu_id);\n+        set\n+    }\n+}\n+\n+/// A subset of all CPUs in the system with atomic operations.\n+///\n+/// It provides atomic operations for each CPU in the system. When the\n+/// operation contains multiple CPUs, the ordering is not guaranteed.\n+pub struct AtomicCpuSet {\n+    bits: SmallVec<[AtomicInnerPart; NR_PARTS_NO_ALLOC]>,",
+          "body": "I am proposing a VmSpace scalability fix, which needs to record the atomic cpu set in the VmSpace. So I am afraid I want to keep it in OSTD."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-10-26T14:06:35Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

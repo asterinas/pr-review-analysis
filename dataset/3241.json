@@ -1,0 +1,64 @@
+{
+  "number": 3241,
+  "title": "Add `ptrace(PTRACE_SYSCALL)`",
+  "url": "https://github.com/asterinas/asterinas/pull/3241",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2026-05-18T15:08:20Z",
+  "merged_at": "2026-05-23T07:48:59Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-18T15:12:50Z",
+      "body": "## Pull request overview\n\nAdds initial `ptrace(PTRACE_SYSCALL)` support to enable syscall-entry/exit stops (needed for `strace`-style tracing), wiring it through the ptrace request handler and the task syscall execution path, plus documentation and a regression test.\n\n**Changes:**\n- Add `PTRACE_SYSCALL` request handling in `sys_ptrace` and introduce syscall-stop status/siginfo generation.\n- Implement syscall-stop flow in `PosixThread`/ptrace state and hook it into the syscall execution loop (stop before and after syscall handling).\n- Add a regression test for syscall-stop behavior and update Linux-compatibility documentation.\n\n### Reviewed changes\n\nCopilot reviewed 8 out of 8 changed files in this pull request and generated 4 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/initramfs/src/regression/process/ptrace/ptrace.c | Adds a regression test that expects two syscall-stops (entry/exit) using `PTRACE_SYSCALL` + `PTRACE_O_TRACESYSGOOD`. |\r\n| kernel/src/thread/task.rs | Calls into ptrace syscall-stop logic before and after syscall handling. |\r\n| kernel/src/syscall/ptrace.rs | Adds `PTRACE_SYSCALL` request dispatch and enum value. |\r\n| kernel/src/process/signal/mod.rs | Adapts to updated `PtraceStopResult::NotTraced` payload type. |\r\n| kernel/src/process/posix_thread/ptrace/util.rs | Extends ptrace stop bookkeeping to carry explicit wait-status; adds syscall-stop wait-status/siginfo helpers. |\r\n| kernel/src/process/posix_thread/ptrace/mod.rs | Implements syscall-stop state (`is_tracing_syscall`) and plumbs wait-status through ptrace-stop paths. |\r\n| book/src/kernel/linux-compatibility/syscall-flag-coverage/process-and-thread-management/README.md | Documents `PTRACE_SYSCALL` as supported. |\r\n| book/src/kernel/linux-compatibility/syscall-flag-coverage/process-and-thread-management/ptrace.scml | Adds `PTRACE_SYSCALL` to the documented syscall surface. |\n</details>\n\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/thread/task.rs",
+          "line": 97,
+          "diff_hunk": "@@ -87,7 +89,13 @@ pub fn create_new_user_task(\n                 ReturnReason::UserSyscall => {\n                     ctx.posix_thread\n                         .set_orig_syscall_ret(user_ctx.syscall_ret());\n-                    handle_syscall(&ctx, user_ctx);\n+                    if !matches!(\n+                        ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx),\n+                        PtraceStopResult::Interrupted\n+                    ) {\n+                        handle_syscall(&ctx, user_ctx);\n+                        ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);",
+          "body": "`ptrace_may_stop_on_syscall()` can return `PtraceStopResult::Continued(Some(...))` when the tracer resumes with `PTRACE_SYSCALL` and injects a signal (nonzero `data`). The current code ignores that return value (both before and after `handle_syscall`), which will drop the injected signal instead of delivering it to the tracee (Linux `PTRACE_SYSCALL` treats `data` like `PTRACE_CONT`). Capture the result and enqueue/deliver any injected signal, and handle the `Interrupted` case consistently for the post-syscall stop as well.\n"
+        },
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 122,
+          "diff_hunk": "@@ -119,7 +119,7 @@ pub fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {\n                     _ => return,\n                 }\n             }\n-            PtraceStopResult::NotTraced(dequeued) => (dequeued.unwrap(), sig_action),\n+            PtraceStopResult::NotTraced(dequeued) => (dequeued.unwrap().unwrap(), sig_action),",
+          "body": "This `NotTraced` arm relies on a nested `unwrap().unwrap()` chain (Option unwrap followed by `DequeuedSignal::unwrap()`), which is hard to read and will panic if `NotTraced(None)` ever becomes possible here. Consider handling the `None` case explicitly (e.g., treat it as unreachable with a clear assertion/message) or restructuring the match to make the invariant obvious.\n"
+        },
+        {
+          "path": "test/initramfs/src/regression/process/ptrace/ptrace.c",
+          "line": 476,
+          "diff_hunk": "@@ -462,3 +463,36 @@ FN_TEST(ptrace_kill_from_signal_stop)\n \tTEST_SUCC(munmap((void *)flag, 4096));\n }\n END_TEST()\n+\n+FN_TEST(ptrace_syscall_stop_wait_continue)\n+{\n+\tSKIP_TEST_IF(read_yama_scope() == YAMA_SCOPE_NO_ATTACH);\n+\n+\tpid_t pid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0));\n+\t\tCHECK(raise(SIGSTOP));\n+\t\tCHECK(syscall(SYS_getppid));\n+\t\texit(0);",
+          "body": "In the child path after `fork()`, prefer `_exit(0)` over `exit(0)` to avoid running any parent atexit handlers or flushing buffered stdio twice. This file already uses `_exit(...)` in most other forked child paths.\n"
+        },
+        {
+          "path": "kernel/src/syscall/ptrace.rs",
+          "line": 106,
+          "diff_hunk": "@@ -96,6 +96,14 @@ pub fn sys_ptrace(\n                 .read_val::<arch_ptrace::CUserRegsStruct>(data)?;\n             tracee.ptrace_set_regs(regs)?;\n         }\n+        PtraceRequest::PTRACE_SYSCALL => {\n+            let sig_num = parse_ptrace_injected_signal(data)?;\n+\n+            let tracee = ctx.posix_thread.get_tracee(tid)?;\n+            let tracee = tracee.as_posix_thread().unwrap();\n+\n+            tracee.ptrace_continue(PtraceContRequest::Syscall(sig_num), ctx)?;\n+        }",
+          "body": "`PTRACE_SYSCALL` supports optional signal injection via the `data` argument (handled here via `parse_ptrace_injected_signal`). There is no regression test covering the nonzero-`data` path for `PTRACE_SYSCALL` (i.e., that the injected signal is actually delivered to the tracee). Adding such a test would prevent regressions and align behavior with Linux semantics."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-22T10:18:08Z",
+      "body": "Looks most great. Just one nit. Thanks!",
+      "comments": [
+        {
+          "path": "kernel/src/thread/task.rs",
+          "line": 93,
+          "diff_hunk": "@@ -87,7 +89,13 @@ pub fn create_new_user_task(\n                 ReturnReason::UserSyscall => {\n                     ctx.posix_thread\n                         .set_orig_syscall_ret(user_ctx.syscall_ret());\n-                    handle_syscall(&ctx, user_ctx);\n+                    if !matches!(\n+                        ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx),",
+          "body": "This line (a blocking operation) is important enough to have its own line.\n\n```rust\nlet res = ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);\nif !matches!(res, PtraceStopResult::Interrupted) {\n\thandle_syscall(&ctx, user_ctx);\n\n\tctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);\n}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-23T07:48:50Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

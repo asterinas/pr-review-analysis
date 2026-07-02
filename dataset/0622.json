@@ -1,0 +1,63 @@
+{
+  "number": 622,
+  "title": "Support parent death signal",
+  "url": "https://github.com/asterinas/asterinas/pull/622",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-01-26T08:53:01Z",
+  "merged_at": "2024-06-07T09:07:16Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-04T07:20:18Z",
+      "body": "Good implementation! Here are some of my suggestions.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/clone.rs",
+          "line": 194,
+          "diff_hunk": "@@ -190,8 +190,7 @@ fn clone_child_thread(parent_context: &UserContext, clone_args: CloneArgs) -> Re\n \n         let thread_builder = PosixThreadBuilder::new(child_tid, child_user_space, credentials)\n             .process(Arc::downgrade(&current))\n-            .sig_mask(sig_mask)\n-            .is_main_thread(is_main_thread);",
+          "body": "The assignment of `is_main_thread` in line 184 is useless now."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/exit.rs",
+          "line": 16,
+          "diff_hunk": "@@ -0,0 +1,81 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::{futex::futex_wake, robust_list::wake_robust_futex, PosixThread, PosixThreadExt};\n+use crate::{\n+    prelude::*,\n+    process::{do_exit_group, TermStatus},\n+    thread::{thread_table, Thread, Tid},\n+    util::write_val_to_user,\n+};\n+\n+/// Exits the thread if the thread is a posix thread.\n+///\n+/// # Panics\n+///\n+/// If the thread is not a posix thread, this method will method.\n+pub fn do_exit(thread: Arc<Thread>, term_status: TermStatus) -> Result<()> {",
+          "body": "posix -> POSIX;  will method -> will panic"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/exit.rs",
+          "line": 40,
+          "diff_hunk": "@@ -0,0 +1,81 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::{futex::futex_wake, robust_list::wake_robust_futex, PosixThread, PosixThreadExt};\n+use crate::{\n+    prelude::*,\n+    process::{do_exit_group, TermStatus},\n+    thread::{thread_table, Thread, Tid},\n+    util::write_val_to_user,\n+};\n+\n+/// Exits the thread if the thread is a posix thread.\n+///\n+/// # Panics\n+///\n+/// If the thread is not a posix thread, this method will method.\n+pub fn do_exit(thread: Arc<Thread>, term_status: TermStatus) -> Result<()> {\n+    if thread.status().is_exited() {\n+        return Ok(());\n+    }\n+    thread.exit();\n+\n+    let tid = thread.tid();\n+\n+    let posix_thread = thread.as_posix_thread().unwrap();\n+\n+    let mut clear_ctid = posix_thread.clear_child_tid().lock();\n+    // If clear_ctid !=0 ,do a futex wake and write zero to the clear_ctid addr.\n+    if *clear_ctid != 0 {\n+        futex_wake(*clear_ctid, 1)?;\n+        // FIXME: the correct write length?\n+        write_val_to_user(*clear_ctid, &0u32).unwrap();\n+        *clear_ctid = 0;\n+    }\n+    // exit the robust list: walk the robust list; mark futex words as dead and do futex wake\n+    wake_robust_list(posix_thread, tid);\n+\n+    if tid != posix_thread.process().pid() {\n+        // If the thread is not main thread. We don't remove main thread.\n+        // Main thread are removed when the whole process is reaped.\n+        thread_table::remove_thread(tid);",
+          "body": "-> Main thread is removed"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/exit.rs",
+          "line": 59,
+          "diff_hunk": "@@ -0,0 +1,81 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::{futex::futex_wake, robust_list::wake_robust_futex, PosixThread, PosixThreadExt};\n+use crate::{\n+    prelude::*,\n+    process::{do_exit_group, TermStatus},\n+    thread::{thread_table, Thread, Tid},\n+    util::write_val_to_user,\n+};\n+\n+/// Exits the thread if the thread is a posix thread.\n+///\n+/// # Panics\n+///\n+/// If the thread is not a posix thread, this method will method.\n+pub fn do_exit(thread: Arc<Thread>, term_status: TermStatus) -> Result<()> {\n+    if thread.status().is_exited() {\n+        return Ok(());\n+    }\n+    thread.exit();\n+\n+    let tid = thread.tid();\n+\n+    let posix_thread = thread.as_posix_thread().unwrap();\n+\n+    let mut clear_ctid = posix_thread.clear_child_tid().lock();\n+    // If clear_ctid !=0 ,do a futex wake and write zero to the clear_ctid addr.\n+    if *clear_ctid != 0 {\n+        futex_wake(*clear_ctid, 1)?;\n+        // FIXME: the correct write length?\n+        write_val_to_user(*clear_ctid, &0u32).unwrap();\n+        *clear_ctid = 0;\n+    }\n+    // exit the robust list: walk the robust list; mark futex words as dead and do futex wake\n+    wake_robust_list(posix_thread, tid);\n+\n+    if tid != posix_thread.process().pid() {\n+        // If the thread is not main thread. We don't remove main thread.\n+        // Main thread are removed when the whole process is reaped.\n+        thread_table::remove_thread(tid);\n+    }\n+\n+    if is_main_thread(tid, posix_thread) || is_last_thread(posix_thread) {\n+        // exit current process.\n+        do_exit_group(term_status);\n+    }\n+\n+    futex_wake(Arc::as_ptr(&posix_thread.process()) as Vaddr, 1)?;\n+    Ok(())\n+}\n+\n+fn is_main_thread(tid: Tid, posix_thread: &PosixThread) -> bool {\n+    let process = posix_thread.process();\n+    let pid = process.pid();\n+    tid == pid\n+}\n+\n+fn is_last_thread(thread: &PosixThread) -> bool {\n+    let process = thread.process.upgrade().unwrap();",
+          "body": "Can these methods like `is_main_thread` and `is_last_thread` be methods of `PosixThread`? These function names sound more like they should be methods."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/prctl.rs",
+          "line": 30,
+          "diff_hunk": "@@ -6,15 +6,35 @@\n use super::SyscallReturn;\n use crate::{\n     prelude::*,\n-    process::posix_thread::{PosixThreadExt, MAX_THREAD_NAME_LEN},\n-    util::{read_cstring_from_user, write_bytes_to_user},\n+    process::{\n+        posix_thread::{PosixThreadExt, MAX_THREAD_NAME_LEN},\n+        signal::sig_num::SigNum,\n+    },\n+    util::{read_cstring_from_user, write_bytes_to_user, write_val_to_user},\n };\n+\n pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Result<SyscallReturn> {\n     let prctl_cmd = PrctlCmd::from_args(option, arg2, arg3, arg4, arg5)?;\n     debug!(\"prctl cmd = {:x?}\", prctl_cmd);\n     let current_thread = current_thread!();\n     let posix_thread = current_thread.as_posix_thread().unwrap();\n     match prctl_cmd {\n+        PrctlCmd::PR_SET_PDEATHSIG(signum) => {\n+            let current = current!();\n+            current.set_parent_death_signal(signum);\n+        }\n+        PrctlCmd::PR_GET_PDEATHSIG(write_to_addr) => {\n+            let write_val = {\n+                let current = current!();\n+\n+                match current.parent_death_signal() {",
+          "body": "Does the use of the API here cause a race condition? For example, if another thread of the same process resets `parent_death_signal` value between obtaining the current `parent_death_signal` and `write_val_to_user`. If this situation does not occur or is acceptable, I think `parent_death_signal` might be implemented using `AtomicU8`, with the value 0 corresponding to `None`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-07T02:25:40Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-07T09:07:10Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}
