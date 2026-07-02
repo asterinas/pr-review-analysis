@@ -1,0 +1,324 @@
+{
+  "number": 2447,
+  "title": "Support CLONE_PARENT flag",
+  "url": "https://github.com/asterinas/asterinas/pull/2447",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2025-09-22T08:34:28Z",
+  "merged_at": "2025-09-29T05:27:23Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-22T08:35:10Z",
+      "body": "## Pull Request Overview\n\nThis PR implements support for the CLONE_PARENT flag in the clone syscall, which allows a child process to have the same parent as the calling process rather than being a child of the calling process.\n\n- Adds CLONE_PARENT flag support to the supported flags list in CloneFlags\n- Implements validation logic to ensure CLONE_PARENT cannot be used with exit signals or by init processes\n- Updates the clone process logic to use the grandparent as the real parent when CLONE_PARENT is specified\n\n### Reviewed Changes\n\nCopilot reviewed 3 out of 3 changed files in this pull request and generated 2 comments.\n\n| File | Description |\n| ---- | ----------- |\n| test/src/apps/scripts/process.sh | Adds new test case for CLONE_PARENT functionality |\n| test/src/apps/clone3/clone_parent.c | New comprehensive test file covering CLONE_PARENT behavior scenarios |\n| kernel/src/process/clone.rs | Core implementation of CLONE_PARENT flag support with validation and parent assignment logic |\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "test/src/apps/clone3/clone_parent.c",
+          "line": 117,
+          "diff_hunk": "@@ -0,0 +1,155 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <err.h>\n+#include <linux/sched.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <sys/prctl.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+#include <sched.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include \"../test.h\"\n+\n+static pid_t sys_clone3(struct clone_args *args)\n+{\n+\treturn syscall(SYS_clone3, args, sizeof(struct clone_args));\n+}\n+\n+FN_TEST(clone_process)\n+{\n+\tpid_t pid = getpid();\n+\tTEST_ERRNO(wait4(-1, NULL, 0, NULL), ECHILD);\n+\n+\tpid_t child_pid = TEST_SUCC(fork());\n+\n+\tif (child_pid == 0) {\n+\t\t// Child process\n+\t\tCHECK_WITH(getppid(), _ret == pid);\n+\n+\t\t// CLONE_PARENT cannot be used if exit_signal is not 0\n+\t\tstruct clone_args args = { .flags = CLONE_PARENT,\n+\t\t\t\t\t   .exit_signal = SIGCHLD };\n+\t\tCHECK_WITH(sys_clone3(&args), errno == EINVAL);\n+\n+\t\targs.exit_signal = 0;\n+\n+\t\t// Check process group and session\n+\t\tpid_t sid = CHECK(setsid());\n+\t\tpid_t pgid = CHECK(getpgrp());\n+\t\tpid_t grandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 1\n+\t\t\tCHECK_WITH(getppid(), _ret == pid);\n+\t\t\tCHECK_WITH(getpgrp(), _ret == pgid);\n+\t\t\tCHECK_WITH(getsid(0), _ret == sid);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\t// Check files\n+\t\tint pipefds[2];\n+\t\tCHECK(pipe(pipefds));\n+\t\tgrandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 2\n+\t\t\tCHECK(close(pipefds[0]));\n+\t\t\tchar buf[1] = { 'a' };\n+\t\t\tCHECK_WITH(write(pipefds[1], buf, 1), _ret == 1);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\tCHECK(close(pipefds[1]));\n+\t\tchar buf[1];\n+\t\tCHECK_WITH(read(pipefds[0], buf, 1),\n+\t\t\t   _ret == 1 && buf[0] == 'a');\n+\n+\t\t// Check child subreaper\n+\t\tCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1));\n+\t\tint subreaper = 0;\n+\t\tCHECK_WITH(prctl(PR_GET_CHILD_SUBREAPER, &subreaper),\n+\t\t\t   subreaper == 1);\n+\t\tgrandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 3\n+\t\t\tCHECK_WITH(prctl(PR_GET_CHILD_SUBREAPER, &subreaper),\n+\t\t\t\t   subreaper == 0);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\tCHECK_WITH(wait4(-1, NULL, 0, NULL), errno == ECHILD);\n+\t\texit(EXIT_SUCCESS);\n+\t}\n+\n+\t// Parent process\n+\tint status = 0;\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_ERRNO(wait4(-1, NULL, 0, NULL), ECHILD);\n+}\n+END_TEST()\n+\n+int pipefds[2];\n+// A stack for the new thread\n+#define STACK_SIZE (1024 * 1024) // 1MB stack\n+static char child_stack[STACK_SIZE];\n+\n+int child_function(void *arg)\n+{\n+\tchar buf[1] = { 'a' };\n+\tCHECK(write(pipefds[1], buf, 1));\n+\treturn 0;\n+}\n+\n+FN_TEST(clone_thread)\n+{\n+\tTEST_SUCC((pipe(pipefds)));\n+\n+\tchar stack[4096] = { 0 };\n+",
+          "body": "The local variable `stack` is declared but never used. The code uses `child_stack` instead. This unused variable should be removed to avoid confusion.\n```suggestion\n\n```"
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 665,
+          "diff_hunk": "@@ -617,6 +653,21 @@ fn clone_pidfd(\n     }\n }\n \n+fn clone_parent(clone_flags: CloneFlags, ctx: &Context) -> Result<Arc<Process>> {\n+    if clone_flags.contains(CloneFlags::CLONE_PARENT) {\n+        Ok(ctx\n+            .posix_thread\n+            .process()\n+            .parent()\n+            .lock()\n+            .process()\n+            .upgrade()\n+            .unwrap())",
+          "body": "Using `.unwrap()` here can cause a panic if the parent process's parent is None (e.g., for init process or orphaned processes). This should be handled gracefully with proper error handling instead of panicking.\n```suggestion\n        let parent_proc = ctx\n            .posix_thread\n            .process()\n            .parent()\n            .lock()\n            .process()\n            .upgrade();\n        match parent_proc {\n            Some(proc) => Ok(proc),\n            None => return_errno_with_message!(Errno::ESRCH, \"parent process does not exist\"),\n        }\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-23T09:43:28Z",
+      "body": "## Pull Request Overview\n\nCopilot reviewed 7 out of 7 changed files in this pull request and generated 2 comments.\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "test/src/apps/clone3/clone_parent.c",
+          "line": 126,
+          "diff_hunk": "@@ -0,0 +1,153 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <err.h>\n+#include <linux/sched.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <sys/prctl.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+#include <sched.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include \"../test.h\"\n+\n+static pid_t sys_clone3(struct clone_args *args)\n+{\n+\treturn syscall(SYS_clone3, args, sizeof(struct clone_args));\n+}\n+\n+FN_TEST(clone_process)\n+{\n+\tpid_t pid = getpid();\n+\tTEST_ERRNO(wait4(-1, NULL, 0, NULL), ECHILD);\n+\n+\tpid_t child_pid = TEST_SUCC(fork());\n+\n+\tif (child_pid == 0) {\n+\t\t// Child process\n+\t\tCHECK_WITH(getppid(), _ret == pid);\n+\n+\t\t// CLONE_PARENT cannot be used if exit_signal is not 0\n+\t\tstruct clone_args args = { .flags = CLONE_PARENT,\n+\t\t\t\t\t   .exit_signal = SIGCHLD };\n+\t\tCHECK_WITH(sys_clone3(&args), errno == EINVAL);\n+\n+\t\targs.exit_signal = 0;\n+\n+\t\t// Check process group and session\n+\t\tpid_t sid = CHECK(setsid());\n+\t\tpid_t pgid = CHECK(getpgrp());\n+\t\tpid_t grandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 1\n+\t\t\tCHECK_WITH(getppid(), _ret == pid);\n+\t\t\tCHECK_WITH(getpgrp(), _ret == pgid);\n+\t\t\tCHECK_WITH(getsid(0), _ret == sid);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\t// Check files\n+\t\tint pipefds[2];\n+\t\tCHECK(pipe(pipefds));\n+\t\tgrandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 2\n+\t\t\tCHECK(close(pipefds[0]));\n+\t\t\tchar buf[1] = { 'a' };\n+\t\t\tCHECK_WITH(write(pipefds[1], buf, 1), _ret == 1);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\tCHECK(close(pipefds[1]));\n+\t\tchar buf[1];\n+\t\tCHECK_WITH(read(pipefds[0], buf, 1),\n+\t\t\t   _ret == 1 && buf[0] == 'a');\n+\n+\t\t// Check child subreaper\n+\t\tCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1));\n+\t\tint subreaper = 0;\n+\t\tCHECK_WITH(prctl(PR_GET_CHILD_SUBREAPER, &subreaper),\n+\t\t\t   subreaper == 1);\n+\t\tgrandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 3\n+\t\t\tCHECK_WITH(prctl(PR_GET_CHILD_SUBREAPER, &subreaper),\n+\t\t\t\t   subreaper == 0);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\tCHECK_WITH(wait4(-1, NULL, 0, NULL), errno == ECHILD);\n+\t\texit(EXIT_SUCCESS);\n+\t}\n+\n+\t// Parent process\n+\tint status = 0;\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_ERRNO(wait4(-1, NULL, 0, NULL), ECHILD);\n+}\n+END_TEST()\n+\n+int pipefds[2];\n+// A stack for the new thread\n+#define STACK_SIZE (1024 * 1024) // 1MB stack\n+static char child_stack[STACK_SIZE];\n+\n+int child_function(void *arg)\n+{\n+\tchar buf[1] = { 'a' };\n+\tCHECK(write(pipefds[1], buf, 1));\n+\treturn 0;\n+}\n+\n+FN_TEST(clone_thread)\n+{\n+\tTEST_SUCC((pipe(pipefds)));\n+\n+\tTEST_SUCC(clone(child_function, child_stack + STACK_SIZE,\n+\t\t\tCLONE_PARENT | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND,\n+\t\t\tNULL));\n+\n+\tchar buf[1] = { 0 };\n+\tTEST_SUCC(read(pipefds[0], buf, 1));\n+}\n+END_TEST()\n+\n+// The init process in each PID namespaces can not specify the CLONE_PARENT flags.\n+// Th whole test case is commented out since Asterinas does not support PID namespace.",
+          "body": "Typo in comment: 'Th whole test case' should be 'The whole test case'.\n```suggestion\n// The whole test case is commented out since Asterinas does not support PID namespace.\n```"
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 688,
+          "diff_hunk": "@@ -671,25 +671,93 @@ fn create_child_process(\n     child_proc\n }\n \n-fn set_parent_and_group(parent: &Process, child: &Arc<Process>) {\n-    // Lock order: children of process -> process table -> group of process\n-    // -> group inner -> session inner\n-    let mut children_mut = parent.children().lock();\n+fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {\n+    loop {\n+        let real_parent = clone_parent(clone_flags, parent);\n+\n+        // Lock the parent's children before checking its status.\n+        let mut children_mut = real_parent.children().lock();\n+\n+        if real_parent.status().is_zombie() {\n+            // The real parent is concurrently exiting group.\n+            // Wait until it finishes exiting and then retry.\n+            drop(children_mut);\n+            drop(real_parent);\n+            Thread::yield_now();\n+            continue;\n+        }",
+          "body": "[nitpick] The busy-wait loop with `Thread::yield_now()` could lead to high CPU usage when waiting for a zombie parent to finish exiting. Consider using a more efficient waiting mechanism like a condition variable or event."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-25T15:05:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 686,
+          "diff_hunk": "@@ -671,25 +671,93 @@ fn create_child_process(\n     child_proc\n }\n \n-fn set_parent_and_group(parent: &Process, child: &Arc<Process>) {\n-    // Lock order: children of process -> process table -> group of process\n-    // -> group inner -> session inner\n-    let mut children_mut = parent.children().lock();\n+fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {\n+    loop {\n+        let real_parent = clone_parent(clone_flags, parent);\n+\n+        // Lock the parent's children before checking its status.\n+        let mut children_mut = real_parent.children().lock();\n+\n+        if real_parent.status().is_zombie() {\n+            // The real parent is concurrently exiting group.\n+            // Wait until it finishes exiting and then retry.\n+            drop(children_mut);\n+            drop(real_parent);\n+            Thread::yield_now();",
+          "body": "Consider adding a flag to `children: Mutex<BtreeMap>` or consider something like `children Mutex<Option<BTreeMap>>`? `Thread::yield_now` sounds a bit odd."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-25T15:23:09Z",
+      "body": "Several remaining comments should be minor.",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 299,
+          "diff_hunk": "@@ -291,6 +292,12 @@ fn clone_child_task(\n         posix_thread,\n     )?;\n \n+    // Clone the parent.\n+    // Note: the CLONE_PARENT flag has no real effect when creating a new thread.\n+    // A newly created thread always has the same parent process as the caller,\n+    // no matter whether the flag is set. However, we still need to perform the required check.\n+    check_clone_parent(&clone_args, ctx)?;",
+          "body": "Why should we perform checks here? It seems like we should do so before cloning anything."
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 741,
+          "diff_hunk": "@@ -671,25 +671,93 @@ fn create_child_process(\n     child_proc\n }\n \n-fn set_parent_and_group(parent: &Process, child: &Arc<Process>) {\n-    // Lock order: children of process -> process table -> group of process\n-    // -> group inner -> session inner\n-    let mut children_mut = parent.children().lock();\n+fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {\n+    loop {\n+        let real_parent = clone_parent(clone_flags, parent);\n+\n+        // Lock the parent's children before checking its status.\n+        let mut children_mut = real_parent.children().lock();\n+\n+        if real_parent.status().is_zombie() {\n+            // The real parent is concurrently exiting group.\n+            // Wait until it finishes exiting and then retry.\n+            drop(children_mut);\n+            drop(real_parent);\n+            Thread::yield_now();\n+            continue;\n+        }\n+\n+        // Lock order: children of process -> parent of process\n+        child.parent().lock().set_process(&real_parent);\n+\n+        // Updates `has_child_subreaper` for the child process to\n+        // make sure the `has_child_subreaper` state of the child process\n+        // will be consistent with its parent.\n+        if real_parent.has_child_subreaper.load(Ordering::Relaxed) {\n+            child.has_child_subreaper.store(true, Ordering::Relaxed);\n+        }\n+\n+        // Lock order: children of process -> process table -> group of process\n+        // -> group inner -> session inner\n+\n+        let mut process_table_mut = process_table::process_table_mut();\n+\n+        let process_group_mut = parent.process_group.lock();\n+\n+        let process_group = process_group_mut.upgrade().unwrap();\n+        let mut process_group_inner = process_group.lock();\n+\n+        // Put the child process in the parent's process group\n+        process_group_inner.insert_process(child.clone());\n+        *child.process_group.lock() = Arc::downgrade(&process_group);\n+\n+        // Put the child process in the parent's `children` field\n+        children_mut.insert(child.pid(), child.clone());\n+\n+        // Put the child process in the global table\n+        process_table_mut.insert(child.pid(), child.clone());\n+\n+        return;\n+    }\n+}\n+\n+fn check_clone_parent(clone_args: &CloneArgs, ctx: &Context) -> Result<()> {\n+    let clone_flags = clone_args.flags;\n \n-    let mut process_table_mut = process_table::process_table_mut();\n+    if !clone_flags.contains(CloneFlags::CLONE_PARENT) {\n+        return Ok(());\n+    }\n \n-    let process_group_mut = parent.process_group.lock();\n+    if clone_flags.intersects(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWPID) {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"`CLONE_PARENT` cannot be used together with `CLONE_NEWUSER` or `CLONE_NEWPID`\"\n+        );\n+    }\n \n-    let process_group = process_group_mut.upgrade().unwrap();\n-    let mut process_group_inner = process_group.lock();\n+    if clone_args.exit_signal.is_some() {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"`CLONE_PARENT` cannot be used when exit signal is `Some(_)`\"",
+          "body": "```suggestion\n            \"`CLONE_PARENT` cannot be used if the exit signal is specified\"\n```"
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 26,
+          "diff_hunk": "@@ -23,7 +23,7 @@ use crate::{\n /// The context that can be accessed from the current POSIX thread.\n #[derive(Clone)]\n pub struct Context<'a> {\n-    pub process: &'a Process,\n+    pub process: &'a Arc<Process>,",
+          "body": "This is a reference to another reference. I think `&'a` is redundant."
+        },
+        {
+          "path": "test/src/apps/clone3/clone_parent.c",
+          "line": 4,
+          "diff_hunk": "@@ -0,0 +1,153 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <err.h>",
+          "body": "What's this? Remove this. Better remove the other unused includes as well."
+        },
+        {
+          "path": "test/src/apps/clone3/clone_parent.c",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,153 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <err.h>\n+#include <linux/sched.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <sys/prctl.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+#include <sched.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include \"../test.h\"\n+\n+static pid_t sys_clone3(struct clone_args *args)",
+          "body": "```rust\nstatic pid_t sys_clone3(struct clone_args *args)\nstatic char child_stack[STACK_SIZE];\n\nint pipefds[2];\nint child_function(void *arg)\n```\n\nBe consistent about whether to use `static` or not."
+        },
+        {
+          "path": "test/src/apps/clone3/clone_parent.c",
+          "line": 130,
+          "diff_hunk": "@@ -0,0 +1,153 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <err.h>\n+#include <linux/sched.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <sys/prctl.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+#include <sched.h>\n+#include <fcntl.h>\n+#include <pthread.h>\n+#include \"../test.h\"\n+\n+static pid_t sys_clone3(struct clone_args *args)\n+{\n+\treturn syscall(SYS_clone3, args, sizeof(struct clone_args));\n+}\n+\n+FN_TEST(clone_process)\n+{\n+\tpid_t pid = getpid();\n+\tTEST_ERRNO(wait4(-1, NULL, 0, NULL), ECHILD);\n+\n+\tpid_t child_pid = TEST_SUCC(fork());\n+\n+\tif (child_pid == 0) {\n+\t\t// Child process\n+\t\tCHECK_WITH(getppid(), _ret == pid);\n+\n+\t\t// CLONE_PARENT cannot be used if exit_signal is not 0\n+\t\tstruct clone_args args = { .flags = CLONE_PARENT,\n+\t\t\t\t\t   .exit_signal = SIGCHLD };\n+\t\tCHECK_WITH(sys_clone3(&args), errno == EINVAL);\n+\n+\t\targs.exit_signal = 0;\n+\n+\t\t// Check process group and session\n+\t\tpid_t sid = CHECK(setsid());\n+\t\tpid_t pgid = CHECK(getpgrp());\n+\t\tpid_t grandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 1\n+\t\t\tCHECK_WITH(getppid(), _ret == pid);\n+\t\t\tCHECK_WITH(getpgrp(), _ret == pgid);\n+\t\t\tCHECK_WITH(getsid(0), _ret == sid);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\t// Check files\n+\t\tint pipefds[2];\n+\t\tCHECK(pipe(pipefds));\n+\t\tgrandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 2\n+\t\t\tCHECK(close(pipefds[0]));\n+\t\t\tchar buf[1] = { 'a' };\n+\t\t\tCHECK_WITH(write(pipefds[1], buf, 1), _ret == 1);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\tCHECK(close(pipefds[1]));\n+\t\tchar buf[1];\n+\t\tCHECK_WITH(read(pipefds[0], buf, 1),\n+\t\t\t   _ret == 1 && buf[0] == 'a');\n+\n+\t\t// Check child subreaper\n+\t\tCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1));\n+\t\tint subreaper = 0;\n+\t\tCHECK_WITH(prctl(PR_GET_CHILD_SUBREAPER, &subreaper),\n+\t\t\t   subreaper == 1);\n+\t\tgrandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 3\n+\t\t\tCHECK_WITH(prctl(PR_GET_CHILD_SUBREAPER, &subreaper),\n+\t\t\t\t   subreaper == 0);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\tCHECK_WITH(wait4(-1, NULL, 0, NULL), errno == ECHILD);\n+\t\texit(EXIT_SUCCESS);\n+\t}\n+\n+\t// Parent process\n+\tint status = 0;\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_ERRNO(wait4(-1, NULL, 0, NULL), ECHILD);\n+}\n+END_TEST()\n+\n+int pipefds[2];\n+// A stack for the new thread\n+#define STACK_SIZE (1024 * 1024) // 1MB stack\n+static char child_stack[STACK_SIZE];\n+\n+int child_function(void *arg)\n+{\n+\tchar buf[1] = { 'a' };\n+\tCHECK(write(pipefds[1], buf, 1));\n+\treturn 0;\n+}\n+\n+FN_TEST(clone_thread)\n+{\n+\tTEST_SUCC((pipe(pipefds)));\n+\n+\tTEST_SUCC(clone(child_function, child_stack + STACK_SIZE,\n+\t\t\tCLONE_PARENT | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND,\n+\t\t\tNULL));\n+\n+\tchar buf[1] = { 0 };\n+\tTEST_SUCC(read(pipefds[0], buf, 1));\n+}\n+END_TEST()\n+\n+// The init process in each PID namespaces can not specify the CLONE_PARENT flags.\n+// The whole test case is commented out since Asterinas does not support PID namespace.\n+// FN_TEST(clone_init_process)\n+// {\n+// \tstruct clone_args args = { .flags = CLONE_NEWPID };\n+",
+          "body": "Add `//` also for blank lines."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-28T01:46:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 101,
+          "diff_hunk": "",
+          "body": "What I mean in https://github.com/asterinas/asterinas/pull/2447#discussion_r2379485153 is that you should hold the `children` lock while updating the children's parents. So, when dealing with `CLONE_PARENT`,\n - If we see `children` is `None`, we retry again and we will be guaranteed to see a new parent;\n - If we see `children` is `Some(_)`, we can continue and the parent is guaranteed to be updated later if the parent is exiting."
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 706,
+          "diff_hunk": "@@ -693,25 +694,91 @@ fn create_child_process(\n     child_proc\n }\n \n-fn set_parent_and_group(parent: &Process, child: &Arc<Process>) {\n-    // Lock order: children of process -> process table -> group of process\n-    // -> group inner -> session inner\n-    let mut children_mut = parent.children().lock();\n+fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {\n+    loop {\n+        let real_parent = clone_parent(clone_flags, parent);\n+\n+        // Lock the parent's children before checking its status.\n+        let mut children_mut = real_parent.children().lock();\n+\n+        if children_mut.is_none() {\n+            // The real parent is concurrently exiting group.\n+            // Wait until it finishes exiting and then retry.",
+          "body": "So, this is not a \"wait until\" case. The next loop should guarantee a new parent and new progress."
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 379,
+          "diff_hunk": "@@ -368,6 +376,9 @@ fn clone_child_process(\n \n     let clone_flags = clone_args.flags;\n \n+    // Check the CLONE_PARENT flag.",
+          "body": "```suggestion\n    // Reject invalid argument combinations related to the CLONE_PARENT flag.\n```"
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 279,
+          "diff_hunk": "@@ -271,6 +273,12 @@ fn clone_child_task(\n         )\n     }\n \n+    // Check CLONE_PARENT flag.\n+    // The CLONE_PARENT flag has no real effect when cloning a new thread.\n+    // A newly created thread always has the same parent process as the caller,\n+    // no matter whether the flag is set. However, we still need to perform the required check.",
+          "body": "But we've performed some checks here:\nhttps://github.com/asterinas/asterinas/blob/66356e133db8eee843bdffae29303e3e62fc4e7e/kernel/src/process/clone.rs#L272-L284\n\nSo if we don't specify `CLONE_PARENT`, can we specify `exit_signal` for `CLONE_THREAD`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-28T03:32:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 279,
+          "diff_hunk": "@@ -271,6 +273,12 @@ fn clone_child_task(\n         )\n     }\n \n+    // Check CLONE_PARENT flag.\n+    // The CLONE_PARENT flag has no real effect when cloning a new thread.\n+    // A newly created thread always has the same parent process as the caller,\n+    // no matter whether the flag is set. However, we still need to perform the required check.",
+          "body": "> So if we don't specify CLONE_PARENT, can we specify exit_signal for CLONE_THREAD?\r\n\r\nYes, we also cannot specify an exit_signal when using CLONE_THREAD. After further experiments I discovered this is specific to the clone3 syscall: clone3 enforces exit-signal checks, while the clone syscall does not. Accordingly, I moved the validation into the clone3 argument checks.\r\n\r\nI also consolidated all argument-validation logic related to CloneArgs into CloneArgs::check, so these checks are performed in one central place."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-28T08:55:28Z",
+      "body": "Just some minor comments. Otherwise LGTM. Thanks for your contribution!",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 723,
+          "diff_hunk": "@@ -705,25 +712,58 @@ fn create_child_process(\n     child_proc\n }\n \n-fn set_parent_and_group(parent: &Process, child: &Arc<Process>) {\n-    // Lock order: children of process -> process table -> group of process\n-    // -> group inner -> session inner\n-    let mut children_mut = parent.children().lock();\n+fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {\n+    loop {\n+        let real_parent = clone_parent(clone_flags, parent);\n+\n+        // Lock the parent's children before checking its status.\n+        let mut children_mut = real_parent.children().lock();\n+\n+        let Some(children_mut) = children_mut.as_mut() else {\n+            // The real parent is concurrently exiting group.",
+          "body": "```suggestion\r\n            // The real parent is concurrently exiting group. The children have\r\n            // been cleared, so the retrial will see an up-to-date real parent.\r\n```\r\n\r\n(Maybe worth a similar note at `move_process_children` as well.)"
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 738,
+          "diff_hunk": "@@ -705,25 +712,58 @@ fn create_child_process(\n     child_proc\n }\n \n-fn set_parent_and_group(parent: &Process, child: &Arc<Process>) {\n-    // Lock order: children of process -> process table -> group of process\n-    // -> group inner -> session inner\n-    let mut children_mut = parent.children().lock();\n+fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {\n+    loop {\n+        let real_parent = clone_parent(clone_flags, parent);\n+\n+        // Lock the parent's children before checking its status.\n+        let mut children_mut = real_parent.children().lock();\n+\n+        let Some(children_mut) = children_mut.as_mut() else {\n+            // The real parent is concurrently exiting group.\n+            continue;\n+        };\n+\n+        // Lock order: children of process -> parent of process\n+        child.parent().lock().set_process(&real_parent);\n+\n+        // Updates `has_child_subreaper` for the child process to\n+        // make sure the `has_child_subreaper` state of the child process\n+        // will be consistent with its parent.\n+        if real_parent.has_child_subreaper.load(Ordering::Relaxed) {\n+            child.has_child_subreaper.store(true, Ordering::Relaxed);\n+        }\n+\n+        // Lock order: children of process -> process table -> group of process\n+        // -> group inner -> session inner",
+          "body": "This does not seem to lock `session inner`?\r\n\r\nIf it is the case, let's remove it?\r\n```rust\r\n        // Lock order: children of process -> process table\r\n        // -> group of process -> group inner\r\n```"
+        },
+        {
+          "path": "test/src/apps/clone3/clone_parent.c",
+          "line": 136,
+          "diff_hunk": "@@ -0,0 +1,168 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <linux/sched.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <sys/prctl.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+#include <sched.h>\n+#include <fcntl.h>\n+#include \"../test.h\"\n+\n+pid_t sys_clone3(struct clone_args *args)\n+{\n+\treturn syscall(SYS_clone3, args, sizeof(struct clone_args));\n+}\n+\n+FN_TEST(clone_process)\n+{\n+\tpid_t pid = getpid();\n+\tTEST_ERRNO(wait4(-1, NULL, 0, NULL), ECHILD);\n+\n+\tpid_t child_pid = TEST_SUCC(fork());\n+\n+\tif (child_pid == 0) {\n+\t\t// Child process\n+\t\tCHECK_WITH(getppid(), _ret == pid);\n+\n+\t\t// CLONE_PARENT cannot be used if exit_signal is not 0\n+\t\tstruct clone_args args = { .flags = CLONE_PARENT,\n+\t\t\t\t\t   .exit_signal = SIGCHLD };\n+\t\tCHECK_WITH(sys_clone3(&args), errno == EINVAL);\n+\n+\t\targs.exit_signal = 0;\n+\n+\t\t// Check process group and session\n+\t\tpid_t sid = CHECK(setsid());\n+\t\tpid_t pgid = CHECK(getpgrp());\n+\t\tpid_t grandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 1\n+\t\t\tCHECK_WITH(getppid(), _ret == pid);\n+\t\t\tCHECK_WITH(getpgrp(), _ret == pgid);\n+\t\t\tCHECK_WITH(getsid(0), _ret == sid);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\t// Check files\n+\t\tint pipefds[2];\n+\t\tCHECK(pipe(pipefds));\n+\t\tgrandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 2\n+\t\t\tCHECK(close(pipefds[0]));\n+\t\t\tchar buf[1] = { 'a' };\n+\t\t\tCHECK_WITH(write(pipefds[1], buf, 1), _ret == 1);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\tCHECK(close(pipefds[1]));\n+\t\tchar buf[1];\n+\t\tCHECK_WITH(read(pipefds[0], buf, 1),\n+\t\t\t   _ret == 1 && buf[0] == 'a');\n+\n+\t\t// Check child subreaper\n+\t\tCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1));\n+\t\tint subreaper = 0;\n+\t\tCHECK_WITH(prctl(PR_GET_CHILD_SUBREAPER, &subreaper),\n+\t\t\t   subreaper == 1);\n+\t\tgrandchild_pid = CHECK(sys_clone3(&args));\n+\t\tif (grandchild_pid == 0) {\n+\t\t\t// Grandchild process 3\n+\t\t\tCHECK_WITH(prctl(PR_GET_CHILD_SUBREAPER, &subreaper),\n+\t\t\t\t   subreaper == 0);\n+\t\t\texit(EXIT_SUCCESS);\n+\t\t}\n+\n+\t\tCHECK_WITH(wait4(-1, NULL, 0, NULL), errno == ECHILD);\n+\t\texit(EXIT_SUCCESS);\n+\t}\n+\n+\t// Parent process\n+\tint status = 0;\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_RES(wait4(-1, &status, 0, NULL),\n+\t\t WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);\n+\tTEST_ERRNO(wait4(-1, NULL, 0, NULL), ECHILD);\n+}\n+END_TEST()\n+\n+int pipefds[2];\n+// A stack for the new thread\n+#define STACK_SIZE (1024 * 1024) // 1MB stack\n+char child_stack[STACK_SIZE];\n+\n+int child_function(void *arg)\n+{\n+\tchar buf[1] = { 'a' };\n+\tCHECK(write(pipefds[1], buf, 1));\n+\treturn 0;\n+}\n+\n+FN_TEST(clone_thread)\n+{\n+\t// Clone\n+\tTEST_SUCC((pipe(pipefds)));\n+\n+\tTEST_SUCC(clone(child_function, child_stack + STACK_SIZE,\n+\t\t\tCLONE_PARENT | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND,\n+\t\t\tNULL));\n+\n+\tchar buf[1] = { 0 };\n+\tTEST_RES(read(pipefds[0], buf, 1), buf[0] == 'a');\n+\n+\tTEST_SUCC(clone(child_function, child_stack + STACK_SIZE,\n+\t\t\tCLONE_PARENT | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND |\n+\t\t\t\tSIGCHLD,\n+\t\t\tNULL));\n+\n+\tTEST_RES(read(pipefds[0], buf, 1), buf[0] == 'a');\n+\n+\t// Clone3\n+\tstruct clone_args args = { .flags = CLONE_PARENT | CLONE_THREAD |\n+\t\t\t\t\t    CLONE_VM | CLONE_SIGHAND,\n+\t\t\t\t   .exit_signal = SIGCHLD };\n+\tTEST_ERRNO(sys_clone3(&args), EINVAL);\n+\n+\targs.flags = CLONE_THREAD | CLONE_VM | CLONE_SIGHAND;\n+\tTEST_ERRNO(sys_clone3(&args), EINVAL);",
+          "body": "Reorder the statements and adjust the blank lines. We can tidy up the `// Clone` and `// Clone3` code blocks.\r\n```rust\r\n\tchar buf[1] = { 0 };\r\n\tTEST_SUCC((pipe(pipefds)));\r\n\r\n\t// Clone\r\n\tTEST_SUCC(clone(child_function, child_stack + STACK_SIZE,\r\n\t\t\tCLONE_PARENT | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND,\r\n\t\t\tNULL));\r\n\tTEST_RES(read(pipefds[0], buf, 1), buf[0] == 'a');\r\n\r\n\t// Clone\r\n\tTEST_SUCC(clone(child_function, child_stack + STACK_SIZE,\r\n\t\t\tCLONE_PARENT | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND |\r\n\t\t\t\tSIGCHLD,\r\n\t\t\tNULL));\r\n\tTEST_RES(read(pipefds[0], buf, 1), buf[0] == 'a');\r\n\r\n\t// Clone3\r\n\tstruct clone_args args = { .flags = CLONE_PARENT | CLONE_THREAD |\r\n\t\t\t\t\t    CLONE_VM | CLONE_SIGHAND,\r\n\t\t\t\t   .exit_signal = SIGCHLD };\r\n\tTEST_ERRNO(sys_clone3(&args), EINVAL);\r\n\r\n\t// Clone3\r\n\targs.flags = CLONE_THREAD | CLONE_VM | CLONE_SIGHAND;\r\n\tTEST_ERRNO(sys_clone3(&args), EINVAL);\r\n```"
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 279,
+          "diff_hunk": "@@ -271,6 +273,12 @@ fn clone_child_task(\n         )\n     }\n \n+    // Check CLONE_PARENT flag.\n+    // The CLONE_PARENT flag has no real effect when cloning a new thread.\n+    // A newly created thread always has the same parent process as the caller,\n+    // no matter whether the flag is set. However, we still need to perform the required check.",
+          "body": "> After further experiments I discovered this is specific to the clone3 syscall: clone3 enforces exit-signal checks, while the clone syscall does not. Accordingly, I moved the validation into the clone3 argument checks.\r\n\r\nThis is a careful observation. Upon further investigation, I noticed that several other checks exhibited similar patterns. Meanwhile, there are also several additional bugs related to the checking logic in the current implementation. As these are not related to this PR, I will submit another PR after this one has been merged."
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 730,
+          "diff_hunk": "@@ -705,25 +712,58 @@ fn create_child_process(\n     child_proc\n }\n \n-fn set_parent_and_group(parent: &Process, child: &Arc<Process>) {\n-    // Lock order: children of process -> process table -> group of process\n-    // -> group inner -> session inner\n-    let mut children_mut = parent.children().lock();\n+fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {\n+    loop {\n+        let real_parent = clone_parent(clone_flags, parent);\n+\n+        // Lock the parent's children before checking its status.\n+        let mut children_mut = real_parent.children().lock();\n+\n+        let Some(children_mut) = children_mut.as_mut() else {\n+            // The real parent is concurrently exiting group.\n+            continue;\n+        };\n+\n+        // Lock order: children of process -> parent of process\n+        child.parent().lock().set_process(&real_parent);\n+\n+        // Updates `has_child_subreaper` for the child process to",
+          "body": "```suggestion\r\n        // Update `has_child_subreaper` for the child process to\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-28T09:51:00Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-28T13:53:54Z",
+      "body": "Oh.. I missed two `unwrap()`s that could cause panic. Sorry.",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 93,
+          "diff_hunk": "@@ -83,16 +84,23 @@ fn move_process_children(\n     let mut reaper_process_children = reaper_process.children().lock();\n \n     let is_init = is_init_process(reaper_process);\n-    let is_zombie = reaper_process.status().is_zombie();\n+    let is_zombie = reaper_process_children.is_none();\n     if !is_init && is_zombie {\n         return Err(());\n     }\n \n-    for (_, child_process) in current_process.children().lock().extract_if(|_, _| true) {\n+    // Lock order: children of process -> parent of process\n+    let reaper_process_children = reaper_process_children.as_mut().unwrap();",
+          "body": "This will panic if `is_init && is_zombie`."
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 782,
+          "diff_hunk": "@@ -780,7 +779,7 @@ impl Process {\n         while let Some(process) = process_queue.pop_front() {\n             process.has_child_subreaper.store(true, Ordering::Release);\n             let children = process.children().lock();\n-            for child_process in children.values() {\n+            for child_process in children.as_ref().unwrap().values() {",
+          "body": "This will panic if the child is exiting concurrently."
+        },
+        {
+          "path": "kernel/src/process/wait.rs",
+          "line": 110,
+          "diff_hunk": "@@ -105,7 +107,7 @@ pub fn do_wait(\n                     if !wait_options.contains(WaitOptions::WNOWAIT) {\n                         reap_zombie_child(\n                             status.pid(),\n-                            &mut children_lock,\n+                            children_lock.as_mut().unwrap(),",
+          "body": "```rust\r\n                let mut children_lock = ctx.process.children().lock();\r\n                let children_mut = children_lock.as_mut().unwrap();\r\n```\r\nAnd remove `unwrap()` in line 87 and line 110?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T02:28:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 93,
+          "diff_hunk": "@@ -83,16 +84,23 @@ fn move_process_children(\n     let mut reaper_process_children = reaper_process.children().lock();\n \n     let is_init = is_init_process(reaper_process);\n-    let is_zombie = reaper_process.status().is_zombie();\n+    let is_zombie = reaper_process_children.is_none();\n     if !is_init && is_zombie {\n         return Err(());\n     }\n \n-    for (_, child_process) in current_process.children().lock().extract_if(|_, _| true) {\n+    // Lock order: children of process -> parent of process\n+    let reaper_process_children = reaper_process_children.as_mut().unwrap();",
+          "body": "This panic cannot happen? Because I now check the `is_zombie` state by `reaper_process_children.is_none()` in line 87, instead of checking process status. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T02:30:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 93,
+          "diff_hunk": "@@ -83,16 +84,23 @@ fn move_process_children(\n     let mut reaper_process_children = reaper_process.children().lock();\n \n     let is_init = is_init_process(reaper_process);\n-    let is_zombie = reaper_process.status().is_zombie();\n+    let is_zombie = reaper_process_children.is_none();\n     if !is_init && is_zombie {\n         return Err(());\n     }\n \n-    for (_, child_process) in current_process.children().lock().extract_if(|_, _| true) {\n+    // Lock order: children of process -> parent of process\n+    let reaper_process_children = reaper_process_children.as_mut().unwrap();",
+          "body": "```rust\r\n    let is_init = is_init_process(reaper_process);\r\n    let is_zombie = reaper_process_children.is_none();\r\n    if !is_init && is_zombie {\r\n        return Err(());\r\n    }\r\n```\r\n\r\nIf `is_init && is_zombine`, we'll continue and unwrap a `None`."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T02:32:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 93,
+          "diff_hunk": "@@ -83,16 +84,23 @@ fn move_process_children(\n     let mut reaper_process_children = reaper_process.children().lock();\n \n     let is_init = is_init_process(reaper_process);\n-    let is_zombie = reaper_process.status().is_zombie();\n+    let is_zombie = reaper_process_children.is_none();\n     if !is_init && is_zombie {\n         return Err(());\n     }\n \n-    for (_, child_process) in current_process.children().lock().extract_if(|_, _| true) {\n+    // Lock order: children of process -> parent of process\n+    let reaper_process_children = reaper_process_children.as_mut().unwrap();",
+          "body": "Sorry, I misunderstand the case, it really can happen if the init process is zombie...."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T02:55:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 93,
+          "diff_hunk": "@@ -83,16 +84,23 @@ fn move_process_children(\n     let mut reaper_process_children = reaper_process.children().lock();\n \n     let is_init = is_init_process(reaper_process);\n-    let is_zombie = reaper_process.status().is_zombie();\n+    let is_zombie = reaper_process_children.is_none();\n     if !is_init && is_zombie {\n         return Err(());\n     }\n \n-    for (_, child_process) in current_process.children().lock().extract_if(|_, _| true) {\n+    // Lock order: children of process -> parent of process\n+    let reaper_process_children = reaper_process_children.as_mut().unwrap();",
+          "body": "The case is rather complex if the init process is zombie. In our current codebase, it should be unreachable since we will never try to set the children field of init process as `None`. \r\n\r\n```rust\r\n/// Moves the children to a reaper process.\r\nfn move_children_to_reaper_process(current_process: &Process) {\r\n    if is_init_process(current_process) {\r\n        return;\r\n    }\r\n```\r\n\r\nBut if PID namespace is introduced, the case will be different. I currently don't know what's the correct behavior. So I refactor it as the following form.\r\n\r\n```rust\r\n    let Some(reaper_process_children) = reaper_process_children.as_mut() else {\r\n        // FIXME: This branch is only reachable if the init process has become a zombie.\r\n        // In our current codebase, it should be unreachable because we don’t move the\r\n        // init process’s children. Once PID namespaces are introduced, the init process\r\n        // of a non-init namespace may become a zombie; in that scenario, it’s unclear whether we\r\n        // should look for the reaper process in the parent PID namespace.\r\n        return Ok(());\r\n    };\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T03:17:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 93,
+          "diff_hunk": "@@ -83,16 +84,23 @@ fn move_process_children(\n     let mut reaper_process_children = reaper_process.children().lock();\n \n     let is_init = is_init_process(reaper_process);\n-    let is_zombie = reaper_process.status().is_zombie();\n+    let is_zombie = reaper_process_children.is_none();\n     if !is_init && is_zombie {\n         return Err(());\n     }\n \n-    for (_, child_process) in current_process.children().lock().extract_if(|_, _| true) {\n+    // Lock order: children of process -> parent of process\n+    let reaper_process_children = reaper_process_children.as_mut().unwrap();",
+          "body": "> In our current codebase, it should be unreachable since we will never try to set the children field of init process as `None`.\r\n\r\nI actually didn't notice this. Thanks for explaining it to me.\r\n\r\nLet's focus on the current implementation and ignore the PID namespace. The previous code (i.e., `!is_init && is_zombie`) should be:\r\n```rust\r\n    let Some(reaper_process_children) = reaper_process_children.as_mut() else {\r\n        // The reaper process has exited, and it is not the init process (since\r\n        // we never clear the init process's children).\r\n        return Err(());\r\n    }\r\n```\r\n\r\n> Once PID namespaces are introduced, the init process\r\n> of a non-init namespace may become a zombie; in that scenario, it’s unclear whether we\r\n> should look for the reaper process in the parent PID namespace.\r\n\r\nThey'll be SIGKILLed. The init process cannot be a zombie.\r\n\r\n(The init process of the initial PID namespace cannot be zombie, too. The Linux kernel will panic if it tries to exit. But it's another story...)\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T03:27:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 93,
+          "diff_hunk": "@@ -83,16 +84,23 @@ fn move_process_children(\n     let mut reaper_process_children = reaper_process.children().lock();\n \n     let is_init = is_init_process(reaper_process);\n-    let is_zombie = reaper_process.status().is_zombie();\n+    let is_zombie = reaper_process_children.is_none();\n     if !is_init && is_zombie {\n         return Err(());\n     }\n \n-    for (_, child_process) in current_process.children().lock().extract_if(|_, _| true) {\n+    // Lock order: children of process -> parent of process\n+    let reaper_process_children = reaper_process_children.as_mut().unwrap();",
+          "body": "Thanks for your suggestion! The suggested code looks reasonable."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T05:27:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 774,
+          "diff_hunk": "@@ -771,7 +770,11 @@ impl Process {\n     fn propagate_has_child_subreaper(&self) {\n         let mut process_queue = VecDeque::new();\n         let children = self.children().lock();\n-        for child_process in children.values() {\n+        let Some(children_ref) = children.as_ref() else {\n+            // The current process is exiting group at the same time.",
+          "body": "The current process should not be a zombie process. This is unnecessary.\r\n\r\nAnyway, this isn't a big problem, so I'm merging it. As I mentioned earlier, I'm going to address several other issues that were identified during the review of this PR, so in fact, I'll need to touch the code again.\r\n\r\nEDIT: See https://github.com/asterinas/asterinas/pull/2477."
+        }
+      ]
+    }
+  ]
+}

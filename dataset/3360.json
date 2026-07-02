@@ -1,0 +1,147 @@
+{
+  "number": 3360,
+  "title": "Fix `pidfd_send_signal` returning EPERM for NULL siginfo",
+  "url": "https://github.com/asterinas/asterinas/pull/3360",
+  "author": "Marsman1996",
+  "state": "MERGED",
+  "created_at": "2026-06-10T02:49:12Z",
+  "merged_at": "2026-06-11T03:54:49Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T02:49:42Z",
+      "body": "## Pull request overview\n\n> [!NOTE]\n> Copilot was unable to run its full agentic suite in this review.\n\nAdds coverage for `pidfd_send_signal()` when `siginfo` is `NULL` (kernel-generated) and adjusts the kernel permission check to only apply when userspace provides a `siginfo`.\n\n**Changes:**\n- Add a regression test that calls `pidfd_send_signal(..., NULL, ...)` and validates delivery.\n- Update `sys_pidfd_send_signal` to skip `si_code` permission checks when `info_ptr == 0`.\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated 3 comments.\n\n| File | Description |\n| ---- | ----------- |\n| test/initramfs/src/regression/process/signal/pidfd_send_signal.c | Adds a new regression test case and setup/teardown for NULL-`siginfo` behavior. |\n| kernel/src/syscall/pidfd_send_signal.rs | Applies `si_code` permission checks only when userspace passes a siginfo pointer. |\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 114,
+          "diff_hunk": "@@ -88,6 +88,39 @@ FN_SETUP(cleanup_process)\n }\n END_SETUP()\n \n+/* ==========================================\n+ *  Tests for NULL siginfo (kernel-generated)\n+ * ========================================== */\n+\n+int null_info_child_pid;\n+int null_info_pidfd;\n+\n+FN_SETUP(create_null_info_process)\n+{\n+\tnull_info_child_pid = CHECK(fork());\n+\tif (null_info_child_pid == 0) {\n+\t\twhile (1) {\n+\t\t\tusleep(100);\n+\t\t}\n+\t}\n+\n+\tnull_info_pidfd = CHECK(pidfd_open(null_info_child_pid, 0));\n+}\n+END_SETUP()\n+\n+FN_TEST(pidfd_send_signal_null_info)\n+{\n+\tTEST_SUCC(pidfd_send_signal(null_info_pidfd, SIGTERM, NULL, 0));\n+\tTEST_SUCC(waitid(P_PID, null_info_child_pid, NULL, WNOWAIT | WEXITED));",
+          "body": "`waitid()` requires a non-NULL `siginfo_t *infop` on Linux; passing `NULL` will fail (typically `EFAULT`). To validate termination and avoid leaving a zombie, pass a `siginfo_t` object (and likely drop `WNOWAIT`), or switch to `waitpid(null_info_child_pid, ...)` and ensure the child is reaped."
+        },
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 121,
+          "diff_hunk": "@@ -88,6 +88,39 @@ FN_SETUP(cleanup_process)\n }\n END_SETUP()\n \n+/* ==========================================\n+ *  Tests for NULL siginfo (kernel-generated)\n+ * ========================================== */\n+\n+int null_info_child_pid;\n+int null_info_pidfd;\n+\n+FN_SETUP(create_null_info_process)\n+{\n+\tnull_info_child_pid = CHECK(fork());\n+\tif (null_info_child_pid == 0) {\n+\t\twhile (1) {\n+\t\t\tusleep(100);\n+\t\t}\n+\t}\n+\n+\tnull_info_pidfd = CHECK(pidfd_open(null_info_child_pid, 0));\n+}\n+END_SETUP()\n+\n+FN_TEST(pidfd_send_signal_null_info)\n+{\n+\tTEST_SUCC(pidfd_send_signal(null_info_pidfd, SIGTERM, NULL, 0));\n+\tTEST_SUCC(waitid(P_PID, null_info_child_pid, NULL, WNOWAIT | WEXITED));\n+}\n+END_TEST()\n+\n+FN_SETUP(cleanup_null_info_process)\n+{\n+\tCHECK(close(null_info_pidfd));\n+}",
+          "body": "The teardown only closes the pidfd and does not guarantee the child is reaped. Combined with `WNOWAIT`, this can leave a zombie and make the test suite flaky or interfere with later tests. Update cleanup to reap (`waitpid`/`waitid` without `WNOWAIT`) and optionally force termination (e.g., SIGKILL fallback) if the SIGTERM hasn’t completed."
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_send_signal.rs",
+          "line": 49,
+          "diff_hunk": "@@ -39,17 +39,21 @@ pub fn sys_pidfd_send_signal(\n \n     let target = get_target_from_pidfd(pidfd, flags, ctx)?;\n \n-    let is_self = match &target {\n-        SignalTarget::Thread { tid, tgid: _ } => *tid == ctx.posix_thread.tid(),\n-        SignalTarget::Process { pid } => *pid == ctx.posix_thread.tid(),\n-        SignalTarget::ProcessGroup { pgid: _ } => false,\n-    };\n+    // Only check si_code permissions when the user explicitly provided a siginfo.\n+    // When info_ptr is NULL, the kernel generates the siginfo, so no restriction applies.\n+    if info_ptr != 0 {\n+        let is_self = match &target {\n+            SignalTarget::Thread { tid, tgid: _ } => *tid == ctx.posix_thread.tid(),\n+            SignalTarget::Process { pid } => *pid == ctx.posix_thread.tid(),\n+            SignalTarget::ProcessGroup { pgid: _ } => false,\n+        };",
+          "body": "For `SignalTarget::Process { pid }`, comparing `pid` to `ctx.posix_thread.tid()` is incorrect when PID != TID (e.g., multi-threaded processes where TID is per-thread). This check should compare against the current process ID (e.g., `ctx.process.pid()`), otherwise the `si_code` permission enforcement can be applied incorrectly."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T02:57:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 114,
+          "diff_hunk": "@@ -88,6 +88,39 @@ FN_SETUP(cleanup_process)\n }\n END_SETUP()\n \n+/* ==========================================\n+ *  Tests for NULL siginfo (kernel-generated)\n+ * ========================================== */\n+\n+int null_info_child_pid;\n+int null_info_pidfd;\n+\n+FN_SETUP(create_null_info_process)\n+{\n+\tnull_info_child_pid = CHECK(fork());\n+\tif (null_info_child_pid == 0) {\n+\t\twhile (1) {\n+\t\t\tusleep(100);\n+\t\t}\n+\t}\n+\n+\tnull_info_pidfd = CHECK(pidfd_open(null_info_child_pid, 0));\n+}\n+END_SETUP()\n+\n+FN_TEST(pidfd_send_signal_null_info)\n+{\n+\tTEST_SUCC(pidfd_send_signal(null_info_pidfd, SIGTERM, NULL, 0));\n+\tTEST_SUCC(waitid(P_PID, null_info_child_pid, NULL, WNOWAIT | WEXITED));",
+          "body": "I just copy the logic of \r\n```\r\nFN_TEST(pidfd_send_signal_process)\r\n{\r\n\tTEST_SUCC(pidfd_send_signal(process_pidfd, sig, &siginfo, 0));\r\n\tTEST_SUCC(waitid(P_PID, process_pid, NULL, WNOWAIT | WEXITED));\r\n}\r\nEND_TEST()\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T03:01:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 121,
+          "diff_hunk": "@@ -88,6 +88,39 @@ FN_SETUP(cleanup_process)\n }\n END_SETUP()\n \n+/* ==========================================\n+ *  Tests for NULL siginfo (kernel-generated)\n+ * ========================================== */\n+\n+int null_info_child_pid;\n+int null_info_pidfd;\n+\n+FN_SETUP(create_null_info_process)\n+{\n+\tnull_info_child_pid = CHECK(fork());\n+\tif (null_info_child_pid == 0) {\n+\t\twhile (1) {\n+\t\t\tusleep(100);\n+\t\t}\n+\t}\n+\n+\tnull_info_pidfd = CHECK(pidfd_open(null_info_child_pid, 0));\n+}\n+END_SETUP()\n+\n+FN_TEST(pidfd_send_signal_null_info)\n+{\n+\tTEST_SUCC(pidfd_send_signal(null_info_pidfd, SIGTERM, NULL, 0));\n+\tTEST_SUCC(waitid(P_PID, null_info_child_pid, NULL, WNOWAIT | WEXITED));\n+}\n+END_TEST()\n+\n+FN_SETUP(cleanup_null_info_process)\n+{\n+\tCHECK(close(null_info_pidfd));\n+}",
+          "body": "copy from\r\n```\r\nFN_SETUP(cleanup_process)\r\n{\r\n\tCHECK(close(process_pidfd));\r\n}\r\nEND_SETUP()\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T03:03:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/pidfd_send_signal.rs",
+          "line": 49,
+          "diff_hunk": "@@ -39,17 +39,21 @@ pub fn sys_pidfd_send_signal(\n \n     let target = get_target_from_pidfd(pidfd, flags, ctx)?;\n \n-    let is_self = match &target {\n-        SignalTarget::Thread { tid, tgid: _ } => *tid == ctx.posix_thread.tid(),\n-        SignalTarget::Process { pid } => *pid == ctx.posix_thread.tid(),\n-        SignalTarget::ProcessGroup { pgid: _ } => false,\n-    };\n+    // Only check si_code permissions when the user explicitly provided a siginfo.\n+    // When info_ptr is NULL, the kernel generates the siginfo, so no restriction applies.\n+    if info_ptr != 0 {\n+        let is_self = match &target {\n+            SignalTarget::Thread { tid, tgid: _ } => *tid == ctx.posix_thread.tid(),\n+            SignalTarget::Process { pid } => *pid == ctx.posix_thread.tid(),\n+            SignalTarget::ProcessGroup { pgid: _ } => false,\n+        };",
+          "body": "?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T08:46:01Z",
+      "body": "LGTM! Just a few small nits.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 92,
+          "diff_hunk": "@@ -88,6 +88,39 @@ FN_SETUP(cleanup_process)\n }\n END_SETUP()\n \n+/* ==========================================\n+ *  Tests for NULL siginfo (kernel-generated)",
+          "body": "What does `kernel-generated` mean? "
+        },
+        {
+          "path": "kernel/src/syscall/pidfd_send_signal.rs",
+          "line": 43,
+          "diff_hunk": "@@ -39,17 +39,21 @@ pub fn sys_pidfd_send_signal(\n \n     let target = get_target_from_pidfd(pidfd, flags, ctx)?;\n \n-    let is_self = match &target {\n-        SignalTarget::Thread { tid, tgid: _ } => *tid == ctx.posix_thread.tid(),\n-        SignalTarget::Process { pid } => *pid == ctx.posix_thread.tid(),\n-        SignalTarget::ProcessGroup { pgid: _ } => false,\n-    };\n+    // Only check si_code permissions when the user explicitly provided a siginfo.\n+    // When info_ptr is NULL, the kernel generates the siginfo, so no restriction applies.",
+          "body": "```suggestion\n    // Only check `si_code` permissions when the user explicitly provided a siginfo.\n    // When `info_ptr` is `NULL`, the kernel generates the siginfo, so no restriction applies.\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 114,
+          "diff_hunk": "@@ -88,6 +88,39 @@ FN_SETUP(cleanup_process)\n }\n END_SETUP()\n \n+/* ==========================================\n+ *  Tests for NULL siginfo (kernel-generated)\n+ * ========================================== */\n+\n+int null_info_child_pid;\n+int null_info_pidfd;\n+\n+FN_SETUP(create_null_info_process)\n+{\n+\tnull_info_child_pid = CHECK(fork());\n+\tif (null_info_child_pid == 0) {\n+\t\twhile (1) {\n+\t\t\tusleep(100);\n+\t\t}\n+\t}\n+\n+\tnull_info_pidfd = CHECK(pidfd_open(null_info_child_pid, 0));\n+}\n+END_SETUP()\n+\n+FN_TEST(pidfd_send_signal_null_info)\n+{\n+\tTEST_SUCC(pidfd_send_signal(null_info_pidfd, SIGTERM, NULL, 0));\n+\tTEST_SUCC(waitid(P_PID, null_info_child_pid, NULL, WNOWAIT | WEXITED));",
+          "body": "`WNOWAIT` should be removed, as it would prevent the child process from ever being reaped. The original code in `FN_TEST(pidfd_send_signal_process)` should be updated accordingly."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T09:12:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 92,
+          "diff_hunk": "@@ -88,6 +88,39 @@ FN_SETUP(cleanup_process)\n }\n END_SETUP()\n \n+/* ==========================================\n+ *  Tests for NULL siginfo (kernel-generated)",
+          "body": "Since the `siginfo` is not provided by the user, it is generated by the kernel.\r\n```\r\n        // If `info_ptr` is NULL, the kernel constructs a default `siginfo_t` structure\r\n        // whose fields match the values that are implicitly supplied when a signal is sent using the kill(2).\r\n        Ok(UserSignal::new_kill(sig_num, ctx).to_info())\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T09:30:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/pidfd_send_signal.c",
+          "line": 92,
+          "diff_hunk": "@@ -88,6 +88,39 @@ FN_SETUP(cleanup_process)\n }\n END_SETUP()\n \n+/* ==========================================\n+ *  Tests for NULL siginfo (kernel-generated)",
+          "body": "Got it. I think this can be removed from the comment since it is not directly relevant to the following test case?\r\n\r\nJust `Tests for NULL siginfo` should be fine."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-11T03:53:23Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-11T03:53:43Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

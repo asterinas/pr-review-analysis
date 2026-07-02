@@ -1,0 +1,70 @@
+{
+  "number": 2491,
+  "title": "Support sleeping and stopping states in `proc/pid/stat`",
+  "url": "https://github.com/asterinas/asterinas/pull/2491",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-10-06T14:32:49Z",
+  "merged_at": "2025-11-14T06:34:04Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-06T14:33:30Z",
+      "body": "## Pull Request Overview\n\nThis PR adds support for sleeping states in `proc/pid/stat` and `proc/pid/status` by implementing a parking mechanism for tasks and exposing pause state checking for POSIX threads.\n\n- Adds task parking functionality to track when tasks are blocked or waiting\n- Implements state detection for paused threads via signal handling\n- Updates procfs status and stat files to report proper sleep states (S, D, T)\n\n### Reviewed Changes\n\nCopilot reviewed 5 out of 5 changed files in this pull request and generated 3 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| ostd/src/task/scheduler/mod.rs | Sets task parking state during blocking operations |\r\n| ostd/src/task/mod.rs | Adds parking state tracking with atomic boolean field |\r\n| kernel/src/process/posix_thread/mod.rs | Adds method to check if thread is paused via signals |\r\n| kernel/src/fs/procfs/pid/task/status.rs | Updates status reporting to include T, D, S states |\r\n| kernel/src/fs/procfs/pid/stat.rs | Updates stat reporting to include T, D, S state characters |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "ostd/src/task/scheduler/mod.rs",
+          "line": 441,
+          "diff_hunk": "@@ -438,6 +438,7 @@ where\n \n             let should_pick_next = local_rq.update_current(UpdateFlags::Wait);\n             current = local_rq.dequeue_current();\n+            current.as_ref().unwrap().set_parked(true);",
+          "body": "Using `unwrap()` on `current` could panic if the task is None. Consider using a safer approach like `if let Some(task) = current.as_ref() { task.set_parked(true); }` or adding a comment explaining why unwrap is safe here.\n```suggestion\n            if let Some(task) = current.as_ref() {\n                task.set_parked(true);\n            }\n```"
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/status.rs",
+          "line": 121,
+          "diff_hunk": "@@ -113,6 +113,12 @@ impl FileOps for StatusFileOps {\n \n         let state = if thread.is_exited() {\n             \"Z (zombie)\"\n+        } else if process.is_stopped() {\n+            \"T (stopped)\"\n+        } else if thread.task().is_parked() {\n+            \"D (disk sleep)\"\n+        } else if posix_thread.is_paused() {\n+            \"S (sleeping)\"",
+          "body": "The state checking logic should be documented to explain the priority order of state checks, as the order matters for determining the final state when multiple conditions could be true."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/stat.rs",
+          "line": 131,
+          "diff_hunk": "@@ -121,7 +121,17 @@ impl FileOps for StatFileOps {\n             .as_ref()\n             .and_then(|name| name.as_string())\n             .unwrap_or_else(|| process.executable_path());\n-        let state = if thread.is_exited() { 'Z' } else { 'R' };\n+        let state = if thread.is_exited() {\n+            'Z'\n+        } else if process.is_stopped() {\n+            'T'\n+        } else if thread.task().is_parked() {\n+            'D'\n+        } else if posix_thread.is_paused() {\n+            'S'",
+          "body": "The state checking logic should be documented to explain the priority order of state checks, as the order matters for determining the final state when multiple conditions could be true."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-13T14:06:52Z",
+      "body": "LGTM with minor nits. Thanks for the work!",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 206,
+          "diff_hunk": "@@ -163,6 +163,54 @@ impl PosixThread {\n         *self.signalled_waker.lock() = None;\n     }\n \n+    /// Returns the sleeping state of this thread.\n+    pub fn sleeping_state(&self) -> SleepingState {\n+        // This implementation prevents a thread (let's call it `threadA`) that is\n+        // sleeping in an interruptible wait from being mistakenly reported as\n+        // sleeping in an uninterruptible wait due to a race condition, where another\n+        // thread (`threadB`) may observe that its `task.schedule_info().cpu` is\n+        // `AtomicCpuId::NONE` and its `signalled_waker` is `None` (not set yet or\n+        // already cleared).\n+        //\n+        // When `threadA` enters an interruptible wait, it executes the following steps:\n+        // ```\n+        // A1: Acquire signalled_waker.lock |\n+        // A2: set signalled_waker to Some  |-- critical section #1\n+        // A3: Release signalled_waker.lock |\n+        // A4: cpu.set_to_none(Relaxed)\n+        // A5: cpu.set_if_is_none(cpuid, Relaxed)\n+        // A6: Acquire signalled_waker.lock |\n+        // A7: set signalled_waker to None  |-- critical section #2\n+        // A8: Release signalled_waker.lock |\n+        // ```\n+        //\n+        // When `threadB` calls `threadA.sleeping_state()`, it executes the following steps:\n+        // ```\n+        // B1: Acquire threadA.signalled_waker.lock |\n+        // B2: check threadA.signalled_waker        |-- critical section #3\n+        // B3: check threadA.cpu.get(Relaxed)       |\n+        // B4: Release threadA.signalled_waker.lock |\n+        // ```\n+        //\n+        // We can see that:\n+        //  - If #3 happens before #1, B3 can not observe the effect of A4 due to the\n+        //    release-acquire pair B4-A1.\n+        //  - If #3 happens between #1 and #2, B2 will always see a `Some`.\n+        //  - If #3 happens after #2, B3 can observe the effect of A5 due to the\n+        //    release-acquire pair A8-B1.\n+        // Therefore, the condition where both B2 and B3 see `None` will never happen.",
+          "body": "Thanks for the high-quality docs!"
+        },
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 336,
+          "diff_hunk": "@@ -276,3 +324,14 @@ pub fn last_tid() -> Tid {\n // FIXME: The current value is chosen arbitrarily.\n // This value can be modified by the user by writing to `/proc/sys/kernel/pid_max`.\n pub const PID_MAX: u32 = u32::MAX / 2;\n+\n+/// The sleeping state of a thread.\n+#[derive(Debug, Clone, Copy)]\n+pub enum SleepingState {\n+    /// The thread is running.\n+    Running = 0,\n+    /// The thread is sleeping in an interruptible wait.\n+    Interruptible = 1,\n+    /// The thread is sleeping in an uninterruptible wait.\n+    Uninterruptible = 2,",
+          "body": "So what's the purpose of assigning `1`/`2`/`3` here? There are no ABI requirements."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 71,
+          "diff_hunk": "@@ -64,8 +68,8 @@ pub struct PosixThread {\n     /// Thread-directed sigqueue\n     sig_queues: SigQueues,\n     /// The per-thread signal [`Waker`], which will be used to wake up the thread\n-    /// when enqueuing a signal.\n-    signalled_waker: SpinLock<Option<Arc<Waker>>>,\n+    /// when enqueuing a signal. Along with the reason why the thread is paused.",
+          "body": "```suggestion\r\n    /// when enqueuing a signal, along with the reason why the thread is paused.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-14T06:18:59Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

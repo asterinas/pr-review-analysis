@@ -1,0 +1,201 @@
+{
+  "number": 1230,
+  "title": "Support iperf3 UDP bitrate test",
+  "url": "https://github.com/asterinas/asterinas/pull/1230",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2024-08-24T04:04:49Z",
+  "merged_at": "2024-08-28T06:01:19Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-24T11:06:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 378,
+          "diff_hunk": "@@ -352,6 +374,88 @@ impl Socket for DatagramSocket {\n \n         Ok((copied_bytes, message_header))\n     }\n+\n+    fn get_option(&self, option: &mut dyn crate::net::socket::options::SocketOption) -> Result<()> {",
+          "body": "```suggestion\r\nfn get_option(&self, option: &mut dyn SocketOption) -> Result<()> {\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 380,
+          "diff_hunk": "@@ -352,6 +374,88 @@ impl Socket for DatagramSocket {\n \n         Ok((copied_bytes, message_header))\n     }\n+\n+    fn get_option(&self, option: &mut dyn crate::net::socket::options::SocketOption) -> Result<()> {\n+        // Note that the socket error has to be handled separately, because it is automatically\n+        // cleared after reading.\n+        match_sock_option_mut!(option, {",
+          "body": "The whole `get_option` and `set_option` methods are just duplicating code from TCP sockets. I think you should create associated methods in `SocketOptionSet`."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 419,
+          "diff_hunk": "@@ -416,7 +416,8 @@ impl Socket for StreamSocket {\n                 );\n             };\n \n-            let bound_socket = match init_stream.bind(&endpoint) {\n+            let can_reuse = self.options.read().socket.reuse_addr();",
+          "body": "The locking order is wrong.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/1e24911198098a303be30682293948e58fcc3553/kernel/src/net/socket/ip/stream/mod.rs#L215-L217"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 284,
+          "diff_hunk": "@@ -277,7 +281,8 @@ impl Socket for DatagramSocket {\n \n         let mut inner = self.inner.write();\n         inner.borrow_result(|owned_inner| {\n-            let bound_datagram = match owned_inner.bind(&endpoint) {\n+            let can_reuse = self.options.read().socket.reuse_addr();",
+          "body": "For ease of maintenance, correct the locking order to be consistent with TCP sockets. (See comments on TCP sockets above)."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 63,
+          "diff_hunk": "@@ -60,7 +60,11 @@ enum Inner {\n }\n \n impl Inner {\n-    fn bind(self, endpoint: &IpEndpoint) -> core::result::Result<BoundDatagram, (Error, Self)> {\n+    fn bind(\n+        self,\n+        endpoint: &IpEndpoint,\n+        can_reuse: bool,\n+    ) -> core::result::Result<BoundDatagram, (Error, Self)> {",
+          "body": "Could you please add a regression test in `test/apps/network/tcp_err.c` and `test/apps/network/udp_err.c` that demonstrates the behavior of `SO_REUSEADDR`?\r\n\r\nMaybe something like `bind()` results in `ECONNREFUSED`, but after setting `SO_REUSEADDR` the second `bind()` attempt will succeed.\r\n\r\nAlso, don't forget to run modified `tcp_err` and `udp_err` in the Linux environment to verify that the newly added test has the correct semantics."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-25T10:59:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/util/options.rs",
+          "line": 62,
+          "diff_hunk": "@@ -26,11 +32,102 @@ impl SocketOptionSet {\n             sock_errors: None,\n             reuse_addr: false,\n             reuse_port: false,\n-            send_buf: SEND_BUF_LEN as u32,\n-            recv_buf: RECV_BUF_LEN as u32,\n+            send_buf: TCP_SEND_BUF_LEN as u32,\n+            recv_buf: TCP_RECV_BUF_LEN as u32,\n             linger: LingerOption::default(),\n         }\n     }\n+\n+    /// Return the default socket level options for udp socket.\n+    pub fn new_udp() -> Self {\n+        Self {\n+            sock_errors: None,\n+            reuse_addr: false,\n+            reuse_port: false,\n+            send_buf: UDP_SEND_PAYLOAD_LEN as u32,\n+            recv_buf: UDP_RECV_PAYLOAD_LEN as u32,\n+            linger: LingerOption::default(),\n+        }\n+    }\n+\n+    /// Get option. Return Ok(true) if it need to clear the socket errors\n+    pub fn get_option(&self, option: &mut dyn SocketOption) -> Result<bool> {\n+        // Note that the socket error has to be handled separately, because it is automatically\n+        // cleared after reading.\n+        match_sock_option_mut!(option, {\n+            socket_errors: SocketError => {\n+                let sock_errors = self.sock_errors();\n+                socket_errors.set(sock_errors);\n+\n+                return Ok(true);",
+          "body": "This will unnecessarily create races because it asks the caller to acquire the lock again and clear the error code.\r\n\r\nHow about something like:\r\n```rust\r\nimpl SocketOptionSet {\r\n    /// Gets and clears the socket error.\r\n    ///\r\n    /// When processing the `getsockopt` system call, the socket error is automatically cleared\r\n    /// after reading. This method should be called to provide this behavior.\r\n    fn get_and_clear_sock_errors(&mut self, option: &mut SocketError) {\r\n        // ...\r\n    }\r\n\r\n    /// Gets socket-level options.\r\n    ///\r\n    /// Note that the socket error has to be handled separately, because it is automatically\r\n    /// cleared after reading. This method does not handle it. Instead,\r\n    /// [`Self::get_and_clear_socket_errors`] should be used.\r\n    pub fn get_option(&self, option: &mut dyn SocketOption) -> Result<()> {\r\n        // ..\r\n    }\r\n}\r\n```\r\n\r\nThen we can write:\r\n```rust\r\n       match_sock_option_mut!(option, {\r\n            socket_errors: SocketError => {\r\n                self.options.write().get_and_clear_sock_errors(&socket_errors);\r\n                return Ok(());\r\n            },\r\n            _ => (),\r\n        }\r\n\r\n        let options = self.options.read();\r\n\r\n        match options.socket.get_option(option) {\r\n            // ...\r\n        }\r\n\r\n        // ... (TCP options)\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/datagram/mod.rs",
+          "line": 377,
+          "diff_hunk": "@@ -352,6 +369,24 @@ impl Socket for DatagramSocket {\n \n         Ok((copied_bytes, message_header))\n     }\n+\n+    fn get_option(&self, option: &mut dyn SocketOption) -> Result<()> {\n+        let options = self.options.read();\n+\n+        let res = options.socket.get_option(option);\n+        match res {",
+          "body": "With the change suggested above, I think it is possible to write `match options.socket.get_option(option) {` directly."
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/mod.rs",
+          "line": 608,
+          "diff_hunk": "@@ -627,40 +601,14 @@ impl Socket for StreamSocket {\n \n     fn set_option(&self, option: &dyn SocketOption) -> Result<()> {\n         let mut options = self.options.write();\n+        match options.socket.set_option(option) {",
+          "body": "Add an empty line before this line. Locking options should be a separate block of code, since the locked options will be used multiple times below."
+        },
+        {
+          "path": "kernel/src/net/socket/util/options.rs",
+          "line": 97,
+          "diff_hunk": "@@ -26,11 +32,102 @@ impl SocketOptionSet {\n             sock_errors: None,\n             reuse_addr: false,\n             reuse_port: false,\n-            send_buf: SEND_BUF_LEN as u32,\n-            recv_buf: RECV_BUF_LEN as u32,\n+            send_buf: TCP_SEND_BUF_LEN as u32,\n+            recv_buf: TCP_RECV_BUF_LEN as u32,\n             linger: LingerOption::default(),\n         }\n     }\n+\n+    /// Return the default socket level options for udp socket.\n+    pub fn new_udp() -> Self {\n+        Self {\n+            sock_errors: None,\n+            reuse_addr: false,\n+            reuse_port: false,\n+            send_buf: UDP_SEND_PAYLOAD_LEN as u32,\n+            recv_buf: UDP_RECV_PAYLOAD_LEN as u32,\n+            linger: LingerOption::default(),\n+        }\n+    }\n+\n+    /// Get option. Return Ok(true) if it need to clear the socket errors\n+    pub fn get_option(&self, option: &mut dyn SocketOption) -> Result<bool> {\n+        // Note that the socket error has to be handled separately, because it is automatically\n+        // cleared after reading.\n+        match_sock_option_mut!(option, {\n+            socket_errors: SocketError => {\n+                let sock_errors = self.sock_errors();\n+                socket_errors.set(sock_errors);\n+\n+                return Ok(true);\n+            },\n+            _ => ()\n+        });\n+\n+        match_sock_option_mut!(option, {\n+            socket_reuse_addr: ReuseAddr => {\n+                let reuse_addr = self.reuse_addr();\n+                socket_reuse_addr.set(reuse_addr);\n+            },\n+            socket_send_buf: SendBuf => {\n+                let send_buf = self.send_buf();\n+                socket_send_buf.set(send_buf);\n+            },\n+            socket_recv_buf: RecvBuf => {\n+                let recv_buf = self.recv_buf();\n+                socket_recv_buf.set(recv_buf);\n+            },\n+            socket_reuse_port: ReusePort => {\n+                let reuse_port = self.reuse_port();\n+                socket_reuse_port.set(reuse_port);\n+            },\n+            socket_linger: Linger => {\n+                let linger = self.linger();\n+                socket_linger.set(linger);\n+            },\n+            _ => return_errno_with_message!(Errno::ENOPROTOOPT, \"the socket option to get is unknown\")\n+        });\n+        Ok(false)\n+    }\n+\n+    pub fn set_option(&mut self, option: &dyn SocketOption) -> Result<()> {\n+        // FIXME: here we have only set the value of the option, without actually\n+        // making any real modifications.\n+        match_sock_option_ref!(option, {\n+            // Socket options:",
+          "body": "This comment is not needed anymore. After all, all options in this file are socket level options."
+        },
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 172,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\tint socket2 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\n+\tCHECK(bind(socket1, psaddr, addrlen));\n+\n+\tTEST_ERRNO(bind(socket2, psaddr, addrlen), EADDRINUSE);\n+\n+\tCHECK(setsockopt(socket1, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t\t\t sizeof(enable)));",
+          "body": "This line doesn't look useful in Asterinas because\r\n - we never read `options.reuseaddr` again _after_ a successful `bind()` system call;\r\n - we never check if the previous socket was bound with `SO_REUSEADDR` (we only check the option value of the current binding socket).\r\n\r\nBut since you wrote this, I assume it has some effect in Linux? Perhaps add a FIXME to note this behavior difference?"
+        },
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 164,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));",
+          "body": "In general, I think we can use more `TEST_SUCC` unless we cannot use it (e.g. in `FN_SETUP`) or the program cannot really continue (e.g. it will definitely abort due to a segmentation error).\r\n\r\nFor example, even if the `socket()` fails, all later `bind()`/`setsockopt()` will fail because the file descriptor is not valid, but the program won't abort. So I think it is fair to use `TEST_SUCC` instead."
+        },
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 165,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\tint socket2 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));",
+          "body": "`socket1`/`socket2` -> `sk1`/`sk2`, just for consistency with `sk_unbound`, `sk_bound`, e.t.c."
+        },
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 195,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\tint socket2 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\n+\tCHECK(bind(socket1, psaddr, addrlen));\n+\n+\tTEST_ERRNO(bind(socket2, psaddr, addrlen), EADDRINUSE);\n+\n+\tCHECK(setsockopt(socket1, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t\t\t sizeof(enable)));\n+\n+\tTEST_ERRNO(bind(socket2, psaddr, addrlen), EADDRINUSE);\n+\n+\tCHECK(setsockopt(socket2, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t\t\t sizeof(enable)));\n+\n+\tTEST_SUCC(bind(socket2, psaddr, addrlen));\n+}",
+          "body": "In the end,\r\n```c\r\nTEST_SUCC(close(sk1));\r\nTEST_SUCC(close(sk2));\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-25T13:10:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 172,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\tint socket2 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\n+\tCHECK(bind(socket1, psaddr, addrlen));\n+\n+\tTEST_ERRNO(bind(socket2, psaddr, addrlen), EADDRINUSE);\n+\n+\tCHECK(setsockopt(socket1, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t\t\t sizeof(enable)));",
+          "body": "You were right, the test is insufficient. I have written more tests about `SO_REUSEADDR`. The test showed differently in Asterinas compared to Linux when sk1 disabled `SO_REUSEADDR` and sk2 enabled `SO_REUSEADDR`.\r\n\r\nI have to find a way to combine the `SO_REUSEADDR` of both sk1 and sk2."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-26T01:38:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 172,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\tint socket2 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\n+\tCHECK(bind(socket1, psaddr, addrlen));\n+\n+\tTEST_ERRNO(bind(socket2, psaddr, addrlen), EADDRINUSE);\n+\n+\tCHECK(setsockopt(socket1, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t\t\t sizeof(enable)));",
+          "body": "> I have to find a way to combine the `SO_REUSEADDR` of both sk1 and sk2.\r\n\r\nThe `OptionSet` seems unreachable in `iface` in the network implementation. I doubt whether this can be quickly resolved, as it seems to require a network refactor. \r\n\r\nPerhaps adding a FIXME and output a warning message when binding with `can_reuse=true` as a temporary fix is acceptable? Since current applications follow the Linux manual by setting all sockets with `can_reuse=true` to use this function."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-26T03:48:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/network/tcp_err.c",
+          "line": 230,
+          "diff_hunk": "@@ -205,6 +205,53 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint disable = 0;\n+\tint enable = 1;\n+\tint sk1 = TEST_SUCC(socket(PF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));\n+\tint sk2 = TEST_SUCC(socket(PF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));\n+\n+\tTEST_SUCC(bind(sk1, psaddr, addrlen));\n+\n+\tTEST_ERRNO(bind(sk2, psaddr, addrlen), EADDRINUSE);\n+\n+\t// FIXME: The test will fail in Asterinas since it doesn't check\n+\t// if the previous socket was bound with `SO_REUSEADDR`\n+\t//\n+\t// TEST_SUCC(setsockopt(sk1, SOL_SOCKET, SO_REUSEADDR, &disable,\n+\t// \t\t     sizeof(disable)));\n+\n+\t// TEST_SUCC(setsockopt(sk2, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t// \t\t     sizeof(enable)));\n+\n+\t// TEST_ERRNO(bind(sk2, psaddr, addrlen), EADDRINUSE);",
+          "body": "Remove some blank lines to make the code block look like this:\r\n```\r\nsetsockopt\r\nsetsockopt\r\nbind\r\n\r\nsetsockopt\r\nsetsockopt\r\nbind\r\n\r\nsetsockopt\r\nsetsockopt\r\nbind\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/util/options.rs",
+          "line": 95,
+          "diff_hunk": "@@ -26,11 +32,100 @@ impl SocketOptionSet {\n             sock_errors: None,\n             reuse_addr: false,\n             reuse_port: false,\n-            send_buf: SEND_BUF_LEN as u32,\n-            recv_buf: RECV_BUF_LEN as u32,\n+            send_buf: TCP_SEND_BUF_LEN as u32,\n+            recv_buf: TCP_RECV_BUF_LEN as u32,\n             linger: LingerOption::default(),\n         }\n     }\n+\n+    /// Return the default socket level options for udp socket.\n+    pub fn new_udp() -> Self {\n+        Self {\n+            sock_errors: None,\n+            reuse_addr: false,\n+            reuse_port: false,\n+            send_buf: UDP_SEND_PAYLOAD_LEN as u32,\n+            recv_buf: UDP_RECV_PAYLOAD_LEN as u32,\n+            linger: LingerOption::default(),\n+        }\n+    }\n+\n+    /// Gets and clears the socket error.\n+    ///\n+    /// When processing the `getsockopt` system call, the socket error is automatically cleared\n+    /// after reading. This method should be called to provide this behavior.\n+    pub fn get_and_clear_sock_errors(&mut self, option: &mut SocketError) {\n+        option.set(self.sock_errors());\n+        self.set_sock_errors(None);\n+    }\n+\n+    /// Gets socket-level options.\n+    ///\n+    /// Note that the socket error has to be handled separately, because it is automatically\n+    /// cleared after reading. This method does not handle it. Instead,\n+    /// [`Self::get_and_clear_socket_errors`] should be used.\n+    pub fn get_option(&self, option: &mut dyn SocketOption) -> Result<()> {\n+        match_sock_option_mut!(option, {\n+            socket_reuse_addr: ReuseAddr => {\n+                let reuse_addr = self.reuse_addr();\n+                socket_reuse_addr.set(reuse_addr);\n+            },\n+            socket_send_buf: SendBuf => {\n+                let send_buf = self.send_buf();\n+                socket_send_buf.set(send_buf);\n+            },\n+            socket_recv_buf: RecvBuf => {\n+                let recv_buf = self.recv_buf();\n+                socket_recv_buf.set(recv_buf);\n+            },\n+            socket_reuse_port: ReusePort => {\n+                let reuse_port = self.reuse_port();\n+                socket_reuse_port.set(reuse_port);\n+            },\n+            socket_linger: Linger => {\n+                let linger = self.linger();\n+                socket_linger.set(linger);\n+            },\n+            _ => return_errno_with_message!(Errno::ENOPROTOOPT, \"the socket option to get is unknown\")\n+        });\n+        Ok(())\n+    }\n+\n+    pub fn set_option(&mut self, option: &dyn SocketOption) -> Result<()> {",
+          "body": "Since it's now the only method in this file does not have documentation:\r\n```suggestion\r\n    /// Sets socket-level options.\r\n    pub fn set_option(&mut self, option: &dyn SocketOption) -> Result<()> {\r\n```"
+        },
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 172,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\tint socket2 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\n+\tCHECK(bind(socket1, psaddr, addrlen));\n+\n+\tTEST_ERRNO(bind(socket2, psaddr, addrlen), EADDRINUSE);\n+\n+\tCHECK(setsockopt(socket1, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t\t\t sizeof(enable)));",
+          "body": "Yes, I think we cannot trivially fix this behavioral difference.\r\n\r\nAdding a FIXME is fine, and I'm not even sure it's worth a warning, since I just checked the [man pages](https://man7.org/linux/man-pages/man7/socket.7.html), which says in the \"NOTES\" section:\r\n```\r\n       Linux will allow port reuse only with the SO_REUSEADDR option\r\n       when this option was set both in the previous program that\r\n       performed a bind(2) to the port and in the program that wants to\r\n       reuse the port.  This differs from some implementations (e.g.,\r\n       FreeBSD) where only the later program needs to set the\r\n       SO_REUSEADDR option.  Typically this difference is invisible,\r\n       since, for example, a server program is designed to always set\r\n       this option.\r\n```\r\n\r\nIt's definitely a FIXME for Asterinas since we want our system calls to be ABI compatible with Linux, but the effect of this behavior seems to be rather limited according to the man pages."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-26T03:57:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 172,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\tint socket2 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\n+\tCHECK(bind(socket1, psaddr, addrlen));\n+\n+\tTEST_ERRNO(bind(socket2, psaddr, addrlen), EADDRINUSE);\n+\n+\tCHECK(setsockopt(socket1, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t\t\t sizeof(enable)));",
+          "body": "And I think in the current implementation, the warning message is even printed while we're creating backlog sockets for a listening socket (which always sets `can_reuse`). This can be noisy."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-26T10:14:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/apps/network/udp_err.c",
+          "line": 172,
+          "diff_hunk": "@@ -154,6 +154,32 @@ FN_TEST(bind)\n }\n END_TEST()\n \n+FN_TEST(bind_reuseaddr)\n+{\n+\tsk_addr.sin_port = htons(8081);\n+\tstruct sockaddr *psaddr = (struct sockaddr *)&sk_addr;\n+\tsocklen_t addrlen = sizeof(sk_addr);\n+\n+\tint enable = 1;\n+\tint socket1 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\tint socket2 = CHECK(socket(PF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0));\n+\n+\tCHECK(bind(socket1, psaddr, addrlen));\n+\n+\tTEST_ERRNO(bind(socket2, psaddr, addrlen), EADDRINUSE);\n+\n+\tCHECK(setsockopt(socket1, SOL_SOCKET, SO_REUSEADDR, &enable,\n+\t\t\t sizeof(enable)));",
+          "body": "Ok, so I think adding a FIXME is enough for the difference."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-26T10:51:19Z",
+      "body": "Thanks for the contribution. This PR now looks good to me!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-28T06:01:13Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

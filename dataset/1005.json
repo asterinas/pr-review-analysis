@@ -1,0 +1,108 @@
+{
+  "number": 1005,
+  "title": "Log messages to the serial atomically",
+  "url": "https://github.com/asterinas/asterinas/pull/1005",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-06-29T11:58:22Z",
+  "merged_at": "2024-07-09T13:56:03Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-01T07:12:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/console.rs",
+          "line": 24,
+          "diff_hunk": "@@ -18,6 +18,7 @@ impl Write for VirtioConsolesPrinter {\n     }\n }\n \n+/// Prints the formatted arguments to the standard output.\n pub fn _print(args: Arguments) {\n     VirtioConsolesPrinter.write_fmt(args).unwrap();\n }",
+          "body": "Should the `virtio-console` be protected with a `SpinLock`, similar to how it has been implemented for the serial port? Or should both the virtio-console and the serial port be protected with the same lock to ensure that the output messages are never interleaved regardless of whether the virtio-console or the serial port is being used?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-01T11:16:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/console.rs",
+          "line": 24,
+          "diff_hunk": "@@ -18,6 +18,7 @@ impl Write for VirtioConsolesPrinter {\n     }\n }\n \n+/// Prints the formatted arguments to the standard output.\n pub fn _print(args: Arguments) {\n     VirtioConsolesPrinter.write_fmt(args).unwrap();\n }",
+          "body": "I am unsure about how should we print to the console in `aster-nix`. Theoretically the kernel shouldn't print any and the console is left for the user's standard IO. Locking standard IO is much easier.\r\n\r\nI have tried locking the `_print` function, but it seems that the non-reentrant lock here will lead to unwanted behaviors of the pty driver, [failing the tests](https://github.com/asterinas/asterinas/actions/runs/9723926174/job/26839591045). I don't know if it is a serious problem to deal with."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-02T05:40:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/console.rs",
+          "line": 11,
+          "diff_hunk": "@@ -5,23 +5,38 @@\n use core::fmt::Arguments;\n \n /// Prints formatted arguments to the console.\n-pub fn print(args: Arguments) {\n-    crate::arch::console::print(args);\n+///\n+/// The message printed by this function will exclusively be printed without\n+/// being mixed with other messages. However two distinct executions of this\n+/// function on the same core may not be contiguous.",
+          "body": "The verb \"mixed\" should be replaced with \"interleaved\" to be more accurate. And the word \"exclusively\" should be done with \"atomically\".\r\n\r\n```rust\r\n/// However two distinct executions of this\r\n/// function on the same core may not be contiguous.\r\n```\r\n\r\nThe latter half of the Rust doc looks too... obvious. Of course, on a SMP machine, the calls to any single function may be concurrent and their side effects (like generated messages) may interleave with each other. Reading the comments raises more surprise (why explaining the most obvious?), than giving help. I suggest removing it."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T08:49:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/console.rs",
+          "line": 24,
+          "diff_hunk": "@@ -18,6 +18,7 @@ impl Write for VirtioConsolesPrinter {\n     }\n }\n \n+/// Prints the formatted arguments to the standard output.\n pub fn _print(args: Arguments) {\n     VirtioConsolesPrinter.write_fmt(args).unwrap();\n }",
+          "body": "> I am unsure about how should we print to the console in aster-nix. Theoretically the kernel shouldn't print any and the console is left for the user's standard IO. Locking standard IO is much easier.\r\n\r\nAccording to the previous design (I'm not sure if it's currently implemented this way), all console IO go through the serial port before initializing `virtio-console`. Afterward, they will go through `virtio-console`. Since `OSTD` does not recognize the presence of `virtio-console`, it can only use the serial port internally. However, `aster-nix` should use `virtio-console` for all console I/O operations, including console I/O from user programs.\r\n\r\n> I have tried locking the _print function, but it seems that the non-reentrant lock here will lead to unwanted behaviors of the pty driver, [failing the tests](https://github.com/asterinas/asterinas/actions/runs/9723926174/job/26839591045). I don't know if it is a serious problem to deal with.\r\n\r\nThis may be a seperate issue. Can you provide the code for the problem? The action seems does not contain the code."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-03T10:19:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/console.rs",
+          "line": 9,
+          "diff_hunk": "@@ -5,23 +5,38 @@\n use core::fmt::Arguments;\n \n /// Prints formatted arguments to the console.\n-pub fn print(args: Arguments) {\n-    crate::arch::console::print(args);\n+///\n+/// The message printed by this function will exclusively be printed without\n+/// being mixed with other messages. However two distinct executions of this\n+/// function on the same core may not be contiguous.\n+///\n+/// IRQs are disabled while printing. So do not print long messages.\n+pub fn early_print(args: Arguments) {\n+    use crate::sync::SpinLock;\n+    static MESSAGE_LOCK: SpinLock<()> = SpinLock::new(());\n+    let _lock = MESSAGE_LOCK.lock_irq_disabled();\n+    crate::arch::serial::print(args);",
+          "body": "Printing messages atomically is definitely a useful feature. But I doubt the wisdom of doing this at the `early_print` function, which seems to be too low level. I think a more proper place is the logger module of OSTD.\r\n\r\n```rust\r\nimpl log::Log for Logger {\r\n    fn log(&self, record: &Record) {\r\n        // Use a big lock to ensure records are printed atomically on a SMP machine\r\n        static RECORD_SERIALIZATION_LOCK: SpinLock<()> = SpinLock::new(());\r\n        let _ = RECORD_SERIALIZATION_LOCK.lock_irq_disabled();\r\n        ...\r\n    }\r\n}\r\n```\r\n\r\nOne would naturally assume the `log` method prints each record atomically. On the other hand, asking this property for `early_print` seems to be unreasonable.\r\n\r\nIn addition, I am thinking of a bigger plan for the logger mechanism. I think the OSTD's current approach to logging is inflexible. It should allow the user of OSTD to switch to another output destination for logging. Initially, there are no devices available. So the only destination of log messages is system console (via `early_print`). But as the kernel above ostd starts taking control and enabling more devices. The kernel should be able to switch to another output destination. For example, Linux uses a ring buffer as a buffer for kernel log messages and a user-space daemon to consume the content in the ring buffer. This approach is more efficient and powerful than doing it with the system console.\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-09T11:40:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/logger.rs",
+          "line": 61,
+          "diff_hunk": "@@ -48,6 +56,11 @@ impl log::Log for Logger {\n             (timestamp, level, record_str)\n         };\n \n+        // Use a global lock to prevent interleaving of log messages.\n+        use crate::sync::SpinLock;\n+        static MESSAGE_LOCK: SpinLock<()> = SpinLock::new(());",
+          "body": "```rust\r\nfn log(&self, record: &Record) {\r\n```\r\n\r\nSince the function signature has chose to use the term _record_, let's keep using it rather than some other terms like _message_.\r\n\r\n```rust\r\n        // Use a global lock to prevent interleaving of log records.\r\n        use crate::sync::SpinLock;\r\n        static RECORD_LOCK: SpinLock<()> = SpinLock::new(());\r\n```"
+        },
+        {
+          "path": "ostd/src/logger.rs",
+          "line": 9,
+          "diff_hunk": "@@ -1,6 +1,14 @@\n // SPDX-License-Identifier: MPL-2.0\n \n //! Logging support.\n+//!\n+//! Currently the logger prints the logs to the console.\n+//!\n+//! The message printed by `log::*` macros will exclusively be printed without\n+//! being interweaved with other messages. However two distinct executions of\n+//! log macros on the same core may not be contiguous.",
+          "body": "A slightly more clear version:\r\n\r\n```rust\r\n//! This module guarantees _atomicity_ under concurrency:\r\n//! messages are always printed in their entirety \r\n//! without being mixed with messages generated concurrently on other cores.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-09T13:55:56Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "number": 3256,
+  "title": "Fix a page cache bug that leaks uninitialized meory to userspace (and more)",
+  "url": "https://github.com/asterinas/asterinas/pull/3256",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2026-05-21T09:41:03Z",
+  "merged_at": "2026-05-25T02:06:47Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-22T03:37:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 788,
+          "diff_hunk": "@@ -766,40 +754,38 @@ impl<'a> BackedVmo<'a> {\n     }\n \n     /// Commits a page at the given index for a VMO with a backend.\n-    fn commit_on(\n-        &self,\n-        mut locked_pages: LockedXArray<'_, CachePage>,\n-        page_idx: usize,\n-        commit_mode: CommitMode,\n-    ) -> Result<CommittedPage> {\n+    fn commit_on_internal(&self, page_idx: usize, commit_mode: CommitMode) -> Result<CachePage> {\n+        let mut locked_pages = self.pages.lock();\n+        if page_idx >= self.size().div_ceil(PAGE_SIZE) {\n+            return_errno_with_message!(Errno::EINVAL, \"the offset is outside the VMO\");\n+        }\n+\n         let mut cursor = locked_pages.cursor_mut(page_idx as u64);\n+\n         if let Some(page) = cursor.load() {\n             let page = page.clone();\n             drop(locked_pages);\n \n             if !commit_mode.skips_backend_read() {\n                 page.ensure_init(|locked_page| self.backend.read_page(page_idx, locked_page))?;\n-                return Ok(page.into());\n+                return Ok(page);\n             }\n \n-            return Ok(page.into());\n+            return Ok(page);\n         };\n \n         // The page is within the file bounds - need to allocate a cache page.\n-        let locked_page = CachePage::alloc_uninit()?\n-            .try_lock()\n-            .expect(\"a newly allocated cache page must be unlocked\");\n-        cursor.store(locked_page.clone());\n+        let uninit_page = CachePage::alloc_uninit()?;\n+        cursor.store(uninit_page.clone());\n         drop(locked_pages);\n \n         if commit_mode.skips_backend_read() {\n             // The page will be completely overwritten, no need to read.\n-            Ok(locked_page.into())\n+            Ok(uninit_page)\n         } else {\n-            let new_page = locked_page.clone();\n             // Read the page from the backend storage.\n-            self.backend.read_page(page_idx, locked_page)?;\n-            Ok(new_page.into())\n+            uninit_page.ensure_init(|locked_page| self.backend.read_page(page_idx, locked_page))?;\n+            Ok(uninit_page)",
+          "body": "I'd like to explain why we previously returned with the lock held here: For a page that is about to be overwritten, if we don't keep it locked after returning from commit, there may be other commit operations trying to acquire it between the time this page is committed and when it gets overwritten — for example, during a page fault. This would trigger initialization logic and result in an unnecessary I/O operation. \n\nAlternatively, we could introduce an additional commit mode that keeps all returned pages locked to avoid lock ordering issues?\n\nOther commits LGTM!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-22T06:05:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 788,
+          "diff_hunk": "@@ -766,40 +754,38 @@ impl<'a> BackedVmo<'a> {\n     }\n \n     /// Commits a page at the given index for a VMO with a backend.\n-    fn commit_on(\n-        &self,\n-        mut locked_pages: LockedXArray<'_, CachePage>,\n-        page_idx: usize,\n-        commit_mode: CommitMode,\n-    ) -> Result<CommittedPage> {\n+    fn commit_on_internal(&self, page_idx: usize, commit_mode: CommitMode) -> Result<CachePage> {\n+        let mut locked_pages = self.pages.lock();\n+        if page_idx >= self.size().div_ceil(PAGE_SIZE) {\n+            return_errno_with_message!(Errno::EINVAL, \"the offset is outside the VMO\");\n+        }\n+\n         let mut cursor = locked_pages.cursor_mut(page_idx as u64);\n+\n         if let Some(page) = cursor.load() {\n             let page = page.clone();\n             drop(locked_pages);\n \n             if !commit_mode.skips_backend_read() {\n                 page.ensure_init(|locked_page| self.backend.read_page(page_idx, locked_page))?;\n-                return Ok(page.into());\n+                return Ok(page);\n             }\n \n-            return Ok(page.into());\n+            return Ok(page);\n         };\n \n         // The page is within the file bounds - need to allocate a cache page.\n-        let locked_page = CachePage::alloc_uninit()?\n-            .try_lock()\n-            .expect(\"a newly allocated cache page must be unlocked\");\n-        cursor.store(locked_page.clone());\n+        let uninit_page = CachePage::alloc_uninit()?;\n+        cursor.store(uninit_page.clone());\n         drop(locked_pages);\n \n         if commit_mode.skips_backend_read() {\n             // The page will be completely overwritten, no need to read.\n-            Ok(locked_page.into())\n+            Ok(uninit_page)\n         } else {\n-            let new_page = locked_page.clone();\n             // Read the page from the backend storage.\n-            self.backend.read_page(page_idx, locked_page)?;\n-            Ok(new_page.into())\n+            uninit_page.ensure_init(|locked_page| self.backend.read_page(page_idx, locked_page))?;\n+            Ok(uninit_page)",
+          "body": "> if we don't keep it locked after returning from commit, there may be other commit operations trying to acquire it between the time this page is committed and when it gets overwritten — for example, during a page fault. This would trigger initialization logic and result in an unnecessary I/O operation.\r\n\r\nThis is a race condition that does not affect the correctness of the kernel or the userspace program. It only affects performance. As a race condition, it happens rarely. So I don't think it is necessary to optimize for it..\r\n\r\n> Alternatively, we could introduce an additional commit mode that keeps all returned pages locked to avoid lock ordering issues?\r\n\r\nThat's a different matter, though. We can't always get the lock under the `XArray` guard. Therefore, we will need to retry. It is possible, but it also introduces some complexity. Thus, I don't know if it's worth the effort.\r\n\r\nAlso, https://github.com/asterinas/asterinas/issues/3257 is an issue with a different lock order that I don't know how to resolve. So, the related logic may need to be changed anyway. However, I don't know what the final result should look like."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-25T02:04:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/page_cache/vmo/mod.rs",
+          "line": 788,
+          "diff_hunk": "@@ -766,40 +754,38 @@ impl<'a> BackedVmo<'a> {\n     }\n \n     /// Commits a page at the given index for a VMO with a backend.\n-    fn commit_on(\n-        &self,\n-        mut locked_pages: LockedXArray<'_, CachePage>,\n-        page_idx: usize,\n-        commit_mode: CommitMode,\n-    ) -> Result<CommittedPage> {\n+    fn commit_on_internal(&self, page_idx: usize, commit_mode: CommitMode) -> Result<CachePage> {\n+        let mut locked_pages = self.pages.lock();\n+        if page_idx >= self.size().div_ceil(PAGE_SIZE) {\n+            return_errno_with_message!(Errno::EINVAL, \"the offset is outside the VMO\");\n+        }\n+\n         let mut cursor = locked_pages.cursor_mut(page_idx as u64);\n+\n         if let Some(page) = cursor.load() {\n             let page = page.clone();\n             drop(locked_pages);\n \n             if !commit_mode.skips_backend_read() {\n                 page.ensure_init(|locked_page| self.backend.read_page(page_idx, locked_page))?;\n-                return Ok(page.into());\n+                return Ok(page);\n             }\n \n-            return Ok(page.into());\n+            return Ok(page);\n         };\n \n         // The page is within the file bounds - need to allocate a cache page.\n-        let locked_page = CachePage::alloc_uninit()?\n-            .try_lock()\n-            .expect(\"a newly allocated cache page must be unlocked\");\n-        cursor.store(locked_page.clone());\n+        let uninit_page = CachePage::alloc_uninit()?;\n+        cursor.store(uninit_page.clone());\n         drop(locked_pages);\n \n         if commit_mode.skips_backend_read() {\n             // The page will be completely overwritten, no need to read.\n-            Ok(locked_page.into())\n+            Ok(uninit_page)\n         } else {\n-            let new_page = locked_page.clone();\n             // Read the page from the backend storage.\n-            self.backend.read_page(page_idx, locked_page)?;\n-            Ok(new_page.into())\n+            uninit_page.ensure_init(|locked_page| self.backend.read_page(page_idx, locked_page))?;\n+            Ok(uninit_page)",
+          "body": "> As a race condition, it happens rarely. So I don't think it is necessary to optimize for it..\r\n\r\nThis makes sense. It seems that there is indeed no mandatory requirement for commit to return a locked page."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-25T02:04:28Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-25T02:06:18Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

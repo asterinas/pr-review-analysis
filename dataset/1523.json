@@ -1,0 +1,121 @@
+{
+  "number": 1523,
+  "title": "Catch `todo!` and `unimplemented!`",
+  "url": "https://github.com/asterinas/asterinas/pull/1523",
+  "author": "Marsman1996",
+  "state": "CLOSED",
+  "created_at": "2024-10-29T12:11:46Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T02:38:37Z",
+      "body": "Having reachable `todo!` and `unimplemented!` in the codebase is a problem, especially for fuzzing. But I don't think the right approach is to cover them up via `catch_unwind`. I think the right approach is to treat them as bugs and fix them one by one.",
+      "comments": [
+        {
+          "path": "kernel/src/thread/oops.rs",
+          "line": 86,
+          "diff_hunk": "@@ -82,15 +77,20 @@ static OOPS_COUNT: AtomicUsize = AtomicUsize::new(0);\n #[ostd::panic_handler]\n fn panic_handler(info: &core::panic::PanicInfo) -> ! {\n     let message = info.message();\n+    let location = info.location();\n \n     if let Some(thread) = Thread::current() {\n         let panic_on_oops = PANIC_ON_OOPS.load(Ordering::Relaxed);\n-        if !panic_on_oops && info.can_unwind() {\n+\n+        let should_handle = (!panic_on_oops && info.can_unwind())\n+            || format!(\"{}\", message).contains(\"not yet implemented\")",
+          "body": "Use `PanicInfo::as_str` method instead to avoid heap allocation as much as possible in panic handling logic."
+        },
+        {
+          "path": "kernel/src/syscall/mod.rs",
+          "line": 281,
+          "diff_hunk": "@@ -274,7 +274,16 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {\n                 $(\n                     $num => {\n                         $crate::log_syscall_entry!($name);\n-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        use ostd::panic;\n+                        use crate::Errno;\n+                        use crate::error::Error;\n+                        let result = panic::catch_unwind(|| {\n+                            $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)",
+          "body": "**Performance concern.** This is on the critical path of system call handling, adding an overhead to every system call. Could you run [the getppid system call benchmark](https://github.com/asterinas/asterinas/blob/main/test/benchmark/lmbench/process_getppid_lat/run.sh) in the LMbench to ensure that no noticeable overhead is introduced?"
+        },
+        {
+          "path": "kernel/src/syscall/mod.rs",
+          "line": 285,
+          "diff_hunk": "@@ -274,7 +274,16 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {\n                 $(\n                     $num => {\n                         $crate::log_syscall_entry!($name);\n-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        use ostd::panic;\n+                        use crate::Errno;\n+                        use crate::error::Error;\n+                        let result = panic::catch_unwind(|| {\n+                            $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        });\n+                        match result {\n+                            Ok(syscall_return) => syscall_return,\n+                            Err(_) => Err(Error::with_message(Errno::ENOSYS, \"not implemented\")),",
+          "body": "**Correctness concern.** After this change, even panicking triggered by `unwrap` (not `todo!` or `unimplemented!`) will be caught as `ENOSYS`."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T03:10:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mod.rs",
+          "line": 285,
+          "diff_hunk": "@@ -274,7 +274,16 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {\n                 $(\n                     $num => {\n                         $crate::log_syscall_entry!($name);\n-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        use ostd::panic;\n+                        use crate::Errno;\n+                        use crate::error::Error;\n+                        let result = panic::catch_unwind(|| {\n+                            $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        });\n+                        match result {\n+                            Ok(syscall_return) => syscall_return,\n+                            Err(_) => Err(Error::with_message(Errno::ENOSYS, \"not implemented\")),",
+          "body": "It will not catch `unwrap` or `panic` or `debug_assert`. \r\nOnly the panics marked as `should_handled` in `oops.rs` will be caught \r\n(which is identified by the panic msg, the `todo!` is actually `panic(\"not yet implemented\")` and `unimplemented!` is `panic(\"not implemented\")`), \r\nthe other panics will trigger the `panic::abort();` directly."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T03:24:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mod.rs",
+          "line": 285,
+          "diff_hunk": "@@ -274,7 +274,16 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {\n                 $(\n                     $num => {\n                         $crate::log_syscall_entry!($name);\n-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        use ostd::panic;\n+                        use crate::Errno;\n+                        use crate::error::Error;\n+                        let result = panic::catch_unwind(|| {\n+                            $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        });\n+                        match result {\n+                            Ok(syscall_return) => syscall_return,\n+                            Err(_) => Err(Error::with_message(Errno::ENOSYS, \"not implemented\")),",
+          "body": "The conditions are OR'ed.\r\n\r\n```rust\r\n        let should_handle = (!panic_on_oops && info.can_unwind())\r\n            || format!(\"{}\", message).contains(\"not yet implemented\")\r\n            || format!(\"{}\", message).contains(\"not implemented\");\r\n```\r\n\r\nI mean if `panic_on_oops` is set to false, then the `catch_unwind` at the system call entry will also capture panics due to reasons other than `unimplemented!` and `todo!`."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T03:32:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mod.rs",
+          "line": 281,
+          "diff_hunk": "@@ -274,7 +274,16 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {\n                 $(\n                     $num => {\n                         $crate::log_syscall_entry!($name);\n-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        use ostd::panic;\n+                        use crate::Errno;\n+                        use crate::error::Error;\n+                        let result = panic::catch_unwind(|| {\n+                            $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)",
+          "body": "The performance is listed in the table below:\r\n\r\n| Status    | 1      | 2      | 3      | 4      | 5      | Avg     |\r\n| --------- | ------ | ------ | ------ | ------ | ------ | ------- |\r\n| Before PR | 1.0503 | 1.2945 | 1.0626 | 1.0630 | 1.0397 | 1.10202 |\r\n| After PR  | 1.1891 | 1.1758 | 1.1610 | 1.1658 | 1.1574 | 1.16982 |\r\n\r\nThis PR will introduce about **10% overhead**...\r\n\r\n```\r\n$ make run\r\n$ chmod +x /benchmark/lmbench/process_getppid_lat/run.sh\r\n$ /benchmark/lmbench/process_getppid_lat/run.sh\r\n# repeat last cmd for 5 times\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T04:17:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mod.rs",
+          "line": 285,
+          "diff_hunk": "@@ -274,7 +274,16 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {\n                 $(\n                     $num => {\n                         $crate::log_syscall_entry!($name);\n-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        use ostd::panic;\n+                        use crate::Errno;\n+                        use crate::error::Error;\n+                        let result = panic::catch_unwind(|| {\n+                            $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        });\n+                        match result {\n+                            Ok(syscall_return) => syscall_return,\n+                            Err(_) => Err(Error::with_message(Errno::ENOSYS, \"not implemented\")),",
+          "body": "If `(!panic_on_oops && info.can_unwind())` is true, then it\r\n> Raise the panic and expect it to be caught.\r\nCatch it at the system call entry should be OK?\r\n\r\n@junyang-zh Any suggestions?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T06:07:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mod.rs",
+          "line": 285,
+          "diff_hunk": "@@ -274,7 +274,16 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {\n                 $(\n                     $num => {\n                         $crate::log_syscall_entry!($name);\n-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        use ostd::panic;\n+                        use crate::Errno;\n+                        use crate::error::Error;\n+                        let result = panic::catch_unwind(|| {\n+                            $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        });\n+                        match result {\n+                            Ok(syscall_return) => syscall_return,\n+                            Err(_) => Err(Error::with_message(Errno::ENOSYS, \"not implemented\")),",
+          "body": "Here is the Linux's behaviors on oops.\r\n\r\n> When the kernel detects a problem, it kills any offending processes and prints an oops message, which Linux kernel engineers can use in debugging the condition that created the oops and fixing the underlying programming error.\r\n> From Wikipedia\r\n\r\nThis is also our intended behaviors. So when a kernel thread panics for reasons like a failed `unwrap`, we would like to kill the kernel thread. And if the thread happens to belong to a user process, kill the process, too. This way, we control the damage of a Rust panic within the thread or process, not the whole kernel.\r\n\r\nCalling `catch_unwind` at the system call entry point catches not only panics due to `todo!` and `unimplemented!`, but also those due to a kernel logic error (like a failed `unwrap`). All Rust panics are treated as `ENOSYS` and thus we won't have the opportunity to kill the thread or process. This is not what we want."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-30T12:20:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mod.rs",
+          "line": 281,
+          "diff_hunk": "@@ -274,7 +274,16 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {\n                 $(\n                     $num => {\n                         $crate::log_syscall_entry!($name);\n-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)\n+                        use ostd::panic;\n+                        use crate::Errno;\n+                        use crate::error::Error;\n+                        let result = panic::catch_unwind(|| {\n+                            $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)",
+          "body": "Thanks for the benchmark results! So I think we can conclude that we should try a different approach 😄 "
+        }
+      ]
+    }
+  ]
+}

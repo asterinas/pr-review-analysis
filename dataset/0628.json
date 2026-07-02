@@ -1,0 +1,66 @@
+{
+  "number": 628,
+  "title": "Refactor timer in framework",
+  "url": "https://github.com/asterinas/asterinas/pull/628",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2024-01-28T05:07:28Z",
+  "merged_at": "2024-02-06T13:11:41Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-01-30T10:46:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/arch/x86/kernel/tsc.rs",
+          "line": 24,
+          "diff_hunk": "@@ -1,17 +1,29 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use core::sync::atomic::AtomicU64;\n+use core::{\n+    arch::x86_64::_rdtsc,\n+    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+};\n+use log::info;\n+use trapframe::TrapFrame;\n use x86::cpuid::cpuid;\n \n-/// The frequency of tsc. The unit is Hz.\n-pub(crate) static TSC_FREQ: AtomicU64 = AtomicU64::new(0);\n+use crate::{\n+    arch::timer::{\n+        pit::{self, OperatingMode},\n+        TIMER_FREQ, TIMER_IRQ_NUM,\n+    },\n+    trap::IrqLine,\n+};\n \n-const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n+/// The frequency of TSC(Hz)\n+pub(crate) static TSC_FREQ: AtomicU64 = AtomicU64::new(0);\n \n-/// Determine if the current system supports tsc_deadline mode.\n-pub fn is_tsc_deadline_mode_supported() -> bool {\n-    let cpuid = cpuid!(1);\n-    (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n+pub fn init_tsc_freq() {\n+    let tsc_freq = determine_tsc_freq_via_cpuid()\n+        .map_or(determine_tsc_freq_via_pit(), |freq| freq as u64 * 1000);",
+          "body": "So the two methods of `determine_tsc_freq_via_cpuid` and `determine_tsc_freq_via_pit` return frequencies in different units. Is it possible to eliminate this inconsistency? Manually converting the frequency unit here is error prone."
+        },
+        {
+          "path": "framework/aster-frame/src/arch/x86/timer/pit.rs",
+          "line": 37,
+          "diff_hunk": "@@ -1,21 +1,189 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! used for PIT Timer\n+//! The Programmable Interval Timer (PIT) chip (Intel 8253/8254) basically consists of an oscillator,\n+//! a prescaler and 3 independent frequency dividers. Each frequency divider has an output, which is\n+//! used to allow the timer to control external circuitry (for example, IRQ 0).\n+//!\n+//! Reference: https://wiki.osdev.org/Programmable_Interval_Timer\n+//!\n \n-use crate::config::TIMER_FREQ;\n+use crate::{\n+    arch::{\n+        kernel::IO_APIC,\n+        timer::TIMER_FREQ,\n+        x86::device::io_port::{IoPort, WriteOnlyAccess},\n+    },\n+    trap::IrqLine,\n+};\n \n-use crate::arch::x86::device::io_port::{IoPort, WriteOnlyAccess};\n+/// PIT Operating Mode.\n+///\n+/// Usually, only the rate generator, which is used to determine the base frequency of other timers\n+/// (e.g. APIC Timer), and the Square wave generator, which is used to generate interrupts directly, are used.\n+///\n+/// Note that if IOAPIC is used to manage interrupts and square wave mode is enabled, the frequency at which\n+/// clock interrupts are generated is `Frequency/2`.\n+#[repr(u8)]\n+pub enum OperatingMode {\n+    /// Triggers an interrupt (only on channel 0) when the counter is terminated (1 -> 0).\n+    /// The data port needs to be reset before the next interrupt.\n+    /// ```text,ignore\n+    ///            software reload counter\n+    ///                      ⬇\n+    ///               +------+             +----\n+    ///               |      |             |\n+    /// --------------+      +-------------+\n+    /// ⬆            ⬆                   ⬆\n+    /// init()   counter 1 -> 0         counter 1 -> 0",
+          "body": "Did you draw the diagram yourself? They look amazing."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-01-30T10:48:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/arch/x86/timer/mod.rs",
+          "line": 29,
+          "diff_hunk": "@@ -12,19 +12,20 @@ use spin::Once;\n use trapframe::TrapFrame;\n \n use crate::arch::x86::kernel;\n-use crate::config::TIMER_FREQ;\n use crate::sync::SpinLock;\n use crate::trap::IrqLine;\n \n use self::apic::APIC_TIMER_CALLBACK;\n \n+/// The timer frequency (Hz)\n+pub const TIMER_FREQ: u64 = 1000;",
+          "body": "So why is it preferable to choose this value? Justify the number in the comment."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-05T06:02:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/arch/x86/timer/pit.rs",
+          "line": 37,
+          "diff_hunk": "@@ -1,21 +1,189 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! used for PIT Timer\n+//! The Programmable Interval Timer (PIT) chip (Intel 8253/8254) basically consists of an oscillator,\n+//! a prescaler and 3 independent frequency dividers. Each frequency divider has an output, which is\n+//! used to allow the timer to control external circuitry (for example, IRQ 0).\n+//!\n+//! Reference: https://wiki.osdev.org/Programmable_Interval_Timer\n+//!\n \n-use crate::config::TIMER_FREQ;\n+use crate::{\n+    arch::{\n+        kernel::IO_APIC,\n+        timer::TIMER_FREQ,\n+        x86::device::io_port::{IoPort, WriteOnlyAccess},\n+    },\n+    trap::IrqLine,\n+};\n \n-use crate::arch::x86::device::io_port::{IoPort, WriteOnlyAccess};\n+/// PIT Operating Mode.\n+///\n+/// Usually, only the rate generator, which is used to determine the base frequency of other timers\n+/// (e.g. APIC Timer), and the Square wave generator, which is used to generate interrupts directly, are used.\n+///\n+/// Note that if IOAPIC is used to manage interrupts and square wave mode is enabled, the frequency at which\n+/// clock interrupts are generated is `Frequency/2`.\n+#[repr(u8)]\n+pub enum OperatingMode {\n+    /// Triggers an interrupt (only on channel 0) when the counter is terminated (1 -> 0).\n+    /// The data port needs to be reset before the next interrupt.\n+    /// ```text,ignore\n+    ///            software reload counter\n+    ///                      ⬇\n+    ///               +------+             +----\n+    ///               |      |             |\n+    /// --------------+      +-------------+\n+    /// ⬆            ⬆                   ⬆\n+    /// init()   counter 1 -> 0         counter 1 -> 0",
+          "body": "Yes, I think that it is difficult to see the timer information directly with text description, so I have written these diagrams according to some other timer specifications I have seen before."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-02-06T13:11:36Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,149 @@
+{
+  "number": 2830,
+  "title": "Fix ftruncate hang on large sparse files",
+  "url": "https://github.com/asterinas/asterinas/pull/2830",
+  "author": "Marsman1996",
+  "state": "CLOSED",
+  "created_at": "2025-12-31T15:19:54Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-31T15:26:20Z",
+      "body": "## Pull request overview\n\nThis PR fixes a critical system hang issue that occurs when `ftruncate` is called on very large sparse files (e.g., truncating a 1 PB file to 0). The fix optimizes the `Vmo::decommit_pages` operation from O(N) complexity (where N is the size of the range) to sparse iteration complexity by leveraging the XArray tree structure.\n\n### Key Changes\n- Added `next_present()` method to XArray cursor for efficient sparse iteration, which skips empty slots and entire empty subtrees\n- Refactored `decommit_pages` to use sparse iteration instead of linear scanning through the entire range\n- Moved pager decommit logic outside the main iteration loop for better separation of concerns\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated 3 comments.\n\n| File | Description |\n| ---- | ----------- |\n| kernel/libs/xarray/src/cursor.rs | Implements the new `next_present()` method and helper functions (`find_next_from_root`, `find_next_in_node`) to enable efficient tree-based search for the next allocated page |\n| kernel/src/vm/vmo/mod.rs | Refactors `decommit_pages` to utilize sparse iteration, jumping directly to the next allocated page rather than scanning every index in the range |\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 433,
+          "diff_hunk": "@@ -415,26 +415,38 @@ impl Vmo {\n         let page_idx_range = get_page_idx_range(&range);\n         let mut cursor = locked_pages.cursor_mut(page_idx_range.start as u64);\n \n-        let Some(pager) = &self.pager else {\n-            for _ in page_idx_range {\n-                cursor.remove();\n-                cursor.next();\n+        // Ensure the cursor points to the first present item in the range\n+        if cursor.load().is_none() {\n+            if let Some(idx) = cursor.next_present() {\n+                cursor.reset_to(idx);\n+            } else {\n+                return Ok(());\n             }\n-            return Ok(());\n-        };\n+        }\n \n         let mut removed_page_idx = Vec::new();\n-        for page_idx in page_idx_range {\n+        while cursor.index() < page_idx_range.end as u64 {\n             if cursor.remove().is_some() {\n-                removed_page_idx.push(page_idx);\n+                removed_page_idx.push(cursor.index() as usize);\n             }\n+\n+            // Move to the next present item",
+          "body": "The comment \"Move to the next present item\" is misleading. At line 434, `cursor.next()` simply increments the cursor to the next index, regardless of whether an item is present there. The actual search for the next present item occurs at line 436 if the incremented position is empty. Consider updating the comment to more accurately describe this two-step process.\n```suggestion\n            // Advance to the next index, then skip forward to the next present item if this slot is empty\n```"
+        },
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 257,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);\n         self.continue_traverse_to_target();\n     }\n+\n+    /// Moves the cursor to the first present item at or after the current index.\n+    /// If found, updates the cursor's index and state, and returns the index.\n+    /// If not found, returns None.\n+    pub fn next_present(&mut self) -> Option<u64> {\n+        loop {\n+            self.traverse_to_target();\n+\n+            let state = core::mem::take(&mut self.state);\n+            if let CursorState::AtNode {\n+                node,\n+                operation_offset,\n+            } = state\n+            {\n+                if node.is_leaf() {\n+                    // Check current slot\n+                    if node.entry_with(self.guard, operation_offset).is_some() {\n+                        self.state = CursorState::AtNode {\n+                            node,\n+                            operation_offset,\n+                        };\n+                        return Some(self.index);\n+                    }\n+\n+                    // Check subsequent slots in this leaf\n+                    let mut off = operation_offset + 1;\n+                    while off < SLOT_SIZE as u8 {\n+                        if node.entry_with(self.guard, off).is_some() {\n+                            self.index += (off - operation_offset) as u64;",
+          "body": "The addition operation could overflow when `self.index` is near `u64::MAX`. This should use `checked_add` to handle overflow gracefully, consistent with line 269 which uses `checked_add()` and returns `None` on overflow. Consider changing this line to return `None` if the addition would overflow, similar to the pattern at line 269.\n```suggestion\n                            self.index = self.index.checked_add((off - operation_offset) as u64)?;\n```"
+        },
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 294,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);\n         self.continue_traverse_to_target();\n     }\n+\n+    /// Moves the cursor to the first present item at or after the current index.\n+    /// If found, updates the cursor's index and state, and returns the index.\n+    /// If not found, returns None.\n+    pub fn next_present(&mut self) -> Option<u64> {\n+        loop {\n+            self.traverse_to_target();\n+\n+            let state = core::mem::take(&mut self.state);\n+            if let CursorState::AtNode {\n+                node,\n+                operation_offset,\n+            } = state\n+            {\n+                if node.is_leaf() {\n+                    // Check current slot\n+                    if node.entry_with(self.guard, operation_offset).is_some() {\n+                        self.state = CursorState::AtNode {\n+                            node,\n+                            operation_offset,\n+                        };\n+                        return Some(self.index);\n+                    }\n+\n+                    // Check subsequent slots in this leaf\n+                    let mut off = operation_offset + 1;\n+                    while off < SLOT_SIZE as u8 {\n+                        if node.entry_with(self.guard, off).is_some() {\n+                            self.index += (off - operation_offset) as u64;\n+                            self.state = CursorState::AtNode {\n+                                node,\n+                                operation_offset: off,\n+                            };\n+                            return Some(self.index);\n+                        }\n+                        off += 1;\n+                    }\n+\n+                    // Move to next leaf\n+                    let remaining_in_leaf = SLOT_SIZE as u64 - operation_offset as u64;\n+                    self.index = self.index.checked_add(remaining_in_leaf)?;\n+                    self.reset();\n+                } else {\n+                    // Should not happen if traverse_to_target works as expected (it stops at leaf or inactive).\n+                    // But if it stops at internal node, it means missing child.\n+                    // We should treat it as Inactive logic.\n+                    self.reset();\n+                }\n+            } else {\n+                // Inactive. Current index is empty.\n+                // Find next present from root.\n+                let head = self.xa.head.read_with(self.guard)?;\n+                let max_index = head.height().max_index();\n+                if self.index > max_index {\n+                    return None;\n+                }\n+\n+                if let Some(next_idx) = self.find_next_from_root(self.index) {\n+                    self.index = next_idx;\n+                    // Loop will continue and traverse_to_target will succeed\n+                } else {\n+                    return None;\n+                }\n+            }\n+        }\n+    }",
+          "body": "The new `next_present` method lacks test coverage. Given that this is a critical performance optimization for handling large sparse files and the complexity of tree traversal logic involved, comprehensive tests should be added to verify correctness across various scenarios including: empty ranges, single-item ranges, sparse data at different tree levels, and boundary conditions."
+        }
+      ]
+    },
+    {
+      "reviewer": "diffray-bot",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-31T16:03:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 226,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);",
+          "body": "🟠 **HIGH** - Unchecked unwrap() on checked_add result\n**Agent:** rust\n\n**Category:** bug\n\n**Description:**\nPublic method next() calls unwrap() on checked_add(1), which panics on u64::MAX. This is a public API and callers have no indication this can panic.\n\n**Suggestion:**\nEither handle overflow with proper error propagation, use saturating_add() if wraparound is acceptable, or add comprehensive # Panics documentation.\n\n**Why this matters:** This pattern commonly causes runtime bugs.\n\n**Confidence:** 70%\n**Rule:** `rust_unwrap_panic`\n<sub>Review ID: `3eb5d221-a951-48e9-927f-4880d5486502`</sub>\n<sub>Rate it 👍 or 👎 to improve future reviews | Powered by <a href=\"https://diffray.ai?utm_source=github-private-issue\">diffray</a></sub>"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-31T16:09:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 257,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);\n         self.continue_traverse_to_target();\n     }\n+\n+    /// Moves the cursor to the first present item at or after the current index.\n+    /// If found, updates the cursor's index and state, and returns the index.\n+    /// If not found, returns None.\n+    pub fn next_present(&mut self) -> Option<u64> {\n+        loop {\n+            self.traverse_to_target();\n+\n+            let state = core::mem::take(&mut self.state);\n+            if let CursorState::AtNode {\n+                node,\n+                operation_offset,\n+            } = state\n+            {\n+                if node.is_leaf() {\n+                    // Check current slot\n+                    if node.entry_with(self.guard, operation_offset).is_some() {\n+                        self.state = CursorState::AtNode {\n+                            node,\n+                            operation_offset,\n+                        };\n+                        return Some(self.index);\n+                    }\n+\n+                    // Check subsequent slots in this leaf\n+                    let mut off = operation_offset + 1;\n+                    while off < SLOT_SIZE as u8 {\n+                        if node.entry_with(self.guard, off).is_some() {\n+                            self.index += (off - operation_offset) as u64;",
+          "body": "🤔"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-31T16:11:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 226,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);",
+          "body": "The `max_index` is `((SLOT_SIZE as u64) << self.height_shift()) - 1`, so the unwrap cannot actually happen"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-31T16:12:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 257,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);\n         self.continue_traverse_to_target();\n     }\n+\n+    /// Moves the cursor to the first present item at or after the current index.\n+    /// If found, updates the cursor's index and state, and returns the index.\n+    /// If not found, returns None.\n+    pub fn next_present(&mut self) -> Option<u64> {\n+        loop {\n+            self.traverse_to_target();\n+\n+            let state = core::mem::take(&mut self.state);\n+            if let CursorState::AtNode {\n+                node,\n+                operation_offset,\n+            } = state\n+            {\n+                if node.is_leaf() {\n+                    // Check current slot\n+                    if node.entry_with(self.guard, operation_offset).is_some() {\n+                        self.state = CursorState::AtNode {\n+                            node,\n+                            operation_offset,\n+                        };\n+                        return Some(self.index);\n+                    }\n+\n+                    // Check subsequent slots in this leaf\n+                    let mut off = operation_offset + 1;\n+                    while off < SLOT_SIZE as u8 {\n+                        if node.entry_with(self.guard, off).is_some() {\n+                            self.index += (off - operation_offset) as u64;",
+          "body": "The `max_index` is `((SLOT_SIZE as u64) << self.height_shift()) - 1`, so the unwrap cannot actually happen"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-04T02:34:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 256,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);\n         self.continue_traverse_to_target();\n     }\n+\n+    /// Moves the cursor to the first present item at or after the current index.\n+    /// If found, updates the cursor's index and state, and returns the index.\n+    /// If not found, returns None.\n+    pub fn next_present(&mut self) -> Option<u64> {\n+        loop {\n+            self.traverse_to_target();\n+\n+            let state = core::mem::take(&mut self.state);\n+            if let CursorState::AtNode {\n+                node,\n+                operation_offset,\n+            } = state\n+            {\n+                if node.is_leaf() {\n+                    // Check current slot\n+                    if node.entry_with(self.guard, operation_offset).is_some() {\n+                        self.state = CursorState::AtNode {\n+                            node,\n+                            operation_offset,\n+                        };\n+                        return Some(self.index);\n+                    }\n+\n+                    // Check subsequent slots in this leaf\n+                    let mut off = operation_offset + 1;\n+                    while off < SLOT_SIZE as u8 {\n+                        if node.entry_with(self.guard, off).is_some() {",
+          "body": "Thanks for pointing out and trying to address this issue! This is likely an issue caused by the incomplete functionality and API support in our current version of `XArray`. In the Linux kernel, `XArray`'s marking system has a fixed mark bit called `XA_PRESENT`, which indicates valid child nodes within a node. \r\n```c\r\n#define XA_MARK_0\t\t((__force xa_mark_t)0U)\r\n#define XA_MARK_1\t\t((__force xa_mark_t)1U)\r\n#define XA_MARK_2\t\t((__force xa_mark_t)2U)\r\n#define XA_PRESENT\t\t((__force xa_mark_t)8U)\r\n```\r\nAdditionally, the `XArray` marking system provides APIs like `xas_next_marked` to retrieve the next slot marked with a specific flag. Therefore, the `next_present` mentioned here would essentially be `xas_next_marked` with `XA_PRESENT`.\r\n\r\nI think it might be time to enhance `XArray`'s marking system and its related APIs, though this would significantly enlarge the scope of this PR... What do you think? Personally, I feel this issue could be resolved once and for all with a more general approach, especially since it doesn't seem to be a very urgent problem."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-04T03:36:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 256,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);\n         self.continue_traverse_to_target();\n     }\n+\n+    /// Moves the cursor to the first present item at or after the current index.\n+    /// If found, updates the cursor's index and state, and returns the index.\n+    /// If not found, returns None.\n+    pub fn next_present(&mut self) -> Option<u64> {\n+        loop {\n+            self.traverse_to_target();\n+\n+            let state = core::mem::take(&mut self.state);\n+            if let CursorState::AtNode {\n+                node,\n+                operation_offset,\n+            } = state\n+            {\n+                if node.is_leaf() {\n+                    // Check current slot\n+                    if node.entry_with(self.guard, operation_offset).is_some() {\n+                        self.state = CursorState::AtNode {\n+                            node,\n+                            operation_offset,\n+                        };\n+                        return Some(self.index);\n+                    }\n+\n+                    // Check subsequent slots in this leaf\n+                    let mut off = operation_offset + 1;\n+                    while off < SLOT_SIZE as u8 {\n+                        if node.entry_with(self.guard, off).is_some() {",
+          "body": "I prefer a complete solution.\r\n\r\nSo, what shall I do in this PR? rename the API and use const? maybe a C2Rust work could help?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-04T03:48:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 256,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);\n         self.continue_traverse_to_target();\n     }\n+\n+    /// Moves the cursor to the first present item at or after the current index.\n+    /// If found, updates the cursor's index and state, and returns the index.\n+    /// If not found, returns None.\n+    pub fn next_present(&mut self) -> Option<u64> {\n+        loop {\n+            self.traverse_to_target();\n+\n+            let state = core::mem::take(&mut self.state);\n+            if let CursorState::AtNode {\n+                node,\n+                operation_offset,\n+            } = state\n+            {\n+                if node.is_leaf() {\n+                    // Check current slot\n+                    if node.entry_with(self.guard, operation_offset).is_some() {\n+                        self.state = CursorState::AtNode {\n+                            node,\n+                            operation_offset,\n+                        };\n+                        return Some(self.index);\n+                    }\n+\n+                    // Check subsequent slots in this leaf\n+                    let mut off = operation_offset + 1;\n+                    while off < SLOT_SIZE as u8 {\n+                        if node.entry_with(self.guard, off).is_some() {",
+          "body": "> I prefer a complete solution.\r\n\r\nIf you feel you can handle the final complete implementation, you can add the `XA_PRESENT` mark in this PR and include APIs similar to `xas_next_marked`, ultimately fixing this issue. During this process, you may need to familiarize yourself with the current XArray mark mechanism. \r\n\r\nI'm not sure whether C2Rust can effectively port Linux's mechanism to our codebase, as I think there are still significant differences in our current abstraction and organization...\r\n\r\nIf you feel that implementing the complete solution is a bit too troublesome for you right now and you can't dedicate much time to it in the short term, you can continue working on it later when you have time, or others can help fix this issue.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-04T05:46:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/xarray/src/cursor.rs",
+          "line": 256,
+          "diff_hunk": "@@ -226,6 +226,114 @@ impl<'a, P: NonNullPtr + Send + Sync, M> Cursor<'a, P, M> {\n         self.state.move_to(current_node, self.index);\n         self.continue_traverse_to_target();\n     }\n+\n+    /// Moves the cursor to the first present item at or after the current index.\n+    /// If found, updates the cursor's index and state, and returns the index.\n+    /// If not found, returns None.\n+    pub fn next_present(&mut self) -> Option<u64> {\n+        loop {\n+            self.traverse_to_target();\n+\n+            let state = core::mem::take(&mut self.state);\n+            if let CursorState::AtNode {\n+                node,\n+                operation_offset,\n+            } = state\n+            {\n+                if node.is_leaf() {\n+                    // Check current slot\n+                    if node.entry_with(self.guard, operation_offset).is_some() {\n+                        self.state = CursorState::AtNode {\n+                            node,\n+                            operation_offset,\n+                        };\n+                        return Some(self.index);\n+                    }\n+\n+                    // Check subsequent slots in this leaf\n+                    let mut off = operation_offset + 1;\n+                    while off < SLOT_SIZE as u8 {\n+                        if node.entry_with(self.guard, off).is_some() {",
+          "body": "> XA_PRESENT\r\n\r\nWon't Linux recycle dead interior nodes that contain no items? If so, I don't feel it's necessary to have this mark?\r\n\r\nThis is a known limitation of our current implementation. However, Linux shouldn't be affected by this limitation.\r\nhttps://github.com/asterinas/asterinas/blob/4f62f2db8e355b67da71e6ac164e41fc727fc1ec/kernel/libs/xarray/src/cursor.rs#L360\r\n\r\nHonestly, I think support for finding the next marked item is also not quite relevant here. If it's really necessary, I guess it could be implemented based on finding the next present item without significant refactoring."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,454 @@
+{
+  "number": 172,
+  "title": "Support running dynamic-linked programs",
+  "url": "https://github.com/asterinas/asterinas/pull/172",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2023-03-29T03:54:48Z",
+  "merged_at": "2023-04-06T04:17:59Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-01T07:52:36Z",
+      "body": "This PR looks mostly great. I raised some minor issues.",
+      "comments": [
+        {
+          "path": "src/apps/hello_pie/Makefile",
+          "line": 9,
+          "diff_hunk": "@@ -0,0 +1,7 @@\n+.PHONY: build clean run\n+build: hello.c\n+\t@gcc -mno-sse hello.c -o hello\n+clean:\n+\t@rm hello\n+run: build",
+          "body": "Add a blank line before every Makefile target."
+        },
+        {
+          "path": "src/apps/hello_pie/hello.c",
+          "line": 6,
+          "diff_hunk": "@@ -0,0 +1,6 @@\n+#include <stdio.h>\n+\n+int main() {\n+    printf(\"hello world from hello_c!\\n\");\n+    return 0;\n+}",
+          "body": "Do not upload `.so`."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 73,
+          "diff_hunk": "@@ -28,18 +30,87 @@ pub fn load_elf_to_root_vmar(\n     root_vmar: &Vmar<Full>,\n     file_header: &[u8],\n     elf_file: Arc<FileHandle>,\n+    fs_resolver: &FsResolver,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<ElfLoadInfo> {\n     let elf = Elf::parse_elf(file_header)?;\n-    map_segment_vmos(&elf, root_vmar, elf_file)?;\n+    let ldso_load_info = if let Ok(ldso_load_info) =\n+        load_ldso_for_shared_object(root_vmar, &elf, file_header, fs_resolver)\n+    {\n+        Some(ldso_load_info)\n+    } else {\n+        None\n+    };\n+    let map_addr = map_segment_vmos(&elf, root_vmar, elf_file)?;\n+    let mut aux_vec = init_aux_vec(&elf, map_addr)?;\n     let mut init_stack = InitStack::new_default_config(argv, envp);\n-    init_stack.init(root_vmar, &elf)?;\n-    let elf_load_info = ElfLoadInfo::new(elf.entry_point(), init_stack.user_stack_top());\n+    init_stack.init(root_vmar, &elf, &ldso_load_info, &mut aux_vec)?;\n+    let entry_point = if let Some(ldso_load_info) = ldso_load_info {\n+        // Normal shared object\n+        ldso_load_info.entry_point()\n+    } else {\n+        if elf.is_shared_object() {\n+            // ldso itself\n+            elf.entry_point() + map_addr.unwrap()\n+        } else {\n+            // statically linked executable\n+            elf.entry_point()\n+        }\n+    };\n+\n+    let elf_load_info = ElfLoadInfo::new(entry_point, init_stack.user_stack_top());\n     debug!(\"load elf succeeds.\");\n     Ok(elf_load_info)\n }\n \n+fn load_ldso_for_shared_object(\n+    root_vmar: &Vmar<Full>,\n+    elf: &Elf,\n+    file_header: &[u8],\n+    fs_resolver: &FsResolver,\n+) -> Result<LdsoLoadInfo> {\n+    if let Ok(ldso_path) = elf.ldso_path(file_header) && elf.is_shared_object(){",
+          "body": "Does it make sense to retrieve the interpreter when the ELF is not a shared object? If both conditions must be satisfied, then the latter check, which is cheaper, should be done first."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 174,
+          "diff_hunk": "@@ -67,17 +138,41 @@ pub fn map_segment_vmos(\n     elf: &Elf,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+) -> Result<Option<Vaddr>> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let file_map_addr = if elf.is_shared_object() {\n+        Some(hint_elf_map_addr(elf, root_vmar)?)\n+    } else {\n+        None\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n             let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            map_segment_vmo(\n+                program_header,\n+                vmo,\n+                root_vmar,\n+                elf_file.clone(),\n+                &file_map_addr,\n+            )?;\n         }\n     }\n-    Ok(())\n+    Ok(file_map_addr)\n+}\n+\n+fn hint_elf_map_addr(elf: &Elf, root_vmar: &Vmar<Full>) -> Result<Vaddr> {\n+    let mut size = 0;\n+    for program_header in &elf.program_headers {\n+        let ph_size = program_header.virtual_addr + program_header.mem_size;\n+        if ph_size > size {\n+            size = ph_size;\n+        }\n+    }",
+          "body": "Rewrite the logic using iterators to make it more readable."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/vm/vmar/static_cap.rs",
+          "line": 153,
+          "diff_hunk": "@@ -148,6 +148,12 @@ impl<R: TRights> Vmar<R> {\n         Ok(Vmar(self.0.clone(), self.1))\n     }\n \n+    /// Given a map size, returns the possible map address without doing actual allocation.\n+    #[require(R > Read)]\n+    pub fn hint_map_addr(&self, map_size: usize) -> Result<Vaddr> {",
+          "body": "Need to reconsider this interface. First of all, this interface is not thread-safe. Sicne multiple threads may manipulate the VMAR, there is no guarantee that a returned address stays valid. If the address is not guaranteed to be valid, what is the point of asking for such hints?\n\nSecond, this interface does not take into consideration the desired alignment for memory mappings. "
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 142,
+          "diff_hunk": "@@ -67,17 +138,41 @@ pub fn map_segment_vmos(\n     elf: &Elf,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+) -> Result<Option<Vaddr>> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let file_map_addr = if elf.is_shared_object() {\n+        Some(hint_elf_map_addr(elf, root_vmar)?)\n+    } else {\n+        None\n+    };",
+          "body": "The purpose of getting an address hint is to ensure that a range of memory address is free to map all the segments of the ELF. As I explained this other related comments, getting a hint is not a good idea. Because here we want gurantees, not hints.\n\nInstead, I think a better approach is to allocate a zero-length VMO and map it to the root VMAR with a range that is big enough to contain all the segments of an ELF first. This mapping should have none memory permissions. So it shall never trigger real memory allocation even on page faults. By doing so, we essentially _reserve_ a big-enough address range. Then, you can map the VMO that contains each segment into the range by specifying the mapping address."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 186,
+          "diff_hunk": "@@ -86,10 +181,24 @@ fn map_segment_vmo(\n     vmo: Vmo,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n+    file_map_addr: &Option<Vaddr>,\n ) -> Result<()> {\n     let perms = VmPerms::from(parse_segment_perm(program_header.flags)?);",
+          "body": "```rust\r\nfn parse_segment_perm(flags: xmas_elf::program::Flags) -> Result<VmPerm> {\r\n    if !flags.is_read() {\r\n        return_errno_with_message!(Errno::ENOEXEC, \"unreadable segment\");\r\n    }\r\n```\r\n\r\nWhile non-readable segments do not quite make sense, I think it should be allowed. This is the freedom of the ELF's creator, who may find some creative usage for non-readable segments. If they trigger non-recoverable page faults, then we can simply kill the program."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 184,
+          "diff_hunk": "@@ -86,10 +181,24 @@ fn map_segment_vmo(\n     vmo: Vmo,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n+    file_map_addr: &Option<Vaddr>,",
+          "body": "I think `base_addr` would make a better name."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 147,
+          "diff_hunk": "@@ -67,17 +138,41 @@ pub fn map_segment_vmos(\n     elf: &Elf,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+) -> Result<Option<Vaddr>> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let file_map_addr = if elf.is_shared_object() {\n+        Some(hint_elf_map_addr(elf, root_vmar)?)\n+    } else {\n+        None",
+          "body": "If the ELF is not a shared object, then it effectively starts at address 0, right? So we do not need to use `Option<Vaddr>`, just use `Vaddr`."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 154,
+          "diff_hunk": "@@ -67,17 +138,41 @@ pub fn map_segment_vmos(\n     elf: &Elf,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+) -> Result<Option<Vaddr>> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let file_map_addr = if elf.is_shared_object() {\n+        Some(hint_elf_map_addr(elf, root_vmar)?)\n+    } else {\n+        None\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n             let vmo = init_segment_vmo(program_header, elf_file.clone())?;",
+          "body": "In this function, the VMO is still backed by `ElfSegmentPager`. Why not reuse the `Vnode` and its page cache from the VFS layer. `ld.so` uses `mmap` to map additional ELF segments from dynamic libraries into the process anyway. So the VFS layer should be ready to take over the job of `ElfSegmentPager`. "
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/syscall/mmap.rs",
+          "line": 53,
+          "diff_hunk": "@@ -47,18 +48,29 @@ pub fn do_sys_mmap(\n         addr, len, vm_perm, flags, fd, offset\n     );\n \n+    let len = len.align_up(PAGE_SIZE);\n+\n+    if len % PAGE_SIZE != 0 {\n+        panic!(\"Mmap only support page-aligned len\");\n+    }\n+    if offset % PAGE_SIZE != 0 {",
+          "body": "Why not return an `Err` to the user space?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/syscall/mmap.rs",
+          "line": 54,
+          "diff_hunk": "@@ -47,18 +48,29 @@ pub fn do_sys_mmap(\n         addr, len, vm_perm, flags, fd, offset\n     );\n \n+    let len = len.align_up(PAGE_SIZE);\n+\n+    if len % PAGE_SIZE != 0 {\n+        panic!(\"Mmap only support page-aligned len\");",
+          "body": "Why this condition could be true after calling `align_up`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:07:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/apps/hello_pie/Makefile",
+          "line": 9,
+          "diff_hunk": "@@ -0,0 +1,7 @@\n+.PHONY: build clean run\n+build: hello.c\n+\t@gcc -mno-sse hello.c -o hello\n+clean:\n+\t@rm hello\n+run: build",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:07:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/apps/hello_pie/hello.c",
+          "line": 6,
+          "diff_hunk": "@@ -0,0 +1,6 @@\n+#include <stdio.h>\n+\n+int main() {\n+    printf(\"hello world from hello_c!\\n\");\n+    return 0;\n+}",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:08:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 73,
+          "diff_hunk": "@@ -28,18 +30,87 @@ pub fn load_elf_to_root_vmar(\n     root_vmar: &Vmar<Full>,\n     file_header: &[u8],\n     elf_file: Arc<FileHandle>,\n+    fs_resolver: &FsResolver,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<ElfLoadInfo> {\n     let elf = Elf::parse_elf(file_header)?;\n-    map_segment_vmos(&elf, root_vmar, elf_file)?;\n+    let ldso_load_info = if let Ok(ldso_load_info) =\n+        load_ldso_for_shared_object(root_vmar, &elf, file_header, fs_resolver)\n+    {\n+        Some(ldso_load_info)\n+    } else {\n+        None\n+    };\n+    let map_addr = map_segment_vmos(&elf, root_vmar, elf_file)?;\n+    let mut aux_vec = init_aux_vec(&elf, map_addr)?;\n     let mut init_stack = InitStack::new_default_config(argv, envp);\n-    init_stack.init(root_vmar, &elf)?;\n-    let elf_load_info = ElfLoadInfo::new(elf.entry_point(), init_stack.user_stack_top());\n+    init_stack.init(root_vmar, &elf, &ldso_load_info, &mut aux_vec)?;\n+    let entry_point = if let Some(ldso_load_info) = ldso_load_info {\n+        // Normal shared object\n+        ldso_load_info.entry_point()\n+    } else {\n+        if elf.is_shared_object() {\n+            // ldso itself\n+            elf.entry_point() + map_addr.unwrap()\n+        } else {\n+            // statically linked executable\n+            elf.entry_point()\n+        }\n+    };\n+\n+    let elf_load_info = ElfLoadInfo::new(entry_point, init_stack.user_stack_top());\n     debug!(\"load elf succeeds.\");\n     Ok(elf_load_info)\n }\n \n+fn load_ldso_for_shared_object(\n+    root_vmar: &Vmar<Full>,\n+    elf: &Elf,\n+    file_header: &[u8],\n+    fs_resolver: &FsResolver,\n+) -> Result<LdsoLoadInfo> {\n+    if let Ok(ldso_path) = elf.ldso_path(file_header) && elf.is_shared_object(){",
+          "body": "Only shared object has interpreter. Fixed."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:08:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 174,
+          "diff_hunk": "@@ -67,17 +138,41 @@ pub fn map_segment_vmos(\n     elf: &Elf,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+) -> Result<Option<Vaddr>> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let file_map_addr = if elf.is_shared_object() {\n+        Some(hint_elf_map_addr(elf, root_vmar)?)\n+    } else {\n+        None\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n             let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            map_segment_vmo(\n+                program_header,\n+                vmo,\n+                root_vmar,\n+                elf_file.clone(),\n+                &file_map_addr,\n+            )?;\n         }\n     }\n-    Ok(())\n+    Ok(file_map_addr)\n+}\n+\n+fn hint_elf_map_addr(elf: &Elf, root_vmar: &Vmar<Full>) -> Result<Vaddr> {\n+    let mut size = 0;\n+    for program_header in &elf.program_headers {\n+        let ph_size = program_header.virtual_addr + program_header.mem_size;\n+        if ph_size > size {\n+            size = ph_size;\n+        }\n+    }",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:09:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/vm/vmar/static_cap.rs",
+          "line": 153,
+          "diff_hunk": "@@ -148,6 +148,12 @@ impl<R: TRights> Vmar<R> {\n         Ok(Vmar(self.0.clone(), self.1))\n     }\n \n+    /// Given a map size, returns the possible map address without doing actual allocation.\n+    #[require(R > Read)]\n+    pub fn hint_map_addr(&self, map_size: usize) -> Result<Vaddr> {",
+          "body": "Removed now"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:09:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 184,
+          "diff_hunk": "@@ -86,10 +181,24 @@ fn map_segment_vmo(\n     vmo: Vmo,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n+    file_map_addr: &Option<Vaddr>,",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:09:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 147,
+          "diff_hunk": "@@ -67,17 +138,41 @@ pub fn map_segment_vmos(\n     elf: &Elf,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+) -> Result<Option<Vaddr>> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let file_map_addr = if elf.is_shared_object() {\n+        Some(hint_elf_map_addr(elf, root_vmar)?)\n+    } else {\n+        None",
+          "body": "Fixed."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:09:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 154,
+          "diff_hunk": "@@ -67,17 +138,41 @@ pub fn map_segment_vmos(\n     elf: &Elf,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+) -> Result<Option<Vaddr>> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let file_map_addr = if elf.is_shared_object() {\n+        Some(hint_elf_map_addr(elf, root_vmar)?)\n+    } else {\n+        None\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n             let vmo = init_segment_vmo(program_header, elf_file.clone())?;",
+          "body": "Fixed. `ElfSegmentPager` is removed."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:10:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/syscall/mmap.rs",
+          "line": 54,
+          "diff_hunk": "@@ -47,18 +48,29 @@ pub fn do_sys_mmap(\n         addr, len, vm_perm, flags, fd, offset\n     );\n \n+    let len = len.align_up(PAGE_SIZE);\n+\n+    if len % PAGE_SIZE != 0 {\n+        panic!(\"Mmap only support page-aligned len\");",
+          "body": "Fixed. "
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:10:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/syscall/mmap.rs",
+          "line": 53,
+          "diff_hunk": "@@ -47,18 +48,29 @@ pub fn do_sys_mmap(\n         addr, len, vm_perm, flags, fd, offset\n     );\n \n+    let len = len.align_up(PAGE_SIZE);\n+\n+    if len % PAGE_SIZE != 0 {\n+        panic!(\"Mmap only support page-aligned len\");\n+    }\n+    if offset % PAGE_SIZE != 0 {",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:10:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 142,
+          "diff_hunk": "@@ -67,17 +138,41 @@ pub fn map_segment_vmos(\n     elf: &Elf,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+) -> Result<Option<Vaddr>> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let file_map_addr = if elf.is_shared_object() {\n+        Some(hint_elf_map_addr(elf, root_vmar)?)\n+    } else {\n+        None\n+    };",
+          "body": "Fixed."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T11:10:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 186,
+          "diff_hunk": "@@ -86,10 +181,24 @@ fn map_segment_vmo(\n     vmo: Vmo,\n     root_vmar: &Vmar<Full>,\n     elf_file: Arc<FileHandle>,\n+    file_map_addr: &Option<Vaddr>,\n ) -> Result<()> {\n     let perms = VmPerms::from(parse_segment_perm(program_header.flags)?);",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-03T13:55:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 150,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;",
+          "body": "I believe each ELF segment has a specific alignment requirement. But I didn't see any code that respect the alignment requirement."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 167,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;\n         }\n     }\n-    Ok(())\n+    Ok(base_addr)\n+}\n+\n+fn base_map_addr(elf: &Elf, root_vmar: &Vmar<Full>) -> Result<Vaddr> {\n+    let elf_size = elf.program_headers.iter().fold(0, |prev, program_header| {\n+        let ph_max_addr = program_header.virtual_addr as usize + program_header.mem_size as usize;\n+        if ph_max_addr > prev {\n+            ph_max_addr\n+        } else {\n+            prev\n+        }\n+    });",
+          "body": "Why not use `Iterator::max`?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 160,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;\n         }\n     }\n-    Ok(())\n+    Ok(base_addr)\n+}\n+\n+fn base_map_addr(elf: &Elf, root_vmar: &Vmar<Full>) -> Result<Vaddr> {\n+    let elf_size = elf.program_headers.iter().fold(0, |prev, program_header| {",
+          "body": "Theoretically, the more correct way is to only consider _loadable_ segments."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 91,
+          "diff_hunk": "@@ -27,19 +25,94 @@ use super::elf_segment_pager::ElfSegmentPager;\n pub fn load_elf_to_root_vmar(\n     root_vmar: &Vmar<Full>,\n     file_header: &[u8],\n-    elf_file: Arc<FileHandle>,\n+    elf_file: Arc<Dentry>,\n+    fs_resolver: &FsResolver,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<ElfLoadInfo> {\n     let elf = Elf::parse_elf(file_header)?;\n-    map_segment_vmos(&elf, root_vmar, elf_file)?;\n+    let ldso_load_info = if let Ok(ldso_load_info) =\n+        load_ldso_for_shared_object(root_vmar, &elf, file_header, fs_resolver)\n+    {\n+        Some(ldso_load_info)\n+    } else {\n+        None\n+    };\n+    let map_addr = map_segment_vmos(&elf, root_vmar, &elf_file)?;\n+    let mut aux_vec = init_aux_vec(&elf, map_addr)?;\n     let mut init_stack = InitStack::new_default_config(argv, envp);\n-    init_stack.init(root_vmar, &elf)?;\n-    let elf_load_info = ElfLoadInfo::new(elf.entry_point(), init_stack.user_stack_top());\n+    init_stack.init(root_vmar, &elf, &ldso_load_info, &mut aux_vec)?;\n+    let entry_point = if let Some(ldso_load_info) = ldso_load_info {\n+        // Normal shared object\n+        ldso_load_info.entry_point()\n+    } else {\n+        if elf.is_shared_object() {\n+            // ldso itself\n+            elf.entry_point() + map_addr\n+        } else {\n+            // statically linked executable\n+            elf.entry_point()\n+        }\n+    };\n+\n+    let elf_load_info = ElfLoadInfo::new(entry_point, init_stack.user_stack_top());\n     debug!(\"load elf succeeds.\");\n     Ok(elf_load_info)\n }\n \n+fn load_ldso_for_shared_object(\n+    root_vmar: &Vmar<Full>,\n+    elf: &Elf,\n+    file_header: &[u8],\n+    fs_resolver: &FsResolver,\n+) -> Result<LdsoLoadInfo> {\n+    if elf.is_shared_object() {\n+        if let Ok(ldso_path) = elf.ldso_path(file_header) {\n+            trace!(\"ldso_path = {:?}\", ldso_path);\n+            let fs_path = FsPath::new(AT_FDCWD, &ldso_path)?;\n+            let ldso_file = fs_resolver.lookup(&fs_path)?;\n+            let vnode = ldso_file.vnode();\n+            let mut buf = Box::new([0u8; PAGE_SIZE]);\n+            let ldso_header = vnode.read_at(0, &mut *buf)?;\n+            let ldso_elf = Elf::parse_elf(&*buf)?;\n+            let map_addr = map_segment_vmos(&ldso_elf, root_vmar, &ldso_file)?;\n+            return Ok(LdsoLoadInfo::new(\n+                ldso_elf.entry_point() + map_addr,\n+                map_addr,\n+            ));\n+        }\n+    }\n+\n+    // There are three reasons that an executable may lack ldso_path,\n+    // 1. this is a statically linked executable,\n+    // 2. the shared object is invalid,\n+    // 3. the shared object is ldso itself,\n+    // we don't try to distinguish these cases and just let it go.\n+    return_errno_with_message!(Errno::ENOEXEC, \"cannot find ldso for shared object\");",
+          "body": "Usually, the best practice is to return early on error. It brings two readability benefits : 1) it avoid unnecessary indentation, 2) it makes the main, correct work flow apparent (no indentation). For this particular function, as the function returns as soon as an error occurs, it can return the most appropriate error type and messages. You do not have to write comments to explain why you do not distinguish the exact error reasons.\r\n\r\n```rust\r\nfn load_ldso_for_shared_object(\r\n    root_vmar: &Vmar<Full>,\r\n    elf: &Elf,\r\n    file_header: &[u8],\r\n    fs_resolver: &FsResolver,\r\n) -> Result<LdsoLoadInfo> {\r\n    if !elf.is_shared_object() {\r\n        return_errno_with_message!(Errno::EINVAL, \"not shared object\");\r\n    }\r\n\r\n    let ldso_file = {\r\n        let ldso_path= elf.ldso_path(file_header)?;\r\n        let fs_path = FsPath::new(AT_FDCWD, &ldso_path)?;\r\n        fs_resolver.lookup(&fs_path)?;\r\n    };\r\n    let (ldso_elf, _) = {\r\n        let mut buf = Box::new([0u8; PAGE_SIZE]);\r\n        let vnode = ldso_file.vnode();\r\n        vnode.read_at(0, &mut *buf)?;\r\n        let elf = Elf::parse_elf(&*buf)?;\r\n        (elf, buf)\r\n    };\r\n    let map_addr = map_segment_vmos(&ldso_elf, root_vmar, &ldso_file)?;\r\n\r\n    Ok(LdsoLoadInfo::new(\r\n        ldso_elf.entry_point() + map_addr,\r\n        map_addr,\r\n    ))\r\n}\r\n```\r\n\r\nAnd notice how code blocks are used to hide intermediate variables and make the code's main logic _apparent_. Interestingly, after cleaning the code, I even find a unused variable: `ldso_header`. It is removed in the new version."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/syscall/mmap.rs",
+          "line": 110,
+          "diff_hunk": "@@ -67,21 +76,54 @@ pub fn mmap_anonymous_vmo(\n     {\n         panic!(\"Unsupported mmap flags {:?} now\", flags);\n     }\n+    debug_assert!(offset == 0);\n \n-    if len % PAGE_SIZE != 0 {\n-        panic!(\"Mmap only support page-aligned len\");\n-    }\n-    if offset % PAGE_SIZE != 0 {\n-        panic!(\"Mmap only support page-aligned offset\");\n-    }\n     let vmo_options: VmoOptions<Rights> = VmoOptions::new(len);\n     let vmo = vmo_options.alloc()?;\n     let current = current!();\n     let root_vmar = current.root_vmar();\n-    let perms = VmPerms::from(vm_perm);\n+\n     let mut vmar_map_options = root_vmar.new_map(vmo, perms)?;\n     if flags.contains(MMapFlags::MAP_FIXED) {\n-        vmar_map_options = vmar_map_options.offset(offset);\n+        vmar_map_options = vmar_map_options.offset(addr).can_overwrite(true);\n+    }\n+    let map_addr = vmar_map_options.build()?;\n+    debug!(\"map addr = 0x{:x}\", map_addr);\n+    Ok(map_addr)\n+}\n+\n+fn mmap_filebacked_vmo(\n+    addr: Vaddr,\n+    fd: FileDescripter,\n+    len: usize,\n+    offset: usize,\n+    perms: VmPerms,\n+    flags: MMapFlags,\n+) -> Result<Vaddr> {\n+    let current = current!();\n+    let fs_resolver = current.fs().read();\n+    let dentry = fs_resolver.lookup_from_fd(fd)?;\n+    let vnode = dentry.vnode();\n+    let page_cache_vmo = vnode.page_cache().ok_or(Error::with_message(\n+        Errno::EBADF,\n+        \"File does not have page cache\",\n+    ))?;",
+          "body": "Again, I think the above code should be refactored to hide intermediate variables and make the purpose apparent."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/syscall/pread64.rs",
+          "line": 35,
+          "diff_hunk": "@@ -0,0 +1,29 @@\n+use crate::fs::file_table::FileDescripter;\n+use crate::fs::utils::SeekFrom;\n+use crate::util::write_bytes_to_user;\n+use crate::{log_syscall_entry, prelude::*};\n+\n+use super::SyscallReturn;\n+use super::SYS_PREAD64;\n+\n+pub fn sys_pread64(\n+    fd: FileDescripter,\n+    buf_ptr: Vaddr,\n+    count: usize,\n+    pos: i64,\n+) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_PREAD64);\n+    debug!(\n+        \"fd = {}, buf = 0x{:x}, count = 0x{:x}, pos = 0x{:x}\",\n+        fd, buf_ptr, count, pos\n+    );\n+    let current = current!();\n+    let file_table = current.file_table().lock();\n+    let file = file_table.get_file(fd)?;\n+    let seek_from = SeekFrom::Start(pos as usize);\n+    file.seek(seek_from)?;\n+    let mut buffer = vec![0u8; count];\n+    let read_len = file.read(&mut buffer)?;\n+    write_bytes_to_user(buf_ptr, &buffer)?;\n+    Ok(SyscallReturn::Return(read_len as _))",
+          "body": "Again, rewrite this function with code blocks.\r\n\r\n```rust\r\n\r\npub fn sys_pread64(\r\n    fd: FileDescripter,\r\n    buf_ptr: Vaddr,\r\n    count: usize,\r\n    pos: i64,\r\n) -> Result<SyscallReturn> {\r\n    log_syscall_entry!(SYS_PREAD64);\r\n    debug!(\r\n        \"fd = {}, buf = 0x{:x}, count = 0x{:x}, pos = 0x{:x}\",\r\n        fd, buf_ptr, count, pos\r\n    );\r\n\r\n    let file = {\r\n        let current = current!();\r\n        let file_table = current.file_table().lock();\r\n        file_table.get_file(fd)?\r\n    };\r\n\r\n    let seek_from = SeekFrom::Start(pos as usize);\r\n    file.seek(seek_from)?;\r\n\r\n    let read_len = {\r\n        let mut buffer = vec![0u8; count];\r\n        file.read(&mut buffer)?;\r\n        write_bytes_to_user(buf_ptr, &buffer)?;\r\n    };\r\n    Ok(SyscallReturn::Return(read_len as _))\r\n}\r\n```\r\n\r\nNotice how the main logic of the new version is made apparent."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 258,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;\n         }\n     }\n-    Ok(())\n+    Ok(base_addr)\n+}\n+\n+fn base_map_addr(elf: &Elf, root_vmar: &Vmar<Full>) -> Result<Vaddr> {\n+    let elf_size = elf.program_headers.iter().fold(0, |prev, program_header| {\n+        let ph_max_addr = program_header.virtual_addr as usize + program_header.mem_size as usize;\n+        if ph_max_addr > prev {\n+            ph_max_addr\n+        } else {\n+            prev\n+        }\n+    });\n+    let map_size = elf_size.align_up(PAGE_SIZE);\n+    let vmo = VmoOptions::<Rights>::new(0).alloc()?;\n+    let vmar_map_options = root_vmar.new_map(vmo, VmPerms::empty())?.size(map_size);\n+    vmar_map_options.build()\n }\n \n /// map the segment vmo to root_vmar\n fn map_segment_vmo(\n     program_header: &ProgramHeader64,\n     vmo: Vmo,\n     root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n+    base_addr: Vaddr,\n ) -> Result<()> {\n-    let perms = VmPerms::from(parse_segment_perm(program_header.flags)?);\n+    let perms = VmPerms::from(parse_segment_perm(program_header.flags));\n     let offset = (program_header.virtual_addr as Vaddr).align_down(PAGE_SIZE);\n-    let vm_map_options = root_vmar.new_map(vmo, perms)?.offset(offset);\n+    trace!(\n+        \"map segment vmo: virtual addr = 0x{:x}, size = 0x{:x}, perms = {:?}\",\n+        offset,\n+        program_header.mem_size,\n+        perms\n+    );\n+    let mut vm_map_options = root_vmar.new_map(vmo, perms)?.can_overwrite(true);\n+    let offset = base_addr + offset;\n+    vm_map_options = vm_map_options.offset(offset);\n     let map_addr = vm_map_options.build()?;\n     Ok(())\n }\n \n /// create vmo for each segment\n-fn init_segment_vmo(program_header: &ProgramHeader64, elf_file: Arc<FileHandle>) -> Result<Vmo> {\n-    let vmo_start = (program_header.virtual_addr as Vaddr).align_down(PAGE_SIZE);\n-    let vmo_end = (program_header.virtual_addr as Vaddr + program_header.mem_size as Vaddr)\n+fn init_segment_vmo(program_header: &ProgramHeader64, elf_file: &Dentry) -> Result<Vmo> {\n+    trace!(\n+        \"mem range = 0x{:x} - 0x{:x}, mem_size = 0x{:x}\",\n+        program_header.virtual_addr,\n+        program_header.virtual_addr + program_header.mem_size,\n+        program_header.mem_size\n+    );\n+    trace!(\n+        \"file range = 0x{:x} - 0x{:x}, file_size = 0x{:x}\",\n+        program_header.offset,\n+        program_header.offset + program_header.file_size,\n+        program_header.file_size\n+    );\n+    let file_offset = program_header.offset as usize;\n+    let virtual_addr = program_header.virtual_addr as usize;\n+    debug_assert!(file_offset % PAGE_SIZE == virtual_addr % PAGE_SIZE);\n+\n+    let child_vmo_offset = file_offset.align_down(PAGE_SIZE);\n+    let map_start = (program_header.virtual_addr as usize).align_down(PAGE_SIZE);\n+    let map_end = (program_header.virtual_addr as usize + program_header.mem_size as usize)\n         .align_up(PAGE_SIZE);\n-    let segment_len = vmo_end - vmo_start;\n-    let pager = Arc::new(ElfSegmentPager::new(elf_file, &program_header)) as Arc<dyn Pager>;\n-    let vmo_alloc_options: VmoOptions<Full> = VmoOptions::new(segment_len).pager(pager);\n-    Ok(vmo_alloc_options.alloc()?.to_dyn())\n+    let vmo_size = map_end - map_start;\n+    debug_assert!(vmo_size >= (program_header.file_size as usize).align_up(PAGE_SIZE));\n+    let vnode = elf_file.vnode();\n+    let page_cache_vmo = vnode.page_cache().ok_or(Error::with_message(\n+        Errno::ENOENT,\n+        \"executable has no page cache\",\n+    ))?;\n+    let segment_vmo = page_cache_vmo\n+        .new_cow_child(child_vmo_offset..child_vmo_offset + vmo_size)?\n+        .alloc()?;\n+\n+    // Write zero as paddings. There are head padding and tail padding.\n+    // Head padding: if the segment's virtual address is not page-aligned,\n+    // then the bytes in first page from start to virtual address should be padded zeros.\n+    // Tail padding: If the segment's mem_size is larger than file size,\n+    // then the bytes that are not backed up by file content should be zeros.(usually .data/.bss sections).\n+    // FIXME: Head padding may be removed.\n+\n+    // Head padding.\n+    let page_offset = file_offset % PAGE_SIZE;\n+    if page_offset != 0 {\n+        let buffer = vec![0u8; page_offset];\n+        segment_vmo.write_bytes(0, &buffer)?;\n+    }\n+    // Tail padding.\n+    let tail_padding_offset = program_header.file_size as usize + page_offset;\n+    if vmo_size > tail_padding_offset {\n+        let buffer = vec![0u8; vmo_size - tail_padding_offset];\n+        segment_vmo.write_bytes(tail_padding_offset, &buffer)?;\n+    }\n+    Ok(segment_vmo.to_dyn())",
+          "body": "Rewrite this function with code blocks to make the main logic _apparent_."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T03:48:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 167,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;\n         }\n     }\n-    Ok(())\n+    Ok(base_addr)\n+}\n+\n+fn base_map_addr(elf: &Elf, root_vmar: &Vmar<Full>) -> Result<Vaddr> {\n+    let elf_size = elf.program_headers.iter().fold(0, |prev, program_header| {\n+        let ph_max_addr = program_header.virtual_addr as usize + program_header.mem_size as usize;\n+        if ph_max_addr > prev {\n+            ph_max_addr\n+        } else {\n+            prev\n+        }\n+    });",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T03:48:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 160,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;\n         }\n     }\n-    Ok(())\n+    Ok(base_addr)\n+}\n+\n+fn base_map_addr(elf: &Elf, root_vmar: &Vmar<Full>) -> Result<Vaddr> {\n+    let elf_size = elf.program_headers.iter().fold(0, |prev, program_header| {",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T03:48:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 91,
+          "diff_hunk": "@@ -27,19 +25,94 @@ use super::elf_segment_pager::ElfSegmentPager;\n pub fn load_elf_to_root_vmar(\n     root_vmar: &Vmar<Full>,\n     file_header: &[u8],\n-    elf_file: Arc<FileHandle>,\n+    elf_file: Arc<Dentry>,\n+    fs_resolver: &FsResolver,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<ElfLoadInfo> {\n     let elf = Elf::parse_elf(file_header)?;\n-    map_segment_vmos(&elf, root_vmar, elf_file)?;\n+    let ldso_load_info = if let Ok(ldso_load_info) =\n+        load_ldso_for_shared_object(root_vmar, &elf, file_header, fs_resolver)\n+    {\n+        Some(ldso_load_info)\n+    } else {\n+        None\n+    };\n+    let map_addr = map_segment_vmos(&elf, root_vmar, &elf_file)?;\n+    let mut aux_vec = init_aux_vec(&elf, map_addr)?;\n     let mut init_stack = InitStack::new_default_config(argv, envp);\n-    init_stack.init(root_vmar, &elf)?;\n-    let elf_load_info = ElfLoadInfo::new(elf.entry_point(), init_stack.user_stack_top());\n+    init_stack.init(root_vmar, &elf, &ldso_load_info, &mut aux_vec)?;\n+    let entry_point = if let Some(ldso_load_info) = ldso_load_info {\n+        // Normal shared object\n+        ldso_load_info.entry_point()\n+    } else {\n+        if elf.is_shared_object() {\n+            // ldso itself\n+            elf.entry_point() + map_addr\n+        } else {\n+            // statically linked executable\n+            elf.entry_point()\n+        }\n+    };\n+\n+    let elf_load_info = ElfLoadInfo::new(entry_point, init_stack.user_stack_top());\n     debug!(\"load elf succeeds.\");\n     Ok(elf_load_info)\n }\n \n+fn load_ldso_for_shared_object(\n+    root_vmar: &Vmar<Full>,\n+    elf: &Elf,\n+    file_header: &[u8],\n+    fs_resolver: &FsResolver,\n+) -> Result<LdsoLoadInfo> {\n+    if elf.is_shared_object() {\n+        if let Ok(ldso_path) = elf.ldso_path(file_header) {\n+            trace!(\"ldso_path = {:?}\", ldso_path);\n+            let fs_path = FsPath::new(AT_FDCWD, &ldso_path)?;\n+            let ldso_file = fs_resolver.lookup(&fs_path)?;\n+            let vnode = ldso_file.vnode();\n+            let mut buf = Box::new([0u8; PAGE_SIZE]);\n+            let ldso_header = vnode.read_at(0, &mut *buf)?;\n+            let ldso_elf = Elf::parse_elf(&*buf)?;\n+            let map_addr = map_segment_vmos(&ldso_elf, root_vmar, &ldso_file)?;\n+            return Ok(LdsoLoadInfo::new(\n+                ldso_elf.entry_point() + map_addr,\n+                map_addr,\n+            ));\n+        }\n+    }\n+\n+    // There are three reasons that an executable may lack ldso_path,\n+    // 1. this is a statically linked executable,\n+    // 2. the shared object is invalid,\n+    // 3. the shared object is ldso itself,\n+    // we don't try to distinguish these cases and just let it go.\n+    return_errno_with_message!(Errno::ENOEXEC, \"cannot find ldso for shared object\");",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T03:49:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/syscall/pread64.rs",
+          "line": 35,
+          "diff_hunk": "@@ -0,0 +1,29 @@\n+use crate::fs::file_table::FileDescripter;\n+use crate::fs::utils::SeekFrom;\n+use crate::util::write_bytes_to_user;\n+use crate::{log_syscall_entry, prelude::*};\n+\n+use super::SyscallReturn;\n+use super::SYS_PREAD64;\n+\n+pub fn sys_pread64(\n+    fd: FileDescripter,\n+    buf_ptr: Vaddr,\n+    count: usize,\n+    pos: i64,\n+) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_PREAD64);\n+    debug!(\n+        \"fd = {}, buf = 0x{:x}, count = 0x{:x}, pos = 0x{:x}\",\n+        fd, buf_ptr, count, pos\n+    );\n+    let current = current!();\n+    let file_table = current.file_table().lock();\n+    let file = file_table.get_file(fd)?;\n+    let seek_from = SeekFrom::Start(pos as usize);\n+    file.seek(seek_from)?;\n+    let mut buffer = vec![0u8; count];\n+    let read_len = file.read(&mut buffer)?;\n+    write_bytes_to_user(buf_ptr, &buffer)?;\n+    Ok(SyscallReturn::Return(read_len as _))",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T03:49:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 258,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;\n         }\n     }\n-    Ok(())\n+    Ok(base_addr)\n+}\n+\n+fn base_map_addr(elf: &Elf, root_vmar: &Vmar<Full>) -> Result<Vaddr> {\n+    let elf_size = elf.program_headers.iter().fold(0, |prev, program_header| {\n+        let ph_max_addr = program_header.virtual_addr as usize + program_header.mem_size as usize;\n+        if ph_max_addr > prev {\n+            ph_max_addr\n+        } else {\n+            prev\n+        }\n+    });\n+    let map_size = elf_size.align_up(PAGE_SIZE);\n+    let vmo = VmoOptions::<Rights>::new(0).alloc()?;\n+    let vmar_map_options = root_vmar.new_map(vmo, VmPerms::empty())?.size(map_size);\n+    vmar_map_options.build()\n }\n \n /// map the segment vmo to root_vmar\n fn map_segment_vmo(\n     program_header: &ProgramHeader64,\n     vmo: Vmo,\n     root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n+    base_addr: Vaddr,\n ) -> Result<()> {\n-    let perms = VmPerms::from(parse_segment_perm(program_header.flags)?);\n+    let perms = VmPerms::from(parse_segment_perm(program_header.flags));\n     let offset = (program_header.virtual_addr as Vaddr).align_down(PAGE_SIZE);\n-    let vm_map_options = root_vmar.new_map(vmo, perms)?.offset(offset);\n+    trace!(\n+        \"map segment vmo: virtual addr = 0x{:x}, size = 0x{:x}, perms = {:?}\",\n+        offset,\n+        program_header.mem_size,\n+        perms\n+    );\n+    let mut vm_map_options = root_vmar.new_map(vmo, perms)?.can_overwrite(true);\n+    let offset = base_addr + offset;\n+    vm_map_options = vm_map_options.offset(offset);\n     let map_addr = vm_map_options.build()?;\n     Ok(())\n }\n \n /// create vmo for each segment\n-fn init_segment_vmo(program_header: &ProgramHeader64, elf_file: Arc<FileHandle>) -> Result<Vmo> {\n-    let vmo_start = (program_header.virtual_addr as Vaddr).align_down(PAGE_SIZE);\n-    let vmo_end = (program_header.virtual_addr as Vaddr + program_header.mem_size as Vaddr)\n+fn init_segment_vmo(program_header: &ProgramHeader64, elf_file: &Dentry) -> Result<Vmo> {\n+    trace!(\n+        \"mem range = 0x{:x} - 0x{:x}, mem_size = 0x{:x}\",\n+        program_header.virtual_addr,\n+        program_header.virtual_addr + program_header.mem_size,\n+        program_header.mem_size\n+    );\n+    trace!(\n+        \"file range = 0x{:x} - 0x{:x}, file_size = 0x{:x}\",\n+        program_header.offset,\n+        program_header.offset + program_header.file_size,\n+        program_header.file_size\n+    );\n+    let file_offset = program_header.offset as usize;\n+    let virtual_addr = program_header.virtual_addr as usize;\n+    debug_assert!(file_offset % PAGE_SIZE == virtual_addr % PAGE_SIZE);\n+\n+    let child_vmo_offset = file_offset.align_down(PAGE_SIZE);\n+    let map_start = (program_header.virtual_addr as usize).align_down(PAGE_SIZE);\n+    let map_end = (program_header.virtual_addr as usize + program_header.mem_size as usize)\n         .align_up(PAGE_SIZE);\n-    let segment_len = vmo_end - vmo_start;\n-    let pager = Arc::new(ElfSegmentPager::new(elf_file, &program_header)) as Arc<dyn Pager>;\n-    let vmo_alloc_options: VmoOptions<Full> = VmoOptions::new(segment_len).pager(pager);\n-    Ok(vmo_alloc_options.alloc()?.to_dyn())\n+    let vmo_size = map_end - map_start;\n+    debug_assert!(vmo_size >= (program_header.file_size as usize).align_up(PAGE_SIZE));\n+    let vnode = elf_file.vnode();\n+    let page_cache_vmo = vnode.page_cache().ok_or(Error::with_message(\n+        Errno::ENOENT,\n+        \"executable has no page cache\",\n+    ))?;\n+    let segment_vmo = page_cache_vmo\n+        .new_cow_child(child_vmo_offset..child_vmo_offset + vmo_size)?\n+        .alloc()?;\n+\n+    // Write zero as paddings. There are head padding and tail padding.\n+    // Head padding: if the segment's virtual address is not page-aligned,\n+    // then the bytes in first page from start to virtual address should be padded zeros.\n+    // Tail padding: If the segment's mem_size is larger than file size,\n+    // then the bytes that are not backed up by file content should be zeros.(usually .data/.bss sections).\n+    // FIXME: Head padding may be removed.\n+\n+    // Head padding.\n+    let page_offset = file_offset % PAGE_SIZE;\n+    if page_offset != 0 {\n+        let buffer = vec![0u8; page_offset];\n+        segment_vmo.write_bytes(0, &buffer)?;\n+    }\n+    // Tail padding.\n+    let tail_padding_offset = program_header.file_size as usize + page_offset;\n+    if vmo_size > tail_padding_offset {\n+        let buffer = vec![0u8; vmo_size - tail_padding_offset];\n+        segment_vmo.write_bytes(tail_padding_offset, &buffer)?;\n+    }\n+    Ok(segment_vmo.to_dyn())",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-04T03:53:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 150,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;",
+          "body": "The elf segment's virtual address and file offset should have the same page offset, i.e., virtual address % PAGE_SIZE = file offset % PAGE_SIZE). We do the check when initing a segment vmo. If the segment is not page-aligned(both start and end), we will add zero-paddings when initing a segment vmo. "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T03:22:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 128,
+          "diff_hunk": "@@ -110,3 +111,13 @@ fn run_busybox() -> Result<Arc<Process>> {\n     println!(\"BusyBox v1.35.0 built-in shell (ash)\\n\");\n     Process::spawn_user_process(executable_path, argv, envp)\n }\n+\n+fn print_banner() {\n+    println!(\"\");\n+    println!(\"\\x1B[36m*   *  *****  *      *       ***         *     *    *   *    *   *   *   *\\x1B[0m\");\n+    println!(\"\\x1B[36m*   *  *      *      *      *   *        *     *    **  *    *   *    * *\\x1B[0m\" );\n+    println!(\"\\x1B[36m*****  *****  *      *      *   *        *     *    * * *    *   *     *\\x1B[0m\");\n+    println!(\"\\x1B[36m*   *  *      *      *      *   *    *   *     *    *  **    *   *    * *\\x1B[0m\");\n+    println!(\"\\x1B[36m*   *  *****  *****  *****   ***      ***      *    *   *     ***    *   *\\x1B[0m\");\n+    println!(\"\");\n+}",
+          "body": "Did you type the banner by hand? 😅 \r\n\r\nYou know there is a thing called ascii-art. And one can use [online tool](https://patorjk.com/software/taag/#p=display&f=Ogre&t=Jinux) to generate them.\r\n\r\nAnd I gave a few tries, as listed below. I recommend the first one, which is easily recognizable and visually pleasing.\r\n\r\n```\r\n       __   __  .__   __.  __    __  ___   ___ \r\n      |  | |  | |  \\ |  | |  |  |  | \\  \\ /  / \r\n      |  | |  | |   \\|  | |  |  |  |  \\  V  /  \r\n.--.  |  | |  | |  . `  | |  |  |  |   >   <   \r\n|  `--'  | |  | |  |\\   | |  `--'  |  /  .  \\  \r\n \\______/  |__| |__| \\__|  \\______/  /__/ \\__\\ \r\n                                               \r\n```\r\n\r\n\r\n```\r\n      _ _                  \r\n     | (_)_ __  _   ___  __\r\n  _  | | | '_ \\| | | \\ \\/ /\r\n | |_| | | | | | |_| |>  < \r\n  \\___/|_|_| |_|\\__,_/_/\\_\\                      \r\n```\r\n\r\n```\r\n   __     __     __   __     __  __     __  __    \r\n  /\\ \\   /\\ \\   /\\ \"-.\\ \\   /\\ \\/\\ \\   /\\_\\_\\_\\   \r\n _\\_\\ \\  \\ \\ \\  \\ \\ \\-.  \\  \\ \\ \\_\\ \\  \\/_/\\_\\/_  \r\n/\\_____\\  \\ \\_\\  \\ \\_\\\\\"\\_\\  \\ \\_____\\   /\\_\\/\\_\\ \r\n\\/_____/   \\/_/   \\/_/ \\/_/   \\/_____/   \\/_/\\/_/ \r\n                                                  \r\n```\r\n\r\n```\r\n  888888 d8b                            \r\n    \"88b Y8P                            \r\n     888                                \r\n     888 888 88888b.  888  888 888  888 \r\n     888 888 888 \"88b 888  888 `Y8bd8P' \r\n     888 888 888  888 888  888   X88K   \r\n     88P 888 888  888 Y88b 888 .d8\"\"8b. \r\n     888 888 888  888  \"Y88888 888  888 \r\n   .d88P                                \r\n .d88P\"                                 \r\n888P\"                                   \r\n```"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/syscall/mmap.rs",
+          "line": 112,
+          "diff_hunk": "@@ -101,13 +101,15 @@ fn mmap_filebacked_vmo(\n     flags: MMapFlags,\n ) -> Result<Vaddr> {\n     let current = current!();\n-    let fs_resolver = current.fs().read();\n-    let dentry = fs_resolver.lookup_from_fd(fd)?;\n-    let vnode = dentry.vnode();\n-    let page_cache_vmo = vnode.page_cache().ok_or(Error::with_message(\n-        Errno::EBADF,\n-        \"File does not have page cache\",\n-    ))?;\n+    let page_cache_vmo = {\n+        let fs_resolver = current.fs().read();\n+        let dentry = fs_resolver.lookup_from_fd(fd)?;\n+        let vnode = dentry.vnode();\n+        vnode.page_cache().ok_or(Error::with_message(\n+            Errno::EBADF,\n+            \"File does not have page cache\",\n+        ))?\n+    };",
+          "body": "It is good that you rewrite both new and old code 👍 "
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 150,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;",
+          "body": "I meant that `p_align` field does not seem to be ever used. \r\n\r\n```c\r\ntypedef struct {\r\n    Elf32_Word p_type;\r\n    Elf32_Off p_offset;\r\n    Elf32_Addr p_vaddr;\r\n    Elf32_Addr p_paddr;\r\n    Elf32_Word p_filesz;\r\n    Elf32_Word p_memsz;\r\n    Elf32_Word p_flags;\r\n    Elf32_Word p_align;\r\n} Elf32_Phdr;\r\n```\r\n\r\nAs stated by the ELF spec, the modulo should be `p_align`, not a fixed 4KB.\r\n\r\n> Loadable process segments must have congruent values for p_vaddr and\r\np_offset, modulo the page size.This member gives the value to which the\r\nsegments are aligned in memory and in the file. Values 0 and 1 mean that no\r\nalignment is required. Otherwise, p_align should be a positive, integral power of\r\n2, and p_vaddr should equal p_offset, modulo p_align.\r\n\r\nIf `p_align` is smaller than page size (4KB), then using the page size is fine. But what if `p_align` is greater than the page size? I agree that it is certainly rare for `p_align` to be greater than the page size. But theoretically it should be possible.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T05:45:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 128,
+          "diff_hunk": "@@ -110,3 +111,13 @@ fn run_busybox() -> Result<Arc<Process>> {\n     println!(\"BusyBox v1.35.0 built-in shell (ash)\\n\");\n     Process::spawn_user_process(executable_path, argv, envp)\n }\n+\n+fn print_banner() {\n+    println!(\"\");\n+    println!(\"\\x1B[36m*   *  *****  *      *       ***         *     *    *   *    *   *   *   *\\x1B[0m\");\n+    println!(\"\\x1B[36m*   *  *      *      *      *   *        *     *    **  *    *   *    * *\\x1B[0m\" );\n+    println!(\"\\x1B[36m*****  *****  *      *      *   *        *     *    * * *    *   *     *\\x1B[0m\");\n+    println!(\"\\x1B[36m*   *  *      *      *      *   *    *   *     *    *  **    *   *    * *\\x1B[0m\");\n+    println!(\"\\x1B[36m*   *  *****  *****  *****   ***      ***      *    *   *     ***    *   *\\x1B[0m\");\n+    println!(\"\");\n+}",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-04-05T05:46:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/elf/load_elf.rs",
+          "line": 150,
+          "diff_hunk": "@@ -63,58 +136,128 @@ impl ElfLoadInfo {\n }\n \n /// init vmo for each segment and then map segment to root vmar\n-pub fn map_segment_vmos(\n-    elf: &Elf,\n-    root_vmar: &Vmar<Full>,\n-    elf_file: Arc<FileHandle>,\n-) -> Result<()> {\n+pub fn map_segment_vmos(elf: &Elf, root_vmar: &Vmar<Full>, elf_file: &Dentry) -> Result<Vaddr> {\n+    // all segments of the shared object must be mapped to a continuous vm range\n+    // to ensure the relative offset of each segment not changed.\n+    let base_addr = if elf.is_shared_object() {\n+        base_map_addr(elf, root_vmar)?\n+    } else {\n+        0\n+    };\n     for program_header in &elf.program_headers {\n         let type_ = program_header\n             .get_type()\n-            .map_err(|_| Error::new(Errno::ENOEXEC))?;\n+            .map_err(|_| Error::with_message(Errno::ENOEXEC, \"parse program header type fails\"))?;\n         if type_ == program::Type::Load {\n-            let vmo = init_segment_vmo(program_header, elf_file.clone())?;\n-            map_segment_vmo(program_header, vmo, root_vmar, elf_file.clone())?;\n+            let vmo = init_segment_vmo(program_header, elf_file)?;\n+            map_segment_vmo(program_header, vmo, root_vmar, base_addr)?;",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-04-06T04:17:53Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

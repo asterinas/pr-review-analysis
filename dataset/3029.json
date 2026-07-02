@@ -1,0 +1,152 @@
+{
+  "number": 3029,
+  "title": "Refactor the tty module",
+  "url": "https://github.com/asterinas/asterinas/pull/3029",
+  "author": "wyt8",
+  "state": "MERGED",
+  "created_at": "2026-03-11T12:21:45Z",
+  "merged_at": "2026-03-17T01:42:40Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-12T12:28:34Z",
+      "body": "## Pull request overview\n\nThis PR refactors the TTY module by splitting the monolithic `n_tty.rs` file into separate, device-specific modules (`hvc.rs`, `serial.rs`, `vt/driver.rs`), and extracts the shared `TtyFile` into `file.rs`. It also introduces a `TtyDriver::ioctl()` method for driver-specific ioctl handling with `ENOIOCTLCMD` as a sentinel error (following Linux kernel convention), and moves PTY-specific ioctls (`GetPtyNumber`) into the PTY driver.\n\n**Changes:**\n- Decomposed `n_tty.rs` into `hvc.rs`, `serial.rs`, and `vt/driver.rs` with per-device `TtyDriver` implementations, and extracted `TtyFile` into `file.rs`.\n- Added a `TtyDriver::ioctl()` trait method with `ENOIOCTLCMD`-based fallback dispatch, enabling VT-specific (font, graphics mode, keyboard mode) and PTY-specific (`GetPtyNumber`) ioctl handling at the driver level.\n- Moved ioctl definitions to module-local `ioctl_defs.rs` files (for both `pty` and `vt`), and unified the ioctl fallback chain: common TTY ioctls → job control ioctls → driver-specific ioctls.\n\n### Reviewed changes\n\nCopilot reviewed 17 out of 17 changed files in this pull request and generated 2 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| `kernel/src/device/tty/n_tty.rs` | Removed: monolithic file containing VT, serial, and HVC drivers |\r\n| `kernel/src/device/tty/mod.rs` | Updated ioctl dispatch to chain job_ioctl then driver.ioctl with ENOIOCTLCMD fallback |\r\n| `kernel/src/device/tty/driver.rs` | Added `ioctl()` method to `TtyDriver` trait with default ENOIOCTLCMD return |\r\n| `kernel/src/device/tty/file.rs` | New: extracted `TtyFile` struct shared by all TTY drivers |\r\n| `kernel/src/device/tty/hvc.rs` | New: HVC driver extracted from n_tty.rs |\r\n| `kernel/src/device/tty/serial.rs` | New: serial driver extracted from n_tty.rs |\r\n| `kernel/src/device/tty/vt/driver.rs` | New: VT driver with font/graphics/keyboard ioctl handling |\r\n| `kernel/src/device/tty/vt/ioctl_defs.rs` | New: VT-specific ioctl definitions |\r\n| `kernel/src/device/tty/vt/mod.rs` | Added driver module and init call |\r\n| `kernel/src/device/tty/ioctl_defs.rs` | Removed VT-specific and PTY-specific ioctl definitions |\r\n| `kernel/src/device/tty/device.rs` | Updated imports to reference new module paths |\r\n| `kernel/src/device/pty/mod.rs` | Added ioctl_defs module |\r\n| `kernel/src/device/pty/master.rs` | Moved ioctl_defs to module file, updated fallback dispatch |\r\n| `kernel/src/device/pty/driver.rs` | Added `GetPtyNumber` handling in PtyDriver::ioctl |\r\n| `kernel/src/device/pty/ioctl_defs.rs` | New: PTY-specific ioctl definitions including GetPtyNumber |\r\n| `kernel/src/error.rs` | Added `ENOIOCTLCMD = 515` errno variant |\r\n| `kernel/src/process/process/terminal.rs` | Changed fallback error from ENOTTY to ENOIOCTLCMD |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/vt/driver.rs",
+          "line": 147,
+          "diff_hunk": "@@ -0,0 +1,211 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{boxed::Box, format, sync::Arc};\n+\n+use aster_console::{\n+    AnyConsoleDevice,\n+    font::BitmapFont,\n+    mode::{ConsoleMode, KeyboardMode},\n+};\n+use aster_framebuffer::DummyFramebufferConsole;\n+use ostd::mm::{Infallible, VmIo, VmReader, VmWriter};\n+use spin::Once;\n+\n+use crate::{\n+    current_userspace,\n+    device::{\n+        registry::char,\n+        tty::{CFontOp, Tty, TtyDriver, file::TtyFile, termio::CTermios},\n+    },\n+    fs::file::FileIo,\n+    prelude::*,\n+    util::ioctl::{RawIoctl, dispatch_ioctl},\n+};\n+\n+/// The driver for VT (virtual terminal) devices.\n+//\n+// TODO: This driver needs to support more features for future VT management.\n+#[derive(Clone)]\n+pub struct VtDriver {\n+    console: Arc<dyn AnyConsoleDevice>,\n+}\n+\n+impl VtDriver {\n+    fn handle_set_font(&self, font_op: &CFontOp) -> Result<()> {\n+        let CFontOp {\n+            op,\n+            flags: _,\n+            width,\n+            height,\n+            charcount,\n+            data,\n+            ..\n+        } = font_op;\n+\n+        let vpitch = match *op {\n+            CFontOp::OP_SET => CFontOp::NONTALL_VPITCH,\n+            CFontOp::OP_SET_TALL => font_op.height,\n+            CFontOp::OP_SET_DEFAULT => {\n+                return console_set_font(self.console.as_ref(), BitmapFont::new_basic8x8());\n+            }\n+            _ => return_errno_with_message!(Errno::EINVAL, \"the font operation is invalid\"),\n+        };\n+\n+        if *width == 0\n+            || *height == 0\n+            || *width > CFontOp::MAX_WIDTH\n+            || *height > CFontOp::MAX_HEIGHT\n+            || *charcount > CFontOp::MAX_CHARCOUNT\n+            || *height > vpitch\n+        {\n+            return_errno_with_message!(Errno::EINVAL, \"the font is invalid or too large\");\n+        }\n+\n+        let font_size = width.div_ceil(u8::BITS) * vpitch * charcount;\n+        let mut font_data = vec![0; font_size as usize];\n+        current_userspace!().read_bytes(*data as Vaddr, &mut font_data[..])?;\n+\n+        // In Linux, the most significant bit represents the first pixel, but `BitmapFont` requires\n+        // the least significant bit to represent the first pixel. So now we reverse the bits.\n+        font_data\n+            .iter_mut()\n+            .for_each(|byte| *byte = byte.reverse_bits());\n+\n+        let font = BitmapFont::new_with_vpitch(\n+            *width as usize,\n+            *height as usize,\n+            vpitch as usize,\n+            font_data,\n+        );\n+        console_set_font(self.console.as_ref(), font)?;\n+\n+        Ok(())\n+    }\n+}\n+\n+fn console_set_font(console: &dyn AnyConsoleDevice, font: BitmapFont) -> Result<()> {\n+    use aster_console::ConsoleSetFontError;\n+\n+    match console.set_font(font) {\n+        Ok(()) => Ok(()),\n+        Err(ConsoleSetFontError::InappropriateDevice) => {\n+            return_errno_with_message!(Errno::ENOTTY, \"the console has no support for font setting\")\n+        }\n+        Err(ConsoleSetFontError::InvalidFont) => {\n+            return_errno_with_message!(Errno::EINVAL, \"the font is invalid for the console\")\n+        }\n+    }\n+}\n+\n+impl TtyDriver for VtDriver {\n+    // Reference: <https://elixir.bootlin.com/linux/v6.17/source/include/uapi/linux/major.h#L18>.\n+    const DEVICE_MAJOR_ID: u32 = 4;\n+\n+    fn devtmpfs_path(&self, index: u32) -> Option<String> {\n+        Some(format!(\"tty{}\", index))\n+    }\n+\n+    fn open(tty: Arc<Tty<Self>>) -> Result<Box<dyn FileIo>> {\n+        Ok(Box::new(TtyFile::new(tty)))\n+    }\n+\n+    fn push_output(&self, chs: &[u8]) -> Result<usize> {\n+        self.console.send(chs);\n+        Ok(chs.len())\n+    }\n+\n+    fn echo_callback(&self) -> impl FnMut(&[u8]) + '_ {\n+        |chs| self.console.send(chs)\n+    }\n+\n+    fn can_push(&self) -> bool {\n+        true\n+    }\n+\n+    fn notify_input(&self) {}\n+\n+    fn console(&self) -> Option<&dyn AnyConsoleDevice> {\n+        Some(&*self.console)\n+    }\n+\n+    fn on_termios_change(&self, _old_termios: &CTermios, _new_termios: &CTermios) {}\n+\n+    fn ioctl(&self, _tty: &Tty<Self>, raw_ioctl: RawIoctl) -> Result<i32>\n+    where\n+        Self: Sized,\n+    {\n+        use super::ioctl_defs::*;\n+\n+        dispatch_ioctl!(match raw_ioctl {\n+            cmd @ SetOrGetFont => {\n+                let font_op = cmd.read()?;\n+\n+                self.handle_set_font(&font_op)?;\n+            }\n+            cmd @ SetGraphicsMode => {\n+                let mode = ConsoleMode::try_from(cmd.get())?;\n+                if self.console.set_mode(mode) {",
+          "body": "Bug: The negation `!` is missing on `self.console.set_mode(mode)`. The `SetKeyboardMode` handler on line 157 correctly uses `if !self.console.set_keyboard_mode(mode)`, but this handler errors when `set_mode` returns `true` (i.e., succeeds). This inverts the intended behavior — it will reject supported modes and accept unsupported ones. The condition should be `if !self.console.set_mode(mode)`.\n```suggestion\n                if !self.console.set_mode(mode) {\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 236,
+          "diff_hunk": "@@ -245,7 +230,16 @@ impl FileIo for PtyMaster {\n                 cmd.write(&packet_mode)?;\n             }\n \n-            _ => (self.slave.clone() as Arc<dyn Terminal>).job_ioctl(raw_ioctl, true)?,\n+            _ => {\n+                let terminal = self.slave.clone() as Arc<dyn Terminal>;\n+\n+                match terminal.job_ioctl(raw_ioctl, false) {",
+          "body": "Bug: The `via_master` argument was changed from `true` to `false`. In the old code, this was `self.slave.clone() as Arc<dyn Terminal>).job_ioctl(raw_ioctl, true)`. The `via_master` flag controls whether certain access control checks (e.g., `is_control_and` in `GetForegroundPgid`, `SetControlNoTty`, `GetControlSid`) are bypassed when the ioctl is issued through the master side of a pty. Passing `false` here will cause those ioctls to incorrectly require the calling process to have this terminal as its controlling terminal, which is wrong for the master side.\n```suggestion\n                match terminal.job_ioctl(raw_ioctl, true) {\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-14T02:38:23Z",
+      "body": "Thanks for recognizing the TTY code. I only notice some minor problems.",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/file.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::sync::Arc;\n+\n+use inherit_methods_macro::inherit_methods;\n+use ostd::mm::{VmReader, VmWriter};\n+\n+use super::{Tty, TtyDriver};\n+use crate::{\n+    events::IoEvents,\n+    fs::{\n+        file::{FileIo, StatusFlags},\n+        vfs::inode::InodeIo,\n+    },\n+    prelude::*,\n+    process::signal::{PollHandle, Pollable},\n+    util::ioctl::RawIoctl,\n+};\n+\n+pub struct TtyFile<D>(Arc<Tty<D>>);\n+\n+impl<D: TtyDriver> TtyFile<D> {\n+    pub fn new(tty: Arc<Tty<D>>) -> Self {",
+          "body": "Line 20/Line 23: `pub(super)` is enough?"
+        },
+        {
+          "path": "kernel/src/device/tty/vt/mod.rs",
+          "line": 34,
+          "diff_hunk": "@@ -28,5 +31,6 @@ impl VtIndex {\n \n pub(super) fn init_in_first_process() -> Result<()> {\n     keyboard::init();\n+    driver::init()?;",
+          "body": "This should be `init_in_first_process`... as well as `keyboard::init`.\n\nI don't catch this in your previous PR, but it seems to be the only instance in our codebase:\n```\n> grep -R \"init_in_first_process\" -A2 kernel | grep 'init('\nkernel/src/device/tty/vt/mod.rs-    keyboard::init();\nkernel/src/device/tty/vt/mod.rs-    driver::init()?;\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/ioctl_defs.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,15 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::util::ioctl::{InData, NoData, OutData, ioc};\n+\n+// Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/asm-generic/ioctls.h>\n+\n+pub type SetPtyLock   = ioc!(TIOCSPTLCK,  b'T', 0x31, InData<i32>);\n+pub type GetPtyLock   = ioc!(TIOCGPTLCK,  b'T', 0x39, OutData<i32>);\n+\n+pub type OpenPtySlave = ioc!(TIOCGPTPEER, b'T', 0x41, NoData);\n+\n+pub type SetPktMode   = ioc!(TIOCPKT,     0x5420,     InData<i32>);\n+pub type GetPktMode   = ioc!(TIOCGPKT,    b'T', 0x38, OutData<i32>);\n+\n+pub type GetPtyNumber = ioc!(TIOCGPTN, b'T', 0x30, OutData<u32>);",
+          "body": "This file should use `pub(super)`?"
+        },
+        {
+          "path": "kernel/src/device/tty/vt/ioctl_defs.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,14 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::{\n+    device::tty::CFontOp,\n+    util::ioctl::{InData, OutData, PassByVal, ioc},\n+};\n+\n+pub type SetGraphicsMode = ioc!(KDSETMODE,  0x4B3A,     InData<i32, PassByVal>);\n+pub type GetGraphicsMode = ioc!(KDGETMODE,  0x4B3B,     OutData<i32>);\n+\n+pub type GetKeyboardMode = ioc!(KDGKBMODE,  0x4B44,     OutData<i32>);\n+pub type SetKeyboardMode = ioc!(KDSKBMODE,  0x4B45,     InData<i32, PassByVal>);\n+\n+pub type SetOrGetFont    = ioc!(KDFONTOP,   0x4B72,     InData<CFontOp>);",
+          "body": "This file should use `pub(super)`?\n\nAdd a reference link like other `ioctl_defs.rs` files."
+        },
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 63,
+          "diff_hunk": "@@ -58,10 +59,30 @@ pub trait TtyDriver: Send + Sync + 'static {\n     /// Returns the console device associated with the TTY.\n     ///\n     /// If the TTY is not associated with any console device, this method will return `None`.\n+    #[expect(dead_code)]\n     fn console(&self) -> Option<&dyn AnyConsoleDevice>;",
+          "body": "Remove this method if it is not useful anymore."
+        },
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 70,
+          "diff_hunk": "@@ -58,10 +59,30 @@ pub trait TtyDriver: Send + Sync + 'static {\n     /// Returns the console device associated with the TTY.\n     ///\n     /// If the TTY is not associated with any console device, this method will return `None`.\n+    #[expect(dead_code)]\n     fn console(&self) -> Option<&dyn AnyConsoleDevice>;\n \n     /// Notifies that the TTY termios is changed.\n     ///\n     /// This method will be called with a spin lock held, so it cannot break atomic mode.\n     fn on_termios_change(&self, old_termios: &CTermios, new_termios: &CTermios);\n+\n+    /// Driver-specific ioctl handler.",
+          "body": "```suggestion\n    /// Handles driver-specific ioctl.\n```"
+        },
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 81,
+          "diff_hunk": "@@ -58,10 +59,30 @@ pub trait TtyDriver: Send + Sync + 'static {\n     /// Returns the console device associated with the TTY.\n     ///\n     /// If the TTY is not associated with any console device, this method will return `None`.\n+    #[expect(dead_code)]\n     fn console(&self) -> Option<&dyn AnyConsoleDevice>;\n \n     /// Notifies that the TTY termios is changed.\n     ///\n     /// This method will be called with a spin lock held, so it cannot break atomic mode.\n     fn on_termios_change(&self, old_termios: &CTermios, new_termios: &CTermios);\n+\n+    /// Driver-specific ioctl handler.\n+    ///\n+    /// This method allows a TTY driver to handle driver-specific\n+    /// ioctl commands that are not processed by the generic TTY layer.\n+    ///\n+    /// Semantics:\n+    /// - If the driver recognizes and handles the ioctl, it should return\n+    ///   `Ok(retval)`, where `retval` is the value returned to userspace.\n+    /// - If an error occurs while processing the ioctl, it should return\n+    ///   `Err(...)`.\n+    /// - If the driver does not recognize the ioctl command, it should return\n+    ///   `Err(Errno::ENOIOCTLCMD)` to indicate that the ioctl command is not supported.",
+          "body": "`ENOIOCTLCMD` is an internal error code in the Linux kernel. In Rust, maybe we can have something different? For example, we can return `Ok(Some(_))` if the ioctl command is processed and `Ok(None)` if the ioctl command is not recognized."
+        },
+        {
+          "path": "kernel/src/device/tty/serial.rs",
+          "line": 68,
+          "diff_hunk": "@@ -0,0 +1,101 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{boxed::Box, format, sync::Arc};\n+\n+use aster_console::AnyConsoleDevice;\n+use ostd::mm::{Infallible, VmReader, VmWriter};\n+use spin::Once;\n+\n+use super::{Tty, TtyDriver};\n+use crate::{\n+    device::{\n+        registry::char,\n+        tty::{file::TtyFile, termio::CTermios},\n+    },\n+    fs::file::FileIo,\n+    prelude::*,\n+};\n+\n+/// The driver for serial devices.\n+#[derive(Clone)]\n+pub struct SerialDriver {\n+    console: Arc<dyn AnyConsoleDevice>,\n+}\n+\n+impl SerialDriver {\n+    const MINOR_ID_BASE: u32 = 64;\n+}\n+\n+impl TtyDriver for SerialDriver {\n+    // Reference: <https://elixir.bootlin.com/linux/v6.17/source/include/uapi/linux/major.h#L18>.\n+    const DEVICE_MAJOR_ID: u32 = 4;\n+\n+    fn devtmpfs_path(&self, index: u32) -> Option<String> {\n+        Some(format!(\"ttyS{}\", index - Self::MINOR_ID_BASE))\n+    }\n+\n+    fn open(tty: Arc<Tty<Self>>) -> Result<Box<dyn FileIo>> {\n+        Ok(Box::new(TtyFile::new(tty)))\n+    }\n+\n+    fn push_output(&self, chs: &[u8]) -> Result<usize> {\n+        self.console.send(chs);\n+        Ok(chs.len())\n+    }\n+\n+    fn echo_callback(&self) -> impl FnMut(&[u8]) + '_ {\n+        |chs| self.console.send(chs)\n+    }\n+\n+    fn can_push(&self) -> bool {\n+        true\n+    }\n+\n+    fn notify_input(&self) {}\n+\n+    fn console(&self) -> Option<&dyn AnyConsoleDevice> {\n+        Some(&*self.console)\n+    }\n+\n+    fn on_termios_change(&self, _old_termios: &CTermios, _new_termios: &CTermios) {}\n+}\n+\n+static SERIAL0: Once<Arc<Tty<SerialDriver>>> = Once::new();\n+\n+/// Returns the `ttyS0` device.\n+///\n+/// Returns `None` if the device is not found nor initialized.\n+pub fn serial0_device() -> Option<&'static Arc<Tty<SerialDriver>>> {",
+          "body": "It seems that `serial0_device`/`SerialDriver`/`hcv0_device`/`HcvDriver` can also be `pub(super)` (it's not a problem introduced in this PR though)?"
+        },
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 79,
+          "diff_hunk": "@@ -58,10 +59,30 @@ pub trait TtyDriver: Send + Sync + 'static {\n     /// Returns the console device associated with the TTY.\n     ///\n     /// If the TTY is not associated with any console device, this method will return `None`.\n+    #[expect(dead_code)]\n     fn console(&self) -> Option<&dyn AnyConsoleDevice>;\n \n     /// Notifies that the TTY termios is changed.\n     ///\n     /// This method will be called with a spin lock held, so it cannot break atomic mode.\n     fn on_termios_change(&self, old_termios: &CTermios, new_termios: &CTermios);\n+\n+    /// Driver-specific ioctl handler.\n+    ///\n+    /// This method allows a TTY driver to handle driver-specific\n+    /// ioctl commands that are not processed by the generic TTY layer.\n+    ///\n+    /// Semantics:\n+    /// - If the driver recognizes and handles the ioctl, it should return\n+    ///   `Ok(retval)`, where `retval` is the value returned to userspace.\n+    /// - If an error occurs while processing the ioctl, it should return\n+    ///   `Err(...)`.",
+          "body": "Use `Err(_)` instead."
+        },
+        {
+          "path": "kernel/src/device/pty/ioctl_defs.rs",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,15 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::util::ioctl::{InData, NoData, OutData, ioc};\n+\n+// Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/asm-generic/ioctls.h>\n+\n+pub type SetPtyLock   = ioc!(TIOCSPTLCK,  b'T', 0x31, InData<i32>);\n+pub type GetPtyLock   = ioc!(TIOCGPTLCK,  b'T', 0x39, OutData<i32>);\n+\n+pub type OpenPtySlave = ioc!(TIOCGPTPEER, b'T', 0x41, NoData);\n+\n+pub type SetPktMode   = ioc!(TIOCPKT,     0x5420,     InData<i32>);\n+pub type GetPktMode   = ioc!(TIOCGPKT,    b'T', 0x38, OutData<i32>);\n+\n+pub type GetPtyNumber = ioc!(TIOCGPTN, b'T', 0x30, OutData<u32>);",
+          "body": "Insert some whitespace to align the arguments:\n```rust\npub type GetPktMode   = ioc!(TIOCGPKT,    b'T', 0x38, OutData<i32>);\n\npub type GetPtyNumber = ioc!(TIOCGPTN,    b'T', 0x30, OutData<u32>);\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "wyt8",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-15T16:35:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 81,
+          "diff_hunk": "@@ -58,10 +59,30 @@ pub trait TtyDriver: Send + Sync + 'static {\n     /// Returns the console device associated with the TTY.\n     ///\n     /// If the TTY is not associated with any console device, this method will return `None`.\n+    #[expect(dead_code)]\n     fn console(&self) -> Option<&dyn AnyConsoleDevice>;\n \n     /// Notifies that the TTY termios is changed.\n     ///\n     /// This method will be called with a spin lock held, so it cannot break atomic mode.\n     fn on_termios_change(&self, old_termios: &CTermios, new_termios: &CTermios);\n+\n+    /// Driver-specific ioctl handler.\n+    ///\n+    /// This method allows a TTY driver to handle driver-specific\n+    /// ioctl commands that are not processed by the generic TTY layer.\n+    ///\n+    /// Semantics:\n+    /// - If the driver recognizes and handles the ioctl, it should return\n+    ///   `Ok(retval)`, where `retval` is the value returned to userspace.\n+    /// - If an error occurs while processing the ioctl, it should return\n+    ///   `Err(...)`.\n+    /// - If the driver does not recognize the ioctl command, it should return\n+    ///   `Err(Errno::ENOIOCTLCMD)` to indicate that the ioctl command is not supported.",
+          "body": "In fact, I just use this pattern you mentioned to handle the `ioctl` returns. But I found that the return value handle inner this method can be fussy because our codebase usually uses `Result(...)` not `Result(Option(...))`.\r\n\r\nI think I should not cause this sititution so I change the way. If you think we should still use this pattern, I will change it."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T03:00:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 67,
+          "diff_hunk": "@@ -55,13 +54,27 @@ pub trait TtyDriver: Send + Sync + 'static {\n     /// [`Tty::can_push`]: super::Tty::can_push\n     fn notify_input(&self);\n \n-    /// Returns the console device associated with the TTY.\n-    ///\n-    /// If the TTY is not associated with any console device, this method will return `None`.\n-    fn console(&self) -> Option<&dyn AnyConsoleDevice>;\n-\n     /// Notifies that the TTY termios is changed.\n     ///\n     /// This method will be called with a spin lock held, so it cannot break atomic mode.\n     fn on_termios_change(&self, old_termios: &CTermios, new_termios: &CTermios);\n+\n+    /// Handles driver-specific ioctl.\n+    ///\n+    /// This method allows a TTY driver to handle driver-specific\n+    /// ioctl commands that are not processed by the generic TTY layer.\n+    ///\n+    /// Semantics:",
+          "body": "```suggestion\r\n    /// The return value depends on whether the ioctl is recognized:\r\n```"
+        },
+        {
+          "path": "kernel/src/device/tty/vt/driver.rs",
+          "line": 138,
+          "diff_hunk": "@@ -51,11 +124,45 @@ impl TtyDriver for VtDriver {\n \n     fn notify_input(&self) {}\n \n-    fn console(&self) -> Option<&dyn AnyConsoleDevice> {\n-        Some(&*self.console)\n-    }\n-\n     fn on_termios_change(&self, _old_termios: &CTermios, _new_termios: &CTermios) {}\n+\n+    fn ioctl(&self, _tty: &Tty<Self>, raw_ioctl: RawIoctl) -> Result<i32>\n+    where\n+        Self: Sized,\n+    {\n+        use super::ioctl_defs::*;\n+\n+        dispatch_ioctl!(match raw_ioctl {\n+            cmd @ SetOrGetFont => {\n+                let font_op = cmd.read()?;\n+",
+          "body": "Blank lines in other ioctl commands like `SetGraphicsMode` are removed, so let's also remove this?"
+        },
+        {
+          "path": "kernel/src/device/tty/driver.rs",
+          "line": 81,
+          "diff_hunk": "@@ -58,10 +59,30 @@ pub trait TtyDriver: Send + Sync + 'static {\n     /// Returns the console device associated with the TTY.\n     ///\n     /// If the TTY is not associated with any console device, this method will return `None`.\n+    #[expect(dead_code)]\n     fn console(&self) -> Option<&dyn AnyConsoleDevice>;\n \n     /// Notifies that the TTY termios is changed.\n     ///\n     /// This method will be called with a spin lock held, so it cannot break atomic mode.\n     fn on_termios_change(&self, old_termios: &CTermios, new_termios: &CTermios);\n+\n+    /// Driver-specific ioctl handler.\n+    ///\n+    /// This method allows a TTY driver to handle driver-specific\n+    /// ioctl commands that are not processed by the generic TTY layer.\n+    ///\n+    /// Semantics:\n+    /// - If the driver recognizes and handles the ioctl, it should return\n+    ///   `Ok(retval)`, where `retval` is the value returned to userspace.\n+    /// - If an error occurs while processing the ioctl, it should return\n+    ///   `Err(...)`.\n+    /// - If the driver does not recognize the ioctl command, it should return\n+    ///   `Err(Errno::ENOIOCTLCMD)` to indicate that the ioctl command is not supported.",
+          "body": "> But I found that the return value handle inner this method can be fussy because our codebase usually uses `Result(...)` not `Result(Option(...))`.\r\n\r\nCould you please be more specific? Honestly, I'm not sure what you mean.\r\n\r\nIf it needs to return something depending on the ioctl command, the code will be:\r\n```rust\r\nlet retval = dispatch_ioctl!(match raw_ioctl {\r\n    // Some ioctl commands\r\n    _ => return Ok(None);\r\n});\r\n\r\nOk(Some(retval))\r\n```\r\n\r\nI don't see this pattern as problematic.\r\n\r\nIn fact, we now seem only to return zeros to userspace. So even `retval` isn't necessary:\r\n```rust\r\ndispatch_ioctl!(/* .. */);\r\n\r\nOk(Some(0))\r\n```\r\n\r\nActually, if the return value is always zero, maybe we should return a boolean or a boolean wrapper (like [`NeedIfacePoll`](https://github.com/asterinas/asterinas/blob/3f3ad398cd8ec9016aa4f32cd18e44a56cc4a2c5/kernel/libs/aster-bigtcp/src/socket/bound/common.rs#L107-L110) (but `define_boolean_value` isn't public now) to indicate whether the ioctl command has been processed.\r\n\r\n```rust\r\n// Process job-control ioctls.\r\nif terminal.job_ioctl(raw_ioctl, false)? {\r\n    return Ok(0);\r\n}\r\n\r\n// Process driver-specific ioctls.\r\nif self.driver.ioctl(self, raw_ioctl)? {\r\n    return Ok(0);\r\n}\r\n\r\nreturn_errno_with_message!(Errno::ENOTTY, \"the ioctl command is unknown\");\r\n```"
+        },
+        {
+          "path": "kernel/src/device/pty/driver.rs",
+          "line": 222,
+          "diff_hunk": "@@ -210,4 +208,20 @@ impl TtyDriver for PtyDriver {\n                 .notify(IoEvents::PRI | IoEvents::IN | IoEvents::RDNORM);\n         }\n     }\n+\n+    fn ioctl(&self, tty: &Tty<Self>, raw_ioctl: RawIoctl) -> Result<i32>\n+    where\n+        Self: Sized,\n+    {\n+        use super::ioctl_defs::*;\n+\n+        dispatch_ioctl!(match raw_ioctl {\n+            cmd @ GetPtyNumber => {\n+                let idx = tty.index();\n+                cmd.write(&idx)?;\n+                Ok(0)",
+          "body": "Similar to other `ioctl` handlers. Move `Ok(0)` to the end of the method."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-03-17T01:42:32Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

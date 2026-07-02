@@ -1,0 +1,169 @@
+{
+  "number": 101,
+  "title": "Add support to prepare the initramfs from CPIO file",
+  "url": "https://github.com/asterinas/asterinas/pull/101",
+  "author": "liqinggd",
+  "state": "MERGED",
+  "created_at": "2023-02-27T11:40:54Z",
+  "merged_at": "2023-03-03T07:31:36Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-02-28T14:23:17Z",
+      "body": "It is exciting to enable initramfs! Now we are really close to having a working file system. There are some minor issues that we need to discuss before accepting this PR.",
+      "comments": [
+        {
+          "path": ".gitattributes",
+          "line": 10,
+          "diff_hunk": "@@ -6,4 +6,5 @@ src/apps/execve/hello filter=lfs diff=lfs merge=lfs -text\n src/apps/fork_c/fork filter=lfs diff=lfs merge=lfs -text\n src/apps/signal_c/signal_test filter=lfs diff=lfs merge=lfs -text\n src/apps/busybox/busybox filter=lfs diff=lfs merge=lfs -text\n-src/apps/pthread/pthread_test filter=lfs diff=lfs merge=lfs -text\n\\ No newline at end of file\n+src/apps/pthread/pthread_test filter=lfs diff=lfs merge=lfs -text\n+src/ramdisk/ramdisk.cpio filter=lfs diff=lfs merge=lfs -text",
+          "body": "Is `ramdisk.cpio` an archive for these apps? If so, I think `ramdisk.cpio` should be generated from these apps during the build process. Probably through `Makefile`.\r\n\r\n```\r\nAPP_C_FILES := $(wildcard apps/*/*.c)\r\nAPP_BINARIES := $(APP_C_FILES:.c=)\r\nRAM_DISK := build/ramdisk\r\n\r\n$(RAM_DISK): $(APP_C_FILES) $(APP_BINARIES)\r\n  @mkdir build\r\n  @echo \"$^\" | cpio -o -H newc > $@\r\n```\r\n\r\nOr `build.rs`, if it is more suitable.\r\n\r\nPutting the generation of `ramdisk.cpio` in _code_ is better than doing so in _words_ (`ramdisk/README.md`) as the former is executable and testable, while the latter is not."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/initramfs.rs",
+          "line": 12,
+          "diff_hunk": "@@ -0,0 +1,49 @@\n+use crate::prelude::*;\n+\n+use super::fs_resolver::{FsPath, FsResolver};\n+use super::utils::{InodeMode, InodeType};\n+use cpio_decoder::{CpioDecoder, FileType};\n+use jinux_frame::vm::VmIo;\n+\n+/// Unpack and prepare the fs from the ramdisk CPIO buffer.\n+pub fn init(ramdisk_buf: &[u8]) -> Result<()> {\n+    let decoder = CpioDecoder::new(ramdisk_buf);\n+    let fs = FsResolver::new();\n+    for entry in decoder.entries() {",
+          "body": "Apparently, the input buffer for `CpioDecoder` may not be valid. But I can't see any error handling in decoding the byte stream. Why is that?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/initramfs.rs",
+          "line": 27,
+          "diff_hunk": "@@ -0,0 +1,49 @@\n+use crate::prelude::*;\n+\n+use super::fs_resolver::{FsPath, FsResolver};\n+use super::utils::{InodeMode, InodeType};\n+use cpio_decoder::{CpioDecoder, FileType};\n+use jinux_frame::vm::VmIo;\n+\n+/// Unpack and prepare the fs from the ramdisk CPIO buffer.\n+pub fn init(ramdisk_buf: &[u8]) -> Result<()> {\n+    let decoder = CpioDecoder::new(ramdisk_buf);\n+    let fs = FsResolver::new();\n+    for entry in decoder.entries() {\n+        let entry_name = entry.name();\n+        if entry_name == \".\" {\n+            continue;\n+        }\n+        let (parent, name) = if let Some((prefix, last)) = entry_name.rsplit_once('/') {",
+          "body": "Is `entry_name` absolute or relative path? Will `entry_name` ever end with `/`?  These questions are relevant to whether `rsplit_once` is reliable in splitting _any_ entry name into a pair of a directory path and a file name."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/initramfs.rs",
+          "line": 28,
+          "diff_hunk": "@@ -0,0 +1,49 @@\n+use crate::prelude::*;\n+\n+use super::fs_resolver::{FsPath, FsResolver};\n+use super::utils::{InodeMode, InodeType};\n+use cpio_decoder::{CpioDecoder, FileType};\n+use jinux_frame::vm::VmIo;\n+\n+/// Unpack and prepare the fs from the ramdisk CPIO buffer.\n+pub fn init(ramdisk_buf: &[u8]) -> Result<()> {\n+    let decoder = CpioDecoder::new(ramdisk_buf);\n+    let fs = FsResolver::new();\n+    for entry in decoder.entries() {\n+        let entry_name = entry.name();\n+        if entry_name == \".\" {\n+            continue;\n+        }\n+        let (parent, name) = if let Some((prefix, last)) = entry_name.rsplit_once('/') {\n+            (fs.lookup(&FsPath::try_from(prefix)?)?, last)",
+          "body": "It seems to me that the code implicitly assume that the directory referred to by `prefix` must has been created. But I cannot see why this is always hold. Does the `Cpio` format guarantee the entries are sorted in a way that a folder always appears before its folders and files contained within it?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/user_apps.rs",
+          "line": 20,
+          "diff_hunk": "@@ -1,21 +1,36 @@\n+use crate::fs::{\n+    fs_resolver::{FsPath, FsResolver},\n+    utils::AccessMode,\n+};\n use crate::prelude::*;\n \n pub struct UserApp {\n     pub elf_path: CString,\n-    pub app_content: &'static [u8],\n+    pub app_content: Vec<u8>,\n     pub argv: Vec<CString>,\n     pub envp: Vec<CString>,\n }\n \n impl UserApp {\n-    pub fn new(elf_path: &str, app_content: &'static [u8]) -> Self {\n+    pub fn new(elf_path: &str) -> Result<Self> {\n         let app_name = CString::new(elf_path).unwrap();\n-        UserApp {\n+        let app_content = {\n+            let fs = FsResolver::new();\n+            let file = fs.open(&FsPath::try_from(elf_path)?, AccessMode::O_RDWR as u32, 0)?;\n+            let file_size = file.dentry().vnode().inode().metadata().size;",
+          "body": "This looks absurd. Getting the file length is a common operation. It should be done by a user in a single method, not a chain of methods."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/user_apps.rs",
+          "line": 22,
+          "diff_hunk": "@@ -1,21 +1,36 @@\n+use crate::fs::{\n+    fs_resolver::{FsPath, FsResolver},\n+    utils::AccessMode,\n+};\n use crate::prelude::*;\n \n pub struct UserApp {\n     pub elf_path: CString,\n-    pub app_content: &'static [u8],\n+    pub app_content: Vec<u8>,\n     pub argv: Vec<CString>,\n     pub envp: Vec<CString>,\n }\n \n impl UserApp {\n-    pub fn new(elf_path: &str, app_content: &'static [u8]) -> Self {\n+    pub fn new(elf_path: &str) -> Result<Self> {\n         let app_name = CString::new(elf_path).unwrap();\n-        UserApp {\n+        let app_content = {\n+            let fs = FsResolver::new();\n+            let file = fs.open(&FsPath::try_from(elf_path)?, AccessMode::O_RDWR as u32, 0)?;\n+            let file_size = file.dentry().vnode().inode().metadata().size;\n+            let mut content = vec![0u8; file_size];\n+            let len = file.read(&mut content)?;",
+          "body": "Reading the entire file into a buffer can be handy in many cases. So I think it is worthwhile to implement a dedicated method for it. Also, the dedicated method can hold a lock internally to prevent the race condition where the file length is changed by a concurrent writer after getting the length. Lastly, it also make the code more readable. "
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/initramfs.rs",
+          "line": 32,
+          "diff_hunk": "@@ -0,0 +1,49 @@\n+use crate::prelude::*;\n+\n+use super::fs_resolver::{FsPath, FsResolver};\n+use super::utils::{InodeMode, InodeType};\n+use cpio_decoder::{CpioDecoder, FileType};\n+use jinux_frame::vm::VmIo;\n+\n+/// Unpack and prepare the fs from the ramdisk CPIO buffer.\n+pub fn init(ramdisk_buf: &[u8]) -> Result<()> {\n+    let decoder = CpioDecoder::new(ramdisk_buf);\n+    let fs = FsResolver::new();\n+    for entry in decoder.entries() {\n+        let entry_name = entry.name();\n+        if entry_name == \".\" {\n+            continue;\n+        }\n+        let (parent, name) = if let Some((prefix, last)) = entry_name.rsplit_once('/') {\n+            (fs.lookup(&FsPath::try_from(prefix)?)?, last)\n+        } else {\n+            (fs.root().clone(), entry_name)\n+        };\n+\n+        let metadata = entry.metadata();\n+        let mode = InodeMode::from_bits_truncate(metadata.permission_mode());\n+        match metadata.file_type() {\n+            FileType::File => {\n+                let dentry = parent.create(name, InodeType::File, mode)?;\n+                let page_cache = dentry.vnode().pages();\n+                let file_size = metadata.size() as usize;\n+                page_cache.resize(file_size)?;\n+                page_cache.write_bytes(0, entry.data())?;\n+                dentry.vnode().inode().resize(file_size)?;",
+          "body": "Independent from this commit. Writing to a vnode looks quite tedious. The writer needs to manipulate both the underlying inode and page cache. And it is easy for the writer to mess up the content as he or she needs to remember resizing both the page cache and the inode.\r\n\r\nDo you think it is really a good idea to make the inode and the page cache of a vnode _public fields_?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/fs/initramfs.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,49 @@\n+use crate::prelude::*;\n+\n+use super::fs_resolver::{FsPath, FsResolver};\n+use super::utils::{InodeMode, InodeType};\n+use cpio_decoder::{CpioDecoder, FileType};\n+use jinux_frame::vm::VmIo;\n+\n+/// Unpack and prepare the fs from the ramdisk CPIO buffer.\n+pub fn init(ramdisk_buf: &[u8]) -> Result<()> {\n+    let decoder = CpioDecoder::new(ramdisk_buf);\n+    let fs = FsResolver::new();\n+    for entry in decoder.entries() {\n+        let entry_name = entry.name();\n+        if entry_name == \".\" {\n+            continue;\n+        }\n+        let (parent, name) = if let Some((prefix, last)) = entry_name.rsplit_once('/') {\n+            (fs.lookup(&FsPath::try_from(prefix)?)?, last)\n+        } else {\n+            (fs.root().clone(), entry_name)\n+        };",
+          "body": "In the long term, I think types like std's `Path`, `PathBuf`, and `Component` should be added to handle file paths more reliably. They are much better than `str` and `String`. I will add an issue."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 105,
+          "diff_hunk": "@@ -96,10 +98,11 @@ pub fn init_thread() {\n         app_content,\n         argv,\n         envp,\n-    } = get_busybox_app();\n+    } = get_busybox_app().unwrap();\n+    let app_content = app_content.into_boxed_slice();\n     println!(\"\");\n     println!(\"BusyBox v1.35.0 built-in shell (ash)\\n\");\n-    Process::spawn_user_process(app_name.clone(), app_content, argv, Vec::new());\n+    Process::spawn_user_process(app_name.clone(), Box::leak(app_content), argv, Vec::new());",
+          "body": "It should be trivial to remove the `'static` lifetime from `spawn_user_process`'s `elf_file_content: &'static [u8]` argument. Using `Box::leak` should be our last resort."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-01T02:38:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/fs/initramfs.rs",
+          "line": 28,
+          "diff_hunk": "@@ -0,0 +1,49 @@\n+use crate::prelude::*;\n+\n+use super::fs_resolver::{FsPath, FsResolver};\n+use super::utils::{InodeMode, InodeType};\n+use cpio_decoder::{CpioDecoder, FileType};\n+use jinux_frame::vm::VmIo;\n+\n+/// Unpack and prepare the fs from the ramdisk CPIO buffer.\n+pub fn init(ramdisk_buf: &[u8]) -> Result<()> {\n+    let decoder = CpioDecoder::new(ramdisk_buf);\n+    let fs = FsResolver::new();\n+    for entry in decoder.entries() {\n+        let entry_name = entry.name();\n+        if entry_name == \".\" {\n+            continue;\n+        }\n+        let (parent, name) = if let Some((prefix, last)) = entry_name.rsplit_once('/') {\n+            (fs.lookup(&FsPath::try_from(prefix)?)?, last)",
+          "body": "Add a comment to explain the assumption."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-02T12:31:57Z",
+      "body": "There are some minor issues.",
+      "comments": [
+        {
+          "path": "src/ramdisk/mkinitramfs",
+          "line": 11,
+          "diff_hunk": "@@ -0,0 +1,15 @@\n+#!/bin/bash\n+set -e\n+\n+if [ $# -ne 2 ]; then\n+    echo \"Usage: mkinitramfs <dir> <cpio>\"\n+    exit 1\n+fi\n+\n+if [ -d \"$1\" ]; then\n+    echo \"Creating $2 from $1\"\n+    (cd \"$1\"; find . \\( -iname \"*\" ! -iname \"*.c\" ! -iname \"*.s\" ! -iname \"Makefile\" ! -iname \"README.md\" \\) | cpio -o -H newc) > \"$2\"",
+          "body": "This is not what one expects from mkinitramfs, skipping any C and assembly source code and more. I think the body of this command should be moved into the Makefile. The Makefile is under ramdisk. People expects the Makefile to collect the names of the files to be included in the ramdisk.\r\n\r\nOne added benefit of using Makefile is to trigger the generation of the CPIO archive only if the test binaries are updated. This feature is missing in this PR."
+        },
+        {
+          "path": "Makefile",
+          "line": 10,
+          "diff_hunk": "@@ -7,6 +7,7 @@ setup:\n \t@rustup component add rustc-dev\n \t@rustup component add llvm-tools-preview\n \t@cargo install mdbook\n+\t@make --no-print-directory -C src/ramdisk build",
+          "body": "New tests are expected to be added and existing tests are often updated. So the build ramdisk should NOT be a one-time thing. It should be part of the build target of this Makefile."
+        },
+        {
+          "path": "src/services/libs/cpio-decoder/src/lib.rs",
+          "line": 95,
+          "diff_hunk": "@@ -41,39 +41,51 @@ impl<'a> CpioDecoder<'a> {\n         Self { buffer }\n     }\n \n-    /// Return an iterator for all entries in the CPIO.\n-    ///\n-    /// It will panic if fails to decode some entries.\n-    pub fn entries(&'a self) -> CpioEntryIter<'a> {\n+    /// Return an iterator trying to decode the entries in the CPIO.\n+    pub fn decode_entries(&'a self) -> CpioEntryIter<'a> {\n         CpioEntryIter::new(self)\n     }\n }\n \n-/// A file entry iterator.\n+/// An iterator over the results of CPIO entries.\n pub struct CpioEntryIter<'a> {\n     buffer: &'a [u8],\n     offset: usize,\n+    is_error: bool,\n }\n \n impl<'a> CpioEntryIter<'a> {\n     fn new(decoder: &'a CpioDecoder) -> Self {\n         Self {\n             buffer: decoder.buffer,\n             offset: 0,\n+            is_error: false,\n         }\n     }\n }\n \n impl<'a> Iterator for CpioEntryIter<'a> {\n-    type Item = CpioEntry<'a>;\n+    type Item = Result<CpioEntry<'a>>;\n \n-    fn next(&mut self) -> Option<CpioEntry<'a>> {\n-        let entry = CpioEntry::new(&self.buffer[self.offset..]).unwrap();\n-        if entry.is_trailer() {\n+    fn next(&mut self) -> Option<Result<CpioEntry<'a>>> {\n+        // Stop to iterate entries if encounters an error\n+        if self.is_error {\n             return None;\n         }\n-        self.offset += entry.archive_offset();\n-        Some(entry)\n+\n+        let entry_result = CpioEntry::new(&self.buffer[self.offset..]);\n+        match &entry_result {\n+            Ok(entry) => {\n+                if entry.is_trailer() {\n+                    return None;\n+                }\n+                self.offset += entry.archive_offset();\n+            }\n+            Err(_) => {\n+                self.is_error = true;\n+            }\n+        }\n+        Some(entry_result)",
+          "body": "It appears to me that the iterator always ends with a `Some(Err())` rather than a `None`. Even if all file entries are valid. The (single) test case does not check whether the iterator ends with a `None`.\r\n\r\nShould add a check at the very beginning of the `next` method.\r\n\r\n```rust\r\nif self.offset >= self.buffer.len() {\r\n    return None;\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-03T01:50:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/cpio-decoder/src/lib.rs",
+          "line": 95,
+          "diff_hunk": "@@ -41,39 +41,51 @@ impl<'a> CpioDecoder<'a> {\n         Self { buffer }\n     }\n \n-    /// Return an iterator for all entries in the CPIO.\n-    ///\n-    /// It will panic if fails to decode some entries.\n-    pub fn entries(&'a self) -> CpioEntryIter<'a> {\n+    /// Return an iterator trying to decode the entries in the CPIO.\n+    pub fn decode_entries(&'a self) -> CpioEntryIter<'a> {\n         CpioEntryIter::new(self)\n     }\n }\n \n-/// A file entry iterator.\n+/// An iterator over the results of CPIO entries.\n pub struct CpioEntryIter<'a> {\n     buffer: &'a [u8],\n     offset: usize,\n+    is_error: bool,\n }\n \n impl<'a> CpioEntryIter<'a> {\n     fn new(decoder: &'a CpioDecoder) -> Self {\n         Self {\n             buffer: decoder.buffer,\n             offset: 0,\n+            is_error: false,\n         }\n     }\n }\n \n impl<'a> Iterator for CpioEntryIter<'a> {\n-    type Item = CpioEntry<'a>;\n+    type Item = Result<CpioEntry<'a>>;\n \n-    fn next(&mut self) -> Option<CpioEntry<'a>> {\n-        let entry = CpioEntry::new(&self.buffer[self.offset..]).unwrap();\n-        if entry.is_trailer() {\n+    fn next(&mut self) -> Option<Result<CpioEntry<'a>>> {\n+        // Stop to iterate entries if encounters an error\n+        if self.is_error {\n             return None;\n         }\n-        self.offset += entry.archive_offset();\n-        Some(entry)\n+\n+        let entry_result = CpioEntry::new(&self.buffer[self.offset..]);\n+        match &entry_result {\n+            Ok(entry) => {\n+                if entry.is_trailer() {\n+                    return None;\n+                }\n+                self.offset += entry.archive_offset();\n+            }\n+            Err(_) => {\n+                self.is_error = true;\n+            }\n+        }\n+        Some(entry_result)",
+          "body": "If the buffer is too short, It should return an error, then stop to iterate."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-03T01:50:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "Makefile",
+          "line": 10,
+          "diff_hunk": "@@ -7,6 +7,7 @@ setup:\n \t@rustup component add rustc-dev\n \t@rustup component add llvm-tools-preview\n \t@cargo install mdbook\n+\t@make --no-print-directory -C src/ramdisk build",
+          "body": "make sense"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-03T01:55:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/ramdisk/mkinitramfs",
+          "line": 11,
+          "diff_hunk": "@@ -0,0 +1,15 @@\n+#!/bin/bash\n+set -e\n+\n+if [ $# -ne 2 ]; then\n+    echo \"Usage: mkinitramfs <dir> <cpio>\"\n+    exit 1\n+fi\n+\n+if [ -d \"$1\" ]; then\n+    echo \"Creating $2 from $1\"\n+    (cd \"$1\"; find . \\( -iname \"*\" ! -iname \"*.c\" ! -iname \"*.s\" ! -iname \"Makefile\" ! -iname \"README.md\" \\) | cpio -o -H newc) > \"$2\"",
+          "body": "Ideally,  we should prepare a folder to serve as the initramfs, so maybe we should reconstruct the structure to put all dirs, executables, libs or symlinks into this folder, then make the initramfs. "
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-03-03T07:31:28Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": [
+        {
+          "path": "src/ramdisk/Makefile",
+          "line": 18,
+          "diff_hunk": "@@ -0,0 +1,21 @@\n+IMAGE := ../apps\n+BUILD_DIR := ./build\n+RAMDISK := $(BUILD_DIR)/ramdisk.cpio\n+SHELL := /bin/bash\n+\n+ifneq (, $(wildcard $(IMAGE)/. ))\n+\tIMAGE_DIRS := $(shell find $(IMAGE) -type d 2>/dev/null | sed 's/ /\\\\ /g' | sed 's/:/\\\\:/g' || true)\n+\tIMAGE_FILES := $(shell find $(IMAGE) -type f 2>/dev/null | sed 's/ /\\\\ /g' | sed 's/:/\\\\:/g' || true)\n+endif\n+\n+.PHONY: all clean\n+\n+all: $(RAMDISK)\n+\n+$(RAMDISK): $(IMAGE) $(IMAGE_DIRS) $(IMAGE_FILES)\n+\t@echo \"Generating the ramdisk image...\"\n+\t@mkdir -p $(BUILD_DIR)\n+\t@./mkinitramfs $(IMAGE) $@",
+          "body": "But `$(IMAGE)` includes C and assembly files, which should be excluded from the initramfs. I think we should create an directory for the image and copy only binary files from the apps directory to the image directory."
+        }
+      ]
+    }
+  ]
+}

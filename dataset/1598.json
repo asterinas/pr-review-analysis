@@ -1,0 +1,220 @@
+{
+  "number": 1598,
+  "title": "Enable restart of signal-interrupted syscalls on x86-64 platform",
+  "url": "https://github.com/asterinas/asterinas/pull/1598",
+  "author": "jellllly420",
+  "state": "MERGED",
+  "created_at": "2024-11-13T04:36:49Z",
+  "merged_at": "2024-12-16T13:12:08Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-19T11:43:48Z",
+      "body": "I suggest refactoring [the `user_task_entry` function](https://github.com/asterinas/asterinas/blob/b3f8d21c3db7310f7071b50dcbf8663bc4e507e1/kernel/src/thread/task.rs#L21) to pass the system call number explicitly, rather than adding an `orig_rax` field.\r\n\r\n```rust\r\n            let return_reason = user_mode.execute(has_kernel_event_fn);\r\n            let user_ctx = user_mode.context_mut();\r\n            \r\n            // If a valid system call is handled, then `Some(syscall_num)`;\r\n            // otherwise, `None`.\r\n            let syscall_num_opt: Option<u32> = match return_reason {\r\n                ReturnReason::UserException => {\r\n                    handle_exception(&ctx, user_ctx);\r\n                    None\r\n                },\r\n                ReturnReason::UserSyscall => handle_syscall(&ctx, user_ctx),\r\n                ReturnReason::KernelEvent => None\r\n            };\r\n\r\n            handle_pending_signal(user_ctx, &ctx, syscall_num_opt).unwrap();\r\n```\r\n\r\nThe reasons are given by major issue 1 and 2.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 158,
+          "diff_hunk": "@@ -155,6 +155,7 @@ pub struct GeneralRegs {\n     pub r13: usize,\n     pub r14: usize,\n     pub r15: usize,\n+    pub orig_rax: usize,",
+          "body": "**Major issue 2.** It is convenient to save the original RAX inside `GeneralRegs`, but it is not the most appropriate place. For starter, your changes have touched the most error-prone part of any OS kernel - the assembly code. We do not want to have more of them unless it is absolutely necessary. I don't think this is case here."
+        },
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 78,
+          "diff_hunk": "@@ -69,6 +70,18 @@ pub fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) -> Resul\n             restorer_addr,\n             mask,\n         } => {\n+            if user_ctx.syscall_num() != usize::MAX\n+                && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize",
+          "body": "**Major issue 1.** We cannot check the conditions this way. The branch gated by these conditions are _only_ for system call handling.  But `handle_pending_signal` may be called after either system call or exception handling. If it is not a system call, then these checks do not make any sense.\r\n\r\n"
+        },
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 76,
+          "diff_hunk": "@@ -68,12 +68,20 @@ pub fn futex_wait_bitset(\n         );\n     }\n \n-    futex_bucket.add_item(futex_item);\n+    futex_bucket.add_item(futex_item.clone());\n \n     // drop lock\n     drop(futex_bucket);\n \n-    waiter.pause_timeout(timeout)\n+    let rst = waiter.pause_timeout(timeout);",
+          "body": "The convention in Asterinas is to use `res` as the abbreviation."
+        },
+        {
+          "path": "kernel/src/error.rs",
+          "line": 155,
+          "diff_hunk": "@@ -150,6 +150,9 @@ pub enum Errno {\n     ERFKILL = 132, /* Operation not possible due to RF-kill */\n \n     EHWPOISON = 133, /* Memory page has hardware error */\n+\n+    /* for kernel-internal restart logics (not visible to user programs) */\n+    ERESTARTSYS = 512, /* Interrupted restartable system call */",
+          "body": "```rust\r\n   ERESTARTSYS = 512, /* Restart of an interrupted system call. For kernel internal use only. */\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-27T13:52:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 78,
+          "diff_hunk": "@@ -69,6 +70,18 @@ pub fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) -> Resul\n             restorer_addr,\n             mask,\n         } => {\n+            if user_ctx.syscall_num() != usize::MAX\n+                && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize",
+          "body": "Just to put it clear, I added some logics in the assembly and signal-related code so that the rax would be -1 if it's not coming from a syscall. After all, I agree that we should not add more assembly logics unless necessary so I have modified as you advised."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-02T12:06:33Z",
+      "body": "The first commit looks great. But I have some reservations about the second one.",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 81,
+          "diff_hunk": "@@ -69,6 +74,17 @@ pub fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) -> Resul\n             restorer_addr,\n             mask,\n         } => {\n+            if let Some(syscall_number) = syscall_number\n+                && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize\n+            {\n+                if flags.contains(SigActionFlags::SA_RESTART) {\n+                    user_ctx.set_rax(syscall_number);",
+          "body": "This file should be architecture independent. So the x86-specific `set_rax` method should not be called."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 71,
+          "diff_hunk": "@@ -68,12 +68,20 @@ pub fn futex_wait_bitset(\n         );\n     }\n \n-    futex_bucket.add_item(futex_item);\n+    futex_bucket.add_item(futex_item.clone());",
+          "body": "The call to `clone` should be avoided. It is relatively expensive to clone a `FutexItem` as the struct is big.\r\n\r\n```rust\r\nstruct FutexItem {\r\n    key: FutexKey,\r\n    waker: Arc<Waker>,\r\n    link: LinkedListAtomicLink,\r\n}\r\n```\r\n\r\nOn the other hand, the `FutexKey` is relatively small. So you can copy the key and use it to remove item later."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 78,
+          "diff_hunk": "@@ -68,12 +68,20 @@ pub fn futex_wait_bitset(\n         );\n     }\n \n-    futex_bucket.add_item(futex_item);\n+    futex_bucket.add_item(futex_item.clone());\n \n     // drop lock\n     drop(futex_bucket);\n \n-    waiter.pause_timeout(timeout)\n+    let res = waiter.pause_timeout(timeout);\n+    futex_bucket = futex_bucket_ref.lock();\n+    if futex_bucket.remove_item(&futex_item).is_err() {",
+          "body": "Futex is a performance-critical, synchronization primitive. We should avoid acquiring locks whenever it is possible. This change introduces the extra overhead of `lock` and `remove_item` for a very common situation where the futex item is already removed by a futex wake. Try keep your changes to futex minimal and uncontroversial. If you want to make \"big\" improvements, submit a different PR with well-thought design and good justifications."
+        },
+        {
+          "path": "kernel/src/process/signal/pause.rs",
+          "line": 33,
+          "diff_hunk": "@@ -22,16 +22,18 @@ use crate::{\n /// On top of `WaitTimeout`, this `Pause` trait provides the `pause`-family methods,\n /// which are similar to the `wait`-family methods except that the methods also return\n /// when the waiting thread is interrupted by a POSIX signal.\n-/// When this happens, the `pause`-family methods return `Err(EINTR)`.\n+/// When this happens, the `pause`-family methods return `Err(EINTR)` or `Err(ERESTARTSYS)`.\n pub trait Pause: WaitTimeout {\n     /// Pauses until the condition is met or a signal interrupts.\n     ///\n     /// # Errors\n     ///\n-    /// This method will return an error with [`EINTR`] if a signal is received before the\n-    /// condition is met.\n+    /// Before the condition is met, this method will return an error with\n+    ///  - [`ERESTARTSYS`] if a signal is received and `timeout` is `None`;\n+    ///  - [`EINTR`] if a signal is received and `timeout` is `Some(_)`.",
+          "body": ">  I don't quite like the idea of the pause_timeout API. However, I didn't find an appropriate way to get rid of it.\r\n\r\nI don't know your thought process. If you don't like the current `Pause` interface, fine. Explain why and justify you modifications to the interface. The proposed changes do not make much sense to me at all.\r\n\r\nFirst, the semantics of the error code is that the system call should be restarted. But this `Pause` trait is a primitive that is decoupled from any particular system call implementation. So the interface of a `Pause` object should not make decisions at the system call level.\r\n\r\nSecond, the comments here are simply invalid. This `pause_until` method does not even have a `timeout` argument.\r\n\r\nThird, even for `pause` methods that do have a `timeout` argument, I don't see why the error code should depend on the input `timeout`? The caller is fully aware of whether `timeout` is `Some(_)` or `None`. If a `Err(EINTR)` is returned, the caller can convert the error code, if the conversion is necessary to comply with Linux's behaviors.\r\n\r\nIn this PR, examples of why returning `ERESTARTSYS` if `timeout.is_none()` is a bad idea are provided by the PR itself.\r\n\r\n```rust\r\n    match epoll_file.wait(max_events, timeout.as_ref()) {\r\n        Ok(v) => Ok(v),\r\n        Err(e) if e.error() == Errno::ETIME => Ok(Vec::new()),\r\n        Err(e) if e.error() == Errno::ERESTARTSYS => Err(Error::new(Errno::EINTR)),\r\n        Err(e) => Err(e),\r\n    }\r\n```\r\n\r\nA wrong decision (returning `ERESTARTSYS`) is made by a `Pause` object and the wrong decision is undone by the caller (mapping it to `EINTR`).\r\n\r\nSo what is the problem with the `Pause` interface? I can't see why it must be modified to support the system call restart mechanism.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-02T13:01:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 78,
+          "diff_hunk": "@@ -68,12 +68,20 @@ pub fn futex_wait_bitset(\n         );\n     }\n \n-    futex_bucket.add_item(futex_item);\n+    futex_bucket.add_item(futex_item.clone());\n \n     // drop lock\n     drop(futex_bucket);\n \n-    waiter.pause_timeout(timeout)\n+    let res = waiter.pause_timeout(timeout);\n+    futex_bucket = futex_bucket_ref.lock();\n+    if futex_bucket.remove_item(&futex_item).is_err() {",
+          "body": "I tried to `remove_item` here to handle such a case:\r\n1. Process A futex_wait on a futex var, later got interrupted by a signal, and then\r\n2. Process B tried to futex_wake a process waiting on the futex var, removing the futex_item, and then\r\n3. Process A haven't return from the futex_wait, then what should be the correct return value?\r\n\r\nLinux's behavior is to let A's futex_wait succeed, avoiding another unnecessary restart, which can be way more expensive than a `lock` and `remove_item` (It may not be appropriate to compare this way since they don't occur in the same frequency). To achieve that, A should check whether its futex_item is still queued before returning to userspace even if it's interrupted by a signal. So here comes the locking and scanning. Linux does the same thing (https://elixir.bootlin.com/linux/v6.12.1/source/kernel/futex/waitwake.c#L672).\r\n\r\nI can get your concern on the possible regression with additional `lock` and `remove_item`. However, I think futex cares a lot more about the performance before its sleeping. When it's woken from a sleep, I mean, a sleep of arbitary length, it would not cares that much about a lock and scan (remove) like it used to. However, I don't have a convincing benchmark to defense my code and I'll keep this issue for future discussion if you'd like that way."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-02T13:47:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/pause.rs",
+          "line": 33,
+          "diff_hunk": "@@ -22,16 +22,18 @@ use crate::{\n /// On top of `WaitTimeout`, this `Pause` trait provides the `pause`-family methods,\n /// which are similar to the `wait`-family methods except that the methods also return\n /// when the waiting thread is interrupted by a POSIX signal.\n-/// When this happens, the `pause`-family methods return `Err(EINTR)`.\n+/// When this happens, the `pause`-family methods return `Err(EINTR)` or `Err(ERESTARTSYS)`.\n pub trait Pause: WaitTimeout {\n     /// Pauses until the condition is met or a signal interrupts.\n     ///\n     /// # Errors\n     ///\n-    /// This method will return an error with [`EINTR`] if a signal is received before the\n-    /// condition is met.\n+    /// Before the condition is met, this method will return an error with\n+    ///  - [`ERESTARTSYS`] if a signal is received and `timeout` is `None`;\n+    ///  - [`EINTR`] if a signal is received and `timeout` is `Some(_)`.",
+          "body": "Thank you for the thorough comments! I'd like to reply one by one to see whether we can reach an agreement on whether the changes make sense.\r\n\r\n> First, the semantics of the error code is that the system call should be restarted. But this Pause trait is a primitive that is decoupled from any particular system call implementation. So the interface of a Pause object should not make decisions at the system call level.\r\n\r\nYou are right about all being said but may be wrong with the assumption: this is not about coupling or decoupling things.\r\n\r\nThe original idea is that a `pause` is like a syscall that can sleep, from a user's perspective (although `pause`'s user is kernel developer and syscall's user is kernel user). They both wait for some events until timing out and may get interrupted, i.e., they are both interruptable waiting.\r\n\r\nAn interruptable waiting ought to have a mechanism of restarting (no matter what it is, `pause` or syscall) for its caller. The change is not to modify `pause` to adjust to syscall's stuff but to make `pause`'s own semantics complete. It just happens to work well with this PR.\r\n\r\n> Second, the comments here are simply invalid. This pause_until method does not even have a timeout argument.\r\n\r\nSorry that's my bad. The comments are not correct here. I'll say about the idea in next paragraph.\r\n\r\n> Third, even for pause methods that do have a timeout argument, I don't see why the error code should depend on the input timeout? The caller is fully aware of whether timeout is Some(_) or None. If a Err(EINTR) is returned, the caller can convert the error code, if the conversion is necessary to comply with Linux's behaviors.\r\n\r\nAccording to what I stated before, the basic idea is that `pause` should notify its users (here, returning `ERESTARTSYS`) when it can be restarted with exactly the same parameters (including the timeout parameter). And then it's the users' choice whether to restart a `pause`.\r\n\r\nIt depends a lot on the `timeout` parameter since the caller may not want to restart a `pause` with the same settings like before after it has `pause`d for some time (which means the overall timeout will be longer). The same principle applies to syscall's restart too since it's another kind of interruptable waiting.\r\n\r\n> In this PR, examples of why returning ERESTARTSYS if timeout.is_none() is a bad idea are provided by the PR itself. A wrong decision (returning ERESTARTSYS) is made by a Pause object and the wrong decision is undone by the caller (mapping it to EINTR).\r\n\r\nYou can see it as a syscall returning `EINTR` to its user. At this time the user can choose whether or not to restart. But you cannot just remove the `EINTR` error code from kernel just because some users decide not to restart, which is not fair.\r\n\r\nSome syscalls needs special handling logic because they are basically waiting for a signal or doing similar things. They surely don't need a restart since they are just waiting to be interrupted. Again this is not about a wrong decision being made then got corrected. It seems like that just because `pause` and syscalls share the same set of error codes.\r\n\r\n> > I don't quite like the idea of the pause_timeout API. However, I didn't find an appropriate way to get rid of it.\r\n\r\n> I don't know your thought process. If you don't like the current Pause interface, fine. Explain why and justify you modifications to the interface. The proposed changes do not make much sense to me at all.\r\n\r\nAfter all I have stated, I have to clarify that I'm not quite against the idea of whole `Pause` trait but the `pause_timeout` method in it. It's just so different from other methods in `Pause` though seems similar. I tried to implement it using `pause_until_or_timeout_impl` (just like any other methods) but didn't find a way. "
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-02T13:49:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 81,
+          "diff_hunk": "@@ -69,6 +74,17 @@ pub fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) -> Resul\n             restorer_addr,\n             mask,\n         } => {\n+            if let Some(syscall_number) = syscall_number\n+                && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize\n+            {\n+                if flags.contains(SigActionFlags::SA_RESTART) {\n+                    user_ctx.set_rax(syscall_number);",
+          "body": "You are right. It'll be corrected in next iteration."
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-02T13:49:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 71,
+          "diff_hunk": "@@ -68,12 +68,20 @@ pub fn futex_wait_bitset(\n         );\n     }\n \n-    futex_bucket.add_item(futex_item);\n+    futex_bucket.add_item(futex_item.clone());",
+          "body": "It'll be corrected in next iteration."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-03T03:26:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/futex.rs",
+          "line": 78,
+          "diff_hunk": "@@ -68,12 +68,20 @@ pub fn futex_wait_bitset(\n         );\n     }\n \n-    futex_bucket.add_item(futex_item);\n+    futex_bucket.add_item(futex_item.clone());\n \n     // drop lock\n     drop(futex_bucket);\n \n-    waiter.pause_timeout(timeout)\n+    let res = waiter.pause_timeout(timeout);\n+    futex_bucket = futex_bucket_ref.lock();\n+    if futex_bucket.remove_item(&futex_item).is_err() {",
+          "body": "> I tried to `remove_item` here to handle such a case:\r\n> \r\n> 1. Process A futex_wait on a futex var, later got interrupted by a signal, and then\r\n> 2. Process B tried to futex_wake a process waiting on the futex var, removing the futex_item, and then\r\n> 3. Process A haven't return from the futex_wait, then what should be the correct return value?\r\n>\r\n> Linux's behavior is to let A's futex_wait succeed, avoiding another unnecessary restart,\r\n\r\nThank you for explaining the motivation behind the proposed change and providing a clear breakdown of the scenario. I appreciate the good intention. However, as I see it, the current proposal aims to optimize the performance of a rare edge case but does so at the expense of degrading performance in a much more common scenario. This trade-off doesn’t seem to work in our favor, does it?\r\n\r\nThat said, your insight about removing the enqueued futex item at the exit of `futex_wait_bitset` highlights an important issue—but for a different reason: mitigating a potential denial-of-service (DoS) vulnerability caused by memory leakage. Specifically, the enqueued futex item, represented as a `Box<FutexItem>`, may remain undequeued if a futex wait operation is interrupted by a signal or times out. In such cases, the `Box<FutexItem>` would persist in memory, leaving our implementation vulnerable to exploitation by user programs that could repeatedly issue futex wait operations to exhaust kernel memory.\r\n\r\nThis is a critical vulnerability, though perhaps not an urgent one. Addressing it requires a carefully designed solution that balances correctness, efficiency, and robustness. It’s essential that we approach this fix holistically to avoid introducing new inefficiencies or errors while resolving the underlying issue.\r\n\r\nThis solution should be addressed as a separate issue and deserves its own dedicated PR. For now, let's focus on enabling the system call restart mechanism in this PR and reserve any non-trivial or potentially controversial changes to futex for future work. And I am looking forward to such a PR and I will be very glad to discuss with you in it.\r\n\r\n----\r\n\r\nEdit: Add a TODO here.\r\n\r\n```rust\r\n\r\n    waiter.pause_timeout(timeout)\r\n\r\n    // TODO: Ensure the futex item is dequeued and dropped.\r\n    //\r\n    // The enqueued futex item remain undequeued\r\n    // if the futex wait operation is interrupted by a signal or times out.\r\n    // In such cases, the `Box<FutexItem>` would persist in memory,\r\n    // leaving our implementation vulnerable to exploitation by user programs\r\n    // that could repeatedly issue futex wait operations\r\n    // to exhaust kernel memory.\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-03T03:50:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/pause.rs",
+          "line": 33,
+          "diff_hunk": "@@ -22,16 +22,18 @@ use crate::{\n /// On top of `WaitTimeout`, this `Pause` trait provides the `pause`-family methods,\n /// which are similar to the `wait`-family methods except that the methods also return\n /// when the waiting thread is interrupted by a POSIX signal.\n-/// When this happens, the `pause`-family methods return `Err(EINTR)`.\n+/// When this happens, the `pause`-family methods return `Err(EINTR)` or `Err(ERESTARTSYS)`.\n pub trait Pause: WaitTimeout {\n     /// Pauses until the condition is met or a signal interrupts.\n     ///\n     /// # Errors\n     ///\n-    /// This method will return an error with [`EINTR`] if a signal is received before the\n-    /// condition is met.\n+    /// Before the condition is met, this method will return an error with\n+    ///  - [`ERESTARTSYS`] if a signal is received and `timeout` is `None`;\n+    ///  - [`EINTR`] if a signal is received and `timeout` is `Some(_)`.",
+          "body": "> The original idea is that a `pause` is like a syscall that can sleep, from a user's perspective (though `pause`'s user is a kernel developer, whereas a syscall's user is a kernel user). Both wait for some events until timing out and may be interrupted, i.e., they are both interruptible waiting mechanisms.\r\n\r\nI understand the analogy, but I’m concerned it might be misleading. For a system call implementation like `futex`, it has the context to decide whether the system call should be restarted. It can determine the correct response, such as returning `ERESTARTSYS` or another value.\r\n\r\nIn contrast, `Pause` is a general-purpose primitive with many diverse users, including different system calls, each adhering to its own Linux behaviors, such as system call restarts. Because of this broad applicability, `Pause` lacks the context to decide whether restarting an operation is appropriate.\r\n\r\n> An interruptible waiting mechanism ought to provide a mechanism for restarting (whether it’s `pause` or a syscall) for its caller. The change is not about modifying `pause` to adapt to syscalls but about making `pause`'s semantics complete.\r\n\r\nThe current set of error codes for `Pause`, specifically `ETIME` and `EINTR`, already provide sufficient information for the caller to decide whether an operation should be restarted.\r\n\r\n> I'm not entirely opposed to the concept of the `Pause` trait itself, but I find the `pause_timeout` method problematic. It feels fundamentally different from the other methods in `Pause`, even though it appears similar.\r\n\r\nI am open to suggestions for improving the `Pause` trait, including its methods with `timeout` arguments. However, concrete arguments about its shortcomings are necessary. Simply stating that it is “so different from” other methods is vague and not compelling. Additionally, this topic seems to be beyond the scope of this PR.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-11T07:40:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/pause.rs",
+          "line": 33,
+          "diff_hunk": "@@ -22,16 +22,18 @@ use crate::{\n /// On top of `WaitTimeout`, this `Pause` trait provides the `pause`-family methods,\n /// which are similar to the `wait`-family methods except that the methods also return\n /// when the waiting thread is interrupted by a POSIX signal.\n-/// When this happens, the `pause`-family methods return `Err(EINTR)`.\n+/// When this happens, the `pause`-family methods return `Err(EINTR)` or `Err(ERESTARTSYS)`.\n pub trait Pause: WaitTimeout {\n     /// Pauses until the condition is met or a signal interrupts.\n     ///\n     /// # Errors\n     ///\n-    /// This method will return an error with [`EINTR`] if a signal is received before the\n-    /// condition is met.\n+    /// Before the condition is met, this method will return an error with\n+    ///  - [`ERESTARTSYS`] if a signal is received and `timeout` is `None`;\n+    ///  - [`EINTR`] if a signal is received and `timeout` is `Some(_)`.",
+          "body": "Sorry indeed for the delay. I've been busy these few days.\r\n\r\nTL;DR: I'm OK to go in your way if you insist to enable this feature first. But I still prefer the original version a little more though I can now see that the proposed solutions both have their own pros and cons.\r\n\r\n> For a system call implementation like futex, it has the context to decide whether the system call should be restarted.\r\n\r\nSurely syscalls are capable of deciding their return values on their own. But why should they if we can have a centralized method with exactly the same semantics? In the current implementation, the `ETIME` and `EINTR` returned by a syscall are also directly derived from the return value of the wrapped `Pause`.\r\n\r\nWe have to distinguish between two concepts: (1) `Pause` make decisions for syscalls who invoke them (2) `Pause`'s return values are just information they want their callers to know and syscalls (and maybe other `Pause` callers) can decide based on the information. I think we are actually implementing the second.  It looks so much like the first just because (1) `Pause` and syscalls share the same set of error codes and (2) syscalls usually just derive the return value, e.g., `ETIME`.\r\n\r\nI guess you may be concerned with the fact that sometimes the syscalls themselves just don't want to return `ERESTARTSYS` even though the `Pause` return so. But it's syscalls' obligation to decide what they want (derive the return value of `Pause` or return some other error codes based on it). Suppose we go in your way: keep `Pause` unmodified and let syscalls decide according to`EINTR` returned by `Pause`, then we will also be faced with the same decision: derive the `EINTR` or return `ERESTARTSYS` if it's needed. It doesn't make things any better.\r\n\r\nI checked how Linux handles this just now. It turns out Linux's [`wait_event` family](https://elixir.bootlin.com/linux/v6.12.4/source/include/linux/wait.h#L480), who are also general-purpose and are used just like our `Pause`, choose to return `ERESTARTSYS` when interrupted by a signal. They don't even return `EINTR`, which means they don't distinguish between different kinds of interruptions. But wouldn't it be better if we do?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-16T11:51:30Z",
+      "body": "Good job! The PR looks almost perfect. Just a few minor issues.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/open.rs",
+          "line": 57,
+          "diff_hunk": "@@ -50,11 +54,17 @@ pub fn sys_openat(\n }\n \n pub fn sys_open(path_addr: Vaddr, flags: u32, mode: u16, ctx: &Context) -> Result<SyscallReturn> {\n-    self::sys_openat(AT_FDCWD, path_addr, flags, mode, ctx)\n+    self::sys_openat(AT_FDCWD, path_addr, flags, mode, ctx).map_err(|err| match err.error() {",
+          "body": "In `sys_openat`, `Errno::EINTR` is already converted to `Errno::ERESTARTSYS`."
+        },
+        {
+          "path": "kernel/src/syscall/accept.rs",
+          "line": 25,
+          "diff_hunk": "@@ -18,7 +18,14 @@ pub fn sys_accept(\n ) -> Result<SyscallReturn> {\n     debug!(\"sockfd = {sockfd}, sockaddr_ptr = 0x{sockaddr_ptr:x}, addrlen_ptr = 0x{addrlen_ptr:x}\");\n \n-    let fd = do_accept(sockfd, sockaddr_ptr, addrlen_ptr, Flags::empty(), ctx)?;\n+    let fd =\n+        do_accept(sockfd, sockaddr_ptr, addrlen_ptr, Flags::empty(), ctx).map_err(\n+            |err| match err.error() {\n+                // FIXME: `accept` should not be restarted if a timeout has been set on the socket using `setsockopt`.\n+                Errno::EINTR => Error::new(Errno::ERESTARTSYS),",
+          "body": "Move the errno number conversion into `do_accept` so that it won't be duplicated in both `sys_accept` and `sys_accept4`."
+        },
+        {
+          "path": "kernel/src/syscall/open.rs",
+          "line": 66,
+          "diff_hunk": "@@ -50,11 +54,17 @@ pub fn sys_openat(\n }\n \n pub fn sys_open(path_addr: Vaddr, flags: u32, mode: u16, ctx: &Context) -> Result<SyscallReturn> {\n-    self::sys_openat(AT_FDCWD, path_addr, flags, mode, ctx)\n+    self::sys_openat(AT_FDCWD, path_addr, flags, mode, ctx).map_err(|err| match err.error() {\n+        Errno::EINTR => Error::new(Errno::ERESTARTSYS),\n+        _ => err,\n+    })\n }\n \n pub fn sys_creat(path_addr: Vaddr, mode: u16, ctx: &Context) -> Result<SyscallReturn> {\n     let flags =\n         AccessMode::O_WRONLY as u32 | CreationFlags::O_CREAT.bits() | CreationFlags::O_TRUNC.bits();\n-    self::sys_openat(AT_FDCWD, path_addr, flags, mode, ctx)\n+    self::sys_openat(AT_FDCWD, path_addr, flags, mode, ctx).map_err(|err| match err.error() {",
+          "body": "In `sys_openat`, `Errno::EINTR` is already converted to `Errno::ERESTARTSYS`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-16T13:12:01Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

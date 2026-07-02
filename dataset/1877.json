@@ -1,0 +1,508 @@
+{
+  "number": 1877,
+  "title": "`hlt` idle CPUs & enable AP timer interrupts & strict TLB coherence",
+  "url": "https://github.com/asterinas/asterinas/pull/1877",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2025-03-05T06:52:50Z",
+  "merged_at": "2025-03-21T13:19:50Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T08:30:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/timer/mod.rs",
+          "line": 59,
+          "diff_hunk": "@@ -51,6 +52,13 @@ pub(super) fn init() {\n     TIMER_IRQ.call_once(|| timer_irq);\n }\n \n+/// Enable timer interrupt on this AP.\n+pub(super) fn init_ap() {\n+    if kernel::apic::exists() {\n+        apic::init_ap(TIMER_IRQ.get().unwrap());",
+          "body": "I looked at the commit for \"Enable timer IRQs on x86 APs\" and found the modifications to be very clear. \r\n\r\nHowever, I feel there might be an issue here. The approach uses the same IRQ Line for all cores. Although the callback function corresponding to TIMER_IRQ is CPU-local, there is still the operation of incrementing jiffies in current timer callbacks. I think it might be possible to register the operation of incrementing jiffies only in the BSP's callback, or each AP could use a separate IRQ line since share the same IRQ line may lead to lock contention."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T08:39:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/timer/mod.rs",
+          "line": 59,
+          "diff_hunk": "@@ -51,6 +52,13 @@ pub(super) fn init() {\n     TIMER_IRQ.call_once(|| timer_irq);\n }\n \n+/// Enable timer interrupt on this AP.\n+pub(super) fn init_ap() {\n+    if kernel::apic::exists() {\n+        apic::init_ap(TIMER_IRQ.get().unwrap());",
+          "body": "I think it's a design issue.\r\n - Do we need system-wide timer callbacks (i.e. register one variable and all CPUs will do the same callback when interrupted)?\r\n - Is `struct IrqLine` per-CPU? I fount it not explicitly defined."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T08:50:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/timer/mod.rs",
+          "line": 59,
+          "diff_hunk": "@@ -51,6 +52,13 @@ pub(super) fn init() {\n     TIMER_IRQ.call_once(|| timer_irq);\n }\n \n+/// Enable timer interrupt on this AP.\n+pub(super) fn init_ap() {\n+    if kernel::apic::exists() {\n+        apic::init_ap(TIMER_IRQ.get().unwrap());",
+          "body": "> I think it's a design issue.\r\n\r\nI agree, yet in the current implementation, every core will call the `callback_list()` of `TIMER_IRQ` during the timer interrupt, which will try to acquire the same spinlock to access the inner data. I don't think this is ideal, and it should be avoided in the future. \r\n\r\nOther than the fact that jiffies might be incremented multiple times, this commit doesn't seem to have other correctness issues."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T12:15:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/timer/mod.rs",
+          "line": 59,
+          "diff_hunk": "@@ -51,6 +52,13 @@ pub(super) fn init() {\n     TIMER_IRQ.call_once(|| timer_irq);\n }\n \n+/// Enable timer interrupt on this AP.\n+pub(super) fn init_ap() {\n+    if kernel::apic::exists() {\n+        apic::init_ap(TIMER_IRQ.get().unwrap());",
+          "body": "Now jiffies are only incremented on the BSP. Thank god."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T13:45:25Z",
+      "body": "> I have to say that our current timer implementation is just broken in many ways.\r\n\r\nSorry, I misread the timer implementation earlier. After a more careful reading, I found out that the only problem before is that the global timer (PIT/HPET) and its handler are missing.\r\n\r\nSince that's the only problem, it seems pretty easy to work around (e.g. just don't increment jiffies when we're not on BSP).\r\n\r\nHowever, the new timer implementation in this PR is wrong in some ways and needs to be fixed.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu/mod.rs",
+          "line": 7,
+          "diff_hunk": "@@ -0,0 +1,7 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! CPU context & state control and CPU local memory.\n+\n+pub mod context;\n+pub mod local;\n+pub use context::*;",
+          "body": "Having two paths for the same type is always annoying because I don't know which path is preferred, and it leads to inconsistencies because different people may use different paths.\r\n\r\nIs it possible to remove this `pub use context::*` and fix existing users instead?"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 33,
+          "diff_hunk": "@@ -30,14 +30,44 @@ use crate::{\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n /// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n+pub(super) fn init_global_and_bsp() -> IrqLine {",
+          "body": "Actually it's just `init_bsp`. We don't have a global timer yet."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 26,
+          "diff_hunk": "@@ -30,14 +30,44 @@ use crate::{\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n /// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n+pub(super) fn init_global_and_bsp() -> IrqLine {\n     init_tsc_freq();\n+\n     if is_tsc_deadline_mode_supported() {\n         info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+\n+        let timer_irq = IrqLine::alloc().unwrap();",
+          "body": "Move this line below:\r\n```rust\r\n        let timer_irq = IrqLine::alloc().unwrap();\r\n        init_tsc_mode(&timer_irq);\r\n        timer_irq\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 47,
+          "diff_hunk": "@@ -30,14 +30,44 @@ use crate::{\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n /// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n+pub(super) fn init_global_and_bsp() -> IrqLine {\n     init_tsc_freq();\n+\n     if is_tsc_deadline_mode_supported() {\n         info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+\n+        let callback = move || {\n+            let tsc_value = unsafe { _rdtsc() };\n+            let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n+            let next_tsc_value = tsc_step + tsc_value;\n+            unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+        };\n+",
+          "body": "Remove this blank line."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 50,
+          "diff_hunk": "@@ -30,14 +30,44 @@ use crate::{\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n /// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n+pub(super) fn init_global_and_bsp() -> IrqLine {\n     init_tsc_freq();\n+\n     if is_tsc_deadline_mode_supported() {\n         info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+\n+        let callback = move || {\n+            let tsc_value = unsafe { _rdtsc() };\n+            let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n+            let next_tsc_value = tsc_step + tsc_value;\n+            unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+        };\n+\n+        APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+\n+        init_tsc_mode(&timer_irq);\n+\n+        timer_irq\n     } else {\n         info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+\n+        let mut timer_irq = IrqLine::alloc().unwrap();\n+        timer_irq.on_active(pit_callback);",
+          "body": "Could you please test this branch? The previous code uses `pit_callback` (which is triggered by the PIT timer interrupt) to help calculate the frequency of the APIC timer interrupt. You cannot set `pit_callback` on the APIC timer handler, which is wrong and certainly will not work."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 52,
+          "diff_hunk": "@@ -30,14 +30,44 @@ use crate::{\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n /// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n+pub(super) fn init_global_and_bsp() -> IrqLine {\n     init_tsc_freq();\n+\n     if is_tsc_deadline_mode_supported() {\n         info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+\n+        let callback = move || {\n+            let tsc_value = unsafe { _rdtsc() };\n+            let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n+            let next_tsc_value = tsc_step + tsc_value;\n+            unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+        };\n+\n+        APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+\n+        init_tsc_mode(&timer_irq);\n+\n+        timer_irq\n     } else {\n         info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+\n+        let mut timer_irq = IrqLine::alloc().unwrap();\n+        timer_irq.on_active(pit_callback);\n+\n+        init_periodic_mode_global(&timer_irq);",
+          "body": "We don't have a global timer. The naming is wrong. It should be something like `init_apic_freq` (or more specifically `calc_apic_freq_from_pit`)."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 34,
+          "diff_hunk": "@@ -30,14 +30,44 @@ use crate::{\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n /// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n+pub(super) fn init_global_and_bsp() -> IrqLine {\n     init_tsc_freq();\n+\n     if is_tsc_deadline_mode_supported() {\n         info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+\n+        let callback = move || {\n+            let tsc_value = unsafe { _rdtsc() };\n+            let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n+            let next_tsc_value = tsc_step + tsc_value;\n+            unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+        };\n+\n+        APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+\n+        init_tsc_mode(&timer_irq);\n+\n+        timer_irq\n     } else {\n         info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+\n+        let mut timer_irq = IrqLine::alloc().unwrap();\n+        timer_irq.on_active(pit_callback);\n+\n+        init_periodic_mode_global(&timer_irq);\n+        init_periodic_mode(&timer_irq);\n+\n+        timer_irq",
+          "body": "Similarly, we should have something like this:\r\n```rust\r\n        let timer_irq = IrqLine::alloc().unwrap();\r\n        init_period_mode(&timer_irq);\r\n        timer_irq\r\n```\r\n\r\nNote that `init_apic_freq` needn't take `timer_irq` as an argument."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 124,
+          "diff_hunk": "@@ -85,56 +106,53 @@ fn init_periodic_mode() -> IrqLine {\n         apic.set_timer_init_count(0xFFFF_FFFF);\n     });\n \n-    static IS_FINISH: AtomicBool = AtomicBool::new(false);\n-    static INIT_COUNT: AtomicU64 = AtomicU64::new(0);\n-\n     x86_64::instructions::interrupts::enable();\n     while !IS_FINISH.load(Ordering::Acquire) {\n         x86_64::instructions::hlt();\n     }\n     x86_64::instructions::interrupts::disable();\n     drop(irq);\n+}\n \n-    // Init APIC Timer\n-    let timer_irq = IrqLine::alloc().unwrap();\n-\n+fn init_periodic_mode(timer_irq: &IrqLine) {\n     apic::with_borrow(|apic| {\n         apic.set_timer_init_count(INIT_COUNT.load(Ordering::Relaxed));\n         apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 17));\n         apic.set_timer_div_config(DivideConfig::Divide64);\n     });\n+}\n \n-    return timer_irq;\n-\n-    fn pit_callback(trap_frame: &TrapFrame) {\n-        static IN_TIME: AtomicU64 = AtomicU64::new(0);\n-        static APIC_FIRST_COUNT: AtomicU64 = AtomicU64::new(0);\n-        // Set a certain times of callbacks to calculate the frequency\n-        const CALLBACK_TIMES: u64 = TIMER_FREQ / 10;\n-\n-        if IN_TIME.load(Ordering::Relaxed) < CALLBACK_TIMES || IS_FINISH.load(Ordering::Acquire) {\n-            if IN_TIME.load(Ordering::Relaxed) == 0 {\n-                let remain_ticks = apic::with_borrow(|apic| apic.timer_current_count());\n-                APIC_FIRST_COUNT.store(0xFFFF_FFFF - remain_ticks, Ordering::Relaxed);\n-            }\n-            IN_TIME.fetch_add(1, Ordering::Relaxed);\n-            return;\n-        }\n+static IS_FINISH: AtomicBool = AtomicBool::new(false);\n+static INIT_COUNT: AtomicU64 = AtomicU64::new(0);\n+\n+fn pit_callback(trap_frame: &TrapFrame) {",
+          "body": "Please keep this method inside the `init_apic_freq` method. I don't see a valid reason to move it out."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/mod.rs",
+          "line": 41,
+          "diff_hunk": "@@ -33,15 +33,16 @@ pub const TIMER_FREQ: u64 = 1000;\n \n static TIMER_IRQ: Once<IrqLine> = Once::new();\n \n-pub(super) fn init() {\n-    /// In PIT mode, channel 0 is connected directly to IRQ0, which is\n-    /// the `IrqLine` with the `irq_num` 32 (0-31 `IrqLine`s are reserved).\n-    ///\n-    /// Ref: https://wiki.osdev.org/Programmable_Interval_Timer#Outputs.\n-    const PIT_MODE_TIMER_IRQ_NUM: u8 = 32;\n+/// In PIT mode, channel 0 is connected directly to IRQ0, which is\n+/// the `IrqLine` with the `irq_num` 32 (0-31 `IrqLine`s are reserved).\n+///\n+/// Ref: https://wiki.osdev.org/Programmable_Interval_Timer#Outputs.\n+const PIT_MODE_TIMER_IRQ_NUM: u8 = 32;",
+          "body": "I see no good reason to move it out of `init` either. Why change it?"
+        },
+        {
+          "path": "kernel/src/sched/mod.rs",
+          "line": 39,
+          "diff_hunk": "@@ -4,8 +4,39 @@ mod nice;\n mod sched_class;\n mod stats;\n \n+use core::sync::atomic::{AtomicBool, Ordering};\n+\n+use ostd::{cpu::PinCurrentCpu, cpu_local};\n+\n pub use self::{\n     nice::{AtomicNice, Nice},\n     sched_class::{init, SchedAttr, SchedPolicy},\n     stats::{loadavg, nr_queued_and_running},\n };\n+\n+cpu_local! {\n+    pub static IS_IDLE: AtomicBool = AtomicBool::new(false);\n+}\n+\n+/// The idle loop that should be called in an idle thread.\n+///\n+/// This function will halt the CPU until:\n+///  1. there is a thread to run, or\n+///  2. `cond` returns `true`.\n+pub(crate) fn idle_until(mut cond: impl FnMut() -> bool) {\n+    let cpu_id = {\n+        let preempt_guard = ostd::task::disable_preempt();\n+        preempt_guard.current_cpu()\n+    };\n+\n+    while !cond() {\n+        crate::thread::Thread::yield_now();\n+        // If the scheduler picks this thread again, it means that there is no\n+        // meaningful thread to run.\n+        IS_IDLE.get_on_cpu(cpu_id).store(true, Ordering::Relaxed);\n+\n+        ostd::cpu::sleep_for_interrupt();\n+\n+        IS_IDLE.get_on_cpu(cpu_id).store(false, Ordering::Relaxed);",
+          "body": "I think we should insert blank lines more reasonably:\r\n```rust\r\n        crate::thread::Thread::yield_now();\r\n\r\n        // If the scheduler picks this thread again, it means that there is no\r\n        // meaningful thread to run.\r\n        IS_IDLE.get_on_cpu(cpu_id).store(true, Ordering::Relaxed);\r\n        ostd::cpu::sleep_for_interrupt();\r\n        IS_IDLE.get_on_cpu(cpu_id).store(false, Ordering::Relaxed);\r\n```"
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 238,
+          "diff_hunk": "@@ -207,6 +211,15 @@ impl Scheduler for ClassScheduler {\n \n         thread.sched_attr().set_last_cpu(cpu);\n         rq.enqueue_entity((task, thread), Some(flags));\n+\n+        drop(rq);\n+\n+        let cur_cpu = preempt_guard.current_cpu();\n+        if cpu != cur_cpu && IS_IDLE.get_on_cpu(cur_cpu).load(Ordering::Relaxed) {\n+            // IPI it to wake it immediately.\n+            ostd::smp::inter_processor_call(&CpuSet::from(cur_cpu), || {});\n+        }",
+          "body": "This is currently a TODO in OSTD:\r\nhttps://github.com/asterinas/asterinas/blob/96d83e43b43dfff03e8dee16af805b16b0cf9340/ostd/src/task/scheduler/mod.rs#L195-L199\r\n\r\nIf we do it here, does that mean we don't want to do it in OSTD? If so, we may want to remove the TODO and perhaps adjust the function signature as well.\r\n\r\nOtherwise, we should just do it in OSTD, I suppose."
+        },
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -2,7 +2,7 @@\n \n //! Tasks are the unit of code execution.\n \n-pub(crate) mod atomic_mode;\n+pub mod atomic_mode;",
+          "body": "`pub(crate)` is still enough, right?"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/mod.rs",
+          "line": 59,
+          "diff_hunk": "@@ -51,6 +52,13 @@ pub(super) fn init() {\n     TIMER_IRQ.call_once(|| timer_irq);\n }\n \n+/// Enable timer interrupt on this AP.\n+pub(super) fn init_ap() {\n+    if kernel::apic::exists() {\n+        apic::init_ap(TIMER_IRQ.get().unwrap());",
+          "body": "I think we can just skip incrementing the jiffies if we're not on BSP. This should be very simple, just two or three lines, why not?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-05T14:05:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -2,7 +2,7 @@\n \n //! Tasks are the unit of code execution.\n \n-pub(crate) mod atomic_mode;\n+pub mod atomic_mode;",
+          "body": "If `pub(crate)` we cannot reference the documentation in the module, which is well-written. We can either remove the reference in `sleep_for_interrupt`'s documentation or make it public here."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-15T07:38:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 238,
+          "diff_hunk": "@@ -207,6 +211,15 @@ impl Scheduler for ClassScheduler {\n \n         thread.sched_attr().set_last_cpu(cpu);\n         rq.enqueue_entity((task, thread), Some(flags));\n+\n+        drop(rq);\n+\n+        let cur_cpu = preempt_guard.current_cpu();\n+        if cpu != cur_cpu && IS_IDLE.get_on_cpu(cur_cpu).load(Ordering::Relaxed) {\n+            // IPI it to wake it immediately.\n+            ostd::smp::inter_processor_call(&CpuSet::from(cur_cpu), || {});\n+        }",
+          "body": "From my perspective, OSTD thinks its necessary to IPI the target core when it should be preempted. The kernel thinks its necessary to IPI the target core when it has tasks to do but being idle (`hlt`ed).\r\n\r\nThese are two different reasons I suppose. Since OSTD don't know if a remote CPU is idle and the kernel don't know if a remote CPU needs preemption, we may send duplicated IPIs.\r\n\r\nTo address it, should we either let the kernel control preemption or let OSTD control `hlt`? I seems to me that these two are the only alternatives. Maybe I should try to let the kernel control all."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-15T08:32:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 238,
+          "diff_hunk": "@@ -207,6 +211,15 @@ impl Scheduler for ClassScheduler {\n \n         thread.sched_attr().set_last_cpu(cpu);\n         rq.enqueue_entity((task, thread), Some(flags));\n+\n+        drop(rq);\n+\n+        let cur_cpu = preempt_guard.current_cpu();\n+        if cpu != cur_cpu && IS_IDLE.get_on_cpu(cur_cpu).load(Ordering::Relaxed) {\n+            // IPI it to wake it immediately.\n+            ostd::smp::inter_processor_call(&CpuSet::from(cur_cpu), || {});\n+        }",
+          "body": "> Maybe I should try to let the kernel control all.\r\n\r\nI pushed it. See if you are satisfied. I think it makes the interface a bit clearer."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-17T06:00:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 5,
+          "diff_hunk": "@@ -2,7 +2,7 @@\n \n //! Tasks are the unit of code execution.\n \n-pub(crate) mod atomic_mode;\n+pub mod atomic_mode;",
+          "body": "OK. That sounds reasonable to me. The reason is just not obvious when I read the code."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-17T06:05:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 238,
+          "diff_hunk": "@@ -207,6 +211,15 @@ impl Scheduler for ClassScheduler {\n \n         thread.sched_attr().set_last_cpu(cpu);\n         rq.enqueue_entity((task, thread), Some(flags));\n+\n+        drop(rq);\n+\n+        let cur_cpu = preempt_guard.current_cpu();\n+        if cpu != cur_cpu && IS_IDLE.get_on_cpu(cur_cpu).load(Ordering::Relaxed) {\n+            // IPI it to wake it immediately.\n+            ostd::smp::inter_processor_call(&CpuSet::from(cur_cpu), || {});\n+        }",
+          "body": "> These are two different reasons I suppose.\r\n\r\nSorry, I don't understand this argument. From my point of view, this IPI is only necessary when a remote CPU needs to be preempted.\r\n\r\nAs for your claim:\r\n>> The kernel thinks its necessary to IPI the target core when it has tasks to do but being idle (hlted).\r\n\r\nAn idle task has the lowest priority, so any task will preempt it. This IPI is due to the same reason, not some other reason.\r\n\r\n> I think it makes the interface a bit clearer.\r\n\r\nWell, if you can find the second user of the exposed `set_need_preempt` method, I might agree. Currently, I don't think it's a good idea because there is still only one reason to set the `need_preempt` flag."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-17T07:11:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 238,
+          "diff_hunk": "@@ -207,6 +211,15 @@ impl Scheduler for ClassScheduler {\n \n         thread.sched_attr().set_last_cpu(cpu);\n         rq.enqueue_entity((task, thread), Some(flags));\n+\n+        drop(rq);\n+\n+        let cur_cpu = preempt_guard.current_cpu();\n+        if cpu != cur_cpu && IS_IDLE.get_on_cpu(cur_cpu).load(Ordering::Relaxed) {\n+            // IPI it to wake it immediately.\n+            ostd::smp::inter_processor_call(&CpuSet::from(cur_cpu), || {});\n+        }",
+          "body": "> An idle task has the lowest priority, so any task will preempt it. This IPI is due to the same reason, not some other reason.\r\n\r\nThis is inspiring. I found out that the current scheduler preempts whenever it queues a task, which is bad, so I added some priority comparisons there."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-17T15:32:34Z",
+      "body": "The changes look nice.\r\n\r\nThe last commit \"Halt the idle CPUs\" has changes similar to https://github.com/asterinas/asterinas/pull/1526, which makes a lot of sense to me. However, I know little about the CFS scheduler. cc @js2xxx in case I missed some CFS-specific details. Thanks.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 40,
+          "diff_hunk": "@@ -28,49 +20,79 @@ use crate::{\n     trap::{IrqLine, TrapFrame},\n };\n \n+pub(super) static IN_APIC_TSC_DEADLINE_MODE: AtomicBool = AtomicBool::new(false);\n+\n /// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     init_tsc_freq();\n+\n     if is_tsc_deadline_mode_supported() {\n         info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        IN_APIC_TSC_DEADLINE_MODE.store(true, Ordering::Relaxed);\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_tsc_mode(&timer_irq);\n+        timer_irq\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        info!(\n+            \"[Timer]: Enable APIC periodic mode with frequency {} Hz.\",\n+            TIMER_FREQ",
+          "body": "Remove `with frequency {} Hz` or append the same logs to the other branch."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 93,
+          "diff_hunk": "@@ -28,49 +20,79 @@ use crate::{\n     trap::{IrqLine, TrapFrame},\n };\n \n+pub(super) static IN_APIC_TSC_DEADLINE_MODE: AtomicBool = AtomicBool::new(false);\n+\n /// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     init_tsc_freq();\n+\n     if is_tsc_deadline_mode_supported() {\n         info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        IN_APIC_TSC_DEADLINE_MODE.store(true, Ordering::Relaxed);\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_tsc_mode(&timer_irq);\n+        timer_irq\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        info!(\n+            \"[Timer]: Enable APIC periodic mode with frequency {} Hz.\",\n+            TIMER_FREQ\n+        );\n+        calc_apic_freq_from_pit();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_periodic_mode(&timer_irq);\n+        timer_irq\n     }\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    if is_tsc_deadline_mode_supported() {\n+        init_tsc_mode(timer_irq);\n+    } else {\n+        init_periodic_mode(timer_irq);\n+    }\n+}\n \n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+fn init_tsc_mode(timer_irq: &IrqLine) {\n     // Enable tsc deadline mode\n     apic::with_borrow(|apic| {\n         apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 18));\n     });\n-    let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n \n-    let callback = move || unsafe {\n-        let tsc_value = _rdtsc();\n-        let next_tsc_value = tsc_step + tsc_value;\n-        wrmsr(IA32_TSC_DEADLINE, next_tsc_value);\n-    };\n+    apic_tsc_deadline_mode_callback();\n+}\n \n-    callback.call(());\n-    APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+pub(super) fn apic_tsc_deadline_mode_callback() {\n+    use x86::msr::{wrmsr, IA32_TSC_DEADLINE};\n \n-    timer_irq\n+    let tsc_value = unsafe { _rdtsc() };\n+    let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n+    let next_tsc_value = tsc_step + tsc_value;\n+    unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n }\n \n-fn init_periodic_mode() -> IrqLine {\n+fn init_periodic_mode(timer_irq: &IrqLine) {\n+    apic::with_borrow(|apic| {\n+        apic.set_timer_init_count(INIT_COUNT.load(Ordering::Relaxed));\n+        apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 17));\n+        apic.set_timer_div_config(DivideConfig::Divide64);\n+    });\n+}\n+\n+static INIT_COUNT: AtomicU64 = AtomicU64::new(0);",
+          "body": "The current code makes me feel like we need something like this:\r\n```rust\r\nenum State {\r\n    PeriodicMode {\r\n        tsc_interval: u32,\r\n    },\r\n    IntervalMode {\r\n        init_count: u32,\r\n    },\r\n}\r\n\r\nstatic state: Once<State> = Once::new();\r\n```\r\n\r\nThis can replace the magic global atomic values like `IN_APIC_TSC_DEADLINE_MODE` and `INIT_COUNT` and end up with better code clarity and structure.\r\n\r\n(`IS_FINISHED` may also become something like `state.is_completed()`.)"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/mod.rs",
+          "line": 57,
+          "diff_hunk": "@@ -33,35 +34,46 @@ pub const TIMER_FREQ: u64 = 1000;\n \n static TIMER_IRQ: Once<IrqLine> = Once::new();\n \n-pub(super) fn init() {\n-    /// In PIT mode, channel 0 is connected directly to IRQ0, which is\n-    /// the `IrqLine` with the `irq_num` 32 (0-31 `IrqLine`s are reserved).\n-    ///\n-    /// Ref: https://wiki.osdev.org/Programmable_Interval_Timer#Outputs.\n-    const PIT_MODE_TIMER_IRQ_NUM: u8 = 32;\n-\n+/// Initialize global timer resources and enable timer interrupt on BSP.\n+pub(super) fn init_bsp() {\n     let mut timer_irq = if kernel::apic::exists() {\n-        apic::init()\n+        apic::init_bsp()\n     } else {\n         pit::init(pit::OperatingMode::SquareWaveGenerator);\n+\n+        /// In PIT mode, channel 0 is connected directly to IRQ0, which is\n+        /// the `IrqLine` with the `irq_num` 32 (0-31 `IrqLine`s are reserved).\n+        ///\n+        /// Ref: https://wiki.osdev.org/Programmable_Interval_Timer#Outputs.\n+        const PIT_MODE_TIMER_IRQ_NUM: u8 = 32;\n+\n         IrqLine::alloc_specific(PIT_MODE_TIMER_IRQ_NUM).unwrap()\n     };\n \n     timer_irq.on_active(timer_callback);\n     TIMER_IRQ.call_once(|| timer_irq);\n }\n \n-fn timer_callback(_: &TrapFrame) {\n-    crate::timer::jiffies::ELAPSED.fetch_add(1, Ordering::SeqCst);\n+/// Enable timer interrupt on this AP.",
+          "body": "`Enable` -> `Enables`"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/mod.rs",
+          "line": 37,
+          "diff_hunk": "@@ -33,35 +34,46 @@ pub const TIMER_FREQ: u64 = 1000;\n \n static TIMER_IRQ: Once<IrqLine> = Once::new();\n \n-pub(super) fn init() {\n-    /// In PIT mode, channel 0 is connected directly to IRQ0, which is\n-    /// the `IrqLine` with the `irq_num` 32 (0-31 `IrqLine`s are reserved).\n-    ///\n-    /// Ref: https://wiki.osdev.org/Programmable_Interval_Timer#Outputs.\n-    const PIT_MODE_TIMER_IRQ_NUM: u8 = 32;\n-\n+/// Initialize global timer resources and enable timer interrupt on BSP.",
+          "body": "`Initialize` -> `Initializes`"
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 233,
+          "diff_hunk": "@@ -214,8 +217,27 @@ impl Scheduler for ClassScheduler {\n         }\n \n         thread.sched_attr().set_last_cpu(cpu);\n-        rq.enqueue_entity((task, thread), Some(flags));\n-        Some(cpu)\n+        rq.enqueue_entity((task, thread.clone()), Some(flags));\n+\n+        let should_preempt = || {\n+            let cur_cpu = preempt_guard.current_cpu();\n+            // Preempt if we are spawning a new task here.\n+            if cpu == cur_cpu && flags == EnqueueFlags::Spawn {\n+                return true;\n+            }\n+\n+            // Otherwise, preempt if the new task has a higher priority.\n+            let Some(rq_current_thread) = rq.current_thread() else {\n+                return true;\n+            };\n+            thread.sched_attr().policy() < rq_current_thread.sched_attr().policy()",
+          "body": "Use `rq.current_thread.is_none_or(|rq_current_thread| ...)`."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 222,
+          "diff_hunk": "@@ -214,8 +217,27 @@ impl Scheduler for ClassScheduler {\n         }\n \n         thread.sched_attr().set_last_cpu(cpu);\n-        rq.enqueue_entity((task, thread), Some(flags));\n-        Some(cpu)\n+        rq.enqueue_entity((task, thread.clone()), Some(flags));\n+\n+        let should_preempt = || {",
+          "body": "Why it's a closure? Shouldn't it just be a boolean value?"
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 220,
+          "diff_hunk": "@@ -214,8 +217,27 @@ impl Scheduler for ClassScheduler {\n         }\n \n         thread.sched_attr().set_last_cpu(cpu);\n-        rq.enqueue_entity((task, thread), Some(flags));\n-        Some(cpu)\n+        rq.enqueue_entity((task, thread.clone()), Some(flags));",
+          "body": "Could we compute `should_preempt` before this line to avoid the unnecessary `clone`?\r\n\r\n```rust\r\n        let should_preempt = { .. };\r\n\r\n        thread.sched_attr().set_last_cpu(cpu);\r\n        rq.enqueue_entity((task, thread), Some(flags));\r\n\r\n        if should_preempt { .. } else { .. }\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/mod.rs",
+          "line": 8,
+          "diff_hunk": "@@ -4,3 +4,15 @@\n \n pub mod context;\n pub mod local;\n+\n+/// Halt the CPU.",
+          "body": "`Halt` -> `Halts`"
+        },
+        {
+          "path": "ostd/src/arch/riscv/cpu/mod.rs",
+          "line": 8,
+          "diff_hunk": "@@ -4,3 +4,16 @@\n \n pub mod context;\n pub mod local;\n+\n+/// Halt the CPU.",
+          "body": "`Halt` -> `Halts`."
+        }
+      ]
+    },
+    {
+      "reviewer": "js2xxx",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-19T09:05:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 226,
+          "diff_hunk": "@@ -213,9 +216,26 @@ impl Scheduler for ClassScheduler {\n             return None;\n         }\n \n+        let should_preempt = {\n+            let cur_cpu = preempt_guard.current_cpu();\n+            // Preempt if we are spawning a new task here.\n+            let spawning = cpu == cur_cpu && flags == EnqueueFlags::Spawn;\n+\n+            // Otherwise, preempt if the new task has a higher priority.\n+            spawning\n+                || rq.current_thread().is_none_or(|rq_current_thread| {",
+          "body": "There's no need to create a standalone function just to pattern-match the thread part. You can do it here directly:\r\n\r\n```rust\r\nrq.current.as_ref().is_none_or(|((_, rq_current_thread), _)| \r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "js2xxx",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-19T09:08:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 234,
+          "diff_hunk": "@@ -213,9 +216,26 @@ impl Scheduler for ClassScheduler {\n             return None;\n         }\n \n+        let should_preempt = {\n+            let cur_cpu = preempt_guard.current_cpu();\n+            // Preempt if we are spawning a new task here.\n+            let spawning = cpu == cur_cpu && flags == EnqueueFlags::Spawn;\n+\n+            // Otherwise, preempt if the new task has a higher priority.\n+            spawning\n+                || rq.current_thread().is_none_or(|rq_current_thread| {\n+                    thread.sched_attr().policy() < rq_current_thread.sched_attr().policy()\n+                })\n+        };\n+\n         thread.sched_attr().set_last_cpu(cpu);\n         rq.enqueue_entity((task, thread), Some(flags));\n-        Some(cpu)\n+\n+        if should_preempt {",
+          "body": "`should_preempt.then_some(cpu)` should be cleaner."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-19T16:22:25Z",
+      "body": "Thanks for the refactoring! I still found the timer code could be better and have a question about the scheduler modification, but of course we should get closer to the final form.",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 222,
+          "diff_hunk": "@@ -213,9 +216,25 @@ impl Scheduler for ClassScheduler {\n             return None;\n         }\n \n+        let should_preempt = {\n+            let cur_cpu = preempt_guard.current_cpu();\n+            // Preempt if we are spawning a new task here.\n+            let spawning = cpu == cur_cpu && flags == EnqueueFlags::Spawn;",
+          "body": "I wonder why `cpu == cur_cpu` is needed? Is there any explanation? Is it Linux behavior or some other purpose?\r\n\r\nEDIT: After checking the OSTD code, I found that `enqueue` is _not_ called with preemption disabled. Instead, preemption is only disabled in `set_need_preempt`. This feels odd because the current CPU in `enqueue` may not be the current CPU in `set_need_preempt`."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "So you don't really fix the TODO in OSTD, or maybe I miss it?\r\nhttps://github.com/asterinas/asterinas/blob/96d83e43b43dfff03e8dee16af805b16b0cf9340/ostd/src/task/scheduler/mod.rs#L195-L199"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 94,
+          "diff_hunk": "@@ -1,76 +1,111 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-#![expect(unused_variables)]\n-\n-use alloc::sync::Arc;\n use core::{\n     arch::x86_64::_rdtsc,\n-    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+    sync::atomic::{AtomicU64, Ordering},\n };\n \n use log::info;\n-use spin::Once;\n-use x86::{\n-    cpuid::cpuid,\n-    msr::{wrmsr, IA32_TSC_DEADLINE},\n-};\n \n use super::TIMER_FREQ;\n use crate::{\n     arch::{\n-        kernel::tsc::init_tsc_freq,\n+        kernel::apic::{self, DivideConfig},\n         timer::pit::OperatingMode,\n-        x86::kernel::{\n-            apic::{self, DivideConfig},\n-            tsc::TSC_FREQ,\n-        },\n+        tsc_freq,\n     },\n     trap::{IrqLine, TrapFrame},\n };\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n-    init_tsc_freq();\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     if is_tsc_deadline_mode_supported() {\n-        info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        init_deadline_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_tsc_mode(&timer_irq);\n+        timer_irq\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        init_periodic_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_periodic_mode(&timer_irq);\n+        timer_irq\n     }\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n-\n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    match STATE.get() {\n+        Some(State::DeadlineMode { .. }) => {\n+            init_tsc_mode(timer_irq);\n+        }\n+        Some(State::PeriodicMode { .. }) => {\n+            init_periodic_mode(timer_irq);\n+        }\n+        None => {\n+            panic!(\"APIC timer state not initialized\");\n+        }\n+    }\n+}\n+\n+fn init_tsc_mode(timer_irq: &IrqLine) {\n     // Enable tsc deadline mode\n     apic::with_borrow(|apic| {\n         apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 18));\n     });\n-    let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n \n-    let callback = move || unsafe {\n-        let tsc_value = _rdtsc();\n-        let next_tsc_value = tsc_step + tsc_value;\n-        wrmsr(IA32_TSC_DEADLINE, next_tsc_value);\n+    apic_tsc_deadline_mode_callback();\n+}\n+\n+pub(super) fn apic_tsc_deadline_mode_callback() {\n+    use x86::msr::{wrmsr, IA32_TSC_DEADLINE};\n+\n+    let tsc_value = unsafe { _rdtsc() };\n+    let Some(State::DeadlineMode { init_count }) = STATE.get() else {\n+        panic!(\"APIC timer state not initialized as deadline mode\");\n     };\n+    let next_tsc_value = init_count + tsc_value;\n+    unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+}\n \n-    callback.call(());\n-    APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+fn init_periodic_mode(timer_irq: &IrqLine) {\n+    apic::with_borrow(|apic| {\n+        let Some(State::PeriodicMode { tsc_interval }) = STATE.get() else {\n+            panic!(\"APIC timer state not initialized as periodic mode\");\n+        };\n+        apic.set_timer_init_count(*tsc_interval);\n+        apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 17));\n+        apic.set_timer_div_config(DivideConfig::Divide64);\n+    });\n+}\n \n-    timer_irq\n+pub(super) static STATE: spin::Once<State> = spin::Once::new();\n+\n+pub(super) enum State {",
+          "body": "Just be aware that `Config` sounds more correct than `State`. Maybe we should rename it to `Config`."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 70,
+          "diff_hunk": "@@ -1,76 +1,111 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-#![expect(unused_variables)]\n-\n-use alloc::sync::Arc;\n use core::{\n     arch::x86_64::_rdtsc,\n-    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+    sync::atomic::{AtomicU64, Ordering},\n };\n \n use log::info;\n-use spin::Once;\n-use x86::{\n-    cpuid::cpuid,\n-    msr::{wrmsr, IA32_TSC_DEADLINE},\n-};\n \n use super::TIMER_FREQ;\n use crate::{\n     arch::{\n-        kernel::tsc::init_tsc_freq,\n+        kernel::apic::{self, DivideConfig},\n         timer::pit::OperatingMode,\n-        x86::kernel::{\n-            apic::{self, DivideConfig},\n-            tsc::TSC_FREQ,\n-        },\n+        tsc_freq,\n     },\n     trap::{IrqLine, TrapFrame},\n };\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n-    init_tsc_freq();\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     if is_tsc_deadline_mode_supported() {\n-        info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        init_deadline_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_tsc_mode(&timer_irq);\n+        timer_irq\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        init_periodic_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_periodic_mode(&timer_irq);\n+        timer_irq\n     }\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n-\n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    match STATE.get() {\n+        Some(State::DeadlineMode { .. }) => {\n+            init_tsc_mode(timer_irq);\n+        }\n+        Some(State::PeriodicMode { .. }) => {\n+            init_periodic_mode(timer_irq);\n+        }\n+        None => {\n+            panic!(\"APIC timer state not initialized\");\n+        }\n+    }\n+}\n+\n+fn init_tsc_mode(timer_irq: &IrqLine) {\n     // Enable tsc deadline mode\n     apic::with_borrow(|apic| {\n         apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 18));\n     });\n-    let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n \n-    let callback = move || unsafe {\n-        let tsc_value = _rdtsc();\n-        let next_tsc_value = tsc_step + tsc_value;\n-        wrmsr(IA32_TSC_DEADLINE, next_tsc_value);\n+    apic_tsc_deadline_mode_callback();\n+}\n+\n+pub(super) fn apic_tsc_deadline_mode_callback() {",
+          "body": "I think it is possible to rename this to a generic timer callback. If it's in `State::DeadlineMode` it will write the next TSC value, or if it's in `State::PeriodMode` it will do nothing.\r\n\r\nThis way we can hide the implementation details inside this module and remove some unnecessary `pub(super)`.\r\n\r\nFor example, we don't need to match `DeadlineMode` in `timer_callback`."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 96,
+          "diff_hunk": "@@ -1,76 +1,111 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-#![expect(unused_variables)]\n-\n-use alloc::sync::Arc;\n use core::{\n     arch::x86_64::_rdtsc,\n-    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+    sync::atomic::{AtomicU64, Ordering},\n };\n \n use log::info;\n-use spin::Once;\n-use x86::{\n-    cpuid::cpuid,\n-    msr::{wrmsr, IA32_TSC_DEADLINE},\n-};\n \n use super::TIMER_FREQ;\n use crate::{\n     arch::{\n-        kernel::tsc::init_tsc_freq,\n+        kernel::apic::{self, DivideConfig},\n         timer::pit::OperatingMode,\n-        x86::kernel::{\n-            apic::{self, DivideConfig},\n-            tsc::TSC_FREQ,\n-        },\n+        tsc_freq,\n     },\n     trap::{IrqLine, TrapFrame},\n };\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n-    init_tsc_freq();\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     if is_tsc_deadline_mode_supported() {\n-        info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        init_deadline_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_tsc_mode(&timer_irq);\n+        timer_irq\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        init_periodic_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_periodic_mode(&timer_irq);\n+        timer_irq\n     }\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n-\n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    match STATE.get() {\n+        Some(State::DeadlineMode { .. }) => {\n+            init_tsc_mode(timer_irq);\n+        }\n+        Some(State::PeriodicMode { .. }) => {\n+            init_periodic_mode(timer_irq);\n+        }\n+        None => {\n+            panic!(\"APIC timer state not initialized\");\n+        }\n+    }\n+}\n+\n+fn init_tsc_mode(timer_irq: &IrqLine) {\n     // Enable tsc deadline mode\n     apic::with_borrow(|apic| {\n         apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 18));\n     });\n-    let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n \n-    let callback = move || unsafe {\n-        let tsc_value = _rdtsc();\n-        let next_tsc_value = tsc_step + tsc_value;\n-        wrmsr(IA32_TSC_DEADLINE, next_tsc_value);\n+    apic_tsc_deadline_mode_callback();\n+}\n+\n+pub(super) fn apic_tsc_deadline_mode_callback() {\n+    use x86::msr::{wrmsr, IA32_TSC_DEADLINE};\n+\n+    let tsc_value = unsafe { _rdtsc() };\n+    let Some(State::DeadlineMode { init_count }) = STATE.get() else {\n+        panic!(\"APIC timer state not initialized as deadline mode\");\n     };\n+    let next_tsc_value = init_count + tsc_value;\n+    unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+}\n \n-    callback.call(());\n-    APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+fn init_periodic_mode(timer_irq: &IrqLine) {\n+    apic::with_borrow(|apic| {\n+        let Some(State::PeriodicMode { tsc_interval }) = STATE.get() else {\n+            panic!(\"APIC timer state not initialized as periodic mode\");\n+        };\n+        apic.set_timer_init_count(*tsc_interval);\n+        apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 17));\n+        apic.set_timer_div_config(DivideConfig::Divide64);\n+    });\n+}\n \n-    timer_irq\n+pub(super) static STATE: spin::Once<State> = spin::Once::new();\n+\n+pub(super) enum State {\n+    DeadlineMode { init_count: u64 },\n+    PeriodicMode { tsc_interval: u64 },",
+          "body": "I'm afraid that the names are wrong..\r\n```suggestion\r\n    DeadlineMode { tsc_interval: u64 },\r\n    PeriodicMode { init_count: u64 },\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 88,
+          "diff_hunk": "@@ -1,76 +1,111 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-#![expect(unused_variables)]\n-\n-use alloc::sync::Arc;\n use core::{\n     arch::x86_64::_rdtsc,\n-    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+    sync::atomic::{AtomicU64, Ordering},\n };\n \n use log::info;\n-use spin::Once;\n-use x86::{\n-    cpuid::cpuid,\n-    msr::{wrmsr, IA32_TSC_DEADLINE},\n-};\n \n use super::TIMER_FREQ;\n use crate::{\n     arch::{\n-        kernel::tsc::init_tsc_freq,\n+        kernel::apic::{self, DivideConfig},\n         timer::pit::OperatingMode,\n-        x86::kernel::{\n-            apic::{self, DivideConfig},\n-            tsc::TSC_FREQ,\n-        },\n+        tsc_freq,\n     },\n     trap::{IrqLine, TrapFrame},\n };\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n-    init_tsc_freq();\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     if is_tsc_deadline_mode_supported() {\n-        info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        init_deadline_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_tsc_mode(&timer_irq);\n+        timer_irq\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        init_periodic_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_periodic_mode(&timer_irq);\n+        timer_irq\n     }\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n-\n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    match STATE.get() {\n+        Some(State::DeadlineMode { .. }) => {\n+            init_tsc_mode(timer_irq);\n+        }\n+        Some(State::PeriodicMode { .. }) => {\n+            init_periodic_mode(timer_irq);\n+        }\n+        None => {\n+            panic!(\"APIC timer state not initialized\");\n+        }\n+    }\n+}\n+\n+fn init_tsc_mode(timer_irq: &IrqLine) {\n     // Enable tsc deadline mode\n     apic::with_borrow(|apic| {\n         apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 18));\n     });\n-    let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n \n-    let callback = move || unsafe {\n-        let tsc_value = _rdtsc();\n-        let next_tsc_value = tsc_step + tsc_value;\n-        wrmsr(IA32_TSC_DEADLINE, next_tsc_value);\n+    apic_tsc_deadline_mode_callback();\n+}\n+\n+pub(super) fn apic_tsc_deadline_mode_callback() {\n+    use x86::msr::{wrmsr, IA32_TSC_DEADLINE};\n+\n+    let tsc_value = unsafe { _rdtsc() };\n+    let Some(State::DeadlineMode { init_count }) = STATE.get() else {\n+        panic!(\"APIC timer state not initialized as deadline mode\");\n     };\n+    let next_tsc_value = init_count + tsc_value;\n+    unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+}\n \n-    callback.call(());\n-    APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+fn init_periodic_mode(timer_irq: &IrqLine) {\n+    apic::with_borrow(|apic| {\n+        let Some(State::PeriodicMode { tsc_interval }) = STATE.get() else {\n+            panic!(\"APIC timer state not initialized as periodic mode\");",
+          "body": "Preferably avoid these panics. `init_periodic_mode` is called in `init_ap`, which also matches `PeriodicMode`, so it should not match it again.\r\n\r\nI expect things can be written like this:\r\n```rust\r\npub(super) fn init_bsp() -> IrqLine {\r\n    if is_tsc_deadline_mode_supported() {\r\n        init_deadline_mode_config();\r\n    } else {\r\n        init_periodic_mode_config();\r\n    }\r\n\r\n    let timer_irq = IrqLine::alloc().unwrap();\r\n    init_timer(&timer_irq);\r\n    timer_irq\r\n}\r\n\r\npub(super) fn init_ap(timer_irq: &IrqLine) {\r\n    init_timer(&timer_irq);\r\n}\r\n\r\nfn init_timer() {\r\n    match CONFIG.get().expect(\"ACPI timer config is not initialized\") {\r\n        State::DeadlineMode { .. } => {\r\n            init_tsc_mode(timer_irq);\r\n        }\r\n        State::PeriodicMode { init_count } => {\r\n            init_periodic_mode(timer_irq, init_count);\r\n        }\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 48,
+          "diff_hunk": "@@ -1,76 +1,111 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-#![expect(unused_variables)]\n-\n-use alloc::sync::Arc;\n use core::{\n     arch::x86_64::_rdtsc,\n-    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+    sync::atomic::{AtomicU64, Ordering},\n };\n \n use log::info;\n-use spin::Once;\n-use x86::{\n-    cpuid::cpuid,\n-    msr::{wrmsr, IA32_TSC_DEADLINE},\n-};\n \n use super::TIMER_FREQ;\n use crate::{\n     arch::{\n-        kernel::tsc::init_tsc_freq,\n+        kernel::apic::{self, DivideConfig},\n         timer::pit::OperatingMode,\n-        x86::kernel::{\n-            apic::{self, DivideConfig},\n-            tsc::TSC_FREQ,\n-        },\n+        tsc_freq,\n     },\n     trap::{IrqLine, TrapFrame},\n };\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n-    init_tsc_freq();\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     if is_tsc_deadline_mode_supported() {\n-        info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        init_deadline_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_tsc_mode(&timer_irq);\n+        timer_irq\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        init_periodic_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_periodic_mode(&timer_irq);\n+        timer_irq\n     }\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n-\n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    match STATE.get() {",
+          "body": "`.expect(\"ACPI timer config is not initialized\")` looks better."
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 61,
+          "diff_hunk": "@@ -1,76 +1,111 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-#![expect(unused_variables)]\n-\n-use alloc::sync::Arc;\n use core::{\n     arch::x86_64::_rdtsc,\n-    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+    sync::atomic::{AtomicU64, Ordering},\n };\n \n use log::info;\n-use spin::Once;\n-use x86::{\n-    cpuid::cpuid,\n-    msr::{wrmsr, IA32_TSC_DEADLINE},\n-};\n \n use super::TIMER_FREQ;\n use crate::{\n     arch::{\n-        kernel::tsc::init_tsc_freq,\n+        kernel::apic::{self, DivideConfig},\n         timer::pit::OperatingMode,\n-        x86::kernel::{\n-            apic::{self, DivideConfig},\n-            tsc::TSC_FREQ,\n-        },\n+        tsc_freq,\n     },\n     trap::{IrqLine, TrapFrame},\n };\n \n /// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n-    init_tsc_freq();\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     if is_tsc_deadline_mode_supported() {\n-        info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        init_deadline_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_tsc_mode(&timer_irq);\n+        timer_irq\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        init_periodic_mode_state();\n+\n+        let timer_irq = IrqLine::alloc().unwrap();\n+        init_periodic_mode(&timer_irq);\n+        timer_irq\n     }\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n-\n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    match STATE.get() {\n+        Some(State::DeadlineMode { .. }) => {\n+            init_tsc_mode(timer_irq);\n+        }\n+        Some(State::PeriodicMode { .. }) => {\n+            init_periodic_mode(timer_irq);\n+        }\n+        None => {\n+            panic!(\"APIC timer state not initialized\");\n+        }\n+    }\n+}\n+\n+fn init_tsc_mode(timer_irq: &IrqLine) {",
+          "body": "Rename this to `init_deadline_mode` for consistency. It seems that TSC mode only appears as this method name."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-19T16:49:11Z",
+      "body": "This PR should also fix #1700. This can be added to the PR description.",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/cpu/mod.rs",
+          "line": 17,
+          "diff_hunk": "@@ -1,230 +1,19 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-//! CPU\n+//! CPU context & state control and CPU local memory.\n \n+pub mod context;\n pub mod local;\n \n-use core::fmt::Debug;\n-\n-use riscv::register::scause::{Exception, Trap};\n-\n-pub use super::trap::GeneralRegs as RawGeneralRegs;\n-use super::trap::{TrapFrame, UserContext as RawUserContext};\n-use crate::user::{ReturnReason, UserContextApi, UserContextApiInternal};\n-\n-/// Cpu context, including both general-purpose registers and FPU state.\n-#[derive(Clone, Copy, Debug)]\n-#[repr(C)]\n-pub struct UserContext {\n-    user_context: RawUserContext,\n-    trap: Trap,\n-    fpu_state: (), // TODO\n-    cpu_exception_info: CpuExceptionInfo,\n-}\n-\n-/// CPU exception information.\n-#[derive(Clone, Copy, Debug)]\n-#[repr(C)]\n-pub struct CpuExceptionInfo {\n-    /// The type of the exception.\n-    pub code: Exception,\n-    /// The error code associated with the exception.\n-    pub page_fault_addr: usize,\n-    pub error_code: usize, // TODO\n+/// Halts the CPU.\n+///\n+/// This function halts the CPU until the next interrupt is received. By\n+/// halting, the CPU might consume less power. Internally it is implemented\n+/// using the `wfi` instruction.\n+///\n+/// Since the function sleeps the CPU, it should not be used within an atomic\n+/// mode ([`crate::task::atomic_mode`]).\n+pub fn sleep_for_interrupt() {",
+          "body": "Add `#[track_caller]` to make the atomic mode break panic report to the caller of the `sleep_for_interrupt` method. Same for the `x86_64` case."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-20T02:13:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "I reverted a commit that contains it and I forgot to take it back..."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-20T03:01:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 222,
+          "diff_hunk": "@@ -213,9 +216,25 @@ impl Scheduler for ClassScheduler {\n             return None;\n         }\n \n+        let should_preempt = {\n+            let cur_cpu = preempt_guard.current_cpu();\n+            // Preempt if we are spawning a new task here.\n+            let spawning = cpu == cur_cpu && flags == EnqueueFlags::Spawn;",
+          "body": "My reason was to implement the `Task::run` semantic, which is implemented by `enqueue`ing a task with `EnqueueFlags::Spawn`. And `Task::run` suggests the scheduler to run the task immediately. So if it is scheduled to the spawner's core it should preempt anyway.\r\n\r\nIf it is scheduled to another core, I guess we should still respect the policy."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-21T02:26:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 222,
+          "diff_hunk": "@@ -213,9 +216,25 @@ impl Scheduler for ClassScheduler {\n             return None;\n         }\n \n+        let should_preempt = {\n+            let cur_cpu = preempt_guard.current_cpu();\n+            // Preempt if we are spawning a new task here.\n+            let spawning = cpu == cur_cpu && flags == EnqueueFlags::Spawn;",
+          "body": "> implement the Task::run semantic\r\n\r\nThis is a thing that we can change. We should say the semantic depends on the scheduler implementation, which is perfectly fine.\r\n\r\n>  respect the policy\r\n\r\nIf we don't want to change the policy, I think the best way to implement it is to expose `get_cpu_unchecked` as a safe `get_cpu_racy` function and call it here. This is because there is a race condition, but it has no serious consequences, it does not affect correctness or soundness.\r\n\r\nAlternatively, you can just call `rq.guard().current_cpu()` to avoid disabling preemption manually."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-21T03:12:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 222,
+          "diff_hunk": "@@ -213,9 +216,25 @@ impl Scheduler for ClassScheduler {\n             return None;\n         }\n \n+        let should_preempt = {\n+            let cur_cpu = preempt_guard.current_cpu();\n+            // Preempt if we are spawning a new task here.\n+            let spawning = cpu == cur_cpu && flags == EnqueueFlags::Spawn;",
+          "body": "Just decided not to preempt when spawning. This should work. Other implications could be pondered upon later."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-21T03:21:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 85,
+          "diff_hunk": "@@ -1,76 +1,115 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-#![expect(unused_variables)]\n-\n-use alloc::sync::Arc;\n use core::{\n     arch::x86_64::_rdtsc,\n-    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+    sync::atomic::{AtomicU64, Ordering},\n };\n \n use log::info;\n-use spin::Once;\n-use x86::{\n-    cpuid::cpuid,\n-    msr::{wrmsr, IA32_TSC_DEADLINE},\n-};\n \n use super::TIMER_FREQ;\n use crate::{\n     arch::{\n-        kernel::tsc::init_tsc_freq,\n+        kernel::apic::{self, DivideConfig},\n         timer::pit::OperatingMode,\n-        x86::kernel::{\n-            apic::{self, DivideConfig},\n-            tsc::TSC_FREQ,\n-        },\n+        tsc_freq,\n     },\n     trap::{IrqLine, TrapFrame},\n };\n \n-/// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n-    init_tsc_freq();\n+/// Initializes APIC with TSC-deadline mode or periodic mode.\n+///\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     if is_tsc_deadline_mode_supported() {\n-        info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        init_deadline_mode_config();\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        init_periodic_mode_config();\n     }\n+\n+    let timer_irq = IrqLine::alloc().unwrap();\n+    init_timer(&timer_irq);\n+    timer_irq\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n+/// Initializes APIC timer on AP.\n+///\n+/// The caller should provide the [`IrqLine`] for the system timer.\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    init_timer(timer_irq);\n+}\n+\n+/// A callback that needs to be called on timer interrupt.\n+pub(super) fn timer_callback() {\n+    use x86::msr::{wrmsr, IA32_TSC_DEADLINE};\n+\n+    match CONFIG.get().expect(\"ACPI timer config is not initialized\") {\n+        Config::DeadlineMode { tsc_interval } => {\n+            let tsc_value = unsafe { _rdtsc() };\n+            let next_tsc_value = tsc_interval + tsc_value;\n+            unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+        }\n+        Config::PeriodicMode { .. } => {}\n+    }\n+}\n \n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+fn init_timer(timer_irq: &IrqLine) {\n+    match CONFIG.get().expect(\"ACPI timer config is not initialized\") {\n+        Config::DeadlineMode { .. } => {\n+            init_deadline_mode(timer_irq);\n+        }\n+        Config::PeriodicMode { .. } => {\n+            init_periodic_mode(timer_irq);\n+        }\n+    }\n+}\n+\n+fn init_deadline_mode(timer_irq: &IrqLine) {\n     // Enable tsc deadline mode\n     apic::with_borrow(|apic| {\n         apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 18));\n     });\n-    let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n \n-    let callback = move || unsafe {\n-        let tsc_value = _rdtsc();\n-        let next_tsc_value = tsc_step + tsc_value;\n-        wrmsr(IA32_TSC_DEADLINE, next_tsc_value);\n-    };\n+    timer_callback();\n+}\n \n-    callback.call(());\n-    APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+fn init_periodic_mode(timer_irq: &IrqLine) {",
+          "body": "Let the caller pass `init_count` so we don't have to check the config and panic if it's unexpected?\r\n```rust\r\n        let Some(Config::PeriodicMode { init_count }) = CONFIG.get() else {\r\n            panic!(\"APIC timer state not initialized as periodic mode\");\r\n       }\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/timer/apic.rs",
+          "line": 104,
+          "diff_hunk": "@@ -1,76 +1,115 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-#![expect(unused_variables)]\n-\n-use alloc::sync::Arc;\n use core::{\n     arch::x86_64::_rdtsc,\n-    sync::atomic::{AtomicBool, AtomicU64, Ordering},\n+    sync::atomic::{AtomicU64, Ordering},\n };\n \n use log::info;\n-use spin::Once;\n-use x86::{\n-    cpuid::cpuid,\n-    msr::{wrmsr, IA32_TSC_DEADLINE},\n-};\n \n use super::TIMER_FREQ;\n use crate::{\n     arch::{\n-        kernel::tsc::init_tsc_freq,\n+        kernel::apic::{self, DivideConfig},\n         timer::pit::OperatingMode,\n-        x86::kernel::{\n-            apic::{self, DivideConfig},\n-            tsc::TSC_FREQ,\n-        },\n+        tsc_freq,\n     },\n     trap::{IrqLine, TrapFrame},\n };\n \n-/// Initializes APIC with tsc deadline mode or periodic mode.\n-/// Return the corresponding [`IrqLine`] for the System Timer.\n-pub(super) fn init() -> IrqLine {\n-    init_tsc_freq();\n+/// Initializes APIC with TSC-deadline mode or periodic mode.\n+///\n+/// Return the corresponding [`IrqLine`] for the system timer.\n+pub(super) fn init_bsp() -> IrqLine {\n     if is_tsc_deadline_mode_supported() {\n-        info!(\"[Timer]: Enable APIC TSC deadline mode.\");\n-        init_tsc_mode()\n+        init_deadline_mode_config();\n     } else {\n-        info!(\"[Timer]: Enable APIC periodic mode.\");\n-        init_periodic_mode()\n+        init_periodic_mode_config();\n     }\n+\n+    let timer_irq = IrqLine::alloc().unwrap();\n+    init_timer(&timer_irq);\n+    timer_irq\n }\n \n-pub(super) static APIC_TIMER_CALLBACK: Once<Arc<dyn Fn() + Sync + Send>> = Once::new();\n+/// Initializes APIC timer on AP.\n+///\n+/// The caller should provide the [`IrqLine`] for the system timer.\n+pub(super) fn init_ap(timer_irq: &IrqLine) {\n+    init_timer(timer_irq);\n+}\n+\n+/// A callback that needs to be called on timer interrupt.\n+pub(super) fn timer_callback() {\n+    use x86::msr::{wrmsr, IA32_TSC_DEADLINE};\n+\n+    match CONFIG.get().expect(\"ACPI timer config is not initialized\") {\n+        Config::DeadlineMode { tsc_interval } => {\n+            let tsc_value = unsafe { _rdtsc() };\n+            let next_tsc_value = tsc_interval + tsc_value;\n+            unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };\n+        }\n+        Config::PeriodicMode { .. } => {}\n+    }\n+}\n \n /// Determines if the current system supports tsc_deadline mode APIC timer\n fn is_tsc_deadline_mode_supported() -> bool {\n+    use x86::cpuid::cpuid;\n+\n     const TSC_DEADLINE_MODE_SUPPORT: u32 = 1 << 24;\n     let cpuid = cpuid!(1);\n     (cpuid.ecx & TSC_DEADLINE_MODE_SUPPORT) > 0\n }\n \n-fn init_tsc_mode() -> IrqLine {\n-    let timer_irq = IrqLine::alloc().unwrap();\n+fn init_timer(timer_irq: &IrqLine) {\n+    match CONFIG.get().expect(\"ACPI timer config is not initialized\") {\n+        Config::DeadlineMode { .. } => {\n+            init_deadline_mode(timer_irq);\n+        }\n+        Config::PeriodicMode { .. } => {\n+            init_periodic_mode(timer_irq);\n+        }\n+    }\n+}\n+\n+fn init_deadline_mode(timer_irq: &IrqLine) {\n     // Enable tsc deadline mode\n     apic::with_borrow(|apic| {\n         apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 18));\n     });\n-    let tsc_step = TSC_FREQ.load(Ordering::Relaxed) / TIMER_FREQ;\n \n-    let callback = move || unsafe {\n-        let tsc_value = _rdtsc();\n-        let next_tsc_value = tsc_step + tsc_value;\n-        wrmsr(IA32_TSC_DEADLINE, next_tsc_value);\n-    };\n+    timer_callback();\n+}\n \n-    callback.call(());\n-    APIC_TIMER_CALLBACK.call_once(|| Arc::new(callback));\n+fn init_periodic_mode(timer_irq: &IrqLine) {\n+    apic::with_borrow(|apic| {\n+        let Some(Config::PeriodicMode { init_count }) = CONFIG.get() else {\n+            panic!(\"APIC timer state not initialized as periodic mode\");\n+        };\n+        apic.set_timer_init_count(*init_count);\n+        apic.set_lvt_timer(timer_irq.num() as u64 | (1 << 17));\n+        apic.set_timer_div_config(DivideConfig::Divide64);\n+    });\n+}\n \n-    timer_irq\n+static CONFIG: spin::Once<Config> = spin::Once::new();\n+\n+enum Config {\n+    DeadlineMode { tsc_interval: u64 },\n+    PeriodicMode { init_count: u64 },\n }\n \n-fn init_periodic_mode() -> IrqLine {\n+fn init_deadline_mode_config() {\n+    info!(\"[Timer]: Enable APIC TSC deadline mode.\");",
+          "body": "```suggestion\r\n    info!(\"[Timer]: Enable APIC TSC deadline mode\");\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-21T03:23:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 222,
+          "diff_hunk": "@@ -213,9 +216,25 @@ impl Scheduler for ClassScheduler {\n             return None;\n         }\n \n+        let should_preempt = {\n+            let cur_cpu = preempt_guard.current_cpu();\n+            // Preempt if we are spawning a new task here.\n+            let spawning = cpu == cur_cpu && flags == EnqueueFlags::Spawn;",
+          "body": "This is actually synchronized with the scheduler in the OSTD (changes in https://github.com/asterinas/asterinas/pull/1526).."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-21T03:31:13Z",
+      "body": "I'm OK with this PR except for the above nits.\r\n\r\nPlease test the periodic mode again and see if it works as expected. The timer code has been refactored, and we should make sure the refactor doesn't break the code.\r\n\r\nThanks for your efforts!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-21T07:58:50Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-21T07:59:12Z",
+      "body": "",
+      "comments": []
+    }
+  ]
+}

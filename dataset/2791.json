@@ -1,0 +1,282 @@
+{
+  "number": 2791,
+  "title": "Fix OOM in `getdents(64)` by user space writer",
+  "url": "https://github.com/asterinas/asterinas/pull/2791",
+  "author": "Marsman1996",
+  "state": "MERGED",
+  "created_at": "2025-12-24T02:44:29Z",
+  "merged_at": "2025-12-26T06:08:17Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-24T02:48:50Z",
+      "body": "## Pull request overview\n\nThis PR fixes an out-of-memory (OOM) issue in the `getdents` and `getdents64` syscalls that occurred when user space passed a very large buffer length. The fix replaces kernel-space buffer allocation with direct writing to user space using `VmWriter`, preventing potential OOM panics from capacity overflow.\n\n**Key Changes:**\n- Removed kernel-space buffer allocation (`vec![0u8; buf_len]`) that could cause OOM with large `buf_len` values\n- Implemented direct writing to user space using `VmWriter` and `VmReader` APIs\n- Fixed a bug where `Dirent` (non-64-bit version) incorrectly used `size_of::<Dirent64Inner>()` instead of `size_of::<DirentInner>()`\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 113,
+          "diff_hunk": "@@ -102,12 +100,26 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n             return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n         }\n-        dirent_serializer.serialize(&mut self.buffer[self.read_len..])?;\n-        self.read_len += dirent_serializer.len();\n+\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];\n+        if len > buffer.len() {\n+            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");",
+          "body": "This error message is identical to the one above but represents a different failure condition - the local stack buffer being too small for the directory entry. Consider using a more specific error message like \"directory entry exceeds maximum supported size\" to help with debugging and to distinguish it from the user buffer check above.\n```suggestion\n            return_errno_with_message!(Errno::EINVAL, \"directory entry exceeds maximum supported size\");\n```"
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 120,
+          "diff_hunk": "@@ -102,12 +100,26 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n             return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n         }\n-        dirent_serializer.serialize(&mut self.buffer[self.read_len..])?;\n-        self.read_len += dirent_serializer.len();\n+\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];\n+        if len > buffer.len() {\n+            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        }\n+        dirent_serializer.serialize(&mut buffer[..len])?;\n+\n+        let mut reader = VmReader::from(&buffer[..len]);\n+        self.writer\n+            .write_fallible(&mut reader)\n+            .map_err(|_| Errno::EFAULT)?;",
+          "body": "The error information from write_fallible is being discarded here. The Result contains both an Error enum and the number of bytes written, but only Errno::EFAULT is returned. Consider preserving the original error details or at least including them in the error message for better debugging. For example, you could match on the error type or include the partial write count in the error context.\n```suggestion\n        match self.writer.write_fallible(&mut reader) {\n            Ok(_) => {}\n            Err((err, written)) => {\n                return_errno_with_message!(\n                    Errno::EFAULT,\n                    \"write_fallible failed in DirentBufferReader: err={:?}, bytes_written={}\",\n                    err,\n                    written\n                );\n            }\n        }\n```"
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 108,
+          "diff_hunk": "@@ -102,12 +100,26 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n             return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");",
+          "body": "The error message \"buffer is too small\" is ambiguous here. This check is verifying that the user-provided buffer has enough space for the next directory entry. Consider using a more specific error message like \"user buffer has insufficient space for directory entry\" to distinguish it from the local buffer check below.\n```suggestion\n            return_errno_with_message!(\n                Errno::EINVAL,\n                \"user buffer has insufficient space for directory entry\"\n            );\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-24T06:19:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 120,
+          "diff_hunk": "@@ -102,12 +100,26 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n             return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n         }\n-        dirent_serializer.serialize(&mut self.buffer[self.read_len..])?;\n-        self.read_len += dirent_serializer.len();\n+\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];\n+        if len > buffer.len() {\n+            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        }\n+        dirent_serializer.serialize(&mut buffer[..len])?;\n+\n+        let mut reader = VmReader::from(&buffer[..len]);\n+        self.writer\n+            .write_fallible(&mut reader)\n+            .map_err(|_| Errno::EFAULT)?;",
+          "body": "`return_errno_with_message ` cannot format output, maybe I shall return the `err` directly?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T03:36:32Z",
+      "body": "Thanks for your contribution! Just a few minor comments.\r\n\r\nCould you also squash the three commits into one? These changes should be treated as a single task.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 102,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;",
+          "body": "Could we use the `NAME_MAX` constant from fs/utils/mod.rs directly? If you're concerned about a potential null terminator, we could define `MAX_BUFFER_SIZE` as `NAME_MAX + 1`."
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 109,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"user buffer has insufficient space for directory entry\"\n+            );\n+        }\n+\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];\n+        if len > buffer.len() {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"directory entry exceeds maximum supported size\"\n+            );",
+          "body": "Move the validation logic from lines 113–118 to before line 112. This ensures we don't allocate the buffer if the check fails.\r\n\r\n```rust\r\nif len > MAX_BUFFER_LEN {\r\n    // ......\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 112,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"user buffer has insufficient space for directory entry\"\n+            );\n+        }\n+\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];",
+          "body": "The buffer's length should be `len` instead of `MAX_BUFFER_LEN`? "
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 120,
+          "diff_hunk": "@@ -102,12 +100,26 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n             return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n         }\n-        dirent_serializer.serialize(&mut self.buffer[self.read_len..])?;\n-        self.read_len += dirent_serializer.len();\n+\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];\n+        if len > buffer.len() {\n+            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        }\n+        dirent_serializer.serialize(&mut buffer[..len])?;\n+\n+        let mut reader = VmReader::from(&buffer[..len]);\n+        self.writer\n+            .write_fallible(&mut reader)\n+            .map_err(|_| Errno::EFAULT)?;",
+          "body": "The current `map_err` logic is fine as is."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T04:53:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 102,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;",
+          "body": "`NAME_MAX + 1` is not enough for the buffer, see `serialize` in `DirentSerializer for Dirent64`, it holds not only the file name, but also the struct."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T04:54:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 112,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"user buffer has insufficient space for directory entry\"\n+            );\n+        }\n+\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];",
+          "body": "Only const value is allowed here."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T05:09:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 109,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"user buffer has insufficient space for directory entry\"\n+            );\n+        }\n+\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];\n+        if len > buffer.len() {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"directory entry exceeds maximum supported size\"\n+            );",
+          "body": "fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T05:10:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 102,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;",
+          "body": "How about `NAME_MAX + 1 + size_of::<Dirent64>()` 🤔"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T06:29:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 102,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;",
+          "body": "Emmm, so `dirent_serializer.len()` cannot exceed `NAME_MAX + 1 + size_of::<Dirent64>()`? If so, I guess the code can be simplified. We don't need to compare `len` vs `MAX_BUFFER_LEN`. \r\n\r\n```rust\r\nfn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\r\n        let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\r\n        let len = dirent_serializer.len();\r\n        if self.writer.avail() < len {\r\n            return_errno_with_message!(\r\n                Errno::EINVAL,\r\n                \"user buffer has insufficient space for directory entry\"\r\n            );\r\n        }\r\n\r\n        // The allocation must be bounded.\r\n        debug_assert!(len <= NAME_MAX + 1 + size_of::<Dirent64>());\r\n        let mut buffer = vec![0u8; len];\r\n        dirent_serializer.serialize(&mut buffer)?;\r\n        // .......\r\n}\r\n```\r\n\r\nBut you may want to deal with the problem mentioned in https://github.com/asterinas/asterinas/pull/2791#issuecomment-3690978705 at first. It may affect your design choice."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T06:34:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 124,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"user buffer has insufficient space for directory entry\"\n+            );\n+        }\n+\n+        if len > MAX_BUFFER_SIZE {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"directory entry exceeds maximum supported size\"\n+            );\n         }\n-        dirent_serializer.serialize(&mut self.buffer[self.read_len..])?;\n-        self.read_len += dirent_serializer.len();\n+        let mut buffer = [0u8; MAX_BUFFER_SIZE];\n+        dirent_serializer.serialize(&mut buffer[..len])?;\n+\n+        let mut reader = VmReader::from(&buffer[..len]);\n+        self.writer\n+            .write_fallible(&mut reader)\n+            .map_err(|_| Errno::EFAULT)?;",
+          "body": "```suggestion\n            .write_fallible(&mut reader)?;\n```"
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 115,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"user buffer has insufficient space for directory entry\"\n+            );\n+        }\n+\n+        if len > MAX_BUFFER_SIZE {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"directory entry exceeds maximum supported size\"",
+          "body": "This is a kernel problem?\n\nInstead of doing this, I think we should fix the `serialize` method to accept `VmWriter`. Why can't we do that?\n\nAdditionally, it appears that this file was written in the early stages of our project. I suggest the following cleanup:\n - Remove the `align_up` method in favor of the `AlignUp` trait.\nhttps://github.com/asterinas/asterinas/blob/8fbf34f8ae24e5f8715fcc939f99ad62fb253d23/kernel/src/syscall/getdents64.rs#L282C4-L284\n - Use the `Pod` trait whenever possible instead of doing the following.\nhttps://github.com/asterinas/asterinas/blob/8fbf34f8ae24e5f8715fcc939f99ad62fb253d23/kernel/src/syscall/getdents64.rs#L235-L239"
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 108,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"user buffer has insufficient space for directory entry\"",
+          "body": "```suggestion\n                \"the buffer is too small for the directory entry\"\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T07:33:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 115,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"user buffer has insufficient space for directory entry\"\n+            );\n+        }\n+\n+        if len > MAX_BUFFER_SIZE {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"directory entry exceeds maximum supported size\"",
+          "body": "Updated"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T07:34:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 102,
+          "diff_hunk": "@@ -102,12 +98,32 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n \n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n+        /// The maximum bytes in a file name is 255 in fs/utils/mod.rs\n+        const MAX_BUFFER_SIZE: usize = 512;",
+          "body": "With `VmWriter`, no more `MAX_BUFFER_LEN ` here"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T08:57:45Z",
+      "body": "@cchanging I think the spin lock mentioned in https://github.com/asterinas/asterinas/pull/2791#issuecomment-3690978705 has caused too many problems for us.... Should we change it to a mutex? Would that cause problems? Are you aware of any similar problems in other FS implementations?\n\n---\n\nI also expect this PR to contain implementation details about Linux that justify the change, since it affects how the FS code is written. I've had a quick look and I think it's the right approach:\nhttps://elixir.bootlin.com/linux/v6.18.2/source/fs/readdir.c#L108\nhttps://elixir.bootlin.com/linux/v6.18.2/source/fs/readdir.c#L181",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 219,
+          "diff_hunk": "@@ -223,26 +205,18 @@ impl DirentSerializer for Dirent64 {\n         self.inner.d_reclen as usize\n     }\n \n-    fn serialize(&self, buf: &mut [u8]) -> Result<()> {\n-        if self.len() > buf.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n-        }\n-\n-        let d_ino = self.inner.d_ino;\n-        let d_off = self.inner.d_off;\n-        let d_reclen = self.inner.d_reclen;\n-        let d_type = self.inner.d_type;\n-        let items: [&[u8]; 5] = [\n-            d_ino.as_bytes(),\n-            d_off.as_bytes(),\n-            d_reclen.as_bytes(),\n-            d_type.as_bytes(),\n-            self.name.as_c_str().to_bytes_with_nul(),\n-        ];\n-        let mut offset = 0;\n-        for item in items {\n-            buf[offset..offset + item.len()].copy_from_slice(item);\n-            offset += item.len();\n+    fn serialize(&self, writer: &mut VmWriter) -> Result<()> {\n+        writer.write_val(&self.inner)?;\n+\n+        let name_bytes = self.name.as_c_str().to_bytes_with_nul();\n+        let mut reader = VmReader::from(name_bytes);\n+        writer.write_fallible(&mut reader)?;\n+        let written_len = size_of::<Dirent64Inner>() + name_bytes.len();\n+        let padding_len = self.len() - written_len;\n+        if padding_len > 0 {\n+            let zeros = [0u8; 8];\n+            let mut reader = VmReader::from(&zeros[..padding_len]);\n+            writer.write_fallible(&mut reader)?;",
+          "body": "Use `write.fill_zeros(padding_len)`?"
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 212,
+          "diff_hunk": "@@ -223,26 +205,18 @@ impl DirentSerializer for Dirent64 {\n         self.inner.d_reclen as usize\n     }\n \n-    fn serialize(&self, buf: &mut [u8]) -> Result<()> {\n-        if self.len() > buf.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n-        }\n-\n-        let d_ino = self.inner.d_ino;\n-        let d_off = self.inner.d_off;\n-        let d_reclen = self.inner.d_reclen;\n-        let d_type = self.inner.d_type;\n-        let items: [&[u8]; 5] = [\n-            d_ino.as_bytes(),\n-            d_off.as_bytes(),\n-            d_reclen.as_bytes(),\n-            d_type.as_bytes(),\n-            self.name.as_c_str().to_bytes_with_nul(),\n-        ];\n-        let mut offset = 0;\n-        for item in items {\n-            buf[offset..offset + item.len()].copy_from_slice(item);\n-            offset += item.len();\n+    fn serialize(&self, writer: &mut VmWriter) -> Result<()> {\n+        writer.write_val(&self.inner)?;\n+\n+        let name_bytes = self.name.as_c_str().to_bytes_with_nul();\n+        let mut reader = VmReader::from(name_bytes);\n+        writer.write_fallible(&mut reader)?;\n+        let written_len = size_of::<Dirent64Inner>() + name_bytes.len();",
+          "body": "Insert a blank line before line 214.\n\nIt is also preferable to insert a blank line before the final `Ok(())` in the two `serialize()` methods."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T09:50:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 219,
+          "diff_hunk": "@@ -223,26 +205,18 @@ impl DirentSerializer for Dirent64 {\n         self.inner.d_reclen as usize\n     }\n \n-    fn serialize(&self, buf: &mut [u8]) -> Result<()> {\n-        if self.len() > buf.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n-        }\n-\n-        let d_ino = self.inner.d_ino;\n-        let d_off = self.inner.d_off;\n-        let d_reclen = self.inner.d_reclen;\n-        let d_type = self.inner.d_type;\n-        let items: [&[u8]; 5] = [\n-            d_ino.as_bytes(),\n-            d_off.as_bytes(),\n-            d_reclen.as_bytes(),\n-            d_type.as_bytes(),\n-            self.name.as_c_str().to_bytes_with_nul(),\n-        ];\n-        let mut offset = 0;\n-        for item in items {\n-            buf[offset..offset + item.len()].copy_from_slice(item);\n-            offset += item.len();\n+    fn serialize(&self, writer: &mut VmWriter) -> Result<()> {\n+        writer.write_val(&self.inner)?;\n+\n+        let name_bytes = self.name.as_c_str().to_bytes_with_nul();\n+        let mut reader = VmReader::from(name_bytes);\n+        writer.write_fallible(&mut reader)?;\n+        let written_len = size_of::<Dirent64Inner>() + name_bytes.len();\n+        let padding_len = self.len() - written_len;\n+        if padding_len > 0 {\n+            let zeros = [0u8; 8];\n+            let mut reader = VmReader::from(&zeros[..padding_len]);\n+            writer.write_fallible(&mut reader)?;",
+          "body": "Updated"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T11:05:20Z",
+      "body": "Thanks for the updates.\n\nI think we can squash all existing commits. Then, in a new commit, we can change the sysfs lock type to a mutex.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 115,
+          "diff_hunk": "@@ -103,11 +101,17 @@ impl<'a, T: DirentSerializer> DirentBufferReader<'a, T> {\n impl<T: DirentSerializer> DirentVisitor for DirentBufferReader<'_, T> {\n     fn visit(&mut self, name: &str, ino: u64, type_: InodeType, offset: usize) -> Result<()> {\n         let dirent_serializer = T::new(ino, offset as u64, type_, CString::new(name)?);\n-        if self.read_len >= self.buffer.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n+        let len = dirent_serializer.len();\n+        if self.writer.avail() < len {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"the buffer is too small for the directory entry\"\n+            );\n         }\n-        dirent_serializer.serialize(&mut self.buffer[self.read_len..])?;\n-        self.read_len += dirent_serializer.len();\n+\n+        dirent_serializer.serialize(&mut self.writer)?;\n+\n+        self.read_len += len;\n         Ok(())",
+          "body": "```suggestion\n        dirent_serializer.serialize(&mut self.writer)?;\n        self.read_len += len;\n\n        Ok(())\n```"
+        },
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 162,
+          "diff_hunk": "@@ -146,26 +150,19 @@ impl DirentSerializer for Dirent {\n         self.inner.d_reclen as usize\n     }\n \n-    fn serialize(&self, buf: &mut [u8]) -> Result<()> {\n-        // Ensure buffer is large enough for the directory entry\n-        if self.len() > buf.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n-        }\n+    fn serialize(&self, writer: &mut VmWriter) -> Result<()> {\n+        writer.write_val(&self.inner)?;\n+\n+        let name_bytes = self.name.as_c_str().to_bytes_with_nul();\n+        let mut reader = VmReader::from(name_bytes);\n+        writer.write_fallible(&mut reader)?;\n \n-        let d_ino = self.inner.d_ino;\n-        let d_off = self.inner.d_off;\n-        let d_reclen = self.inner.d_reclen;\n-        let items: [&[u8]; 4] = [\n-            d_ino.as_bytes(),\n-            d_off.as_bytes(),\n-            d_reclen.as_bytes(),\n-            self.name.as_c_str().to_bytes_with_nul(),\n-        ];\n-        let mut offset = 0;\n-        for item in items {\n-            buf[offset..offset + item.len()].copy_from_slice(item);\n-            offset += item.len();\n+        let written_len = size_of::<DirentInner>() + name_bytes.len();\n+        let padding_len = self.len() - written_len;\n+        if padding_len > 0 {",
+          "body": "It seems that `fill_zeros` will check if the length is zero anyway. Do we still need to check it again?\nhttps://github.com/asterinas/asterinas/blob/1aff7d03d19cdc921d4c95d86f8b7958635323e3/ostd/src/mm/io.rs#L790-L793"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2025-12-25T11:29:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/getdents64.rs",
+          "line": 162,
+          "diff_hunk": "@@ -146,26 +150,19 @@ impl DirentSerializer for Dirent {\n         self.inner.d_reclen as usize\n     }\n \n-    fn serialize(&self, buf: &mut [u8]) -> Result<()> {\n-        // Ensure buffer is large enough for the directory entry\n-        if self.len() > buf.len() {\n-            return_errno_with_message!(Errno::EINVAL, \"buffer is too small\");\n-        }\n+    fn serialize(&self, writer: &mut VmWriter) -> Result<()> {\n+        writer.write_val(&self.inner)?;\n+\n+        let name_bytes = self.name.as_c_str().to_bytes_with_nul();\n+        let mut reader = VmReader::from(name_bytes);\n+        writer.write_fallible(&mut reader)?;\n \n-        let d_ino = self.inner.d_ino;\n-        let d_off = self.inner.d_off;\n-        let d_reclen = self.inner.d_reclen;\n-        let items: [&[u8]; 4] = [\n-            d_ino.as_bytes(),\n-            d_off.as_bytes(),\n-            d_reclen.as_bytes(),\n-            self.name.as_c_str().to_bytes_with_nul(),\n-        ];\n-        let mut offset = 0;\n-        for item in items {\n-            buf[offset..offset + item.len()].copy_from_slice(item);\n-            offset += item.len();\n+        let written_len = size_of::<DirentInner>() + name_bytes.len();\n+        let padding_len = self.len() - written_len;\n+        if padding_len > 0 {",
+          "body": "You are absolutely right! No need for this duplicate check."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-12-26T06:08:05Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

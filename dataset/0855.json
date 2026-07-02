@@ -1,0 +1,440 @@
+{
+  "number": 855,
+  "title": "Add syscall mount and umount",
+  "url": "https://github.com/asterinas/asterinas/pull/855",
+  "author": "Plucky923",
+  "state": "MERGED",
+  "created_at": "2024-05-17T03:36:26Z",
+  "merged_at": "2024-06-04T06:38:53Z",
+  "reviews": [
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-17T10:59:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/mount.rs",
+          "line": 105,
+          "diff_hunk": "@@ -97,6 +97,88 @@ impl MountNode {\n         Ok(child_mount)\n     }\n \n+    /// Clone a mount node with the an root Dentry_.\n+    /// The new mount node will have the same fs and parent as the original one.\n+    /// But the new mount node root Dentry_ will be the given one.\n+    pub fn clone_mnt(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {\n+        Arc::new_cyclic(|weak_self| Self {",
+          "body": "The name `clone_mnt` seems a little bit ambiguous. \"Mnt\" is short for \"mount\". "
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-17T12:15:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/mount.rs",
+          "line": 105,
+          "diff_hunk": "@@ -97,6 +97,88 @@ impl MountNode {\n         Ok(child_mount)\n     }\n \n+    /// Clone a mount node with the an root Dentry_.\n+    /// The new mount node will have the same fs and parent as the original one.\n+    /// But the new mount node root Dentry_ will be the given one.\n+    pub fn clone_mnt(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {\n+        Arc::new_cyclic(|weak_self| Self {",
+          "body": "Thank you, you're right. I've changed `clone_mnt` to `clone_mount`, and I also noticed the code comment was unclear. I've updated the comment as well. Thanks again for your suggestion!"
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-18T08:00:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/mount.rs",
+          "line": 105,
+          "diff_hunk": "@@ -97,6 +97,88 @@ impl MountNode {\n         Ok(child_mount)\n     }\n \n+    /// Clone a mount node with the an root Dentry_.\n+    /// The new mount node will have the same fs and parent as the original one.\n+    /// But the new mount node root Dentry_ will be the given one.\n+    pub fn clone_mnt(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {\n+        Arc::new_cyclic(|weak_self| Self {",
+          "body": "Actually, I guss the function name could be `clone_mount_node`, as 'mount' is an action verb. This is why we use `do_mount` to denote the action of mounting. In the previous PR 'Add struct Path for VFS', we utilized `mount_node` to signify the mount point. Therefore, I suggest we maintain consistency by using similar naming conventions. Additionally, this will also harmonize with the subsequent function `copy_mount_tree`."
+        }
+      ]
+    },
+    {
+      "reviewer": "grief8",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-18T08:12:24Z",
+      "body": "LGTM. Thank you for your contribution!",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 145,
+          "diff_hunk": "@@ -0,0 +1,163 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::InodeType,\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()\n+}\n+\n+fn do_remount() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Bind a mount to a new location.\n+fn do_loopback(old_name: CString, new_dentry: Arc<Dentry>, recursive: bool) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if old_dentry.type_() != InodeType::Dir {\n+        return_errno_with_message!(Errno::ENOTDIR, \"old_name must be directory\");\n+    };\n+\n+    let new_mount = old_dentry.do_loopback(recursive);\n+    new_mount.graft_mount_tree(new_dentry.clone())?;\n+    Ok(())\n+}\n+\n+fn do_change_type() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Move a mount from old location to new location.\n+fn do_move_mount_old(old_name: CString, new_dentry: Arc<Dentry>) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if !old_dentry.is_root_of_mount() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    };\n+    if old_dentry.mount_node().parent().is_none() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    }\n+\n+    old_dentry\n+        .mount_node()\n+        .graft_mount_tree(new_dentry.clone())?;\n+\n+    Ok(())\n+}\n+\n+/// Mount a new filesystem.\n+fn do_new_mount(devname: CString, fs_type: Vaddr, target_dentry: Arc<Dentry>) -> Result<()> {\n+    let fs_type = read_cstring_from_user(fs_type, MAX_FILENAME_LEN)?;\n+    if fs_type.is_empty() {\n+        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n+    }\n+    let fs_type = fs_type.to_str().unwrap();\n+    let fs = crate::fs::get_fs(fs_type)?;\n+    target_dentry.mount(fs)?;\n+    Ok(())\n+}\n+\n+bitflags! {\n+    struct MountFlags: u32 {\n+        const MS_RDONLY = 1;              /* Mount read-only */\n+        const MS_NOSUID = 1<<1;           /* Ignore suid and sgid bits */\n+        const MS_NODEV = 1<<2;            /* Disallow access to device special files */\n+        const MS_NOEXEC = 1<<3;           /* Disallow program execution */\n+        const MS_SYNCHRONOUS = 1<<4;      /* Writes are synced at once */\n+        const MS_REMOUNT = 1<<5;          /* Alter flags of a mounted FS */\n+        const MS_MANDLOCK = 1<<6;         /* Allow mandatory locks on an FS */\n+        const MS_DIRSYNS = 1<<7;          /* Directory modifications are synchronous */",
+          "body": "You may want to say `MS_DIRSYNC`."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,163 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::InodeType,\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,",
+          "body": "Although our current implementation of the filesystem does not require `data`, I propose to comment it out here for subsequent refinement. \r\nIt would be better to pass it to the `target_dentry.mount(fs)?` and let the file system that needs to use it judge for itself. "
+        }
+      ]
+    },
+    {
+      "reviewer": "yingdi-shan",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-18T11:17:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/mod.rs",
+          "line": 73,
+          "diff_hunk": "@@ -64,3 +65,26 @@ pub fn lazy_init() {\n         self::rootfs::mount_fs_at(exfat_fs, &target_path).unwrap();\n     }\n }\n+\n+pub fn get_fs(fs_type: &str) -> Result<Arc<dyn FileSystem>> {\n+    match fs_type {\n+        \"ext2\" => {\n+            if let Ok(block_device_ext2) = start_block_device(\"vext2\") {\n+                let ext2_fs = Ext2::open(block_device_ext2).unwrap();",
+          "body": "Each time this function is called, a new kernel thread is spawned to handle requests for the underlying device. This behavior is undesirable. Instead, we should modify the function to accept an already started block device as an argument."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 131,
+          "diff_hunk": "@@ -0,0 +1,163 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::InodeType,\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()\n+}\n+\n+fn do_remount() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Bind a mount to a new location.\n+fn do_loopback(old_name: CString, new_dentry: Arc<Dentry>, recursive: bool) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if old_dentry.type_() != InodeType::Dir {\n+        return_errno_with_message!(Errno::ENOTDIR, \"old_name must be directory\");\n+    };\n+\n+    let new_mount = old_dentry.do_loopback(recursive);\n+    new_mount.graft_mount_tree(new_dentry.clone())?;\n+    Ok(())\n+}\n+\n+fn do_change_type() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Move a mount from old location to new location.\n+fn do_move_mount_old(old_name: CString, new_dentry: Arc<Dentry>) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if !old_dentry.is_root_of_mount() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    };\n+    if old_dentry.mount_node().parent().is_none() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    }\n+\n+    old_dentry\n+        .mount_node()\n+        .graft_mount_tree(new_dentry.clone())?;\n+\n+    Ok(())\n+}\n+\n+/// Mount a new filesystem.\n+fn do_new_mount(devname: CString, fs_type: Vaddr, target_dentry: Arc<Dentry>) -> Result<()> {\n+    let fs_type = read_cstring_from_user(fs_type, MAX_FILENAME_LEN)?;\n+    if fs_type.is_empty() {\n+        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n+    }\n+    let fs_type = fs_type.to_str().unwrap();\n+    let fs = crate::fs::get_fs(fs_type)?;",
+          "body": "We should use `aster_block::get_device(device_name)` to obtain the underlying block device. Additionally, we need to ensure that the request handler thread for the block device has started."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-19T09:38:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/mount.rs",
+          "line": 105,
+          "diff_hunk": "@@ -97,6 +97,88 @@ impl MountNode {\n         Ok(child_mount)\n     }\n \n+    /// Clone a mount node with the an root Dentry_.\n+    /// The new mount node will have the same fs and parent as the original one.\n+    /// But the new mount node root Dentry_ will be the given one.\n+    pub fn clone_mnt(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {\n+        Arc::new_cyclic(|weak_self| Self {",
+          "body": "Thank you for your suggestion. I agree with your point that `mount` is an action, whereas `mount_node` is a struct. They should not be confused with each other. Renaming the function to `clone_mount_node` more accurately reflects that the action of cloning is being performed on a `mount_node` struct. The verb-noun naming convention is indeed a good practice, which I have also applied to other methods within `MountNode`, such as `copy_mount_node_tree`,` detach_mount_node`, `attach_mount_node`, and `graft_mount_node_tree`. This consistency helps in maintaining clarity and predictability in the code."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-19T09:41:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 145,
+          "diff_hunk": "@@ -0,0 +1,163 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::InodeType,\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()\n+}\n+\n+fn do_remount() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Bind a mount to a new location.\n+fn do_loopback(old_name: CString, new_dentry: Arc<Dentry>, recursive: bool) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if old_dentry.type_() != InodeType::Dir {\n+        return_errno_with_message!(Errno::ENOTDIR, \"old_name must be directory\");\n+    };\n+\n+    let new_mount = old_dentry.do_loopback(recursive);\n+    new_mount.graft_mount_tree(new_dentry.clone())?;\n+    Ok(())\n+}\n+\n+fn do_change_type() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Move a mount from old location to new location.\n+fn do_move_mount_old(old_name: CString, new_dentry: Arc<Dentry>) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if !old_dentry.is_root_of_mount() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    };\n+    if old_dentry.mount_node().parent().is_none() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    }\n+\n+    old_dentry\n+        .mount_node()\n+        .graft_mount_tree(new_dentry.clone())?;\n+\n+    Ok(())\n+}\n+\n+/// Mount a new filesystem.\n+fn do_new_mount(devname: CString, fs_type: Vaddr, target_dentry: Arc<Dentry>) -> Result<()> {\n+    let fs_type = read_cstring_from_user(fs_type, MAX_FILENAME_LEN)?;\n+    if fs_type.is_empty() {\n+        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n+    }\n+    let fs_type = fs_type.to_str().unwrap();\n+    let fs = crate::fs::get_fs(fs_type)?;\n+    target_dentry.mount(fs)?;\n+    Ok(())\n+}\n+\n+bitflags! {\n+    struct MountFlags: u32 {\n+        const MS_RDONLY = 1;              /* Mount read-only */\n+        const MS_NOSUID = 1<<1;           /* Ignore suid and sgid bits */\n+        const MS_NODEV = 1<<2;            /* Disallow access to device special files */\n+        const MS_NOEXEC = 1<<3;           /* Disallow program execution */\n+        const MS_SYNCHRONOUS = 1<<4;      /* Writes are synced at once */\n+        const MS_REMOUNT = 1<<5;          /* Alter flags of a mounted FS */\n+        const MS_MANDLOCK = 1<<6;         /* Allow mandatory locks on an FS */\n+        const MS_DIRSYNS = 1<<7;          /* Directory modifications are synchronous */",
+          "body": "Thank you for catching that mistake. Indeed, it should be `MS_DIRSYNC` instead of `MS_DIRSYNS`. I have reviewed and updated   other flags as well to ensure clarity and accuracy. Additionally, I noticed that `MS_VERBOSE` is no longer in use, so I have removed it from the list. Your vigilance is greatly appreciated, and it helps us maintain the quality and relevance of code ."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-19T09:58:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,163 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::InodeType,\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,",
+          "body": "Thank you for your thoughtful suggestion. I agree that in our current implementation, the data field is not required for handling the filesystem, so I've added a comment to clarify this. Regarding your proposal to pass `data` to `target_dentry.mount(fs)?`, I've considered the following points:\r\n\r\n**Minimal Viable Feature Set**: For now, I am only focusing on implementing the dummy do_new_mount functionality, as `bind mount` and `move mount` do not require processing of `data`. The `data` field is not essential for this basic functionality, so to minimize code changes and maintain simplicity, I believe it is reasonable to defer handling `data` for the time being.\r\n\r\n**Filesystem-Specific Handling**: The `data` is closely tied to the specifics of the filesystem in question. The `mount` method within the `impl Dentry` is primarily responsible for creating a `MountNode` struct and performing the mounting action. Even if we pass `data` to this method, it would be challenging to process it effectively without additional context from the filesystem implementation.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-19T10:07:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 131,
+          "diff_hunk": "@@ -0,0 +1,163 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::InodeType,\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()\n+}\n+\n+fn do_remount() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Bind a mount to a new location.\n+fn do_loopback(old_name: CString, new_dentry: Arc<Dentry>, recursive: bool) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if old_dentry.type_() != InodeType::Dir {\n+        return_errno_with_message!(Errno::ENOTDIR, \"old_name must be directory\");\n+    };\n+\n+    let new_mount = old_dentry.do_loopback(recursive);\n+    new_mount.graft_mount_tree(new_dentry.clone())?;\n+    Ok(())\n+}\n+\n+fn do_change_type() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Move a mount from old location to new location.\n+fn do_move_mount_old(old_name: CString, new_dentry: Arc<Dentry>) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if !old_dentry.is_root_of_mount() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    };\n+    if old_dentry.mount_node().parent().is_none() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    }\n+\n+    old_dentry\n+        .mount_node()\n+        .graft_mount_tree(new_dentry.clone())?;\n+\n+    Ok(())\n+}\n+\n+/// Mount a new filesystem.\n+fn do_new_mount(devname: CString, fs_type: Vaddr, target_dentry: Arc<Dentry>) -> Result<()> {\n+    let fs_type = read_cstring_from_user(fs_type, MAX_FILENAME_LEN)?;\n+    if fs_type.is_empty() {\n+        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n+    }\n+    let fs_type = fs_type.to_str().unwrap();\n+    let fs = crate::fs::get_fs(fs_type)?;",
+          "body": "Thank you for your feedback. I have made the necessary modifications to address the concerns raised:\r\n\r\n```rust\r\n/// Retrieves the filesystem instance based on the provided filesystem type and device name.\r\n///\r\n/// # Arguments\r\n/// * `fs_type` - A `CString` representing the type of the filesystem.\r\n/// * `devname` - A `CString` representing the name of the device.\r\n///\r\n/// # Returns\r\n/// A `Result` with an `Arc<dyn FileSystem>` if successful, or an error if not.\r\nfn get_fs(fs_type: CString, devname: CString) -> Result<Arc<dyn FileSystem>> {\r\n    let devname = devname.to_str().unwrap();\r\n    let device = match aster_block::get_device(devname) {\r\n        Some(device) => device,\r\n        None => return_errno_with_message!(Errno::ENOENT, \"Device does not exist\"),\r\n    };\r\n    let fs_type = fs_type.to_str().unwrap();\r\n    match fs_type {\r\n        \"ext2\" => {\r\n            let ext2_fs = Ext2::open(device)?;\r\n            Ok(ext2_fs)\r\n        },\r\n        \"exfat\" => {\r\n            let exfat_fs = ExfatFS::open(device, ExfatMountOptions::default())?;\r\n            Ok(exfat_fs)\r\n        },\r\n        _ => return_errno_with_message!(Errno::EINVAL, \"Invalid filesystem type\"),\r\n    }\r\n}\r\n```\r\n\r\nWith this updated implementation, we now check for the existence of the device before attempting to mount the filesystem. If the device name does not exist, an error is returned. This ensures that we are not spawning unnecessary kernel threads and that the filesystem mounting process is more efficient and reliable.\r\n\r\n Users can now execute the following commands in the shell:\r\n\r\n- `mount -t ext2 vext2 dir` to mount a new ext2 filesystem.\r\n- `mount -t exfat vexfat dir` to mount a new exfat filesystem.\r\n\r\nAttempting to mount with incorrect parameters, such as an incorrect device name or filesystem type, will result in an error, providing clear feedback to the user and preventing incorrect operations:\r\n\r\n- `mount -t ext2 vexfat dir` will result in an error due to the mismatched filesystem type and device name.\r\n- `mount -t ext2 devname dir` will result in an error if `devname` does not correspond to an existing device.\r\n\r\nThese enhancements improve the usability and stability of our filesystem mounting process."
+        }
+      ]
+    },
+    {
+      "reviewer": "grief8",
+      "state": "APPROVED",
+      "submitted_at": "2024-05-23T02:14:33Z",
+      "body": "",
+      "comments": []
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-23T03:41:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/umount.rs",
+          "line": 11,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::fs_resolver::{FsPath, AT_FDCWD},\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_umount(path_addr: Vaddr, flags: u64) -> Result<SyscallReturn> {",
+          "body": "The name could be `sys_umount2` since there is no `umount` syscall signature."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-25T10:18:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/dentry.rs",
+          "line": 105,
+          "diff_hunk": "@@ -101,6 +101,18 @@ impl Dentry_ {\n         DentryFlags::from_bits(flags).unwrap()\n     }\n \n+    /// Check if the Dentry_ is a subdir of the given Dentry_.\n+    pub fn is_subdir(&self, dentry: Arc<Self>) -> bool {",
+          "body": "Advices: \r\n1. Add an `_of` suffix to the method name. If it is unclear, from the method name and signature, which one is the subdir: `self` or `dentry`.\r\n2. Write in plain English. \"subdir\" is not a valid English word. In fact, the poorly-chosen word has implied that method is poorly-defined. If dentry A is \"so-called\" subdir of dentry B, then dentry A must be a directory in the first place. But the method does not check the inode referred to by this inode is indeed a directory. Assuming the implementation is correct, that is, whether `self` is a directory or not is unimportant, then this right word is \"descendant\". In a tree, node A is a descendant of node B if A is a child, grandchild, great-grandchild, etc., of B.\r\n3. Take `&Arc<Self>` rather than `Arc<Self>`. The latter forces the caller to clone even if cloning is unnecessary.\r\n4. Rename the argument name to be more precise. Specific and accurate names are better than general and vague ones. \r\n\r\nAccording to the advices above, this method should be defined as follows.\r\n\r\n```rust\r\n    /// Check if this dentry is a descendant (child, grandchild, or great-grandchild, etc.) of another dentry.\r\n    pub fn is_descendant_of(&self, ancestor: &Arc<Self>) -> bool {\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/path/dentry.rs",
+          "line": 650,
+          "diff_hunk": "@@ -635,6 +647,14 @@ impl Dentry {\n         self.inner.rename(old_name, &new_dir.inner, new_name)\n     }\n \n+    pub fn do_loopback(&self, recursive: bool) -> Arc<MountNode> {",
+          "body": "There are Rust docs that explain some trivial methods of `Dentry` like `rename` and `rmdir`, but no Rust doc for a weird method named `do_loopback` having a mysterious argument named `recursive`? This method is more worthy of explanation than other methods of `Dentry`. I often find the lack of Rust doc is a symptom of poor design. When the design is poor, even the author finds it hard to explain it, thus omitting the doc.\r\n\r\nI assume the method follows that of Linux's, but I doubt the wisdom of doing so. The original meaning of _loopback_ in Linux is closely related to loopback devices, through which a Linux node can send network packages back to itself. But how can the original meaning of loopback be extended to file systems or mounts? You need to establish this loopback concept for file systems or mounts before using it. One proper place is the Rust doc of this method. If you can't convince yourself and others by writing the Rust doc, then you probably should describe this method in another way.\r\n\r\nBy the way, `do_xxx` names are usually reserved for internal methods. Think twice before using it on public methods."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/path/dentry.rs",
+          "line": 573,
+          "diff_hunk": "@@ -558,7 +570,7 @@ impl Dentry {\n \n     /// Make this Dentry' inner to be a mountpoint,\n     /// and set the mountpoint of the child mount to this Dentry's inner.\n-    fn set_mountpoint(&self, child_mount: Arc<MountNode>) {\n+    pub fn set_mountpoint(&self, child_mount: Arc<MountNode>) {",
+          "body": "Why public?"
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/path/mount.rs",
+          "line": 102,
+          "diff_hunk": "@@ -97,6 +97,89 @@ impl MountNode {\n         Ok(child_mount)\n     }\n \n+    /// Clone a mount node with the an root Dentry_.\n+    /// The new mount node will have the same fs as the original one and",
+          "body": "As a good practice of writing Rust doc, always insert a blank line after each summary sentence.\r\n\r\n```\r\n    /// Clone a mount node with the an root `Dentry_`.\r\n    ///\r\n    /// The new mount node will have the same fs as the original one and\r\n    /// have no parent and children. We should set the parent and children manually.\r\n```\r\n\r\nPlease examine the entire PR and revise accordingly.\r\n\r\nAlso, remember to distinguish between code and plain English. If you want to refer to the concept of dentry (directory entry), write \"dentry\". If you want to refer to a specific type that represents dentry, write `Dentry_` (wrapped by \\`\\`) . Do not write \"Dentry_\". For simplicity, I prefer to write in plain English words unless doing so would lead to any ambiguity. This is the style taken by Rust std.\r\n\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 72,
+          "diff_hunk": "@@ -0,0 +1,191 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        exfat::{ExfatFS, ExfatMountOptions},\n+        ext2::Ext2,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::{FileSystem, InodeType},\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+/// The data argument is interpreted by the different filesystems.\n+/// Typically it is a string of comma-separated options understood by\n+/// this filesystem. The current implementation only considers the case\n+/// where it is NULL. Because it should be interpreted by the specific filesystems.\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()",
+          "body": "Returning an error is better than triggering a panic."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 170,
+          "diff_hunk": "@@ -0,0 +1,191 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        exfat::{ExfatFS, ExfatMountOptions},\n+        ext2::Ext2,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::{FileSystem, InodeType},\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+/// The data argument is interpreted by the different filesystems.\n+/// Typically it is a string of comma-separated options understood by\n+/// this filesystem. The current implementation only considers the case\n+/// where it is NULL. Because it should be interpreted by the specific filesystems.\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()\n+}\n+\n+fn do_remount() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Bind a mount to a new location.\n+fn do_loopback(old_name: CString, new_dentry: Arc<Dentry>, recursive: bool) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if old_dentry.type_() != InodeType::Dir {\n+        return_errno_with_message!(Errno::ENOTDIR, \"old_name must be directory\");\n+    };\n+\n+    let new_mount = old_dentry.do_loopback(recursive);\n+    new_mount.graft_mount_node_tree(new_dentry.clone())?;\n+    Ok(())\n+}\n+\n+fn do_change_type() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Move a mount from old location to new location.\n+fn do_move_mount_old(old_name: CString, new_dentry: Arc<Dentry>) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if !old_dentry.is_root_of_mount() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    };\n+    if old_dentry.mount_node().parent().is_none() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    }\n+\n+    old_dentry\n+        .mount_node()\n+        .graft_mount_node_tree(new_dentry.clone())?;\n+\n+    Ok(())\n+}\n+\n+/// Mount a new filesystem.\n+fn do_new_mount(devname: CString, fs_type: Vaddr, target_dentry: Arc<Dentry>) -> Result<()> {\n+    if target_dentry.type_() != InodeType::Dir {\n+        return_errno_with_message!(Errno::ENOTDIR, \"mountpoint must be directory\");\n+    };\n+\n+    let fs_type = read_cstring_from_user(fs_type, MAX_FILENAME_LEN)?;\n+    if fs_type.is_empty() {\n+        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n+    }\n+    let fs = get_fs(fs_type, devname)?;\n+    target_dentry.mount(fs)?;\n+    Ok(())\n+}\n+\n+/// Get the filesystem by fs_type and devname.\n+fn get_fs(fs_type: CString, devname: CString) -> Result<Arc<dyn FileSystem>> {\n+    let devname = devname.to_str().unwrap();\n+    let device = match aster_block::get_device(devname) {\n+        Some(device) => device,\n+        None => return_errno_with_message!(Errno::ENOENT, \"Device does not exist\"),\n+    };\n+    let fs_type = fs_type.to_str().unwrap();\n+    match fs_type {\n+        \"ext2\" => {\n+            let ext2_fs = Ext2::open(device)?;\n+            Ok(ext2_fs)\n+        }\n+        \"exfat\" => {\n+            let exfat_fs = ExfatFS::open(device, ExfatMountOptions::default())?;\n+            Ok(exfat_fs)\n+        }\n+        _ => return_errno_with_message!(Errno::EINVAL, \"Invalid fs type\"),\n+    }\n+}\n+\n+bitflags! {\n+    struct MountFlags: u32 {\n+        const MS_RDONLY = 1;              /* Mount read-only */\n+        const MS_NOSUID = 1<<1;           /* Ignore suid and sgid bits */\n+        const MS_NODEV = 1<<2;            /* Disallow access to device special files */",
+          "body": "To make the format style even better, do the following: (1) Make the const values vertically aligned. (2) prefer `//`-style comments. (3) Add a whitespace before and after `<<`.\r\n\r\n```rust\r\nbitflags! {\r\n    struct MountFlags: u32 {\r\n        const MS_RDONLY         = 1 << 0;    // Mount read-only\r\n        const MS_NOSUID         = 1 << 1;    // Ignore suid and sgid bits\r\n        const MS_NODEV          = 1 << 2;    // Disallow access to device special files\r\n        ...\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/umount.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::fs_resolver::{FsPath, AT_FDCWD},\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_umount(path_addr: Vaddr, flags: u64) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let umount_flags = UmountFlags::from_bits_truncate(flags as u32);\n+    debug!(\"path = {:?}, flags = {:?}\", path, umount_flags);\n+\n+    umount_flags.check_unsupported_flags()?;\n+\n+    let current = current!();\n+    let path = path.to_string_lossy();\n+    if path.is_empty() {\n+        return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+    }\n+    let fs_path = FsPath::new(AT_FDCWD, path.as_ref())?;\n+\n+    let target_dentry = if umount_flags.contains(UmountFlags::UMOUNT_NOFOLLOW) {\n+        current.fs().read().lookup_no_follow(&fs_path)?\n+    } else {\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    target_dentry.umount()?;",
+          "body": "Let's me ask you this question: should we use the word \"umount\" or \"unmount\"?\r\n\r\nAs explained by this post on [Why is 'umount' not spelled 'unmount'?](https://unix.stackexchange.com/questions/9832/why-is-umount-not-spelled-unmount) on StackExchange, the correct English word is \"unmount\". But the system call is named \"umount\" because in the early days, file names are limited in six characters. Nowadays, we don't have such limitations now. And we value code clarity above all. So we should use the word \"unmount\" consistently unless the code must be compatible with the historic system call name. Put simply, use the word \"umount\" in the `syscall` module, but the word \"unmount\" in the `fs module.\r\n\r\nThis PR has, for the most part, complied with this rule. According to the rules above, `Dentry::umount` should be renamed to `Dentry::unmount`. Please revise other locations that violate these rules."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,191 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        exfat::{ExfatFS, ExfatMountOptions},\n+        ext2::Ext2,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::{FileSystem, InodeType},\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+/// The data argument is interpreted by the different filesystems.\n+/// Typically it is a string of comma-separated options understood by\n+/// this filesystem. The current implementation only considers the case\n+/// where it is NULL. Because it should be interpreted by the specific filesystems.\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()\n+}\n+\n+fn do_remount() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Bind a mount to a new location.\n+fn do_loopback(old_name: CString, new_dentry: Arc<Dentry>, recursive: bool) -> Result<()> {",
+          "body": "\"Old\" and \"new\" are poorly-chosen words as we are not creating any new files or removing old ones. Use the word \"source\" (src) and \"destination\" (dst). Revise all places that use the words \"old\" and \"new\" for mount arguments."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/path/mount.rs",
+          "line": 179,
+          "diff_hunk": "@@ -97,6 +97,89 @@ impl MountNode {\n         Ok(child_mount)\n     }\n \n+    /// Clone a mount node with the an root Dentry_.\n+    /// The new mount node will have the same fs as the original one and\n+    /// have no parent and children. We should set the parent and children manually.\n+    pub fn clone_mount_node(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {\n+        Arc::new_cyclic(|weak_self| Self {\n+            root_dentry,\n+            mountpoint_dentry: RwLock::new(None),\n+            parent: RwLock::new(None),\n+            children: Mutex::new(BTreeMap::new()),\n+            fs: self.fs.clone(),\n+            this: weak_self.clone(),\n+        })\n+    }\n+\n+    /// Copies a mount tree starting from the specified root `Dentry_`.\n+    /// The new mount tree will replicate the structure of the original tree.\n+    /// The new tree is a separate entity rooted at the given `Dentry_`,\n+    /// and the original tree remains unchanged.\n+    pub fn copy_mount_node_tree(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {\n+        let new_root_mount = self.clone_mount_node(root_dentry);\n+        let mut stack = vec![self.this()];\n+        let mut new_stack = vec![new_root_mount.clone()];\n+\n+        let mut dentry = new_root_mount.root_dentry.clone();\n+        while let Some(old_mount) = stack.pop() {\n+            let new_parent_mount = new_stack.pop().unwrap().clone();\n+            let old_children = old_mount.children.lock();\n+            for old_child_mount in old_children.values() {\n+                let mountpoint_dentry = old_child_mount.mountpoint_dentry().unwrap();\n+                if !dentry.is_subdir(mountpoint_dentry.clone()) {\n+                    continue;\n+                }\n+                stack.push(old_child_mount.clone());\n+                let new_child_mount =\n+                    old_child_mount.clone_mount_node(old_child_mount.root_dentry.clone());\n+                let key = mountpoint_dentry.key();\n+                new_parent_mount\n+                    .children\n+                    .lock()\n+                    .insert(key, new_child_mount.clone());\n+                new_child_mount.set_parent(new_parent_mount.clone());\n+                new_child_mount\n+                    .set_mountpoint_dentry(old_child_mount.mountpoint_dentry().unwrap().clone());\n+                new_stack.push(new_child_mount.clone());\n+                dentry = new_child_mount.root_dentry.clone();\n+            }\n+        }\n+        new_root_mount.clone()\n+    }\n+\n+    /// Detach the mount node from the parent mount node.\n+    fn detach_mount_node(&self) {\n+        if let Some(parent) = self.parent() {\n+            let parent = parent.upgrade().unwrap();\n+            parent\n+                .children\n+                .lock()\n+                .remove(&self.mountpoint_dentry().unwrap().key());\n+        }\n+    }\n+\n+    /// Attach the mount node to the mountpoint.\n+    fn attach_mount_node(&self, mountpoint: Arc<Dentry>) {\n+        let key = mountpoint.key();\n+        mountpoint\n+            .mount_node()\n+            .children\n+            .lock()\n+            .insert(key, self.this());\n+        self.set_parent(mountpoint.mount_node().clone());\n+        mountpoint.set_mountpoint(self.this());\n+    }\n+\n+    /// Graft the mount node tree to the mountpoint.\n+    pub fn graft_mount_node_tree(&self, mountpoint: Arc<Dentry>) -> Result<()> {\n+        if mountpoint.type_() != InodeType::Dir {\n+            return_errno!(Errno::ENOTDIR);\n+        }\n+        self.detach_mount_node();\n+        self.attach_mount_node(mountpoint.clone());",
+          "body": "Do not `clone` unless you have to. For example, the clone here is unnecessary. Examine all calls to `clone` in this PR.\r\n\r\nAnd again, do not define a function signature to take the ownership of an object (e.g., `Arc<Dentry>`) unless the function must take the ownership. Some unnecessary calls to `clone` are forced by the interface."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/path/mount.rs",
+          "line": 118,
+          "diff_hunk": "@@ -97,6 +97,89 @@ impl MountNode {\n         Ok(child_mount)\n     }\n \n+    /// Clone a mount node with the an root Dentry_.\n+    /// The new mount node will have the same fs as the original one and\n+    /// have no parent and children. We should set the parent and children manually.\n+    pub fn clone_mount_node(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {\n+        Arc::new_cyclic(|weak_self| Self {\n+            root_dentry,\n+            mountpoint_dentry: RwLock::new(None),\n+            parent: RwLock::new(None),\n+            children: Mutex::new(BTreeMap::new()),\n+            fs: self.fs.clone(),\n+            this: weak_self.clone(),\n+        })\n+    }\n+\n+    /// Copies a mount tree starting from the specified root `Dentry_`.\n+    /// The new mount tree will replicate the structure of the original tree.\n+    /// The new tree is a separate entity rooted at the given `Dentry_`,\n+    /// and the original tree remains unchanged.\n+    pub fn copy_mount_node_tree(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {",
+          "body": "This should be a private method."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/path/dentry.rs",
+          "line": 654,
+          "diff_hunk": "@@ -635,6 +647,14 @@ impl Dentry {\n         self.inner.rename(old_name, &new_dir.inner, new_name)\n     }\n \n+    pub fn do_loopback(&self, recursive: bool) -> Arc<MountNode> {\n+        if recursive {\n+            self.mount_node.copy_mount_node_tree(self.inner.clone())\n+        } else {\n+            self.mount_node.clone_mount_node(self.inner.clone())",
+          "body": "Do you have a specific reason to choose the word \"copy\" rather than \"clone\". Is it reasonable to rename the first method `clone_mount_node_tree`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T07:30:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/dentry.rs",
+          "line": 105,
+          "diff_hunk": "@@ -101,6 +101,18 @@ impl Dentry_ {\n         DentryFlags::from_bits(flags).unwrap()\n     }\n \n+    /// Check if the Dentry_ is a subdir of the given Dentry_.\n+    pub fn is_subdir(&self, dentry: Arc<Self>) -> bool {",
+          "body": "Thank you for your review on the Dentry_ implementation. I appreciate your attention to detail and the clarity you've provided regarding the method naming and usage of &Arc<Self>.I am grateful for your guidance and will ensure that these improvements are integrated into the code."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T08:32:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/dentry.rs",
+          "line": 650,
+          "diff_hunk": "@@ -635,6 +647,14 @@ impl Dentry {\n         self.inner.rename(old_name, &new_dir.inner, new_name)\n     }\n \n+    pub fn do_loopback(&self, recursive: bool) -> Arc<MountNode> {",
+          "body": "I greatly appreciate the comprehensive review you've offered on the documentation and naming conventions.\r\n\r\nThe original naming of `do_loopback` was indeed inspired by the corresponding naming conventions in Linux. However,the Linux naming is quite perplexing. In light of your feedback and to enhance clarity, I have renamed do_loopback to do_bind_mount. This new name more accurately describes the method's role in facilitating bind mount operations.\r\n\r\nMoreover, I have restructured the method to` Dentry::bind_mount_to`, which now explicitly communicates that it is intended for binding one Dentry to another. This renaming and re-encapsulation should lead to a better understanding of the method's purpose and enhance the code's readability.\r\n\r\nRegarding the recursive parameter, it functions as follows:\r\n\r\n```rust\r\ndo_bind_mount(  \r\n\tdevname,  \r\n\tdst_dentry,  \r\n\tmount_flags.contains(MountFlags::MS_REC),  \r\n)?;  \r\n```\r\n\r\nWhen the `MS_REC` flag is not set, the recursive parameter is false, indicating that only the current directory is bound, and any sub-mounted directories within it are not recursively bound. Conversely, when `MS_REC` is set, recursive becomes true, allowing for a recursive bind of the sub-mounted directories within the directory.\r\n\r\nTo illustrate with examples:\r\n\r\n- A non-recursive bind mount, corresponding to the user command `mount --bind src dst`, only binds the specified source (src) to the destination (dst) without affecting sub-mounts.  \r\n- A recursive bind mount, corresponding to the user command `mount --rbind src dst`, performs a recursive operation, allowing access to the contents of sub-mounted file systems within the bound directory."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T08:37:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/dentry.rs",
+          "line": 573,
+          "diff_hunk": "@@ -558,7 +570,7 @@ impl Dentry {\n \n     /// Make this Dentry' inner to be a mountpoint,\n     /// and set the mountpoint of the child mount to this Dentry's inner.\n-    fn set_mountpoint(&self, child_mount: Arc<MountNode>) {\n+    pub fn set_mountpoint(&self, child_mount: Arc<MountNode>) {",
+          "body": "Given the possibility that within `MountNode` we may need to reassign the mount point of a `MountNode`, `MountNode` could become user of `set_mountpoint`. To ensure that this functionality is utilized exclusively by `MountNode`, I believe opting for `pub(super)` is a choice."
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:11:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/umount.rs",
+          "line": 11,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::fs_resolver::{FsPath, AT_FDCWD},\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_umount(path_addr: Vaddr, flags: u64) -> Result<SyscallReturn> {",
+          "body": "I've noticed that the function name of this syscall entry in kernel is `sys_umount` in the latest Linux. See: https://github.com/torvalds/linux/blob/v6.9/include/linux/syscalls.h\r\nSo we might keep the function name `sys_umount` here as it is.\r\n\r\nHowever, the syscall name has been changed to `umount2`. See: https://github.com/torvalds/linux/blob/v6.9/arch/x86/entry/syscalls/syscall_64.tbl"
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-02T09:12:44Z",
+      "body": "",
+      "comments": []
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:14:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/mount.rs",
+          "line": 118,
+          "diff_hunk": "@@ -97,6 +97,89 @@ impl MountNode {\n         Ok(child_mount)\n     }\n \n+    /// Clone a mount node with the an root Dentry_.\n+    /// The new mount node will have the same fs as the original one and\n+    /// have no parent and children. We should set the parent and children manually.\n+    pub fn clone_mount_node(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {\n+        Arc::new_cyclic(|weak_self| Self {\n+            root_dentry,\n+            mountpoint_dentry: RwLock::new(None),\n+            parent: RwLock::new(None),\n+            children: Mutex::new(BTreeMap::new()),\n+            fs: self.fs.clone(),\n+            this: weak_self.clone(),\n+        })\n+    }\n+\n+    /// Copies a mount tree starting from the specified root `Dentry_`.\n+    /// The new mount tree will replicate the structure of the original tree.\n+    /// The new tree is a separate entity rooted at the given `Dentry_`,\n+    /// and the original tree remains unchanged.\n+    pub fn copy_mount_node_tree(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {",
+          "body": "Thank you for your review and the suggestion to make `copy_mount_node_tree` a private method. However, there are use cases where `clone_mount_node_tree` could be utilized within Dentry, such as in the `Dentry::bind_mount_to`:\r\n```rust\r\npub fn bind_mount_to(&self, dst_dentry: &Arc<Self>, recursive: bool) -> Result<()> {\r\n    let src_mount = self\r\n        .mount_node\r\n        .clone_mount_node_tree(&self.inner, recursive);\r\n    src_mount.graft_mount_node_tree(dst_dentry)?;\r\n    Ok(())\r\n}\r\n```\r\nConsidering this, I believe it would be more appropriate to use pub(super) for `clone_mount_node_tree` to indicate that it may be used by `Dentry`. \r\n\r\nFurthermore, in the context of the mount namespace, there may be operations involving clone_mount_node_tree where the process's root and current working directory are moved to the new mount node tree. "
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:16:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/arch/x86.rs",
+          "line": 220,
+          "diff_hunk": "@@ -214,6 +216,8 @@ impl_syscall_nums_and_dispatch_fn! {\n     SYS_ARCH_PRCTL = 158       => sys_arch_prctl(args[..2], &mut context);\n     SYS_CHROOT = 161           => sys_chroot(args[..1]);\n     SYS_SYNC = 162             => sys_sync(args[..0]);\n+    SYS_MOUNT = 165            => sys_mount(args[..5]);\n+    SYS_UMOUNT = 166           => sys_umount2(args[..2]);",
+          "body": "See: https://github.com/torvalds/linux/blob/v6.9/arch/x86/entry/syscalls/syscall_64.tbl#L177\r\n\r\nSo it should be `SYS_UMOUNT2 = 166           => sys_umount(args[..2]);`"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:19:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/umount.rs",
+          "line": 11,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::fs_resolver::{FsPath, AT_FDCWD},\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_umount(path_addr: Vaddr, flags: u64) -> Result<SyscallReturn> {",
+          "body": "I found that the system call name in Linux compatibility.md is also umount2, I will make changes"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:30:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 170,
+          "diff_hunk": "@@ -0,0 +1,191 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        exfat::{ExfatFS, ExfatMountOptions},\n+        ext2::Ext2,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::{FileSystem, InodeType},\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+/// The data argument is interpreted by the different filesystems.\n+/// Typically it is a string of comma-separated options understood by\n+/// this filesystem. The current implementation only considers the case\n+/// where it is NULL. Because it should be interpreted by the specific filesystems.\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()\n+}\n+\n+fn do_remount() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Bind a mount to a new location.\n+fn do_loopback(old_name: CString, new_dentry: Arc<Dentry>, recursive: bool) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if old_dentry.type_() != InodeType::Dir {\n+        return_errno_with_message!(Errno::ENOTDIR, \"old_name must be directory\");\n+    };\n+\n+    let new_mount = old_dentry.do_loopback(recursive);\n+    new_mount.graft_mount_node_tree(new_dentry.clone())?;\n+    Ok(())\n+}\n+\n+fn do_change_type() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Move a mount from old location to new location.\n+fn do_move_mount_old(old_name: CString, new_dentry: Arc<Dentry>) -> Result<()> {\n+    let current = current!();\n+    let old_dentry = {\n+        let old_name = old_name.to_string_lossy();\n+        if old_name.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"old_name is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, old_name.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if !old_dentry.is_root_of_mount() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    };\n+    if old_dentry.mount_node().parent().is_none() {\n+        return_errno_with_message!(Errno::EINVAL, \"old_name can not be moved\");\n+    }\n+\n+    old_dentry\n+        .mount_node()\n+        .graft_mount_node_tree(new_dentry.clone())?;\n+\n+    Ok(())\n+}\n+\n+/// Mount a new filesystem.\n+fn do_new_mount(devname: CString, fs_type: Vaddr, target_dentry: Arc<Dentry>) -> Result<()> {\n+    if target_dentry.type_() != InodeType::Dir {\n+        return_errno_with_message!(Errno::ENOTDIR, \"mountpoint must be directory\");\n+    };\n+\n+    let fs_type = read_cstring_from_user(fs_type, MAX_FILENAME_LEN)?;\n+    if fs_type.is_empty() {\n+        return_errno_with_message!(Errno::EINVAL, \"fs_type is empty\");\n+    }\n+    let fs = get_fs(fs_type, devname)?;\n+    target_dentry.mount(fs)?;\n+    Ok(())\n+}\n+\n+/// Get the filesystem by fs_type and devname.\n+fn get_fs(fs_type: CString, devname: CString) -> Result<Arc<dyn FileSystem>> {\n+    let devname = devname.to_str().unwrap();\n+    let device = match aster_block::get_device(devname) {\n+        Some(device) => device,\n+        None => return_errno_with_message!(Errno::ENOENT, \"Device does not exist\"),\n+    };\n+    let fs_type = fs_type.to_str().unwrap();\n+    match fs_type {\n+        \"ext2\" => {\n+            let ext2_fs = Ext2::open(device)?;\n+            Ok(ext2_fs)\n+        }\n+        \"exfat\" => {\n+            let exfat_fs = ExfatFS::open(device, ExfatMountOptions::default())?;\n+            Ok(exfat_fs)\n+        }\n+        _ => return_errno_with_message!(Errno::EINVAL, \"Invalid fs type\"),\n+    }\n+}\n+\n+bitflags! {\n+    struct MountFlags: u32 {\n+        const MS_RDONLY = 1;              /* Mount read-only */\n+        const MS_NOSUID = 1<<1;           /* Ignore suid and sgid bits */\n+        const MS_NODEV = 1<<2;            /* Disallow access to device special files */",
+          "body": "Thank you for the feedback. I've made the requested adjustments to align the const values, switched to `//` style comments, and added whitespace around the `<<` operator. Additionally, I've applied the same formatting principles to `UmountFlags`."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:36:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/umount.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::fs_resolver::{FsPath, AT_FDCWD},\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+pub fn sys_umount(path_addr: Vaddr, flags: u64) -> Result<SyscallReturn> {\n+    let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;\n+    let umount_flags = UmountFlags::from_bits_truncate(flags as u32);\n+    debug!(\"path = {:?}, flags = {:?}\", path, umount_flags);\n+\n+    umount_flags.check_unsupported_flags()?;\n+\n+    let current = current!();\n+    let path = path.to_string_lossy();\n+    if path.is_empty() {\n+        return_errno_with_message!(Errno::ENOENT, \"path is empty\");\n+    }\n+    let fs_path = FsPath::new(AT_FDCWD, path.as_ref())?;\n+\n+    let target_dentry = if umount_flags.contains(UmountFlags::UMOUNT_NOFOLLOW) {\n+        current.fs().read().lookup_no_follow(&fs_path)?\n+    } else {\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    target_dentry.umount()?;",
+          "body": "Thank you for the clarification on the usage of \"umount\" versus \"unmount.\" Following the historical context and the emphasis on code clarity, I agree that we should use \"unmount\" consistently across our codebase, except in cases where compatibility with the historical system call name is required.\r\n\r\nI've updated the `Dentry::umount` method to `Dentry::unmount` and `MountNode::umount` method to `MountNode::unmount` to align with this rule. "
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:39:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 80,
+          "diff_hunk": "@@ -0,0 +1,191 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        exfat::{ExfatFS, ExfatMountOptions},\n+        ext2::Ext2,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::{FileSystem, InodeType},\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+/// The data argument is interpreted by the different filesystems.\n+/// Typically it is a string of comma-separated options understood by\n+/// this filesystem. The current implementation only considers the case\n+/// where it is NULL. Because it should be interpreted by the specific filesystems.\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()\n+}\n+\n+fn do_remount() -> Result<()> {\n+    todo!()\n+}\n+\n+/// Bind a mount to a new location.\n+fn do_loopback(old_name: CString, new_dentry: Arc<Dentry>, recursive: bool) -> Result<()> {",
+          "body": "Thank you for the feedback. I have updated the function argument to use \"source\" and \"destination\" instead of \"old\" and \"new\" to better reflect their purpose in the context of mount operations.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:44:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mount.rs",
+          "line": 72,
+          "diff_hunk": "@@ -0,0 +1,191 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::SyscallReturn;\n+use crate::{\n+    fs::{\n+        exfat::{ExfatFS, ExfatMountOptions},\n+        ext2::Ext2,\n+        fs_resolver::{FsPath, AT_FDCWD},\n+        path::Dentry,\n+        utils::{FileSystem, InodeType},\n+    },\n+    prelude::*,\n+    syscall::constants::MAX_FILENAME_LEN,\n+    util::read_cstring_from_user,\n+};\n+\n+/// The data argument is interpreted by the different filesystems.\n+/// Typically it is a string of comma-separated options understood by\n+/// this filesystem. The current implementation only considers the case\n+/// where it is NULL. Because it should be interpreted by the specific filesystems.\n+pub fn sys_mount(\n+    devname_addr: Vaddr,\n+    dirname_addr: Vaddr,\n+    fstype_addr: Vaddr,\n+    flags: u64,\n+    data: Vaddr,\n+) -> Result<SyscallReturn> {\n+    let devname = read_cstring_from_user(devname_addr, MAX_FILENAME_LEN)?;\n+    let dirname = read_cstring_from_user(dirname_addr, MAX_FILENAME_LEN)?;\n+    let mount_flags = MountFlags::from_bits_truncate(flags as u32);\n+    debug!(\n+        \"devname = {:?}, dirname = {:?}, fstype = 0x{:x}, flags = {:?}, data = 0x{:x}\",\n+        devname, dirname, fstype_addr, mount_flags, data,\n+    );\n+\n+    let current = current!();\n+    let target_dentry = {\n+        let dirname = dirname.to_string_lossy();\n+        if dirname.is_empty() {\n+            return_errno_with_message!(Errno::ENOENT, \"dirname is empty\");\n+        }\n+        let fs_path = FsPath::new(AT_FDCWD, dirname.as_ref())?;\n+        current.fs().read().lookup(&fs_path)?\n+    };\n+\n+    if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {\n+        do_reconfigure_mnt()?;\n+    } else if mount_flags.contains(MountFlags::MS_REMOUNT) {\n+        do_remount()?;\n+    } else if mount_flags.contains(MountFlags::MS_BIND) {\n+        do_loopback(\n+            devname.clone(),\n+            target_dentry.clone(),\n+            mount_flags.contains(MountFlags::MS_REC),\n+        )?;\n+    } else if mount_flags.contains(MountFlags::MS_SHARED)\n+        | mount_flags.contains(MountFlags::MS_PRIVATE)\n+        | mount_flags.contains(MountFlags::MS_SLAVE)\n+        | mount_flags.contains(MountFlags::MS_UNBINDABLE)\n+    {\n+        do_change_type()?;\n+    } else if mount_flags.contains(MountFlags::MS_MOVE) {\n+        do_move_mount_old(devname, target_dentry)?;\n+    } else {\n+        do_new_mount(devname, fstype_addr, target_dentry)?;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+fn do_reconfigure_mnt() -> Result<()> {\n+    todo!()",
+          "body": "Thank you for the suggestion. I have replaced the todo!() macro with a more appropriate error handling approach. Now, the function returns an Errno::EINVAL error with a descriptive message indicating that a certain feature is not supported.\r\n```rust\r\nreturn_errno_with_message!(Errno::EINVAL, \"xxx is not supported\");\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:47:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/path/dentry.rs",
+          "line": 654,
+          "diff_hunk": "@@ -635,6 +647,14 @@ impl Dentry {\n         self.inner.rename(old_name, &new_dir.inner, new_name)\n     }\n \n+    pub fn do_loopback(&self, recursive: bool) -> Arc<MountNode> {\n+        if recursive {\n+            self.mount_node.copy_mount_node_tree(self.inner.clone())\n+        } else {\n+            self.mount_node.clone_mount_node(self.inner.clone())",
+          "body": "Thank you for your review and the question regarding the naming convention. The choice of the word \"copy\" over \"clone\" was initially made to align with the existing Linux kernel naming.\r\n I agree that standardizing on \"clone\" for these operations would provide more consistency and clarity. Renaming `copy_mount_node_tree` to `clone_mount_node_tree` would be a reasonable change that aligns with the `clone_mount_node` method and makes the intent of the functions more explicit."
+        }
+      ]
+    },
+    {
+      "reviewer": "Plucky923",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-02T09:49:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/arch/x86.rs",
+          "line": 220,
+          "diff_hunk": "@@ -214,6 +216,8 @@ impl_syscall_nums_and_dispatch_fn! {\n     SYS_ARCH_PRCTL = 158       => sys_arch_prctl(args[..2], &mut context);\n     SYS_CHROOT = 161           => sys_chroot(args[..1]);\n     SYS_SYNC = 162             => sys_sync(args[..0]);\n+    SYS_MOUNT = 165            => sys_mount(args[..5]);\n+    SYS_UMOUNT = 166           => sys_umount2(args[..2]);",
+          "body": "Thank you for pointing out the discrepancy. I have made the necessary correction to align with the latest Linux kernel naming conventions:\r\n```rust\r\nSYS_UMOUNT2 = 166 => sys_umount(args[..2]);\r\n```\r\nThe change has been implemented accordingly."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-04T06:38:45Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

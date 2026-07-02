@@ -1,0 +1,490 @@
+{
+  "number": 2426,
+  "title": "Enhanced per-CPU load stats",
+  "url": "https://github.com/asterinas/asterinas/pull/2426",
+  "author": "arthurpaulino",
+  "state": "MERGED",
+  "created_at": "2025-09-13T00:19:04Z",
+  "merged_at": "2025-10-25T02:38:59Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-13T12:42:46Z",
+      "body": "Good job! The latency reduction is impressive. But I am skeptical about the attributing factor. See my comments below.",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "This PR makes essentially two changes to the CPU selection strategy:\r\n* **Change 1:** Refactor the `nr_queued_and_running` method by accepting an extra `policy` argument;\r\n* **Change 2:** Take the running task returned by `nr_queued_and_running` into account.\r\n\r\n> When selecting a CPU for a thread, compare loads of run queues compatible with the thread's policy.\r\n\r\nYou seems to attribute the performance improvement to Change 1. But I don't think Change 1 makes much sense. Consider a system of two CPUs, whose loads (queue lengths) are given in the below table.\r\n\r\n|         | CPU 0 | CPU 1 |\r\n|---------|-------|-------|\r\n| Stop RQ | 0     | 0     |\r\n| RT RQ   | 0     | 1000  |\r\n| Fair RQ | 1     | 0     |\r\n| Idle RQ | 1     | 1     |\r\n\r\nIf a fair task is being enqueued, which CPU would the new strategy choose? CPU 1, of course, because the length of the fair runqueue (RQ) is 0. But this is obviously a bad choice given the considerable length of the real-time RQ.\r\n\r\nFrom another angel, I don't really believe that the scheduling benchmark will spawn any tasks other than fair tasks (of course, idle tasks are exceptions). So Change 1 should not matter for the benchmark.\r\n\r\nSo my theory is that the performance improvement achieved is due to Change 2. I think it is a bug not taking into account whether a candidate CPU has a running task or not. To validate this theory, I suggest rolling back Change 1, keeping Change 2, and conducting the benchmark again to see if we can still witness the performance gain.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-13T12:55:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "I've already tried to simply take `running` into account, ignoring the policy. The result didn't change.\r\n\r\nI did so in this PR mostly for consistency. In practice, when running these benchmarks that always saturate all CPUs, `running` will pretty much always be 1."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-13T12:57:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "I will run the experiment without considering the policy and post the results here for completeness "
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-13T13:10:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "@tatetian this is the diff:\r\n```diff\r\ndiff --git a/kernel/src/sched/sched_class/mod.rs b/kernel/src/sched/sched_class/mod.rs\r\nindex 98af15c5..b885ee5d 100644\r\n--- a/kernel/src/sched/sched_class/mod.rs\r\n+++ b/kernel/src/sched/sched_class/mod.rs\r\n@@ -300,7 +300,8 @@ impl ClassScheduler {\r\n             );\r\n         for candidate in affinity_iter {\r\n             let rq = self.rqs[candidate.as_usize()].lock();\r\n-            let (load, _) = rq.nr_queued_and_running();\r\n+            let (queued, running) = rq.nr_queued_and_running();\r\n+            let load = queued + running;\r\n             if load < minimum_load {\r\n                 minimum_load = load;\r\n                 selected = candidate;\r\n```\r\n\r\nThese are the results:\r\n```\r\n~ # ./benchmark/schbench/smp8/run.sh\r\nsetting worker threads to 8\r\nwarmup done, zeroing stats\r\nWakeup Latencies percentiles (usec) runtime 90 (s) (26474 total samples)\r\n\t  50.0th: 19         (8797 samples)\r\n\t  90.0th: 36         (9364 samples)\r\n\t* 99.0th: 38592      (2183 samples)\r\n\t  99.9th: 149760     (238 samples)\r\n\t  min=1, max=337131\r\nRequest Latencies percentiles (usec) runtime 90 (s) (26481 total samples)\r\n\t  50.0th: 11984      (7653 samples)\r\n\t  90.0th: 60864      (10587 samples)\r\n\t* 99.0th: 165120     (2383 samples)\r\n\t  99.9th: 272896     (238 samples)\r\n\t  min=5535, max=394701\r\nRPS percentiles (requests) runtime 90 (s) (0 total samples)\r\n\t  20.0th: 0          (0 samples)\r\n\t* 50.0th: 0          (0 samples)\r\n\t  90.0th: 0          (0 samples)\r\n\t  min=0, max=0\r\naverage rps: 312.72\r\n```\r\n---\r\nAnd there's more. I tried another experiment simply choosing random CPUs. The tail latencies were catastrophic, as expected. But the latency for the p50 fluctuated between 4 and 10.\r\n\r\nApparently there seems to be a pattern for p50: the more noise you add, the better it gets. But it also blows up tail latencies. And this makes perfect sense because lowering tail latencies must sacrifice *something*, since the throughput of each CPU is unchanged.\r\n\r\nThis resonates with the changes proposed by this PR, which took p50 latency from ~20 to ~45."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-13T13:15:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "@tatetian about your contrived example, it shows that the current algorithm is still somewhat naive, as stated in the `TODO`\r\n```rust\r\n    // TODO: Implement a better algorithm and replace the current naive implementation.\r\n    fn select_cpu(&self, thread: &Thread, flags: EnqueueFlags) -> CpuId {\r\n```\r\n\r\nA smarter heuristic would have to consider more factors, potentially including the total load from all internal run queues."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-13T16:01:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "> These are the results:\r\n> \r\n> ```\r\n> ~ # ./benchmark/schbench/smp8/run.sh\r\n> setting worker threads to 8\r\n> warmup done, zeroing stats\r\n> Wakeup Latencies percentiles (usec) runtime 90 (s) (26474 total samples)\r\n> \t  50.0th: 19         (8797 samples)\r\n> \t  90.0th: 36         (9364 samples)\r\n> \t* 99.0th: 38592      (2183 samples)\r\n> \t  99.9th: 149760     (238 samples)\r\n> \t  min=1, max=337131\r\n> Request Latencies percentiles (usec) runtime 90 (s) (26481 total samples)\r\n> \t  50.0th: 11984      (7653 samples)\r\n> \t  90.0th: 60864      (10587 samples)\r\n> \t* 99.0th: 165120     (2383 samples)\r\n> \t  99.9th: 272896     (238 samples)\r\n> \t  min=5535, max=394701\r\n> RPS percentiles (requests) runtime 90 (s) (0 total samples)\r\n> \t  20.0th: 0          (0 samples)\r\n> \t* 50.0th: 0          (0 samples)\r\n> \t  90.0th: 0          (0 samples)\r\n> \t  min=0, max=0\r\n> average rps: 312.72\r\n> ```\r\n\r\nFirst of all, thanks for the additional results. The average RPS improves, so do the P99 latencies. So I think it is fair to say that Change 2 is right in theory and proven by experiments.\r\n\r\nOn the other hand, I still can't think of any good explanation on why Change 1 works well for `schbench` and I can't get a good one for you, either. We can't merge a change that we cannot justify with logic. It is ok to leave TODOs and replace one heuristics-based strategy with another. But the strategy must make sense."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-13T22:47:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "Even though the average RPS and P99 seem to improve, those differences are within the noise threshold (from my empirical observations).\r\n\r\nIf you want, I can change the PR to only include the \"Change 2\" simply because it looks more correct. Apparently there's no experiment that's precise enough to measure the consequences of such a patch."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-13T23:17:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "@tatetian aha! Check this out:\r\n```diff\r\ndiff --git a/kernel/src/sched/sched_class/mod.rs b/kernel/src/sched/sched_class/mod.rs\r\nindex 98af15c5..d57299f0 100644\r\n--- a/kernel/src/sched/sched_class/mod.rs\r\n+++ b/kernel/src/sched/sched_class/mod.rs\r\n@@ -333,7 +333,7 @@ impl PerCpuClassRqSet {\r\n     }\r\n \r\n     fn nr_queued_and_running(&self) -> (u32, u32) {\r\n-        let queued = self.stop.len() + self.real_time.len() + self.fair.len() + self.idle.len();\r\n+        let queued = self.stop.len() + self.real_time.len() + self.fair.len();\r\n         let running = usize::from(self.current.is_some());\r\n         (queued as u32, running as u32)\r\n     }\r\n```\r\n```\r\n~ # ./benchmark/schbench/smp8/run.sh\r\nsetting worker threads to 8\r\nwarmup done, zeroing stats\r\nWakeup Latencies percentiles (usec) runtime 90 (s) (26522 total samples)\r\n\t  50.0th: 44         (8600 samples)\r\n\t  90.0th: 70         (10085 samples)\r\n\t* 99.0th: 88         (2259 samples)\r\n\t  99.9th: 103        (216 samples)\r\n\t  min=1, max=329\r\nRequest Latencies percentiles (usec) runtime 90 (s) (26690 total samples)\r\n\t  50.0th: 16144      (7967 samples)\r\n\t  90.0th: 35008      (10709 samples)\r\n\t* 99.0th: 71552      (2355 samples)\r\n\t  99.9th: 120704     (240 samples)\r\n\t  min=3092, max=209438\r\nRPS percentiles (requests) runtime 90 (s) (0 total samples)\r\n\t  20.0th: 0          (0 samples)\r\n\t* 50.0th: 0          (0 samples)\r\n\t  90.0th: 0          (0 samples)\r\n\t  min=0, max=0\r\naverage rps: 314.46\r\n```\r\nFor some reason, simply removing the idle rq length from the load accounting does the trick. Idk exactly what are the consequences of having an idle task running on a CPU in Asterinas, but on my intuition it should not have the same weight as a \"fair\" task for load balancing (this experiment indicates it can even have ZERO weight).\r\n\r\nSo here is my suggestion:\r\n1. Include what you called \"Change 2\", defining `load = queued + running` just because it looks more correct (even though we can't conclude it with an experiment that's precise/stable enough)\r\n2. Do one of the following:\r\n    a. Change `PerCpuClassRqSet::nr_queued_and_running` so it doesn't include `self.idle.len()` in the sum\r\n    b. Create a new `PerCpuClassRqSet::nr_queued_and_running_no_idle` and use it instead for load balancing\r\n\r\nNote: `PerCpuClassRqSet::nr_queued_and_running` is used in\r\n```rust\r\nimpl SchedulerStats for ClassScheduler {\r\n    fn nr_queued_and_running(&self) -> (u32, u32) {\r\n        self.rqs.iter().fold((0, 0), |(queued, running), rq| {\r\n            let (q, r) = rq.lock().nr_queued_and_running();\r\n            (queued + q, running + r)\r\n        })\r\n    }\r\n}\r\n```\r\nSo 2.a would dismiss idle tasks from stats reports. WDYT?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-14T07:31:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "> @tatetian aha! Check this out:\r\n\r\nThis is our Aha moment 😄 The `nr_queued_and_running` function is used to measure the load on a CPU or the whole system. This load should not have included the per-CPU idle task. In our class-based scheduler, the per-CPU idle tasks are always there, as the last resort of a scheduler if no other runnable task. If the current running task is not the idle one, then it is counted as \"queued\"; otherwise, then is counted as \"running\".\r\n\r\nSo I think the real fix to `nr_queued_and_running` is to ensure that neither the \"queued\" nor \"running\" counts includes the idle task because it should NOT be considered \"load\".\r\n\r\n```diff\r\n     fn nr_queued_and_running(&self) -> (u32, u32) {\r\n+        // Note: The per-CPU idle task in `self.idle` is not a useful \"load\".\r\n+        // So we need to be careful and do not count the idle task as \"queued\" or \"running\"\r\n-        let queued = self.stop.len() + self.real_time.len() + self.fair.len() + self.idle.len();\r\n+        let queued = self.stop.len() + self.real_time.len() + self.fair.len();\r\n-        let running = usize::from(self.current.is_some());\r\n+        let running = usize::from(self.idle.len() > 0);\r\n         (queued as u32, running as u32)\r\n     }\r\n```\r\n\r\nThe caller of `nr_queued_and_running` needs to sum the two parts to get the \"load\". The fix is almost the same as your proposal. The only difference is that my fix does not count the idle task as `running`."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-14T12:51:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "I'm trying to change `nr_queued_and_running` in a way that reproduces the tail latency optimizations in conjunction with\r\n```diff\r\n@@ -300,7 +300,8 @@ impl ClassScheduler {\r\n             );\r\n         for candidate in affinity_iter {\r\n             let rq = self.rqs[candidate.as_usize()].lock();\r\n-            let (load, _) = rq.nr_queued_and_running();\r\n+            let (queued, running) = rq.nr_queued_and_running();\r\n+            let load = queued + running;\r\n             if load < minimum_load {\r\n                 minimum_load = load;\r\n                 selected = candidate;\r\n```\r\nAnd while this works:\r\n```diff\r\n@@ -333,9 +334,9 @@ impl PerCpuClassRqSet {\r\n     }\r\n \r\n     fn nr_queued_and_running(&self) -> (u32, u32) {\r\n-        let queued = self.stop.len() + self.real_time.len() + self.fair.len() + self.idle.len();\r\n-        let running = usize::from(self.current.is_some());\r\n-        (queued as u32, running as u32)\r\n+        let queued = self.stop.len() + self.real_time.len() + self.fair.len();\r\n+        let running = u32::from(self.current.is_some()); // <--- no semantic change w.r.t. `main`\r\n+        (queued as u32, running)\r\n     }\r\n }\r\n```\r\n\r\nYour [suggestion](https://github.com/asterinas/asterinas/pull/2426#discussion_r2347168729) for `running` recovers the same numbers from `main`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-14T15:25:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "Ok. I don't know what's wrong with my reasoning..."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-14T15:52:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "Neither do I. But there must be some misunderstanding regarding the dynamics involving idle processes.\r\n\r\nI'm kinda shocked by the radical difference in latency this seemingly small change causes. Do you think someone else can help us figure this out?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-15T04:04:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "@js2xxx Do you have any clues?"
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-18T11:38:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "If we _simply_ don't count a running idle thread as load, the load of that CPU would be 0 and it would always be the ideal destination of the new task. However, when sleeping tasks on that CPU come back, they would also go back onto that CPU (at least in our current implementation). This may cause contention.\r\n\r\nSo suppose we have two core A and B. If A got a long-running fair task that keeps spawning new tasks (each of the new task first sleeps for one minute then wakes up and does computing work of one minute), then B would get a very long run queue after one minute. This model is kind of like schbench's coordinator-worker model. However, actually this can happen even if we count running idle thread as load so I don't know if this explains the performance regression in the experiments but that's definitely a case we don't want.\r\n\r\nYou may want to count sleeping tasks in the load (maybe with some decay-as-time-goes-by mechanism) when placing tasks. I remember Linux has similar mechanism which you may check. Wake-up load-balancing also helps with this.\r\n\r\n___\r\n\r\nAs to what actually happens during the experiments, you may want to add some log statements in the method that selects CPU, to see the load status of the system and which core we actually pick. This would make the analysis easier, I guess. I recall that there were some cores that never get tasks back when I added the schbench suite to the CI.\r\n\r\nAnd just curious, are the experiments here carried out with #2398 or not?"
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-19T00:20:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "I haven't tested the interactions between the two patches, but I'm curious too."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-19T02:34:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "> And just curious, are the experiments here carried out with #2398 or not?\r\n\r\nYes, let's retry this PR after #2398 . \r\n\r\n> You may want to count sleeping tasks in the load (maybe with some decay-as-time-goes-by mechanism) when placing tasks.\r\n\r\nThis is a good point, although we should not and cannot count sleeping tasks directly. We \"cannot\" count because our scheduler only keeps tracks of runnable tasks. We \"should not\" because the number of \"sleeping tasks\" is not a direct metric of the CPU load. Instead, I think we can make [our current global load average tracker](https://github.com/asterinas/asterinas/blob/70b26f824d8beddcfd559fe3cac26ecc5caa6c88/kernel/src/sched/stats/loadavg.rs#L29) _per CPU_ and let the scheduler utilizes the per-CPU load average (in addition to the number of currently enqueued and running tasks) to decide which CPU has the lowest load.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "jellllly420",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-19T06:11:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "> Instead, I think we can make [our current global load average tracker](https://github.com/asterinas/asterinas/blob/70b26f824d8beddcfd559fe3cac26ecc5caa6c88/kernel/src/sched/stats/loadavg.rs#L29) per CPU and let the scheduler utilizes the per-CPU load average (in addition to the number of currently enqueued and running tasks) to decide which CPU has the lowest load.\r\n\r\nGreat idea. This is actually pretty much similar to the idea of Linux's PELT load tracking algorithm, which is used in scheduling subsystem. And I noticed there have been some on-going but now inactive work (#1912 #1919) on this topic."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-19T12:17:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "> And just curious, are the experiments here carried out with https://github.com/asterinas/asterinas/pull/2398 or not?\r\n\r\nOn `main`:\r\n```\r\n~ # ./benchmark/schbench/smp8/run.sh\r\nsetting worker threads to 8\r\nwarmup done, zeroing stats\r\nWakeup Latencies percentiles (usec) runtime 90 (s) (24049 total samples)\r\n\t  50.0th: 19         (6908 samples)\r\n\t  90.0th: 39         (8861 samples)\r\n\t* 99.0th: 9776       (2164 samples)\r\n\t  99.9th: 9968       (200 samples)\r\n\t  min=1, max=9997\r\nRequest Latencies percentiles (usec) runtime 90 (s) (24057 total samples)\r\n\t  50.0th: 12656      (6902 samples)\r\n\t  90.0th: 71808      (9629 samples)\r\n\t* 99.0th: 188672     (2157 samples)\r\n\t  99.9th: 315904     (216 samples)\r\n\t  min=4678, max=414157\r\nRPS percentiles (requests) runtime 90 (s) (0 total samples)\r\n\t  20.0th: 0          (0 samples)\r\n\t* 50.0th: 0          (0 samples)\r\n\t  90.0th: 0          (0 samples)\r\n\t  min=0, max=0\r\naverage rps: 284.38\r\n```\r\n\r\nWith the following diff:\r\n```diff\r\ndiff --git a/kernel/src/sched/sched_class/mod.rs b/kernel/src/sched/sched_class/mod.rs\r\nindex 0ab4b4ce..01142250 100644\r\n--- a/kernel/src/sched/sched_class/mod.rs\r\n+++ b/kernel/src/sched/sched_class/mod.rs\r\n@@ -304,7 +304,8 @@ impl ClassScheduler {\r\n             );\r\n         for candidate in affinity_iter {\r\n             let rq = self.rqs[candidate.as_usize()].lock();\r\n-            let (load, _) = rq.nr_queued_and_running();\r\n+            let (queued, running) = rq.nr_queued_and_running();\r\n+            let load = queued + running;\r\n             if load < minimum_load {\r\n                 minimum_load = load;\r\n                 selected = candidate;\r\n@@ -337,9 +338,9 @@ impl PerCpuClassRqSet {\r\n     }\r\n \r\n     fn nr_queued_and_running(&self) -> (u32, u32) {\r\n-        let queued = self.stop.len() + self.real_time.len() + self.fair.len() + self.idle.len();\r\n-        let running = usize::from(self.current.is_some());\r\n-        (queued as u32, running as u32)\r\n+        let queued = self.stop.len() + self.real_time.len() + self.fair.len();\r\n+        let running = u32::from(self.current.is_some());\r\n+        (queued as u32, running)\r\n     }\r\n }\r\n```\r\n```\r\n~ # ./benchmark/schbench/smp8/run.sh\r\nsetting worker threads to 8\r\nwarmup done, zeroing stats\r\nWakeup Latencies percentiles (usec) runtime 90 (s) (24405 total samples)\r\n\t  50.0th: 42         (7321 samples)\r\n\t  90.0th: 54         (9725 samples)\r\n\t* 99.0th: 69         (2222 samples)\r\n\t  99.9th: 78         (164 samples)\r\n\t  min=1, max=1090\r\nRequest Latencies percentiles (usec) runtime 90 (s) (25000 total samples)\r\n\t  50.0th: 12016      (7511 samples)\r\n\t  90.0th: 59328      (9983 samples)\r\n\t* 99.0th: 158976     (2248 samples)\r\n\t  99.9th: 275968     (226 samples)\r\n\t  min=3689, max=655036\r\nRPS percentiles (requests) runtime 90 (s) (0 total samples)\r\n\t  20.0th: 0          (0 samples)\r\n\t* 50.0th: 0          (0 samples)\r\n\t  90.0th: 0          (0 samples)\r\n\t  min=0, max=0\r\naverage rps: 295.20\r\n```\r\nWhen I watch the live plot of CPU activities, they look *significantly* more active, like they're dancing.\r\nSo whatever is happening here remains highly relevant.\r\nHowever, my logging/debugging skills for Asterinas are still weak. So I'd be thankful if someone with more experience could inspect this behavior.\r\n\r\nPS: maybe those are unlucky runs, but I suspect the average RPS has dropped.\r\n\r\ncc @tatetian @jellllly420"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-20T03:49:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "Most scheduling metrics have improved, with RPS increased from 284 to 295. I think the changes definitely make the code more \"correct\". For example, we should not have counted the per-CPU idle task as \"load\". I am ok with accepting these changes.\r\n\r\nOn the other hand, I think it is bordering illusional to think that we can make optimal CPU selection decisions without a good picture of per CPU loads, which is a direction pursued by #1919. So I think simple changes as attempted by this PR have its limits in how much improvements it can achieve."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-20T12:38:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "I'm not sure what you mean by \"bordering illusional\". None of the changes proposed on this discussion aimed at an optimal CPU selection. The algorithm remains naive.\r\n\r\nLet me clarify my rationale.\r\n\r\nAt this point, I'm not even interested in merging the diffs I've mentioned above (that's why I haven't pushed any changes to the branch).\r\n\r\nWhat I want to highlight is that the numbers shown in my experiments represent what I think should be the normal tail latencies of Asterinas if everything worked as intended. And I believe the diff that reduces tail latencies by 100x (after #2398) is circumventing some kind of bug related to idle processes.\r\n\r\nFor example, your [suggestion above](https://github.com/asterinas/asterinas/pull/2426#discussion_r2347168729) gives me the impression that the following should pass\r\n\r\n```diff\r\ndiff --git a/kernel/src/sched/sched_class/mod.rs b/kernel/src/sched/sched_class/mod.rs\r\nindex 0ab4b4ce..07bc33b9 100644\r\n--- a/kernel/src/sched/sched_class/mod.rs\r\n+++ b/kernel/src/sched/sched_class/mod.rs\r\n@@ -337,6 +337,13 @@ impl PerCpuClassRqSet {\r\n     }\r\n \r\n     fn nr_queued_and_running(&self) -> (u32, u32) {\r\n+        let current_is_idle = match &self.current {\r\n+            Some(((_, current_thread), _)) => {\r\n+                current_thread.sched_attr().policy_kind() == SchedPolicyKind::Idle\r\n+            }\r\n+            None => false,\r\n+        };\r\n+        assert_eq!(current_is_idle, !self.idle.is_empty());\r\n         let queued = self.stop.len() + self.real_time.len() + self.fair.len() + self.idle.len();\r\n         let running = usize::from(self.current.is_some());\r\n         (queued as u32, running as u32)\r\n```\r\nWhen in fact it panics right away\r\n```\r\n\tassertion `left == right` failed\r\n  left: true\r\n right: false\r\n\tat /root/asterinas/kernel/src/sched/sched_class/mod.rs:346\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-21T02:26:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "> I'm not sure what you mean by \"bordering illusional\".\r\n\r\nI meant that since the algorithm is still naive, we can't expect all metrics to be as expected.\r\n\r\n> And I believe the diff that reduces tail latencies by 100x (after https://github.com/asterinas/asterinas/pull/2398) is circumventing some kind of bug related to idle processes.\r\n\r\n#2398 ensures timer IRQs are enabled for all CPUs, including APs. Without timer interrupts, the idle task might [halt the CPU for longer period of time](https://github.com/asterinas/asterinas/blob/391f11f1aa112382e7a68d6eb6ec443bc5289eeb/ostd/src/task/preempt/mod.rs#L33).\r\n\r\n> For example, your https://github.com/asterinas/asterinas/pull/2426#discussion_r2347168729 gives me the impression that the following should pass\r\n\r\nIf the current task is the idle task, then it must have been dequeued from the idle queue. So the assertion should be as follows:\r\n\r\n```rust\r\nassert_eq!(current_is_idle, self.idle.is_empty());\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T01:05:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "I'm still trying to wrap my head around this.\r\n\r\nAFAIU, there are only two possibilities for the idle task on a CPU: it's either the current thread (and the idle rq is empty) or it's not the current thread (and the idle rq contains it).\r\n\r\n1. As of now (on `main`), doing `let load = queued + running;` where `queued` includes the idle rq length is making no difference w.r.t. the idle thread, as it's either accounted for in `queued` or in `running`. Never on both. So the idle thread's contribution is always 1.\r\n\r\n2. Excluding the length of the idle rq from `queued` but keeping it in `running` makes `queued + running` account with either 0 or 1 w.r.t. the idle thread. It's 1 when the idle task is the current one and it's 0 otherwise.\r\n\r\n3. Excluding the length of the idle rq from `queued` as well as ignoring the idle thread in `running` makes the contribution of the idle thread always 0. This is equivalent to the case 1, in which a constant contribution is irrelevant.\r\n\r\nSo the case 2 is the only one that differentiates whether the idle task is the current thread or not. And, for some reason, being able to prefer a CPU where the idle thread is enqueued (not running), seems to make a big difference.\r\n\r\nI think this analysis is enough to explain why tatetian's [suggestion](https://github.com/asterinas/asterinas/pull/2426#discussion_r2347168729) recovered the worse tail latencies.\r\n\r\nNow, consider the following CPUs with two fair threads:\r\n1. Two fair threads enqueued + idle thread currently running\r\n2. One fair thread enqueued + a fair thread currently running + idle thread enqueued\r\n\r\nWhen selecting a CPU, the second seems to be better on average because it has already run a portion of the competing (current) fair thread. And the setup on the case 2 allows the selection algorithm to perceive this difference, assigning load 3 to CPU 1 and load 2 to CPU 2.\r\n\r\nWith all that said, I'm now convinced about a patch containing the [diff above](https://github.com/asterinas/asterinas/pull/2426#discussion_r2362701371). I started to write this comment confused and somehow writing cleaned up my own thoughts."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-30T09:26:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "> Now, consider the following CPUs with two fair threads:\r\n> \r\n> 1. Two fair threads enqueued + idle thread currently running\r\n> 2. One fair thread enqueued + a fair thread currently running + idle thread enqueued\r\n> \r\n> When selecting a CPU, the second seems to be better on average because it has already run a portion of the competing (current) fair thread.\r\n\r\nI agree.\r\n\r\n> 3\\. Excluding the length of the idle rq from `queued` as well as ignoring the idle thread in `running` makes the contribution of the idle thread always 0. This is equivalent to the case 1, in which a constant contribution is irrelevant.\r\n\r\nI agree, too.\r\n\r\n> With all that said, I'm now convinced about a patch containing the [diff above](https://github.com/asterinas/asterinas/pull/2426#discussion_r2362701371).\r\n\r\nSorry, I can't agree the conclusion. Let me explain why.\r\n\r\nI believe that we can agree that correctness takes priority over efficiency. My proposal was primarily driven by the need to fix a bug in the current implementation (the option 3 that you analyzed). I hoped that the bugfix could also make the code more efficient, but actually it was irrelevant in making good load balancing decisions as you have rightly pointed out. But still, we should first make the code correct as the option-3 way. Then, we can figure out how to make better load balancing decisions based on it.\r\n\r\nThe bug that I am talking about is that the semantics of the current `nr_queued_and_running` is wrong because it does not remove the idle task. Let's look at all the users of `nr_queued_and_running`. This API was first introduced to make it possible to calculate the load average.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/d75a2481bbd30a5baf214902a38b69d3e4c80e99/kernel/src/sched/stats/scheduler_stats.rs#L20-L22\r\n\r\nhttps://github.com/asterinas/asterinas/blob/d75a2481bbd30a5baf214902a38b69d3e4c80e99/kernel/src/fs/procfs/loadavg.rs#L37-L38\r\n\r\nThis metric of load average can be retrieved from the user space through [`/proc/loadavg`](https://man7.org/linux/man-pages/man5/proc_loadavg.5.html). Obviously, we should not have counted the idle task as part of the \"load\". Doing so means that even when no user processes run at all, we still got nearly 100% utilization rate on each CPU.\r\n\r\nThe `nr_queued_and_running` API is also used for [`/proc/stat`](https://man7.org/linux/man-pages/man5/proc_stat.5.html)\r\n\r\nhttps://github.com/asterinas/asterinas/blob/d75a2481bbd30a5baf214902a38b69d3e4c80e99/kernel/src/fs/procfs/stat.rs#L115-L116\r\n\r\nThis procfs inode has a `procs_running` field that shows the number of processes in runnable state. Obviously, the per-CPU idle task should NOT be counted because it is the fallback task when there are no runnable tasks.\r\n\r\nOur scheduler is the third user of this API.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/d75a2481bbd30a5baf214902a38b69d3e4c80e99/kernel/src/sched/sched_class/mod.rs#L305-L312\r\n\r\nThe first two users must comply with Linux's behaviors. And ProcFS cannot retrieve arbitrary internal statistics maintained by the scheduler. So it has to retrieve the information from an API such as `nr_queued_and_running`. But the third user is an internal one. Our load balancing strategy happens to use `nr_queued_and_running` in a straightforward way. But it does not have to; it has a choice.\r\n\r\nIn conclusion, we should\r\n1. Fix the implementation of `nr_queued_and_running` to make its semantics comply with Linux's behaviors in this PR or another.\r\n2. Fix the load balancing strategy in `ClassScheduler::select_cpu` to make it smarter--maybe by giving it a penalty when a per-CPU local runqueue is non-empty, but the idle task is running. (I don't know if this is good)"
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-30T20:22:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -298,9 +298,11 @@ impl ClassScheduler {\n                     .iter()\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n+        let policy = thread.sched_attr().policy_kind();\n         for candidate in affinity_iter {\n             let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let (queued, running) = rq.nr_queued_and_running_for_policy(policy);\n+            let load = queued + running;",
+          "body": "Thank you very much for the enhanced and detailed context. I didn't know `nr_queued_and_running` was primarily for reports and was incidentally used for load-balancing.\r\n\r\nI've amended the commit with a patch that gives us the best of both worlds."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-06T08:56:34Z",
+      "body": "Great. I have only some minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 410,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.",
+          "body": "Rewrite the sentence to make it more smooth.\r\n\r\n```\r\n    /// Whether the running thread is the idle one or not.\r\n```"
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 412,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.\n+    /// [`None`] means that there's no thread currently running.\n+    running_non_idle: Option<bool>,",
+          "body": "What are the meanings of `Some(true)` and `Some(false)`? I am befuddled."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 409,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,",
+          "body": "I don't think that it is desirable to let the field names revolve around the idle task, which is just a corner case that we need to take some special care. A more obvious names are show below:\r\n\r\n```rust\r\nstruct PerCpuLoadStats {\r\n    /// The length of the run queue (excluding the idle task).\r\n    queue_len: u32,\r\n    /// Is the idle task is running.\r\n    is_idle_running: bool,\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 310,
+          "diff_hunk": "@@ -303,8 +303,12 @@ impl ClassScheduler {\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n         for candidate in affinity_iter {\n-            let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let PerCpuLoadStats {\n+                queued_non_idle,\n+                running_non_idle,\n+            } = self.rqs[candidate.as_usize()].lock().load_stats();\n+            let running = u32::from(running_non_idle.is_some());",
+          "body": "Add a comment here to justify the heuristics here:\r\n\r\n```rust\r\n// A penalty to a CPU running the idle task.\r\n//\r\n// We increase the load by one when a candidate CPU is running the idle task.\r\n// This is shown to be a good heuristics by experiments (https://github.com/asterinas/asterinas/pull/2426).\r\n// Of course. This heuristics is trivial and should be replaced with a more advanced one in the future.\r\nlet idle_running_penalty = u32::from(running_non_idle.is_some());\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-06T10:39:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 412,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.\n+    /// [`None`] means that there's no thread currently running.\n+    running_non_idle: Option<bool>,",
+          "body": "We need a ternary information for this patch to achieve all its goals:\r\n* `None` means there's no task currently running\r\n* `Some(true)` means there's a task currently running, and it's not the idle task (it has effective load)\r\n* `Some(false)` means there's a task currently running but it's the idle task (no effective load)\r\n\r\nFor reporting purposes, this patch requires `running_non_idle == Some(true)` to account effective load from the currently running task.\r\n\r\nFor load-balancing, `running_non_idle.is_some()` returns what's needed for the wakeup latency optimization: whether there is any task running at all (idle or not).\r\n\r\nPlease let me know what you think is the best way to achieve both goals. `is_idle_running: bool,` as you proposed below is not enough."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-07T04:29:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 412,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.\n+    /// [`None`] means that there's no thread currently running.\n+    running_non_idle: Option<bool>,",
+          "body": "> * `None` means there's no task currently running\r\n\r\nThis is impossible unless our code has a bug. This is because (1) when there is no useful tasks to run, the scheduler runs the idle task, and (2) the sole mission of the idle task is to be idle, i.e., always runnable in a trivial way. So the idle task will never get evicted from the run queue.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/cded205535e176963dc49bf40f4c8492c2289c6c/kernel/src/lib.rs#L178-L181\r\n\r\nhttps://github.com/asterinas/asterinas/blob/cded205535e176963dc49bf40f4c8492c2289c6c/kernel/src/lib.rs#L140-L150\r\n\r\n---\r\n\r\n> This is impossible unless our code has a bug.\r\n\r\nDue to the evolvement of the code, the always-runnable guarantee of the idle task is actually broken for now. This is because recently some non-trivial initialization logic is piggybacked on the idle task:\r\n\r\nhttps://github.com/asterinas/asterinas/blob/cded205535e176963dc49bf40f4c8492c2289c6c/kernel/src/lib.rs#L162-L176\r\n\r\nThis can be easily fixed."
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-07T11:27:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 412,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.\n+    /// [`None`] means that there's no thread currently running.\n+    running_non_idle: Option<bool>,",
+          "body": "> This is impossible unless our code has a bug.\r\n\r\nThis is what I have been [trying](https://github.com/asterinas/asterinas/pull/2426#discussion_r2347407189) to [say](https://github.com/asterinas/asterinas/pull/2426#discussion_r2365616357).\r\n\r\nDoing the patch [as you suggest](https://github.com/arthurpaulino/asterinas/commit/26547fe0975dd3707e6cdd8f7a0df3644127f6ee) achieves a performance that's even worse than current main:\r\n```\r\nWakeup Latencies percentiles (usec) runtime 90 (s) (18677 total samples)\r\n\t  50.0th: 1034       (5574 samples)\r\n\t  90.0th: 9040       (7679 samples)\r\n\t* 99.0th: 12048      (1586 samples)\r\n\t  99.9th: 15056      (55 samples)\r\n\t  min=1, max=18108\r\nRequest Latencies percentiles (usec) runtime 90 (s) (18855 total samples)\r\n\t  50.0th: 13808      (5522 samples)\r\n\t  90.0th: 73344      (7554 samples)\r\n\t* 99.0th: 170240     (1683 samples)\r\n\t  99.9th: 298496     (169 samples)\r\n\t  min=3485, max=572819\r\naverage rps: 222.38\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-07T11:34:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 412,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.\n+    /// [`None`] means that there's no thread currently running.\n+    running_non_idle: Option<bool>,",
+          "body": ">> * None means there's no task currently running\r\n>\r\n> This is impossible unless our code has a bug.\r\n\r\nIf I implement `load_stats` as such\r\n```rust\r\n    fn load_stats(&self) -> PerCpuLoadStats {\r\n        let queue_len = self.stop.len() + self.real_time.len() + self.fair.len();\r\n        let is_idle_running = match &self.current {\r\n            None => unreachable!(),\r\n```\r\nThe kernel crashes right away:\r\n```\r\n[kernel]on CPU 2 by thread  None  ng components.\r\n  0[  x 0;8] ERROR: Uncaught panic:\r\n       0r.s418i]    ERROR      :      0x2Uncaught panic:\r\n\tinternal error: entered unreachable code;_class/mod.rs:351\r\n\tat  /root/asterinas/kernel/src/sched/sched_class/mod.rsr:351\r\nPrintingon CPU d1i by thread  None\r\n032mf[f f fff f f 882c0.72418]34 rbpERROR 0: xfUncaught panic:s:\r\n\tfff800060internal error: entered unreachable code\r\n     raxat 1/root/asterinas/kernel/src/sched/sched_class/mod.rs69:535100020; rbx              0x7e8;\r\n[       on CPU c30 by thread ;None rsht panic:\r\np 0xffffffff88049b70;or: entered unreachable code \r\n\tat 0/root/asterinas/kernel/src/sched/sched_class/mod.rs:x2; 351\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-22T19:42:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 412,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.\n+    /// [`None`] means that there's no thread currently running.\n+    running_non_idle: Option<bool>,",
+          "body": "@tatetian now that #2489 has found its way, I really would like to make progress on this one.\r\n\r\nFrom my experiments, this patch combined with #2484 will take the Asterinas' p99 wake up latency for SMP=8 down to values comparable to Linux's (~40 μs).\r\n\r\nThis patch is currently blocked because it makes use of the fact that the current thread can be `None`. But, according to you, this should be impossible.\r\n\r\nHow do you think we can proceed?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-23T23:09:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 310,
+          "diff_hunk": "@@ -303,8 +303,12 @@ impl ClassScheduler {\n                     .filter(|&cpu| cpu.as_usize() as isize <= last_chosen),\n             );\n         for candidate in affinity_iter {\n-            let rq = self.rqs[candidate.as_usize()].lock();\n-            let (load, _) = rq.nr_queued_and_running();\n+            let PerCpuLoadStats {\n+                queued_non_idle,\n+                running_non_idle,\n+            } = self.rqs[candidate.as_usize()].lock().load_stats();\n+            let running = u32::from(running_non_idle.is_some());",
+          "body": "Sorry. I misread the code. The above code does the opposite of what you are doing. Ignore it."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 412,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.\n+    /// [`None`] means that there's no thread currently running.\n+    running_non_idle: Option<bool>,",
+          "body": "> I really would like to make progress on this one.\r\n\r\nMe too.\r\n\r\n> This patch is currently blocked because it makes use of the fact that the current thread can be `None`. But, according to you, this should be impossible.\r\n\r\nYes, having no runnable idle task should be impossible, at least for most of the time. This could be some bugs. But they are not related to this PR. Let's put this issue aside.\r\n\r\n> * None means there's no task currently running\r\n> * Some(true) means there's a task currently running, and it's not the idle task (it has effective load)\r\n> * Some(false) means there's a task currently running but it's the idle task (no effective load)\r\n\r\nInstead of pointing it out the possibility that there's no task currently running (which is not expected), I suggest combining the first and third case into one.\r\n\r\n```rust\r\nstruct PerCpuLoadStats {\r\n    /// The length of the run queue (excluding the idle task).\r\n    queue_len: u32,\r\n    /// If the CPU is currently idle.\r\n    ///\r\n    /// A CPU is said to be idle when (1) it is running the idle task, or (2) it is not running any task at all.\r\n    /// The latter case is very unlikely to happen (almost a bug if it happens)\r\n    /// as the idle task should always be runnable.\r\n    is_idle: bool,\r\n}\r\n```\r\n\r\nIn the current CPU selection logic, we set `running` to 1 if the CPU is in the second case.\r\n\r\n```rust\r\n            let PerCpuLoadStats {\r\n                queued_non_idle,\r\n                running_non_idle,\r\n            } = self.rqs[candidate.as_usize()].lock().load_stats();\r\n            let running = u32::from(running_non_idle.is_some());\r\n```\r\n\r\nCombing the first and third case into one does not change the semantics of the second case. So doing so should not affect the performance improvement already achieved by this PR.\r\n\r\nAfter refactoring `PerCpuLoadStats`, the new CPU selection code is changed to the following:\r\n\r\n```rust\r\n            let PerCpuLoadStats {\r\n                queue_len,\r\n                is_idle,\r\n            } = self.rqs[candidate.as_usize()].lock().load_stats();\r\n            let running = u32::from(!is_idle);\r\n```\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "arthurpaulino",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-24T22:56:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 412,
+          "diff_hunk": "@@ -393,12 +403,28 @@ impl LocalRunQueue for PerCpuClassRqSet {\n     }\n }\n \n+/// Holds per-CPU load information.\n+struct PerCpuLoadStats {\n+    /// The number of queued threads, excluding the idle one.\n+    queued_non_idle: u32,\n+    /// Whether the running thread is not the idle one.\n+    /// [`None`] means that there's no thread currently running.\n+    running_non_idle: Option<bool>,",
+          "body": "> Instead of pointing it out the possibility that there's no task currently running (which is not expected), I suggest combining the first and third case into one.\r\n\r\nThat doesn't work. I just tested it and it doesn't reproduce the optimization.\r\n\r\nI've pretty much given up from including the running task in the `load` for load-balancing. The code from `main` doesn't do that either, so I'm not gonna challenge it any longer.\r\n\r\nI've amended the commit with a patch that achieves the optimization and fixes the load report."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-25T02:38:40Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

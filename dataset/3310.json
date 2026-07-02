@@ -1,0 +1,76 @@
+{
+  "number": 3310,
+  "title": "Preserve EOF during cached writeback for virtiofs",
+  "url": "https://github.com/asterinas/asterinas/pull/3310",
+  "author": "li041",
+  "state": "MERGED",
+  "created_at": "2026-06-03T02:50:02Z",
+  "merged_at": "2026-06-03T07:41:05Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-03T03:18:29Z",
+      "body": "Thanks for fixing this bug!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/virtiofs/inode/ops.rs",
+          "line": 174,
+          "diff_hunk": "@@ -159,20 +159,16 @@ impl VirtioFsInode {\n             page_cache.resize(requested_end, old_size)?;\n         }\n \n-        // If a later step fails, the enlarged page-cache capacity does not\n-        // publish an EOF extension. The cached inode size advances only after\n-        // writeback succeeds, and cached reads are limited by that size.\n-\n         page_cache.write(offset, reader)?;\n \n-        // FIXME: The page cache writeback API reports only the page index, not\n-        // the dirty byte range within the page. Although this call flushes the\n-        // requested byte range, the virtio-fs client currently only submits\n-        // whole-page writes to the server. This can write bytes outside the\n-        // user request.\n-        page_cache.flush_range(offset..requested_end)?;\n+        let new_size = old_size.max(requested_end);\n+        self.set_size(new_size);\n+\n+        if let Err(err) = page_cache.flush_range(offset..requested_end) {\n+            self.set_size(old_size);\n+            return Err(err);\n+        }\n \n-        let new_size = self.size().max(requested_end);\n         let attr_version = self.fs_ref().session().bump_attr_version();\n         inner.commit_local_write(new_size, attr_version);\n         self.set_size(new_size);",
+          "body": "We can remove the `set_size` here?"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/virtiofs/inode/ops.rs",
+          "line": 165,
+          "diff_hunk": "@@ -159,20 +159,16 @@ impl VirtioFsInode {\n             page_cache.resize(requested_end, old_size)?;\n         }\n \n-        // If a later step fails, the enlarged page-cache capacity does not\n-        // publish an EOF extension. The cached inode size advances only after\n-        // writeback succeeds, and cached reads are limited by that size.\n-\n         page_cache.write(offset, reader)?;\n \n-        // FIXME: The page cache writeback API reports only the page index, not\n-        // the dirty byte range within the page. Although this call flushes the\n-        // requested byte range, the virtio-fs client currently only submits\n-        // whole-page writes to the server. This can write bytes outside the\n-        // user request.\n-        page_cache.flush_range(offset..requested_end)?;\n+        let new_size = old_size.max(requested_end);\n+        self.set_size(new_size);",
+          "body": "Keep consistency in size updates.\n\n```rust\nif requested_end > old_size {\n    self.set_size(requested_end);\n    page_cache.resize(requested_end, old_size)?;\n}\n\npage_cache.write(offset, reader)?;\n```"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/virtiofs/inode/ops.rs",
+          "line": 170,
+          "diff_hunk": "@@ -159,20 +159,16 @@ impl VirtioFsInode {\n             page_cache.resize(requested_end, old_size)?;\n         }\n \n-        // If a later step fails, the enlarged page-cache capacity does not\n-        // publish an EOF extension. The cached inode size advances only after\n-        // writeback succeeds, and cached reads are limited by that size.\n-\n         page_cache.write(offset, reader)?;\n \n-        // FIXME: The page cache writeback API reports only the page index, not\n-        // the dirty byte range within the page. Although this call flushes the\n-        // requested byte range, the virtio-fs client currently only submits\n-        // whole-page writes to the server. This can write bytes outside the\n-        // user request.\n-        page_cache.flush_range(offset..requested_end)?;\n+        let new_size = old_size.max(requested_end);\n+        self.set_size(new_size);\n+\n+        if let Err(err) = page_cache.flush_range(offset..requested_end) {\n+            self.set_size(old_size);\n+            return Err(err);\n+        }",
+          "body": "Also resize the page cache?"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/virtiofs/inode/page_cache.rs",
+          "line": 84,
+          "diff_hunk": "@@ -76,9 +76,18 @@ impl PageCacheBackend for VirtioFsInode {\n     ) -> Result<()> {\n         locked_page.wait_until_finish_writing_back();\n \n+        let page_start = page_offset(idx)?;\n+        let writeback_end = self.size();\n+        if page_start >= writeback_end {\n+            locked_page.set_up_to_date();\n+            return Ok(());\n+        }",
+          "body": "See the document of `write_page_async`, currently we prefer to return `EINVAL`."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/virtiofs/inode/page_cache.rs",
+          "line": 80,
+          "diff_hunk": "@@ -76,9 +76,18 @@ impl PageCacheBackend for VirtioFsInode {\n     ) -> Result<()> {\n         locked_page.wait_until_finish_writing_back();\n \n+        let page_start = page_offset(idx)?;\n+        let writeback_end = self.size();",
+          "body": "I think we can directly name this variable `file_size`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-03T07:04:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/virtiofs/inode/ops.rs",
+          "line": 161,
+          "diff_hunk": "@@ -156,26 +156,38 @@ impl VirtioFsInode {\n         let page_cache = inner.page_cache().unwrap();\n \n         if requested_end > old_size {\n-            page_cache.resize(requested_end, old_size)?;\n+            // Extend the visible EOF before growing the page cache.\n+            self.set_size(requested_end);\n+            if let Err(err) = page_cache.resize(requested_end, old_size) {",
+          "body": "I found that when the `resize` is an expand operation, it will not fail. So I think we can add a document to `resize` and unwrap expand `resize` directly."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/virtiofs/inode/ops.rs",
+          "line": 185,
+          "diff_hunk": "@@ -156,26 +156,38 @@ impl VirtioFsInode {\n         let page_cache = inner.page_cache().unwrap();\n \n         if requested_end > old_size {\n-            page_cache.resize(requested_end, old_size)?;\n+            // Extend the visible EOF before growing the page cache.\n+            self.set_size(requested_end);\n+            if let Err(err) = page_cache.resize(requested_end, old_size) {\n+                self.set_size(old_size);\n+                return Err(err);\n+            }\n         }\n \n-        // If a later step fails, the enlarged page-cache capacity does not\n-        // publish an EOF extension. The cached inode size advances only after\n-        // writeback succeeds, and cached reads are limited by that size.\n-\n-        page_cache.write(offset, reader)?;\n+        if let Err(err) = page_cache.write(offset, reader) {\n+            if requested_end > old_size {\n+                // Roll back in truncate order: shrink the page cache before\n+                // restoring the old visible EOF.\n+                page_cache.resize(old_size, requested_end)?;\n+                self.set_size(old_size);\n+            }\n+            return Err(err.into());\n+        }\n \n-        // FIXME: The page cache writeback API reports only the page index, not\n-        // the dirty byte range within the page. Although this call flushes the\n-        // requested byte range, the virtio-fs client currently only submits\n-        // whole-page writes to the server. This can write bytes outside the\n-        // user request.\n-        page_cache.flush_range(offset..requested_end)?;\n+        if let Err(err) = page_cache.flush_range(offset..requested_end) {\n+            if requested_end > old_size {\n+                // Roll back in truncate order: shrink the page cache before\n+                // restoring the old visible EOF.\n+                page_cache.resize(old_size, requested_end)?;\n+                self.set_size(old_size);\n+            }\n+            return Err(err);\n+        }",
+          "body": "```suggestion\n            let mut write_through_page_cache = || -> Result<()> {\n                page_cache.write(offset, reader).map_err(Error::from)?;\n                page_cache.flush_range(offset..requested_end)\n            };\n\n            if let Err(err) = write_through_page_cache() {\n               if requested_end > old_size {\n                    // Roll back in truncate order: shrink the page cache before\n                    // restoring the old visible EOF.\n                    page_cache.resize(old_size, requested_end)?;\n                    self.set_size(old_size);\n                }\n                return Err(err);\n            }\n```\n\nIn the future, we may need to explore an approach similar to #3297 and use an RAII mechanism to implement rollback."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-03T07:40:54Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

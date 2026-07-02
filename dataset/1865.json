@@ -1,0 +1,131 @@
+{
+  "number": 1865,
+  "title": "Make the IRQ state within the trap correct",
+  "url": "https://github.com/asterinas/asterinas/pull/1865",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-02-27T09:16:14Z",
+  "merged_at": "2025-03-03T07:16:43Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-28T10:50:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 230,
+          "diff_hunk": "@@ -220,7 +221,17 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n-    match CpuException::to_cpu_exception(f.trap_num as u16) {\n+    /// Ref: https://wiki.osdev.org/CPU_Registers_x86#EFLAGS_Register\n+    const IRQ_ENABLED_MASK: usize = 1 << 9;\n+\n+    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.\n+    let is_trap_irq_enabled = (f.rflags & IRQ_ENABLED_MASK > 0) && cpu_exception.is_some();",
+          "body": "Use `x86_64::registers::rflags::RFlags::INTERRUPT_FLAG.bits()` to avoid redefining the constant?"
+        },
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 234,
+          "diff_hunk": "@@ -220,7 +221,17 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n-    match CpuException::to_cpu_exception(f.trap_num as u16) {\n+    /// Ref: https://wiki.osdev.org/CPU_Registers_x86#EFLAGS_Register\n+    const IRQ_ENABLED_MASK: usize = 1 << 9;\n+\n+    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.\n+    let is_trap_irq_enabled = (f.rflags & IRQ_ENABLED_MASK > 0) && cpu_exception.is_some();\n+    if is_trap_irq_enabled {\n+        enable_local();\n+    }",
+          "body": "I think isolating `enable_local`/`disable_local` into separate code blocks improves the readability.\r\n\r\n```rust\r\n    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);\r\n\r\n    // Ensures that the IRQ state during the trap that handles exceptions remains\r\n    // consistent with the state before entering.\r\n    let is_trap_irq_enabled = cpu_exception.is_some()\r\n        && (f.rflags & x86_64::registers::rflags::RFlags::INTERRUPT_FLAG.bits() > 0);\r\n    if is_trap_irq_enabled {\r\n        enable_local();\r\n    }\r\n\r\n    match cpu_exception {\r\n        // ...\r\n    }\r\n\r\n    if is_trap_irq_enabled {\r\n        disable_local();\r\n    }\r\n``` "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T03:43:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 224,
+          "diff_hunk": "@@ -220,29 +221,58 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n-    match CpuException::to_cpu_exception(f.trap_num as u16) {\n+    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);",
+          "body": "Move this onto the `match` statement: `match CpuException::to_cpu_exception(f.trap_num as u16)`"
+        },
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 228,
+          "diff_hunk": "@@ -220,29 +221,58 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n-    match CpuException::to_cpu_exception(f.trap_num as u16) {\n+    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);\n+\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.\n+    let is_trap_irq_enabled =",
+          "body": "Now it should deserve a better name, perhaps `was_irq_enabled`? This does not check whether it's trap or interrupt now."
+        },
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 239,
+          "diff_hunk": "@@ -220,29 +221,58 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n-    match CpuException::to_cpu_exception(f.trap_num as u16) {\n+    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);\n+\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.\n+    let is_trap_irq_enabled =\n+        f.rflags as u64 & x86_64::registers::rflags::RFlags::INTERRUPT_FLAG.bits() > 0;\n+\n+    match cpu_exception {\n         #[cfg(feature = \"cvm_guest\")]\n         Some(CpuException::VIRTUALIZATION_EXCEPTION) => {\n             let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+            // We need to enable interrupts only after tdcall::get_veinfo() is called\n+            // to avoid nested `#VE`s.\n+            if is_trap_irq_enabled {\n+                enable_local();\n+            }",
+          "body": "Prefer something like:\r\n```rust\r\n            enable_local_if(was_irq_enabled);\r\n            let mut trapframe_wrapper = TrapFrameWrapper(&mut *f);\r\n            handle_virtual_exception(&mut trapframe_wrapper, &ve_info);\r\n            *f = *trapframe_wrapper.0;\r\n            disable_local_if(was_irq_enabled);\r\n```\r\n\r\n```rust\r\n                    enable_local_if(was_local_enabled);\r\n                    // The actual user space implementation should be responsible\r\n                    // for providing mechanism to treat the 0 virtual address.\r\n                    if (0..MAX_USERSPACE_VADDR).contains(&(page_fault_addr as usize)) {\r\n                        handle_user_page_fault(f, page_fault_addr);\r\n                    } else {\r\n                        handle_kernel_page_fault(f, page_fault_addr);\r\n                    }\r\n                    disable_local_if(was_local_enabled);\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 250,
+          "diff_hunk": "@@ -220,29 +221,58 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n-    match CpuException::to_cpu_exception(f.trap_num as u16) {\n+    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);\n+\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.\n+    let is_trap_irq_enabled =\n+        f.rflags as u64 & x86_64::registers::rflags::RFlags::INTERRUPT_FLAG.bits() > 0;\n+\n+    match cpu_exception {\n         #[cfg(feature = \"cvm_guest\")]\n         Some(CpuException::VIRTUALIZATION_EXCEPTION) => {\n             let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+            // We need to enable interrupts only after tdcall::get_veinfo() is called\n+            // to avoid nested `#VE`s.\n+            if is_trap_irq_enabled {\n+                enable_local();\n+            }\n+\n             let mut trapframe_wrapper = TrapFrameWrapper(&mut *f);\n             handle_virtual_exception(&mut trapframe_wrapper, &ve_info);\n             *f = *trapframe_wrapper.0;\n-        }\n-        Some(CpuException::PAGE_FAULT) => {\n-            let page_fault_addr = x86_64::registers::control::Cr2::read_raw();\n-            // The actual user space implementation should be responsible\n-            // for providing mechanism to treat the 0 virtual address.\n-            if (0..MAX_USERSPACE_VADDR).contains(&(page_fault_addr as usize)) {\n-                handle_user_page_fault(f, page_fault_addr);\n-            } else {\n-                handle_kernel_page_fault(f, page_fault_addr);\n+\n+            if is_trap_irq_enabled {\n+                disable_local();\n             }\n         }\n-        Some(exception) => {\n-            panic!(\n-                \"cannot handle kernel CPU exception: {:?}, trapframe: {:?}\",\n-                exception, f\n-            );\n+        Some(exceptions) => {\n+            if is_trap_irq_enabled {",
+          "body": "This level of indentation doesn't make enough sense, and it's actually too ugly.\r\n\r\nI think it's better to just:\r\n```rust\r\n                    enable_local_if(was_local_enabled);\r\n                    // The actual user space implementation should be responsible\r\n                    // for providing mechanism to treat the 0 virtual address.\r\n                    if (0..MAX_USERSPACE_VADDR).contains(&(page_fault_addr as usize)) {\r\n                        handle_user_page_fault(f, page_fault_addr);\r\n                    } else {\r\n                        handle_kernel_page_fault(f, page_fault_addr);\r\n                    }\r\n                    disable_local_if(was_local_enabled);\r\n```\r\n```rust\r\n                    enable_local_if(was_local_enabled);\r\n                    panic!(\r\n                        \"cannot handle kernel CPU exception: {:?}, trapframe: {:?}\",\r\n                        exception, f\r\n                    );\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T04:58:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 250,
+          "diff_hunk": "@@ -220,29 +221,58 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n-    match CpuException::to_cpu_exception(f.trap_num as u16) {\n+    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);\n+\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.\n+    let is_trap_irq_enabled =\n+        f.rflags as u64 & x86_64::registers::rflags::RFlags::INTERRUPT_FLAG.bits() > 0;\n+\n+    match cpu_exception {\n         #[cfg(feature = \"cvm_guest\")]\n         Some(CpuException::VIRTUALIZATION_EXCEPTION) => {\n             let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+            // We need to enable interrupts only after tdcall::get_veinfo() is called\n+            // to avoid nested `#VE`s.\n+            if is_trap_irq_enabled {\n+                enable_local();\n+            }\n+\n             let mut trapframe_wrapper = TrapFrameWrapper(&mut *f);\n             handle_virtual_exception(&mut trapframe_wrapper, &ve_info);\n             *f = *trapframe_wrapper.0;\n-        }\n-        Some(CpuException::PAGE_FAULT) => {\n-            let page_fault_addr = x86_64::registers::control::Cr2::read_raw();\n-            // The actual user space implementation should be responsible\n-            // for providing mechanism to treat the 0 virtual address.\n-            if (0..MAX_USERSPACE_VADDR).contains(&(page_fault_addr as usize)) {\n-                handle_user_page_fault(f, page_fault_addr);\n-            } else {\n-                handle_kernel_page_fault(f, page_fault_addr);\n+\n+            if is_trap_irq_enabled {\n+                disable_local();\n             }\n         }\n-        Some(exception) => {\n-            panic!(\n-                \"cannot handle kernel CPU exception: {:?}, trapframe: {:?}\",\n-                exception, f\n-            );\n+        Some(exceptions) => {\n+            if is_trap_irq_enabled {",
+          "body": "I do this because if we want to add handling for some other exceptions in the future, then for each new exception handling, we will have to manually add `enable/disable_local_if(was_local_enabled);`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T05:34:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 250,
+          "diff_hunk": "@@ -220,29 +221,58 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n-    match CpuException::to_cpu_exception(f.trap_num as u16) {\n+    let cpu_exception = CpuException::to_cpu_exception(f.trap_num as u16);\n+\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.\n+    let is_trap_irq_enabled =\n+        f.rflags as u64 & x86_64::registers::rflags::RFlags::INTERRUPT_FLAG.bits() > 0;\n+\n+    match cpu_exception {\n         #[cfg(feature = \"cvm_guest\")]\n         Some(CpuException::VIRTUALIZATION_EXCEPTION) => {\n             let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+            // We need to enable interrupts only after tdcall::get_veinfo() is called\n+            // to avoid nested `#VE`s.\n+            if is_trap_irq_enabled {\n+                enable_local();\n+            }\n+\n             let mut trapframe_wrapper = TrapFrameWrapper(&mut *f);\n             handle_virtual_exception(&mut trapframe_wrapper, &ve_info);\n             *f = *trapframe_wrapper.0;\n-        }\n-        Some(CpuException::PAGE_FAULT) => {\n-            let page_fault_addr = x86_64::registers::control::Cr2::read_raw();\n-            // The actual user space implementation should be responsible\n-            // for providing mechanism to treat the 0 virtual address.\n-            if (0..MAX_USERSPACE_VADDR).contains(&(page_fault_addr as usize)) {\n-                handle_user_page_fault(f, page_fault_addr);\n-            } else {\n-                handle_kernel_page_fault(f, page_fault_addr);\n+\n+            if is_trap_irq_enabled {\n+                disable_local();\n             }\n         }\n-        Some(exception) => {\n-            panic!(\n-                \"cannot handle kernel CPU exception: {:?}, trapframe: {:?}\",\n-                exception, f\n-            );\n+        Some(exceptions) => {\n+            if is_trap_irq_enabled {",
+          "body": "Different exceptions may have different requirements for when to enable interrupts. For the page fault handlers, I think enabling interrupts after reading the page fault address (e.g. `cr2`) is a bit more correct (though not very important).\r\n\r\nFor the current implementation, `enable_local_if` just before `panic` may not be necessary. If we ignore the panic case, the remaining two cases fit much better into a consistent pattern: read the error code, enable local if necessary, handle the error, disable local if necessary.\r\n\r\nIn the future, we may have better ways of abstracting this:\r\n\r\n```rust\r\nlet trap_handler = match ... { ... };\r\n\r\nenable_local();\r\ntrap_handler.handle();\r\ndisable_local();\r\n```\r\n\r\nOr we may not.\r\n\r\nMeanwhile, it is likely that most exceptions thrown from kernel space will just indicate bugs in the kernel implementations, so we won't end up with a handler for an exception type. This means that the number of `match` arms will be small, so having `enable/disable_local_if` for each arm is still acceptable.\r\n\r\nSo there are a lot of possibilities for the future. Your argument _does_ make some sense, but I can't say it definitely helps much.\r\n\r\nCurrently, I prefer to make the code more consistent with `ostd/src/arch/x86/cpu/mod.rs` (which handles traps/interrupts from userspace). If you look at the code in that file, it just calls `enable_local` on every `match` arm.\r\n\r\nAlso, nested `match`es are really ugly (it is already a 4-level indentation, not to say there is `if` inside). When I have to write such things, I almost always tend to define another method or find some other way to avoid such aggressive indentation.\r\n\r\nOverall, I think what you said makes sense, but in this particular example, I just don't think the pros are really enough to outweigh the cons."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-03T06:22:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 235,
+          "diff_hunk": "@@ -220,25 +223,37 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.\n+    let was_irq_enabled =\n+        f.rflags as u64 & x86_64::registers::rflags::RFlags::INTERRUPT_FLAG.bits() > 0;\n+\n     match CpuException::to_cpu_exception(f.trap_num as u16) {\n         #[cfg(feature = \"cvm_guest\")]\n         Some(CpuException::VIRTUALIZATION_EXCEPTION) => {\n             let ve_info = tdcall::get_veinfo().expect(\"#VE handler: fail to get VE info\\n\");\n+            // We need to enable interrupts only after tdcall::get_veinfo() is called",
+          "body": "```suggestion\r\n            // We need to enable interrupts only after `tdcall::get_veinfo` is called\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/irq.rs",
+          "line": 67,
+          "diff_hunk": "@@ -58,6 +58,18 @@ pub(crate) fn disable_local() {\n     x86_64::instructions::interrupts::disable();\n }\n \n+pub(crate) fn enable_local_if(cond: bool) {\n+    if cond {\n+        enable_local();\n+    }\n+}\n+\n+pub(crate) fn disable_local_if(cond: bool) {",
+          "body": "These are mostly helper functions, so I think `trap/mod.rs` (e.g., put them just below `trap_handler`) is a better place for them. At least for now, no one else is using them."
+        },
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 227,
+          "diff_hunk": "@@ -220,25 +223,37 @@ pub fn is_kernel_interrupted() -> bool {\n /// Handle traps (only from kernel).\n #[no_mangle]\n extern \"sysv64\" fn trap_handler(f: &mut TrapFrame) {\n+    // Ensures that the IRQ state during the trap that handles exceptions remains\n+    // consistent with the state before entering.",
+          "body": "```suggestion\r\n    // The IRQ state before trapping. We need to ensure that the IRQ state\r\n    // during exception handling is consistent with the state before the trap.\r\n```\r\n\r\nThis should start with a sentence describing the `was_irq_enabled` flag."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-03T06:35:14Z",
+      "body": "Thanks for addressing the comments, LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-03T07:16:36Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

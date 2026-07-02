@@ -1,0 +1,74 @@
+{
+  "number": 1817,
+  "title": "Minor improvements to the cached page allocation in page cache",
+  "url": "https://github.com/asterinas/asterinas/pull/1817",
+  "author": "lucassong-mh",
+  "state": "MERGED",
+  "created_at": "2025-01-23T06:58:09Z",
+  "merged_at": "2025-02-11T02:48:12Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T07:40:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/page_cache.rs",
+          "line": 522,
+          "diff_hunk": "@@ -514,8 +512,12 @@ pub trait CachePageExt {\n     }\n \n     fn alloc_zero() -> Result<CachePage> {\n-        let page = Self::alloc()?;\n-        page.writer().fill(0);\n+        let meta = CachePageMeta {\n+            state: AtomicPageState::new(PageState::Uninit),\n+        };\n+        let page = FrameAllocOptions::new()\n+            .zeroed(true)",
+          "body": "I found the combination of `PageState::Uninit` and `zeroed = true` strange. It seems that a new `CachePage` should be in one of the following two states:\r\n1. `PageState::Uninit` and `zeroed = false`;\r\n2. `PageState::UpToDate` and `zeroed = true`.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-08T09:21:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/page_cache.rs",
+          "line": 522,
+          "diff_hunk": "@@ -514,8 +512,12 @@ pub trait CachePageExt {\n     }\n \n     fn alloc_zero() -> Result<CachePage> {\n-        let page = Self::alloc()?;\n-        page.writer().fill(0);\n+        let meta = CachePageMeta {\n+            state: AtomicPageState::new(PageState::Uninit),\n+        };\n+        let page = FrameAllocOptions::new()\n+            .zeroed(true)",
+          "body": "Make sense and revised"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T06:44:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/page_cache.rs",
+          "line": 519,
+          "diff_hunk": "@@ -499,30 +499,37 @@ pub struct CachePageMeta {\n impl_untyped_frame_meta_for!(CachePageMeta);\n \n pub trait CachePageExt {\n+    /// Gets the metadata associated with the cache page.\n     fn metadata(&self) -> &CachePageMeta;\n \n+    /// Allocates a new cache page with uninitialized state and content.\n     fn alloc() -> Result<CachePage> {\n         let meta = CachePageMeta {\n-            state: AtomicPageState {\n-                state: AtomicU8::new(PageState::Uninit as u8),\n-            },\n+            state: AtomicPageState::new(PageState::Uninit),\n         };\n         let page = FrameAllocOptions::new()\n             .zeroed(false)\n             .alloc_frame_with(meta)?;\n         Ok(page)\n     }\n \n+    /// Allocates a new cache page with up-to-date state and zeroed content.\n     fn alloc_zero() -> Result<CachePage> {\n-        let page = Self::alloc()?;\n-        page.writer().fill(0);\n+        let meta = CachePageMeta {\n+            state: AtomicPageState::new(PageState::UpToDate),",
+          "body": "The original `alloc_zero` method sets the initial state to `Uninit`, but the new one sets it to `UpToDate`. Does this change in semantics affect the user code?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lucassong-mh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-10T07:48:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/page_cache.rs",
+          "line": 519,
+          "diff_hunk": "@@ -499,30 +499,37 @@ pub struct CachePageMeta {\n impl_untyped_frame_meta_for!(CachePageMeta);\n \n pub trait CachePageExt {\n+    /// Gets the metadata associated with the cache page.\n     fn metadata(&self) -> &CachePageMeta;\n \n+    /// Allocates a new cache page with uninitialized state and content.\n     fn alloc() -> Result<CachePage> {\n         let meta = CachePageMeta {\n-            state: AtomicPageState {\n-                state: AtomicU8::new(PageState::Uninit as u8),\n-            },\n+            state: AtomicPageState::new(PageState::Uninit),\n         };\n         let page = FrameAllocOptions::new()\n             .zeroed(false)\n             .alloc_frame_with(meta)?;\n         Ok(page)\n     }\n \n+    /// Allocates a new cache page with up-to-date state and zeroed content.\n     fn alloc_zero() -> Result<CachePage> {\n-        let page = Self::alloc()?;\n-        page.writer().fill(0);\n+        let meta = CachePageMeta {\n+            state: AtomicPageState::new(PageState::UpToDate),",
+          "body": "The `alloc_zero` is currently used in only one location, which is a corner case within `PageCacheManager::ondemand_readahead`.\r\n\r\nUpon further thinking, I've proposed a revision to the allocation API to prevent misuse (changes have been pushed):\r\n\r\n```rust\r\n    /// Allocates a new cache page which content and state are uninitialized.\r\n    fn alloc_uninit() -> Result<CachePage> {\r\n        let meta = CachePageMeta {\r\n            state: AtomicPageState::new(PageState::Uninit),\r\n        };\r\n        let page = FrameAllocOptions::new()\r\n            .zeroed(false)\r\n            .alloc_frame_with(meta)?;\r\n        Ok(page)\r\n    }\r\n\r\n    /// Allocates a new zeroed cache page with the wanted state.\r\n    fn alloc_zero(state: PageState) -> Result<CachePage> {\r\n        let meta = CachePageMeta {\r\n            state: AtomicPageState::new(state),\r\n        };\r\n        let page = FrameAllocOptions::new()\r\n            .zeroed(true)\r\n            .alloc_frame_with(meta)?;\r\n        Ok(page)\r\n    }\r\n```\r\n\r\nThe new version 1. Uses `alloc_uninit` to emphasize the content and state are uninitialized. 2. Adds a parameter `state` to `alloc_zero` as the caller may have its own intention on the state when requesting a zeroed cache page.\r\nAnd the one caller site retains its original intent: `CachePage::alloc_zero(PageState::Uninit)?;`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-02-11T02:48:02Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

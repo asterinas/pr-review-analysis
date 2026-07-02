@@ -1,0 +1,120 @@
+{
+  "number": 2250,
+  "title": "Refactor scheduling logic to conform with the new semantics",
+  "url": "https://github.com/asterinas/asterinas/pull/2250",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-07-09T03:56:46Z",
+  "merged_at": "2025-08-05T05:37:01Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-22T09:03:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/real_time.rs",
+          "line": 215,
+          "diff_hunk": "@@ -192,15 +205,28 @@ impl SchedClassRq for RealTimeClassRq {\n         self.nr_running == 0\n     }\n \n-    fn pick_next(&mut self) -> Option<Arc<Task>> {\n+    fn pick_next(&mut self, current: Option<&SchedAttr>) -> Option<Arc<Task>> {\n         if self.nr_running == 0 {\n             return None;\n         }\n+        if let Some(current) = current\n+            && self.active_array().peek_next_prio().is_none()\n+        {\n+            debug_assert!(current.policy_kind() == SchedPolicyKind::RealTime);",
+          "body": "```rust\r\n            debug_assert_eq!(current.policy_kind(), SchedPolicyKind::RealTime);\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-07-22T09:04:50Z",
+      "body": "Thanks for identifying the bug and proposing a fix.\r\n\r\nUnfortunately, I don't think the bugfix is entirely correct. The root problem lies in how `PerCpuClassRqSet::pick_next_current` is implemented based on `PerCpuClassRqSet::pick_next_entity`.\r\n\r\n```rust\r\nimpl LocalRunQueue for PerCpuClassRqSet {\r\n    fn pick_next_current(&mut self) -> Option<&Arc<Task>> {\r\n        self.pick_next_entity().and_then(|next| {\r\n            // We guarantee that a task can appear at once in a `PerCpuClassRqSet`. So, the `next` cannot be the same\r\n            // as the current task here.\r\n            if let Some((old, _)) = self.current.replace((next, CurrentRuntime::new())) {\r\n                self.enqueue_entity(old, None);\r\n            }\r\n            self.current.as_ref().map(|((task, _), _)| task)\r\n        })\r\n    }\r\n}\r\n```\r\n\r\nThe two confusingly-similar methods have subtle differences in their semantics.\r\n* `PerCpuClassRqSet::pick_next_current` is supposed to return the current task, even when the next and previous \"current\" tasks are the same.\r\n* `PerCpuClassRqSet::pick_next_entity` only returns the next task, if the next \"current\" task is different from the \"previous\" one.\r\n\r\nSo **the current implementation of `pick_next_current` will never return the current task if the scheduler decides the current one should still be picked as the \"current\" one.** This problem is exactly what this PR tries to address.\r\n\r\nThere are several closely-related methods: `pick_next_current`, `pick_next_entity`, `pick_next_task`, and `pick_next`. They look quite alike and have subtle differences. Try not to add more confusingly-similar methods and if possible, remove one or two of them for clarity.",
+      "comments": [
+        {
+          "path": "ostd/src/task/scheduler/mod.rs",
+          "line": 75,
+          "diff_hunk": "@@ -71,7 +71,8 @@ pub trait LocalRunQueue<T = Task> {\n     /// If the current runnable task needs to be preempted, the method returns `true`.\n     fn update_current(&mut self, flags: UpdateFlags) -> bool;\n \n-    /// Picks the next current runnable task.\n+    /// Picks the next current runnable task with priority equals to or higher than\n+    /// the priority of the current task.",
+          "body": "I don't think the original statement should be changed.\n\nThis method should pick the next runnable task using the best judgement of the underlying scheduler implementation. It is a bug of our Linux-compatible, multi-class scheduler to pick a next task with a lower priority than the current one. Not a bug of the scheduling abstraction or its Rust doc."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 311,
+          "diff_hunk": "@@ -307,15 +308,35 @@ impl ClassScheduler {\n }\n \n impl PerCpuClassRqSet {\n+    fn pick_next_task(&mut self) -> Option<Arc<Task>> {",
+          "body": "Having two very similar methods, `pick_next_task` and `pick_next_entity`, on the same struct could be quite confusing. Since the former is only used inside the latter, move the former into the latter to highlight their relationship.\n\n```rust\n    fn pick_next_entity(&mut self) -> Option<SchedEntity> {\n        fn pick_next_task(&mut this) -> Option<Arc<Task>> {\n             ...\n        }\n\n        pick_next_task(self).and_then(|task| ...}\n    }\n```"
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 332,
+          "diff_hunk": "@@ -307,15 +308,35 @@ impl ClassScheduler {\n }\n \n impl PerCpuClassRqSet {\n+    fn pick_next_task(&mut self) -> Option<Arc<Task>> {\n+        let attr = self\n+            .current\n+            .as_ref()\n+            .map(|((_, thread), _)| thread.sched_attr());\n+        let policy_kind = attr.map(|attr| attr.policy_kind());\n+\n+        macro_rules! try_queue {\n+            ($queue:ident, $policy:ident) => {{\n+                let policy_kind_matched = policy_kind == Some(SchedPolicyKind::$policy);\n+                let next = self.$queue.pick_next(attr.filter(|_| policy_kind_matched));\n+                if policy_kind_matched || next.is_some() {\n+                    return next;\n+                }\n+            }};\n+        }\n+\n+        try_queue!(stop, Stop);\n+        try_queue!(real_time, RealTime);\n+        try_queue!(fair, Fair);\n+        try_queue!(idle, Idle);\n+        None",
+          "body": "These two lines\n\n```rust\n        try_queue!(idle, Idle);\n        None\n````\n\nshould be replaced with a simple one-liner\n\n```rust\n        self.idle.pick_next(None)\n````\n\nas the idle queue is always be non-empty."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 320,
+          "diff_hunk": "@@ -307,15 +308,35 @@ impl ClassScheduler {\n }\n \n impl PerCpuClassRqSet {\n+    fn pick_next_task(&mut self) -> Option<Arc<Task>> {\n+        let attr = self\n+            .current\n+            .as_ref()\n+            .map(|((_, thread), _)| thread.sched_attr());\n+        let policy_kind = attr.map(|attr| attr.policy_kind());\n+\n+        macro_rules! try_queue {\n+            ($queue:ident, $policy:ident) => {{\n+                let policy_kind_matched = policy_kind == Some(SchedPolicyKind::$policy);",
+          "body": "Rename `policy_kind_matched` to `is_same_policy` for brevity and accuracy."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 126,
+          "diff_hunk": "@@ -115,8 +115,9 @@ trait SchedClassRq: Send + fmt::Debug {\n         self.len() == 0\n     }\n \n-    /// Picks the next task for running.\n-    fn pick_next(&mut self) -> Option<Arc<Task>>;\n+    /// Picks the next runnable task with priority equal to or higher than the\n+    /// priority of the current task, if any.\n+    fn pick_next(&mut self, current: Option<&SchedAttr>) -> Option<Arc<Task>>;",
+          "body": "I revise the writing to make it more clear.\n\n```rust\n    /// Picks the next runnable task.\n    ///\n    /// If `current` is given, then the returned task is guaranteed to have a priority\n    /// equal to or higher than `current`.\n    /// As such, this method returns `None` if the queue is empty or \n    /// has no tasks whose priorities are high enough.\n    fn pick_next(&mut self, current: Option<&SchedAttr>) -> Option<Arc<Task>>;\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-05T03:02:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/scheduler/mod.rs",
+          "line": 398,
+          "diff_hunk": "@@ -383,48 +385,59 @@ pub(crate) fn might_preempt() {\n     if !cpu_local::should_preempt() {\n         return;\n     }\n-    yield_now();\n+    reschedule(|local_rq| {\n+        let next_task_opt = local_rq.try_pick_next();\n+        if let Some(next_task) = next_task_opt {\n+            ReschedAction::SwitchTo(next_task.clone())\n+        } else {\n+            ReschedAction::DoNothing\n+        }\n+    })\n }\n \n-/// Blocks the current task unless `has_woken()` returns `true`.\n+/// Blocks the current task unless `is_woken()` returns `true`.",
+          "body": "How about `has_unparked`? This name is more consistent with the method name `park_current` and more accurate.\r\n\r\nTechnically, the return value of the closure only indicates whether a waker thread invokes `unpark_target` concurrently. If this happens, the `park_current` method will exit immediately, without putting the current thread to sleep. We can't say a thread is woken if it has not slept in the first place.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/4d949b99a34a6bd97e061a9031296981abab1248/ostd/src/sync/wait.rs#L262-L269\r\n\r\n"
+        },
+        {
+          "path": "ostd/src/task/scheduler/mod.rs",
+          "line": 435,
+          "diff_hunk": "@@ -383,48 +385,59 @@ pub(crate) fn might_preempt() {\n     if !cpu_local::should_preempt() {\n         return;\n     }\n-    yield_now();\n+    reschedule(|local_rq| {\n+        let next_task_opt = local_rq.try_pick_next();\n+        if let Some(next_task) = next_task_opt {\n+            ReschedAction::SwitchTo(next_task.clone())\n+        } else {\n+            ReschedAction::DoNothing\n+        }\n+    })\n }\n \n-/// Blocks the current task unless `has_woken()` returns `true`.\n+/// Blocks the current task unless `is_woken()` returns `true`.\n ///\n /// Note that this method may return due to spurious wake events. It's the caller's responsibility\n /// to detect them (if necessary).\n #[track_caller]\n-pub(crate) fn park_current<F>(has_woken: F)\n+pub(crate) fn park_current<F>(is_woken: F)\n where\n     F: Fn() -> bool,\n {\n     let mut current = None;\n     let mut is_first_try = true;\n \n     reschedule(|local_rq: &mut dyn LocalRunQueue| {\n-        if is_first_try {\n-            if has_woken() {\n+        let next_task_opt = if is_first_try {\n+            if is_woken() {\n                 return ReschedAction::DoNothing;\n             }\n+            is_first_try = false;\n \n-            // Note the race conditions: the current task may be woken after the above `has_woken`\n+            // Note the race conditions: the current task may be woken after the above `is_woken`\n             // check, but before the below `dequeue_current` action, we need to make sure that the\n             // wakeup event isn't lost.\n             //\n-            // Currently, for the FIFO scheduler, `Scheduler::enqueue` will try to lock `local_rq`\n+            // Currently, for the FIFO and CFS scheduler, `Scheduler::enqueue` will try to lock `local_rq`\n             // when the above race condition occurs, so it will wait until we finish calling the\n             // `dequeue_current` method and nothing bad will happen. This may need to be revisited\n             // after more complex schedulers are introduced.\n \n-            local_rq.update_current(UpdateFlags::Wait);\n+            let should_pick_next = local_rq.update_current(UpdateFlags::Wait);\n             current = local_rq.dequeue_current();\n-        }\n+            should_pick_next.then(|| local_rq.pick_next())\n+        } else {\n+            local_rq.try_pick_next()\n+        };\n \n-        if let Some(next_task) = local_rq.try_pick_next() {\n+        if let Some(next_task) = next_task_opt {\n             if Arc::ptr_eq(current.as_ref().unwrap(), next_task) {\n+                // The current task has been waked and picked as the next runnable task.",
+          "body": "\"been waked\" --> \"been woken\""
+        },
+        {
+          "path": "ostd/src/task/scheduler/fifo_scheduler.rs",
+          "line": 105,
+          "diff_hunk": "@@ -99,7 +99,10 @@ impl<T: CommonSchedInfo> LocalRunQueue<T> for FifoRunQueue<T> {\n     }\n \n     fn update_current(&mut self, flags: super::UpdateFlags) -> bool {\n-        !matches!(flags, UpdateFlags::Tick)\n+        if flags == UpdateFlags::Tick {\n+            return false;\n+        }\n+        !self.queue.is_empty()",
+          "body": "I suggest refactoring the code to the following form.\r\n\r\n```rust\r\nmatch flags {\r\n    UpdateFlags::Tick => false,\r\n    UpdateFlags::Wait | UpdateFlags::Yield | UpdateFlags::Exit => !self.queue.is_empty(),\r\n}\r\n```\r\n\r\nThis form is more lengthy, but it enumerate all cases explicitly so that a reader can check each case and see if the return value is correct or not."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/fair.rs",
+          "line": 349,
+          "diff_hunk": "@@ -331,23 +331,27 @@ impl SchedClassRq for FairClassRq {\n         attr: &SchedAttr,\n         flags: UpdateFlags,\n     ) -> bool {\n-        match flags {\n-            UpdateFlags::Yield => true,\n-            UpdateFlags::Tick | UpdateFlags::Wait => {\n+        let current_expired = match flags {\n+            UpdateFlags::Tick | UpdateFlags::Yield => {\n                 let (_old_weight, weight) = attr.fair.fetch_weight();\n                 let vruntime = attr.fair.update_vruntime(rt.delta, weight);\n-                self.min_vruntime = match self.entities.peek() {\n-                    Some(Reverse(leftmost)) => vruntime.min(leftmost.key()),\n-                    None => vruntime,\n-                };\n+                match self.entities.peek() {\n+                    Some(Reverse(leftmost)) => self.min_vruntime = vruntime.min(leftmost.key()),\n+                    None => {\n+                        self.min_vruntime = vruntime;\n+                        return false;\n+                    }\n+                }\n \n                 rt.period_delta > self.time_slice(weight)\n                     || vruntime > self.min_vruntime + self.vtime_slice()\n             }\n-            UpdateFlags::Exit => {\n+            UpdateFlags::Wait | UpdateFlags::Exit => {",
+          "body": "For all scheduling events except `Exit`, the `attr.fair.update_vruntime(rt.delta, weight)` statement should be executed to update the current thread's vruntime. Keeping track of this metric accurately is crucial to the CFS scheduler."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/fair.rs",
+          "line": 355,
+          "diff_hunk": "@@ -331,23 +331,27 @@ impl SchedClassRq for FairClassRq {\n         attr: &SchedAttr,\n         flags: UpdateFlags,\n     ) -> bool {\n-        match flags {\n-            UpdateFlags::Yield => true,\n-            UpdateFlags::Tick | UpdateFlags::Wait => {\n+        let current_expired = match flags {\n+            UpdateFlags::Tick | UpdateFlags::Yield => {\n                 let (_old_weight, weight) = attr.fair.fetch_weight();\n                 let vruntime = attr.fair.update_vruntime(rt.delta, weight);\n-                self.min_vruntime = match self.entities.peek() {\n-                    Some(Reverse(leftmost)) => vruntime.min(leftmost.key()),\n-                    None => vruntime,\n-                };\n+                match self.entities.peek() {\n+                    Some(Reverse(leftmost)) => self.min_vruntime = vruntime.min(leftmost.key()),\n+                    None => {\n+                        self.min_vruntime = vruntime;\n+                        return false;\n+                    }\n+                }\n \n                 rt.period_delta > self.time_slice(weight)\n                     || vruntime > self.min_vruntime + self.vtime_slice()\n             }\n-            UpdateFlags::Exit => {\n+            UpdateFlags::Wait | UpdateFlags::Exit => {\n                 // TODO: consider do more (e.g., time accounting)\n                 true\n             }\n-        }\n+        };\n+\n+        current_expired && !self.is_empty()",
+          "body": "The branch of `UpdateFlags::Tick | UpdateFlags::Yield` has already checked if the queue is empty indirectly with `self.entities.peek()`. So `self.is_empty()` should not be invoked in the common path."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/fair.rs",
+          "line": 334,
+          "diff_hunk": "@@ -331,23 +331,27 @@ impl SchedClassRq for FairClassRq {\n         attr: &SchedAttr,\n         flags: UpdateFlags,\n     ) -> bool {\n-        match flags {\n-            UpdateFlags::Yield => true,\n-            UpdateFlags::Tick | UpdateFlags::Wait => {\n+        let current_expired = match flags {",
+          "body": "`current_expired` is a misleading name because CFS does not decide if the current thread is preempted solely based on whether its timeslice expires but also based on whether another thread has a smaller vruntime."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/fair.rs",
+          "line": 350,
+          "diff_hunk": "@@ -331,23 +331,27 @@ impl SchedClassRq for FairClassRq {\n         attr: &SchedAttr,\n         flags: UpdateFlags,\n     ) -> bool {\n-        match flags {\n-            UpdateFlags::Yield => true,\n-            UpdateFlags::Tick | UpdateFlags::Wait => {\n+        let current_expired = match flags {\n+            UpdateFlags::Tick | UpdateFlags::Yield => {\n                 let (_old_weight, weight) = attr.fair.fetch_weight();\n                 let vruntime = attr.fair.update_vruntime(rt.delta, weight);\n-                self.min_vruntime = match self.entities.peek() {\n-                    Some(Reverse(leftmost)) => vruntime.min(leftmost.key()),\n-                    None => vruntime,\n-                };\n+                match self.entities.peek() {\n+                    Some(Reverse(leftmost)) => self.min_vruntime = vruntime.min(leftmost.key()),\n+                    None => {\n+                        self.min_vruntime = vruntime;\n+                        return false;\n+                    }\n+                }\n \n                 rt.period_delta > self.time_slice(weight)\n                     || vruntime > self.min_vruntime + self.vtime_slice()\n             }\n-            UpdateFlags::Exit => {\n+            UpdateFlags::Wait | UpdateFlags::Exit => {\n                 // TODO: consider do more (e.g., time accounting)",
+          "body": "I left the TODO comments for you. If you don't think there is more things to do. Just remove these TODOs."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-08-05T05:36:27Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

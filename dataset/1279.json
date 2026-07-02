@@ -1,0 +1,115 @@
+{
+  "number": 1279,
+  "title": "Fix unexpected unlock of mutexes",
+  "url": "https://github.com/asterinas/asterinas/pull/1279",
+  "author": "tangruize",
+  "state": "MERGED",
+  "created_at": "2024-09-02T06:56:20Z",
+  "merged_at": "2024-09-04T13:23:47Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-02T07:16:47Z",
+      "body": "A good fix! The problem is that `then_some` is eagerly evaluated, so the guard will be created and dropped even when the lock is not acquired successfully. The doc comment already emphasizes that `then_some` cannot be used.\r\n\r\nBut I can't see the relation between the test you added and the bug. Maybe you can remove the test.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-02T09:20:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/sync/mutex.rs",
+          "line": 161,
+          "diff_hunk": "@@ -138,3 +142,26 @@ impl<'a, T: ?Sized> MutexGuard<'a, T> {\n         guard.mutex\n     }\n }\n+\n+#[cfg(ktest)]\n+mod test {\n+    use super::*;\n+    use crate::prelude::*;\n+\n+    #[ktest]\n+    fn test_mutex_try_lock_does_not_unlock() {",
+          "body": "I think it would be good to add a comment here, giving the reader some context as to why this test exists.\r\n\r\n```rust\r\n    // A regression test for a bug fixed in [#1279](https://github.com/asterinas/asterinas/pull/1279).\r\n    #[ktest]\r\n    fn test_mutex_try_lock_does_not_unlock() {\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-02T09:37:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/sync/mutex.rs",
+          "line": 56,
+          "diff_hunk": "@@ -50,7 +50,11 @@ impl<T: ?Sized> Mutex<T> {\n     pub fn try_lock(&self) -> Option<MutexGuard<T>> {\n         // Cannot be reduced to `then_some`, or the possible dropping of the temporary\n         // guard will cause an unexpected unlock.\n-        self.acquire_lock().then_some(MutexGuard { mutex: self })\n+        //\n+        // TODO: Remove the lint suppression when the false positive warning is fixed\n+        // upstream.\n+        #[allow(clippy::unnecessary_lazy_evaluations)]",
+          "body": "@tatetian This TODO comment refers to https://github.com/asterinas/asterinas/commit/3790efb0d9c8c23b268ab3926910f90acb6ab9d1, which is addressed by https://github.com/asterinas/asterinas/commit/576578baf4025686ae4c2893c2aafbc8d1e14722. Would it be better to create a `new` method?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-03T05:20:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/sync/mutex.rs",
+          "line": 56,
+          "diff_hunk": "@@ -50,7 +50,11 @@ impl<T: ?Sized> Mutex<T> {\n     pub fn try_lock(&self) -> Option<MutexGuard<T>> {\n         // Cannot be reduced to `then_some`, or the possible dropping of the temporary\n         // guard will cause an unexpected unlock.\n-        self.acquire_lock().then_some(MutexGuard { mutex: self })\n+        //\n+        // TODO: Remove the lint suppression when the false positive warning is fixed\n+        // upstream.\n+        #[allow(clippy::unnecessary_lazy_evaluations)]",
+          "body": "I'll vote for it. If you do create a `new` method please mark it unsafe."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-03T07:35:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/sync/mutex.rs",
+          "line": 56,
+          "diff_hunk": "@@ -50,7 +50,11 @@ impl<T: ?Sized> Mutex<T> {\n     pub fn try_lock(&self) -> Option<MutexGuard<T>> {\n         // Cannot be reduced to `then_some`, or the possible dropping of the temporary\n         // guard will cause an unexpected unlock.\n-        self.acquire_lock().then_some(MutexGuard { mutex: self })\n+        //\n+        // TODO: Remove the lint suppression when the false positive warning is fixed\n+        // upstream.\n+        #[allow(clippy::unnecessary_lazy_evaluations)]",
+          "body": "OK, pls review."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-03T08:45:45Z",
+      "body": "A minor documentation suggestion.",
+      "comments": [
+        {
+          "path": "ostd/src/sync/mutex.rs",
+          "line": 110,
+          "diff_hunk": "@@ -100,6 +101,16 @@ pub struct MutexGuard_<T: ?Sized, R: Deref<Target = Mutex<T>>> {\n /// A guard that provides exclusive access to the data protected by a [`Mutex`].\n pub type MutexGuard<'a, T> = MutexGuard_<T, &'a Mutex<T>>;\n \n+impl<'a, T: ?Sized> MutexGuard<'a, T> {\n+    /// # Safety\n+    ///\n+    /// The caller must ensure that the `MutexGuard`'s lifetime is properly managed. When the\n+    /// `MutexGuard` goes out of scope, it will call `drop()` to release the mutex lock.\n+    unsafe fn new(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {",
+          "body": "The safety precondition of this function should be that the passed `mutex` has successfully acquired the lock (as it's inner state). So it should be documented as:\r\n\r\n```rust\r\n    /// # Safety\r\n    ///\r\n    /// The caller must ensure that the given reference of [`Mutex`] lock has been successfully acquired in the\r\n    /// current context. When the created [`MutexGuard`] is dropped, it will unlock the [`Mutex`].\r\n```"
+        },
+        {
+          "path": "ostd/src/sync/mutex.rs",
+          "line": 55,
+          "diff_hunk": "@@ -50,7 +50,8 @@ impl<T: ?Sized> Mutex<T> {\n     pub fn try_lock(&self) -> Option<MutexGuard<T>> {\n         // Cannot be reduced to `then_some`, or the possible dropping of the temporary\n         // guard will cause an unexpected unlock.\n-        self.acquire_lock().then_some(MutexGuard { mutex: self })\n+        self.acquire_lock()\n+            .then(|| unsafe { MutexGuard::new(self) })",
+          "body": "Add a safety explanation here:\r\n\r\n```rust\r\n        // Cannot be reduced to `then_some`, or the possible dropping of the temporary\r\n        // guard will cause an unexpected unlock.\r\n        // SAFETY: The lock is successfully acquired when creating the guard.\r\n        self.acquire_lock()\r\n            .then(|| unsafe { MutexGuard::new(self) })\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-03T09:02:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/sync/mutex.rs",
+          "line": 55,
+          "diff_hunk": "@@ -50,7 +50,8 @@ impl<T: ?Sized> Mutex<T> {\n     pub fn try_lock(&self) -> Option<MutexGuard<T>> {\n         // Cannot be reduced to `then_some`, or the possible dropping of the temporary\n         // guard will cause an unexpected unlock.\n-        self.acquire_lock().then_some(MutexGuard { mutex: self })\n+        self.acquire_lock()\n+            .then(|| unsafe { MutexGuard::new(self) })",
+          "body": "OK, pls review"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-04T13:23:40Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

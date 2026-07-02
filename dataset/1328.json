@@ -1,0 +1,134 @@
+{
+  "number": 1328,
+  "title": "Make kernel threads and posix threads in seperate tables",
+  "url": "https://github.com/asterinas/asterinas/pull/1328",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-09-12T06:03:09Z",
+  "merged_at": "2024-09-14T09:34:14Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-12T08:08:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/thread/mod.rs",
+          "line": 118,
+          "diff_hunk": "@@ -107,7 +108,12 @@ impl Thread {\n     }\n }\n \n-/// Allocates a new tid for the new thread\n-pub fn allocate_tid() -> Tid {\n-    TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)\n+/// Allocates a new tid for the new posix thread\n+pub fn allocate_posix_tid() -> Tid {\n+    POSIX_TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)\n+}\n+\n+/// Allocates a new tid for the new kernel thread\n+pub fn allocate_kernel_tid() -> Tid {\n+    KERNEL_TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)",
+          "body": "Are there any user of kernel TIDs? I am not convinced that kernel TIDs are useful in the first place. Holding a `Arc<Thread>` or `Weak<Thread>` is almost as space efficient as holding a `Tid`."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-12T09:07:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/thread/mod.rs",
+          "line": 118,
+          "diff_hunk": "@@ -107,7 +108,12 @@ impl Thread {\n     }\n }\n \n-/// Allocates a new tid for the new thread\n-pub fn allocate_tid() -> Tid {\n-    TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)\n+/// Allocates a new tid for the new posix thread\n+pub fn allocate_posix_tid() -> Tid {\n+    POSIX_TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)\n+}\n+\n+/// Allocates a new tid for the new kernel thread\n+pub fn allocate_kernel_tid() -> Tid {\n+    KERNEL_TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)",
+          "body": "Kernel TIDs are never used except in some debug code. I have moved `Tid` from `Thread` to `PosixThread`, so kernel thread won't have Tids now."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-12T09:51:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/thread/thread_table.rs",
+          "line": 9,
+          "diff_hunk": "@@ -1,21 +1,30 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use keyable_arc::KeyableArc;\n+\n use super::{Thread, Tid};\n-use crate::prelude::*;\n+use crate::{prelude::*, process::posix_thread::PosixThreadExt};\n+\n+static POSIX_THREAD_TABLE: SpinLock<BTreeMap<Tid, Arc<Thread>>> = SpinLock::new(BTreeMap::new());\n+static KERNEL_THREAD_TABLE: SpinLock<BTreeSet<KeyableArc<Thread>>> = SpinLock::new(BTreeSet::new());",
+          "body": "I suggest removing `KERNEL_THREAD_TABLE` for three reasons:\r\n\r\n1. This table does not make sense. If a user already holds a `KeyableArc<Thread>`, which is same as `Arc<Thread>`, why does she want to query this table? A thread table is only useful when the key is TIDs so that a user can use TIDs to retrieve `Arc<Thread>`.\r\n2. This table is not used by any one. The module does not provide a getter API.\r\n3. This table introduces overheads when spawning and exiting threads, but we are now working hard to squeeze every bit of performance."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T04:13:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/thread/thread_table.rs",
+          "line": 9,
+          "diff_hunk": "@@ -1,21 +1,30 @@\n // SPDX-License-Identifier: MPL-2.0\n \n+use keyable_arc::KeyableArc;\n+\n use super::{Thread, Tid};\n-use crate::prelude::*;\n+use crate::{prelude::*, process::posix_thread::PosixThreadExt};\n+\n+static POSIX_THREAD_TABLE: SpinLock<BTreeMap<Tid, Arc<Thread>>> = SpinLock::new(BTreeMap::new());\n+static KERNEL_THREAD_TABLE: SpinLock<BTreeSet<KeyableArc<Thread>>> = SpinLock::new(BTreeSet::new());",
+          "body": "The kernel thread table has been removed. \r\n\r\nInitially, `Task` only held a `Weak<Thread>`. For POSIX threads, the Process held an `Arc<Thread>`, but in the case of kernel threads, there was no owner for `Thread` without the kernel thread table.\r\n\r\nTo address this, I modified the logic so that `Task` now holds an `Arc<Thread>`, while `Thread` only holds a `Weak<Task>`. This ensures that if a task is running, the corresponding kernel thread will not be dropped. As a result, the `Process` will now hold an `Arc<Task>`. This adjustment also enhances the performance of the `current_thread` macro a bit."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T12:44:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 169,
+          "diff_hunk": "@@ -166,7 +166,7 @@ impl TaskOptions {\n     }\n \n     /// Builds a new task without running it immediately.\n-    pub fn build(self) -> Result<Arc<Task>> {\n+    pub fn build(self) -> Result<Task> {",
+          "body": "Could you explain the rationale of this change?"
+        },
+        {
+          "path": "kernel/src/thread/mod.rs",
+          "line": 52,
+          "diff_hunk": "@@ -45,20 +45,18 @@ impl Thread {\n     /// This function returns `None` if the current task is not associated with\n     /// a thread, or if called within the bootstrap context.\n     pub fn current() -> Option<Arc<Self>> {\n-        Task::current()?\n-            .data()\n-            .downcast_ref::<Weak<Thread>>()?\n-            .upgrade()\n+        Self::from_task_data(&Task::current()?).cloned()\n     }\n \n-    pub(in crate::thread) fn task(&self) -> &Arc<Task> {\n-        &self.task\n+    /// Gets the Thread from task's data\n+    pub fn from_task_data(task: &Arc<Task>) -> Option<&Arc<Self>> {",
+          "body": "First of all, I suggest calling it `borrow_from_task` to make it more clear that the returned value is a reference, not an owned object.\r\n\r\nSecond, I suggest changing the return type from `Option<&Arc<Self>>` to `&Arc<Self>`. I checked all user code, they either call `unwrap` explicitly or assume that the conversion succeeds implicitly.\r\n\r\n"
+        },
+        {
+          "path": "kernel/src/thread/kernel_thread.rs",
+          "line": 49,
+          "diff_hunk": "@@ -67,6 +41,32 @@ impl KernelThreadExt for Thread {\n     }\n }\n \n+/// Creates a new task of kernel thread, **NOT** run the thread.\n+pub fn create_new_kernel_task(mut thread_options: ThreadOptions) -> Arc<Task> {\n+    let task_fn = thread_options.take_func();\n+    let thread_fn = move || {\n+        task_fn();\n+        let current_thread = current_thread!();",
+          "body": "One interesting observation is that if we create a new strong reference to the current thread at the beginning of the closure, then we won't have to worry about a kernel thread being dropped when its code is sleeping.\r\n\r\n```rust\r\n    let thread_fn = move || {\r\n        // Ensure that at least one instance of `Arc<Thread>` exists\r\n        // as long as the thread starts executing.\r\n        let current_thread = current_thread!();\r\n        task_fn();\r\n        // Ensures the thread is exit\r\n        current_thread.exit();\r\n    };\r\n```\r\n\r\nTherefore, you don't need to change from `Thread` holding `Task` into `Task` holding `Thread` simply because you need to prevent `Thread` from being dropped. You can decide who holds the strong reference to who from other angles such as performance."
+        },
+        {
+          "path": "kernel/src/thread/thread_table.rs",
+          "line": 9,
+          "diff_hunk": "@@ -1,12 +1,9 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use keyable_arc::KeyableArc;\n-\n use super::{Thread, Tid};\n use crate::{prelude::*, process::posix_thread::PosixThreadExt};\n \n static POSIX_THREAD_TABLE: SpinLock<BTreeMap<Tid, Arc<Thread>>> = SpinLock::new(BTreeMap::new());\n-static KERNEL_THREAD_TABLE: SpinLock<BTreeSet<KeyableArc<Thread>>> = SpinLock::new(BTreeSet::new());",
+          "body": "Now that `thread_table` only manages POSIX threads, I think this file should be moved to `process/posix_thread/`. And because the module belongs to `posix_thread`, the API can be simply named `get_thread` and `add_thread` (no posix)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T07:50:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 169,
+          "diff_hunk": "@@ -166,7 +166,7 @@ impl TaskOptions {\n     }\n \n     /// Builds a new task without running it immediately.\n-    pub fn build(self) -> Result<Arc<Task>> {\n+    pub fn build(self) -> Result<Task> {",
+          "body": "This is because I need to use `Arc::new_cyclic` to pass `weak_task` to Thread when creating a new thread\r\n```rust\r\nfn create_new_kernel_task(....) -> Arc<Task>{\r\n    Arc::new_cyclic(|weak_task| {\r\n        let thread = Thread::new(weak_task.clone(), .......);\r\n        TaskOptions::new(....).data(thread)\r\n    })\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T07:51:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/thread/kernel_thread.rs",
+          "line": 49,
+          "diff_hunk": "@@ -67,6 +41,32 @@ impl KernelThreadExt for Thread {\n     }\n }\n \n+/// Creates a new task of kernel thread, **NOT** run the thread.\n+pub fn create_new_kernel_task(mut thread_options: ThreadOptions) -> Arc<Task> {\n+    let task_fn = thread_options.take_func();\n+    let thread_fn = move || {\n+        task_fn();\n+        let current_thread = current_thread!();",
+          "body": "Yes, from the performance perspective, I think the new version is also better. For example, the `current!` macro cost decreases from 38ns to 27ns(by avoiding an redundant Arc::clone)"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-14T09:34:04Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

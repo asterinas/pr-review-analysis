@@ -1,0 +1,65 @@
+{
+  "number": 3420,
+  "title": "Implement SEEK_END for block devices",
+  "url": "https://github.com/asterinas/asterinas/pull/3420",
+  "author": "Halifuda",
+  "state": "MERGED",
+  "created_at": "2026-06-22T04:15:10Z",
+  "merged_at": "2026-06-24T09:55:32Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T04:17:29Z",
+      "body": "## Pull request overview\n\nThis PR adds `SEEK_END` support for block device files by implementing `PerOpenFileOps::seek_end()` for `OpenBlockFile`, and introduces a regression test that validates `lseek(..., SEEK_END)` matches the existing `BLKGETSIZE64` ioctl-reported size.\n\n**Changes:**\n- Implement `PerOpenFileOps::seek_end()` for block devices based on `nr_sectors * SECTOR_SIZE`.\n- Add a block-device regression test comparing `SEEK_END` to `BLKGETSIZE64`.\n- Remove an outdated TODO comment in `InodeHandle::seek()` about special-file `SEEK_END`.\n\n### Reviewed changes\n\nCopilot reviewed 3 out of 3 changed files in this pull request and generated 2 comments.\n\n| File | Description |\n| ---- | ----------- |\n| `kernel/src/device/registry/block.rs` | Adds `seek_end()` for `OpenBlockFile` to enable `SEEK_END` on block devices. |\n| `kernel/src/fs/file/inode_handle.rs` | Removes a TODO comment now addressed by the new block-device `seek_end()` implementation. |\n| `test/initramfs/src/regression/io/file_io/block_device.c` | Adds a regression test ensuring `lseek(SEEK_END)` matches `BLKGETSIZE64`. |\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 210,
+          "diff_hunk": "@@ -205,6 +205,10 @@ impl PerOpenFileOps for OpenBlockFile {\n         true\n     }\n \n+    fn seek_end(&self) -> Result<Option<usize>> {\n+        Ok(self.0.metadata().nr_sectors.checked_mul(SECTOR_SIZE))\n+    }",
+          "body": "`seek_end()` returns `Ok(None)` on size overflow, which is indistinguishable from “SEEK_END not supported” and leads to a misleading `EINVAL` path. Also, `BLKGETSIZE64` still uses unchecked `nr_sectors * SECTOR_SIZE`, so on overflow `lseek(SEEK_END)` and the ioctl can disagree. Consider returning `EOVERFLOW` on overflow and reusing the same checked size computation for the ioctl."
+        },
+        {
+          "path": "test/initramfs/src/regression/io/file_io/block_device.c",
+          "line": 72,
+          "diff_hunk": "@@ -53,6 +57,24 @@ static int close_block_device(int fd)\n }\n #endif\n \n+// Verifies that seeking to the end of a block device reports the same\n+// byte-granular size that the block-device ioctl exposes.\n+FN_TEST(seek_end_matches_block_device_size)\n+{\n+\tint fd;\n+\tuint64_t block_device_size;\n+\n+\tfd = TEST_SUCC(open_block_device());\n+\n+\tTEST_SUCC(ioctl(fd, BLKGETSIZE64, &block_device_size));\n+\tTEST_RES(lseek(fd, 0, SEEK_END), _ret == block_device_size);\n+\tTEST_RES(lseek(fd, -SECTOR_SIZE, SEEK_END),\n+\t\t _ret == block_device_size - SECTOR_SIZE);",
+          "body": "These `lseek()` result comparisons mix signed (`off_t`, stored in `_ret`) with unsigned (`uint64_t`) values, which can lead to unintended integer promotions and incorrect comparisons on some targets. Cast `_ret` to `uint64_t` (after the success check) so the comparison is type-stable."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T13:24:30Z",
+      "body": "Thanks for implementing `SEEK_END` for block devices.\n\nPlease squash the commits into one. We prefer atomic commits within a single PR.",
+      "comments": [
+        {
+          "path": "kernel/src/device/registry/block.rs",
+          "line": 216,
+          "diff_hunk": "@@ -206,7 +206,15 @@ impl PerOpenFileOps for OpenBlockFile {\n     }\n \n     fn seek_end(&self) -> Result<Option<usize>> {\n-        Ok(self.0.metadata().nr_sectors.checked_mul(SECTOR_SIZE))\n+        let size = self\n+            .0\n+            .metadata()\n+            .nr_sectors\n+            .checked_mul(SECTOR_SIZE)\n+            .ok_or_else(|| {\n+                Error::with_message(Errno::EOVERFLOW, \"the block device size overflows\")\n+            })?;",
+          "body": "\n`nr_sectors * SECTOR_SIZE` should be just fine. Be consistent with existing code:\n```\nkernel/comps/block/src/impl_block_device.rs:        let device_size = self.metadata().nr_sectors * SECTOR_SIZE;\nkernel/comps/block/src/impl_block_device.rs:        let device_size = self.metadata().nr_sectors * SECTOR_SIZE;\nkernel/comps/mlsdisk/src/lib.rs:        let end = host_disk.metadata().nr_sectors * SECTOR_SIZE / BLOCK_SIZE;\nkernel/src/device/registry/block.rs:        let device_size = self.0.metadata().nr_sectors * SECTOR_SIZE;\nkernel/src/device/registry/block.rs:        let device_size = self.0.metadata().nr_sectors * SECTOR_SIZE;\nkernel/src/device/registry/block.rs:                let size = (self.0.metadata().nr_sectors * SECTOR_SIZE) as u64;\n```\n\nIf buggy devices and/or buggy partition tables provide us with buggy sector numbers that could lead to overflow, I think we would prefer to fix this when `metadata()` is constructed (e.g., when querying the device or when parsing the partition table). For example, if a device says it has `u64::MAX` blocks, we should round the number down to the highest number our kernel can handle. This means that the rest of the code can remain unchanged, i.e., no users should perform `checked_mul`."
+        },
+        {
+          "path": "test/initramfs/src/regression/io/file_io/block_device.c",
+          "line": 15,
+          "diff_hunk": "@@ -5,10 +5,15 @@\n #include \"../../common/test.h\"\n #include <fcntl.h>\n #include <stdint.h>\n+#include <sys/ioctl.h>\n #include <unistd.h>\n \n #define SECTOR_SIZE 512\n \n+#ifndef BLKGETSIZE64\n+#define BLKGETSIZE64 _IOR(0x12, 114, size_t)\n+#endif",
+          "body": "This should not be necessary. Use `#include <linux/fs.h>` instead. https://github.com/asterinas/asterinas/pull/3403 seems to do so and have passed the CI."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-23T06:03:28Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-24T03:10:38Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,192 @@
+{
+  "number": 2044,
+  "title": "Add RISC-V timer support",
+  "url": "https://github.com/asterinas/asterinas/pull/2044",
+  "author": "jellllly420",
+  "state": "MERGED",
+  "created_at": "2025-04-28T03:15:42Z",
+  "merged_at": "2025-05-29T11:51:02Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-29T04:32:22Z",
+      "body": "Glad to see enabling timer for RISC-V!",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/device/goldfish.rs",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,26 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Goldfish RTC access\n+\n+use spin::Once;\n+\n+use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n+\n+/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n+pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+\n+/// Initialize the goldfish RTC device.\n+pub fn init() {",
+          "body": "This entire initialization logic, which does not contain a single line of `unsafe` Rust thanks for the new `IoMem` API, can be moved to `kernel/comps/time/src/rtc/goldfish.rs`. "
+        },
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 25,
+          "diff_hunk": "@@ -16,34 +21,67 @@ use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n /// is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+pub(crate) const TIMEBASE_FREQ: Once<u64> = Once::new();\n+const TIMER_INTERVAL: Once<u64> = Once::new();",
+          "body": "Why replacing `AtomicU64` with more heavy-weight `Once<u64>`? If you are worried that `AtomicU64` is subject to changes by the parent module, then you can move the `tsc_freq` function from `riscv/mod.rs` to `riscv/timer/mod.rs`. This function can encapsulate the private `AtomicU64` variable.\r\n\r\n```rust\r\n// file: ostd/src/arch/riscv/mod.rs\r\n\r\npub use timer::tsc_freq;\r\n\r\n// file: ostd/src/arch/riscv/timer/mod.rs\r\n\r\npub fn tsc_freq() -> u64 {\r\n    timer::TIMEBASE_FREQ.load(Ordering::Relaxed)\r\n}\r\n\r\nstatic TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(0);\r\n```\r\n\r\n"
+        },
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 88,
+          "diff_hunk": "@@ -16,34 +21,67 @@ use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n /// is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+pub(crate) const TIMEBASE_FREQ: Once<u64> = Once::new();\n+const TIMER_INTERVAL: Once<u64> = Once::new();\n \n pub(super) fn init() {\n-    let timer_freq = DEVICE_TREE\n-        .get()\n-        .unwrap()\n-        .cpus()\n-        .next()\n-        .unwrap()\n-        .timebase_frequency() as u64;\n-    TIMEBASE_FREQ.store(timer_freq, Ordering::Relaxed);\n-\n-    let chosen = DEVICE_TREE.get().unwrap().find_node(\"/soc/rtc\").unwrap();\n-    if let Some(compatible) = chosen.compatible()\n-        && compatible.all().any(|c| c == \"google,goldfish-rtc\")\n-    {\n-        let region = chosen.reg().unwrap().next().unwrap();\n-        let io_mem = unsafe {\n-            IoMem::new(\n-                (region.starting_address as usize)\n-                    ..(region.starting_address as usize) + region.size.unwrap(),\n-                crate::mm::page_prop::PageFlags::RW,\n-                crate::mm::page_prop::CachePolicy::Uncacheable,\n-            )\n-        };\n-        GOLDFISH_IO_MEM.call_once(|| io_mem);\n+    TIMEBASE_FREQ.call_once(|| {\n+        DEVICE_TREE\n+            .get()\n+            .unwrap()\n+            .cpus()\n+            .next()\n+            .unwrap()\n+            .timebase_frequency() as u64\n+    });\n+    TIMER_INTERVAL.call_once(|| *TIMEBASE_FREQ.get().unwrap() / TIMER_FREQ);\n+\n+    enable_timer();\n+}\n+\n+pub(super) fn handle_timer_interrupt() {\n+    let irq_guard = trap::disable_local();\n+    if irq_guard.current_cpu() == CpuId::bsp() {\n+        crate::timer::jiffies::ELAPSED.fetch_add(1, Ordering::SeqCst);\n     }\n+\n+    let callbacks_guard = INTERRUPT_CALLBACKS.get_with(&irq_guard);\n+    for callback in callbacks_guard.borrow().iter() {\n+        (callback)();\n+    }\n+    drop(callbacks_guard);\n+\n+    setup_timer();\n+}\n+\n+fn enable_timer() {\n+    setup_timer();\n+    // SAFETY: We enable timer interrupt here.\n+    unsafe {",
+          "body": "This safety statement should be rewritten to give a true justification to the safety here."
+        },
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 65,
+          "diff_hunk": "@@ -16,34 +21,67 @@ use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n /// is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+pub(crate) const TIMEBASE_FREQ: Once<u64> = Once::new();\n+const TIMER_INTERVAL: Once<u64> = Once::new();\n \n pub(super) fn init() {\n-    let timer_freq = DEVICE_TREE\n-        .get()\n-        .unwrap()\n-        .cpus()\n-        .next()\n-        .unwrap()\n-        .timebase_frequency() as u64;\n-    TIMEBASE_FREQ.store(timer_freq, Ordering::Relaxed);\n-\n-    let chosen = DEVICE_TREE.get().unwrap().find_node(\"/soc/rtc\").unwrap();\n-    if let Some(compatible) = chosen.compatible()\n-        && compatible.all().any(|c| c == \"google,goldfish-rtc\")\n-    {\n-        let region = chosen.reg().unwrap().next().unwrap();\n-        let io_mem = unsafe {\n-            IoMem::new(\n-                (region.starting_address as usize)\n-                    ..(region.starting_address as usize) + region.size.unwrap(),\n-                crate::mm::page_prop::PageFlags::RW,\n-                crate::mm::page_prop::CachePolicy::Uncacheable,\n-            )\n-        };\n-        GOLDFISH_IO_MEM.call_once(|| io_mem);\n+    TIMEBASE_FREQ.call_once(|| {\n+        DEVICE_TREE\n+            .get()\n+            .unwrap()\n+            .cpus()\n+            .next()\n+            .unwrap()\n+            .timebase_frequency() as u64\n+    });\n+    TIMER_INTERVAL.call_once(|| *TIMEBASE_FREQ.get().unwrap() / TIMER_FREQ);\n+\n+    enable_timer();\n+}\n+\n+pub(super) fn handle_timer_interrupt() {\n+    let irq_guard = trap::disable_local();\n+    if irq_guard.current_cpu() == CpuId::bsp() {\n+        crate::timer::jiffies::ELAPSED.fetch_add(1, Ordering::SeqCst);\n     }\n+\n+    let callbacks_guard = INTERRUPT_CALLBACKS.get_with(&irq_guard);\n+    for callback in callbacks_guard.borrow().iter() {\n+        (callback)();\n+    }\n+    drop(callbacks_guard);\n+\n+    setup_timer();\n+}\n+\n+fn enable_timer() {\n+    setup_timer();\n+    // SAFETY: We enable timer interrupt here.\n+    unsafe {\n+        riscv::register::sie::set_stimer();\n+    }\n+}\n+\n+fn setup_timer() {",
+          "body": "`set_next_timer` would be a better name."
+        },
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 69,
+          "diff_hunk": "@@ -16,34 +21,67 @@ use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n /// is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+pub(crate) const TIMEBASE_FREQ: Once<u64> = Once::new();\n+const TIMER_INTERVAL: Once<u64> = Once::new();\n \n pub(super) fn init() {\n-    let timer_freq = DEVICE_TREE\n-        .get()\n-        .unwrap()\n-        .cpus()\n-        .next()\n-        .unwrap()\n-        .timebase_frequency() as u64;\n-    TIMEBASE_FREQ.store(timer_freq, Ordering::Relaxed);\n-\n-    let chosen = DEVICE_TREE.get().unwrap().find_node(\"/soc/rtc\").unwrap();\n-    if let Some(compatible) = chosen.compatible()\n-        && compatible.all().any(|c| c == \"google,goldfish-rtc\")\n-    {\n-        let region = chosen.reg().unwrap().next().unwrap();\n-        let io_mem = unsafe {\n-            IoMem::new(\n-                (region.starting_address as usize)\n-                    ..(region.starting_address as usize) + region.size.unwrap(),\n-                crate::mm::page_prop::PageFlags::RW,\n-                crate::mm::page_prop::CachePolicy::Uncacheable,\n-            )\n-        };\n-        GOLDFISH_IO_MEM.call_once(|| io_mem);\n+    TIMEBASE_FREQ.call_once(|| {\n+        DEVICE_TREE\n+            .get()\n+            .unwrap()\n+            .cpus()\n+            .next()\n+            .unwrap()\n+            .timebase_frequency() as u64\n+    });\n+    TIMER_INTERVAL.call_once(|| *TIMEBASE_FREQ.get().unwrap() / TIMER_FREQ);\n+\n+    enable_timer();\n+}\n+\n+pub(super) fn handle_timer_interrupt() {\n+    let irq_guard = trap::disable_local();\n+    if irq_guard.current_cpu() == CpuId::bsp() {\n+        crate::timer::jiffies::ELAPSED.fetch_add(1, Ordering::SeqCst);\n     }\n+\n+    let callbacks_guard = INTERRUPT_CALLBACKS.get_with(&irq_guard);\n+    for callback in callbacks_guard.borrow().iter() {\n+        (callback)();\n+    }\n+    drop(callbacks_guard);\n+\n+    setup_timer();\n+}\n+\n+fn enable_timer() {\n+    setup_timer();\n+    // SAFETY: We enable timer interrupt here.\n+    unsafe {\n+        riscv::register::sie::set_stimer();\n+    }\n+}\n+\n+fn setup_timer() {\n+    if is_sstc_enabled() {\n+        // SAFETY: We set stimecmp CSR for next timer interrupt.\n+        unsafe {\n+            asm!(\"csrrw {}, stimecmp, {}\", out(reg) _, in(reg) get_next_when());",
+          "body": "This safety statement should be rewritten to give a true justification to the safety here."
+        },
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 110,
+          "diff_hunk": "@@ -16,34 +21,67 @@ use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n /// is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+pub(crate) const TIMEBASE_FREQ: Once<u64> = Once::new();\n+const TIMER_INTERVAL: Once<u64> = Once::new();\n \n pub(super) fn init() {\n-    let timer_freq = DEVICE_TREE\n-        .get()\n-        .unwrap()\n-        .cpus()\n-        .next()\n-        .unwrap()\n-        .timebase_frequency() as u64;\n-    TIMEBASE_FREQ.store(timer_freq, Ordering::Relaxed);\n-\n-    let chosen = DEVICE_TREE.get().unwrap().find_node(\"/soc/rtc\").unwrap();\n-    if let Some(compatible) = chosen.compatible()\n-        && compatible.all().any(|c| c == \"google,goldfish-rtc\")\n-    {\n-        let region = chosen.reg().unwrap().next().unwrap();\n-        let io_mem = unsafe {\n-            IoMem::new(\n-                (region.starting_address as usize)\n-                    ..(region.starting_address as usize) + region.size.unwrap(),\n-                crate::mm::page_prop::PageFlags::RW,\n-                crate::mm::page_prop::CachePolicy::Uncacheable,\n-            )\n-        };\n-        GOLDFISH_IO_MEM.call_once(|| io_mem);\n+    TIMEBASE_FREQ.call_once(|| {\n+        DEVICE_TREE\n+            .get()\n+            .unwrap()\n+            .cpus()\n+            .next()\n+            .unwrap()\n+            .timebase_frequency() as u64\n+    });\n+    TIMER_INTERVAL.call_once(|| *TIMEBASE_FREQ.get().unwrap() / TIMER_FREQ);\n+\n+    enable_timer();\n+}\n+\n+pub(super) fn handle_timer_interrupt() {\n+    let irq_guard = trap::disable_local();\n+    if irq_guard.current_cpu() == CpuId::bsp() {\n+        crate::timer::jiffies::ELAPSED.fetch_add(1, Ordering::SeqCst);\n     }\n+\n+    let callbacks_guard = INTERRUPT_CALLBACKS.get_with(&irq_guard);\n+    for callback in callbacks_guard.borrow().iter() {\n+        (callback)();\n+    }\n+    drop(callbacks_guard);\n+\n+    setup_timer();\n+}\n+\n+fn enable_timer() {\n+    setup_timer();\n+    // SAFETY: We enable timer interrupt here.\n+    unsafe {\n+        riscv::register::sie::set_stimer();\n+    }\n+}\n+\n+fn setup_timer() {\n+    if is_sstc_enabled() {\n+        // SAFETY: We set stimecmp CSR for next timer interrupt.\n+        unsafe {\n+            asm!(\"csrrw {}, stimecmp, {}\", out(reg) _, in(reg) get_next_when());\n+        }\n+    } else {\n+        sbi_rt::set_timer(*TIMER_INTERVAL.get().unwrap());\n+    }\n+}\n+\n+fn is_sstc_enabled() -> bool {\n+    let Some(misa) = riscv::register::misa::read() else {",
+          "body": "I am not sure about how costly is this specific instruction. But using it to check the register over and over again is not a good thing. Instead, you can rewrite the logic to the following form.\r\n\r\n```rust\r\n/// Initializes the timer module.\r\n///\r\n/// # Safety\r\n///\r\n/// This initialization function is safe to call on the following conditions:\r\n/// 1. It is called at most once;\r\n/// 2. It is called before calling any other public functions provided by this module;\r\n/// 3. It is called while the local IRQs are disabled.\r\npub unsafe fn init() {\r\n    if is_sstc_enabled() {\r\n        // SAFETY: No one except this function is accessing the static variable\r\n        unsafe {\r\n            SET_NEXT_TIMER_FN = set_next_timer_sstc;\r\n        }\r\n    }\r\n}\r\n\r\nfn set_next_timer() {\r\n    // SAFETY: This function pointer won't be modified after the `init` function.\r\n    // The pointer is valid as it refers to either set_next_timer_sbi or set_next_timer_sstc.\r\n    unsafe {\r\n        SET_NEXT_TIMER_FN()\r\n    }\r\n}\r\n \r\nstatic mut SET_NEXT_TIMER_FN: fn() = set_next_timer_sbi;\r\n\r\nfn set_next_timer_sbi() {\r\n    todo!()\r\n}\r\n\r\nfn set_next_timer_sstc() {\r\n    todo!()\r\n}\r\n\r\nfn is_sstc_enabled() -> bool {\r\n    todo!()\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-15T06:20:01Z",
+      "body": "Good job on the new revision. It looks much better.",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/rtc/goldfish.rs",
+          "line": 9,
+          "diff_hunk": "@@ -1,14 +1,16 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use ostd::{arch::timer::GOLDFISH_IO_MEM, mm::VmIoOnce};\n+use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};\n use chrono::{DateTime, Datelike, Timelike};\n+use spin::Once;\n \n use crate::{SystemTime, rtc::Driver};\n \n pub struct RtcGoldfish;",
+          "body": "Change the type definition to the following form so that it cannot be constructed directly. \r\n\r\n```rust\r\npub struct RtcGoldfish {\r\n    // Prevents constructing an instance without using the constructor method\r\n    _private: (),\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/comps/time/src/rtc/goldfish.rs",
+          "line": 14,
+          "diff_hunk": "@@ -1,14 +1,16 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use ostd::{arch::timer::GOLDFISH_IO_MEM, mm::VmIoOnce};\n+use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};\n use chrono::{DateTime, Datelike, Timelike};\n+use spin::Once;\n \n use crate::{SystemTime, rtc::Driver};\n \n pub struct RtcGoldfish;\n \n impl Driver for RtcGoldfish {\n     fn try_new() -> Option<RtcGoldfish> {\n+        init();\n         GOLDFISH_IO_MEM.get()?;",
+          "body": "For clarity and simplicity, replace the two lines of \r\n\r\n```rust\r\n        init();\r\n        GOLDFISH_IO_MEM.get()?;\r\n```\r\n\r\nwith\r\n\r\n```rust\r\n    GOLDFISH_IO_MEM.try_call_once(acquire_io_mem)?;\r\n```\r\n\r\nwhere the `acquire_io_mem` function is basically the original `init` function."
+        },
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 28,
+          "diff_hunk": "@@ -2,48 +2,116 @@\n \n //! The timer support.\n \n-use core::sync::atomic::{AtomicU64, Ordering};\n+use core::{\n+    arch::asm,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n \n-use spin::Once;\n+use crate::{\n+    arch::boot::DEVICE_TREE,\n+    cpu::{CpuId, PinCurrentCpu},\n+    timer::INTERRUPT_CALLBACKS,\n+    trap,\n+};\n \n-use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n-\n-/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for unit conversion and\n-/// convenient for timer. What's more, the frequency cannot be set too high or too low, 1000Hz is\n-/// a modest choice.\n+/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for\n+/// unit conversion and convenient for timer. What's more, the frequency cannot\n+/// be set too high or too low, 1000Hz is a modest choice.\n ///\n-/// For system performance reasons, this rate cannot be set too high, otherwise most of the time\n-/// is spent executing timer code.\n+/// For system performance reasons, this rate cannot be set too high, otherwise\n+/// most of the time is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(0);\n+static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);\n \n pub(super) fn init() {",
+          "body": "Strictly speaking, this `init` function is unsafe.\r\n\r\n```rust\r\n/// Initializes the timer module.\r\n///\r\n/// # Safety\r\n///\r\n/// This function is safe to call on the following conditions:\r\n/// 1. It is called once and at a very early stage during the kernel initialization;\r\n/// 2. It is called before any other public functions of this module is called.\r\npub(super) unsafe fn init() {\r\n\r\n}\r\n```"
+        },
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 65,
+          "diff_hunk": "@@ -2,48 +2,116 @@\n \n //! The timer support.\n \n-use core::sync::atomic::{AtomicU64, Ordering};\n+use core::{\n+    arch::asm,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n \n-use spin::Once;\n+use crate::{\n+    arch::boot::DEVICE_TREE,\n+    cpu::{CpuId, PinCurrentCpu},\n+    timer::INTERRUPT_CALLBACKS,\n+    trap,\n+};\n \n-use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n-\n-/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for unit conversion and\n-/// convenient for timer. What's more, the frequency cannot be set too high or too low, 1000Hz is\n-/// a modest choice.\n+/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for\n+/// unit conversion and convenient for timer. What's more, the frequency cannot\n+/// be set too high or too low, 1000Hz is a modest choice.\n ///\n-/// For system performance reasons, this rate cannot be set too high, otherwise most of the time\n-/// is spent executing timer code.\n+/// For system performance reasons, this rate cannot be set too high, otherwise\n+/// most of the time is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(0);\n+static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);\n \n pub(super) fn init() {\n-    let timer_freq = DEVICE_TREE\n-        .get()\n-        .unwrap()\n-        .cpus()\n-        .next()\n-        .unwrap()\n-        .timebase_frequency() as u64;\n-    TIMEBASE_FREQ.store(timer_freq, Ordering::Relaxed);\n-\n-    let chosen = DEVICE_TREE.get().unwrap().find_node(\"/soc/rtc\").unwrap();\n-    if let Some(compatible) = chosen.compatible()\n-        && compatible.all().any(|c| c == \"google,goldfish-rtc\")\n-    {\n-        let region = chosen.reg().unwrap().next().unwrap();\n-        let io_mem = unsafe {\n-            IoMem::new(\n-                (region.starting_address as usize)\n-                    ..(region.starting_address as usize) + region.size.unwrap(),\n-                crate::mm::page_prop::PageFlags::RW,\n-                crate::mm::page_prop::CachePolicy::Uncacheable,\n-            )\n-        };\n-        GOLDFISH_IO_MEM.call_once(|| io_mem);\n+    TIMEBASE_FREQ.store(\n+        DEVICE_TREE\n+            .get()\n+            .unwrap()\n+            .cpus()\n+            .next()\n+            .unwrap()\n+            .timebase_frequency() as u64,\n+        Ordering::Relaxed,\n+    );\n+    TIMER_INTERVAL.store(\n+        TIMEBASE_FREQ.load(Ordering::Relaxed) / TIMER_FREQ,\n+        Ordering::Relaxed,\n+    );\n+\n+    if is_sstc_enabled() {\n+        // SAFETY: Mutating the static variable `SET_NEXT_TIMER_FN` is safe here\n+        // because we ensure that it is only modified during the initialization\n+        // phase of the timer.\n+        unsafe {\n+            SET_NEXT_TIMER_FN = set_next_timer_sstc;\n+        }\n+    }\n+    set_next_timer();\n+    // SAFETY: Accessing the `sie` CSR to enable the timer interrupt is safe\n+    // here because this function is only called during timer initialization,\n+    // and we ensure that only the timer interrupt bit is set without affecting\n+    // other interrupt sources.\n+    unsafe {\n+        riscv::register::sie::set_stimer();\n+    }\n+}\n+\n+pub(super) fn handle_timer_interrupt() {\n+    let irq_guard = trap::disable_local();\n+    if irq_guard.current_cpu() == CpuId::bsp() {\n+        crate::timer::jiffies::ELAPSED.fetch_add(1, Ordering::SeqCst);",
+          "body": "I can't think of any race conditions that would be caused if `SeqCst` is weaned to `Relaxed`, can you?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-15T07:51:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/rtc/goldfish.rs",
+          "line": 9,
+          "diff_hunk": "@@ -1,14 +1,16 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use ostd::{arch::timer::GOLDFISH_IO_MEM, mm::VmIoOnce};\n+use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};\n use chrono::{DateTime, Datelike, Timelike};\n+use spin::Once;\n \n use crate::{SystemTime, rtc::Driver};\n \n pub struct RtcGoldfish;",
+          "body": "So is there any reason why `RtcGoldfish` does not own the I/O memory?\r\n\r\n```rust\r\npub struct RtcGoldfish {\r\n    io_mem: IoMem,\r\n}\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-15T11:52:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 28,
+          "diff_hunk": "@@ -2,48 +2,116 @@\n \n //! The timer support.\n \n-use core::sync::atomic::{AtomicU64, Ordering};\n+use core::{\n+    arch::asm,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n \n-use spin::Once;\n+use crate::{\n+    arch::boot::DEVICE_TREE,\n+    cpu::{CpuId, PinCurrentCpu},\n+    timer::INTERRUPT_CALLBACKS,\n+    trap,\n+};\n \n-use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n-\n-/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for unit conversion and\n-/// convenient for timer. What's more, the frequency cannot be set too high or too low, 1000Hz is\n-/// a modest choice.\n+/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for\n+/// unit conversion and convenient for timer. What's more, the frequency cannot\n+/// be set too high or too low, 1000Hz is a modest choice.\n ///\n-/// For system performance reasons, this rate cannot be set too high, otherwise most of the time\n-/// is spent executing timer code.\n+/// For system performance reasons, this rate cannot be set too high, otherwise\n+/// most of the time is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(0);\n+static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);\n \n pub(super) fn init() {",
+          "body": "Not sure what \"at a very early stage during the kernel initialization\" wants to mean. It's very ambiguous. But:\r\n```patch\r\n-/// 1. It is called once and at a very early stage during the kernel initialization;\r\n+/// 1. It is called once and called in the boot context.\r\n```\r\n\r\nThis should align more closely with:\r\n```text\r\nostd/src/arch/riscv/mod.rs:    // SAFETY: This function is called in the boot context of the BSP.\r\nostd/src/arch/x86/boot/smp.rs:/// 1. we're in the boot context of the BSP,\r\nostd/src/arch/x86/boot/smp.rs:/// 1. We're in the boot context of the BSP and all APs have not yet\r\nostd/src/arch/x86/trap/gdt.rs:/// The caller should only call this method once in the boot context for each available processor.\r\nostd/src/arch/x86/trap/idt.rs:/// The caller should only call this method once in the boot context for each available processor.\r\nostd/src/arch/x86/trap/mod.rs:/// This method must be called only in the boot context of each available processor.\r\nostd/src/arch/x86/trap/mod.rs:    // SAFETY: We're in the boot context, so no preemption can occur.\r\nostd/src/arch/x86/mod.rs:/// This function must be called only once in the boot context of the\r\nostd/src/boot/mod.rs:/// All the references in this structure should be valid in the boot context.\r\nostd/src/boot/smp.rs:/// This function can only be called in the boot context of the BSP where APs have\r\nostd/src/boot/smp.rs:    // SAFETY: This function is called in the boot context of the AP.\r\nostd/src/boot/smp.rs:    unreachable!(\"`yield_now` in the boot context should not return\");\r\nostd/src/cpu/local/mod.rs:/// This function must be called in the boot context of the BSP, at a time\r\nostd/src/cpu/mod.rs:/// 1. We're in the boot context of the BSP and APs have not yet booted.\r\nostd/src/cpu/mod.rs:    // are in the boot context.\r\nostd/src/cpu/mod.rs:/// 1. We're in the boot context of the BSP and APs have not yet booted.\r\nostd/src/cpu/mod.rs:/// 1. We're in the boot context of an AP.\r\nostd/src/lib.rs:    // 1. They are only called once in the boot context of the BSP.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-16T01:23:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/time/src/rtc/goldfish.rs",
+          "line": 9,
+          "diff_hunk": "@@ -1,14 +1,16 @@\n // SPDX-License-Identifier: MPL-2.0\n \n-use ostd::{arch::timer::GOLDFISH_IO_MEM, mm::VmIoOnce};\n+use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};\n use chrono::{DateTime, Datelike, Timelike};\n+use spin::Once;\n \n use crate::{SystemTime, rtc::Driver};\n \n pub struct RtcGoldfish;",
+          "body": "> So is there any reason why `RtcGoldfish` does not own the I/O memory?\r\n\r\nYeah, this is even better. The code needs to shift from maintaining a singleton of `IoMem` to that of `RtcGoldfish`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-16T01:30:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 28,
+          "diff_hunk": "@@ -2,48 +2,116 @@\n \n //! The timer support.\n \n-use core::sync::atomic::{AtomicU64, Ordering};\n+use core::{\n+    arch::asm,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n \n-use spin::Once;\n+use crate::{\n+    arch::boot::DEVICE_TREE,\n+    cpu::{CpuId, PinCurrentCpu},\n+    timer::INTERRUPT_CALLBACKS,\n+    trap,\n+};\n \n-use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n-\n-/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for unit conversion and\n-/// convenient for timer. What's more, the frequency cannot be set too high or too low, 1000Hz is\n-/// a modest choice.\n+/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for\n+/// unit conversion and convenient for timer. What's more, the frequency cannot\n+/// be set too high or too low, 1000Hz is a modest choice.\n ///\n-/// For system performance reasons, this rate cannot be set too high, otherwise most of the time\n-/// is spent executing timer code.\n+/// For system performance reasons, this rate cannot be set too high, otherwise\n+/// most of the time is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(0);\n+static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);\n \n pub(super) fn init() {",
+          "body": "How about?\r\n\r\n```rust\r\n/// 1. It is called once and at a proper timing in the boot context;\r\n```\r\n\r\nIn general, the initialization functions in OSTD not only needs to be called in the boot context, but in a specific order. This is what I meant by \"at a very early stage\". Saying \"the boot context\" won't be enough. But providing more ordering information would be tedious. So I chose to a vague term (\"at a very early stage\" or \"at a proper timing\").\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-16T03:07:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 28,
+          "diff_hunk": "@@ -2,48 +2,116 @@\n \n //! The timer support.\n \n-use core::sync::atomic::{AtomicU64, Ordering};\n+use core::{\n+    arch::asm,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n \n-use spin::Once;\n+use crate::{\n+    arch::boot::DEVICE_TREE,\n+    cpu::{CpuId, PinCurrentCpu},\n+    timer::INTERRUPT_CALLBACKS,\n+    trap,\n+};\n \n-use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n-\n-/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for unit conversion and\n-/// convenient for timer. What's more, the frequency cannot be set too high or too low, 1000Hz is\n-/// a modest choice.\n+/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for\n+/// unit conversion and convenient for timer. What's more, the frequency cannot\n+/// be set too high or too low, 1000Hz is a modest choice.\n ///\n-/// For system performance reasons, this rate cannot be set too high, otherwise most of the time\n-/// is spent executing timer code.\n+/// For system performance reasons, this rate cannot be set too high, otherwise\n+/// most of the time is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(0);\n+static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);\n \n pub(super) fn init() {",
+          "body": "> How about?\r\n\r\nI'm OK with it.\r\n\r\n> In general\r\n\r\nGenerally speaking, I agree. But this means you are referring to the general safety requirements for _all_ initialization functions in OSTD. On the other hand, we do sometimes write safety comments for _each_ initialization function on a case-by-case basis, where we may say some specific timing requirements or just no timing requirements at all.\r\n\r\n - For the current implementation of the timer initialization, it looks like \"called at a proper timing\" and _even_ \"call once\" are both unnecessary. I cannot figure out why violating them will cause soundness issues.\r\n\r\nSince this PR might not be the best place to discuss this topic, I think it's also fine to go with the proposed changes. We may find a better place to discuss related topics later.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-16T03:30:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 28,
+          "diff_hunk": "@@ -2,48 +2,116 @@\n \n //! The timer support.\n \n-use core::sync::atomic::{AtomicU64, Ordering};\n+use core::{\n+    arch::asm,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n \n-use spin::Once;\n+use crate::{\n+    arch::boot::DEVICE_TREE,\n+    cpu::{CpuId, PinCurrentCpu},\n+    timer::INTERRUPT_CALLBACKS,\n+    trap,\n+};\n \n-use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n-\n-/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for unit conversion and\n-/// convenient for timer. What's more, the frequency cannot be set too high or too low, 1000Hz is\n-/// a modest choice.\n+/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for\n+/// unit conversion and convenient for timer. What's more, the frequency cannot\n+/// be set too high or too low, 1000Hz is a modest choice.\n ///\n-/// For system performance reasons, this rate cannot be set too high, otherwise most of the time\n-/// is spent executing timer code.\n+/// For system performance reasons, this rate cannot be set too high, otherwise\n+/// most of the time is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(0);\n+static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);\n \n pub(super) fn init() {",
+          "body": "> * For the current implementation of the timer initialization, it looks like \"called at a proper timing\" and _even_ \"call once\" are both unnecessary.\r\n\r\nBut implementations are always changing, and thus invalidating any relaxed safety conditions. In addition, all `init` function has virtually one caller. So relaxing the safety conditions only benefits one, or even zero, callers. Given the additional burden to write and maintain the relaxed conditions, I don't think it is a high ROI thing to do.\r\n\r\nSo I think a good convention is to enforce the following basic safety conditions to every low-level init function:\r\n\r\n```rust\r\nmod low_level_module {\r\n    /// Initializes the XXX module.\r\n    ///\r\n    /// # Safety\r\n    ///\r\n    /// This function is safe to call on the following conditions:\r\n    /// 1. It is called once and at most once at a proper timing in the boot context.\r\n    /// 2. It is called before any other public APIs of this module is used.\r\n    pub unsafe fn init() {\r\n        ...\r\n    }\r\n}\r\n\r\n```\r\n\r\nEach `init` function may add more safety conditions, but not remove the basic ones."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-05-16T07:20:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/riscv/timer/mod.rs",
+          "line": 28,
+          "diff_hunk": "@@ -2,48 +2,116 @@\n \n //! The timer support.\n \n-use core::sync::atomic::{AtomicU64, Ordering};\n+use core::{\n+    arch::asm,\n+    sync::atomic::{AtomicU64, Ordering},\n+};\n \n-use spin::Once;\n+use crate::{\n+    arch::boot::DEVICE_TREE,\n+    cpu::{CpuId, PinCurrentCpu},\n+    timer::INTERRUPT_CALLBACKS,\n+    trap,\n+};\n \n-use crate::{arch::boot::DEVICE_TREE, io::IoMem};\n-\n-/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for unit conversion and\n-/// convenient for timer. What's more, the frequency cannot be set too high or too low, 1000Hz is\n-/// a modest choice.\n+/// The timer frequency (Hz). Here we choose 1000Hz since 1000Hz is easier for\n+/// unit conversion and convenient for timer. What's more, the frequency cannot\n+/// be set too high or too low, 1000Hz is a modest choice.\n ///\n-/// For system performance reasons, this rate cannot be set too high, otherwise most of the time\n-/// is spent executing timer code.\n+/// For system performance reasons, this rate cannot be set too high, otherwise\n+/// most of the time is spent executing timer code.\n pub const TIMER_FREQ: u64 = 1000;\n \n-pub(crate) static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(1);\n-\n-/// [`IoMem`] of goldfish RTC, which will be used by `aster-time`.\n-pub static GOLDFISH_IO_MEM: Once<IoMem> = Once::new();\n+static TIMEBASE_FREQ: AtomicU64 = AtomicU64::new(0);\n+static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);\n \n pub(super) fn init() {",
+          "body": "I don't oppose this convention, but deciding on it is beyond the scope of this PR. Some implementation details still need to be decided upon.\r\n\r\nFor example, what if the `init` method is safe? It could be a method that doesn't contain any lines of unsafe code. Alternatively, it could contain unsafe code, but the method as a whole wouldn't require the caller to meet any conditions. In other words, you'll have to determine the following:\r\n - Mark all `init` methods as unsafe, even if they are not, or;\r\n - Create a rule that specifies when to mark an `init` method as a unsafe method that has your proposed unsafe conditions."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-05-29T11:50:53Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

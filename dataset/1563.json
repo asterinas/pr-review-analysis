@@ -1,0 +1,294 @@
+{
+  "number": 1563,
+  "title": "Fix `range_lock`/`flock` to allow signal interrupts and comply with wait API design",
+  "url": "https://github.com/asterinas/asterinas/pull/1563",
+  "author": "tangruize",
+  "state": "MERGED",
+  "created_at": "2024-11-06T05:48:05Z",
+  "merged_at": "2024-11-12T03:33:44Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T02:07:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 148,
+          "diff_hunk": "@@ -138,7 +135,17 @@ impl FlockList {\n                     return Ok(());\n                 }\n             }\n-            waiter.wait();\n+\n+            let (waiter, _) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let list = self.inner.read();\n+                if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+                    conflict_lock.waitqueue.enqueue(waiter.waker());\n+                    None\n+                } else {\n+                    Some(())\n+                }\n+            })?;",
+          "body": "This seems to be incorrect. If the signal and the wakeup event come at the same time, the wakeup event will be lost because we're returning `EINTR` directly to userspace.\r\n\r\nThe closure must include the entire `loop` body, not just the conflict checking part."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T02:22:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 148,
+          "diff_hunk": "@@ -138,7 +135,17 @@ impl FlockList {\n                     return Ok(());\n                 }\n             }\n-            waiter.wait();\n+\n+            let (waiter, _) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let list = self.inner.read();\n+                if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+                    conflict_lock.waitqueue.enqueue(waiter.waker());\n+                    None\n+                } else {\n+                    Some(())\n+                }\n+            })?;",
+          "body": "Oh, sorry. For the correctness part, it seems to be fine. As long as the conflict checks are included in the `wait_until` condition, the race conditions should be prevented. Including the action part in the condition is not really necessary to avoid losing the wakeup events.\r\n\r\nPerhaps the only downside is that we'll be taking the lock twice after the wakeup event, once for the check and once for the action."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T02:26:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 148,
+          "diff_hunk": "@@ -138,7 +135,17 @@ impl FlockList {\n                     return Ok(());\n                 }\n             }\n-            waiter.wait();\n+\n+            let (waiter, _) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let list = self.inner.read();\n+                if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+                    conflict_lock.waitqueue.enqueue(waiter.waker());\n+                    None\n+                } else {\n+                    Some(())\n+                }\n+            })?;",
+          "body": "Yes, we can include the entire `loop` body to prevent lock twice. We need to change the read lock to write lock in the closure."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T02:29:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 148,
+          "diff_hunk": "@@ -138,7 +135,17 @@ impl FlockList {\n                     return Ok(());\n                 }\n             }\n-            waiter.wait();\n+\n+            let (waiter, _) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let list = self.inner.read();\n+                if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+                    conflict_lock.waitqueue.enqueue(waiter.waker());\n+                    None\n+                } else {\n+                    Some(())\n+                }\n+            })?;",
+          "body": "There are many fast paths in the wait API (https://github.com/asterinas/asterinas/pull/1547#issue-2630289939). It can lead to locking multiple times if the condition is not satisfied. But I think this issue will soon be addressed in that PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T03:10:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 148,
+          "diff_hunk": "@@ -138,7 +135,17 @@ impl FlockList {\n                     return Ok(());\n                 }\n             }\n-            waiter.wait();\n+\n+            let (waiter, _) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let list = self.inner.read();\n+                if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+                    conflict_lock.waitqueue.enqueue(waiter.waker());\n+                    None\n+                } else {\n+                    Some(())\n+                }\n+            })?;",
+          "body": "> We need to change the read lock to write lock in the closure.\r\n\r\nWe use the write lock outside the closure anyway. I guess having the read lock only for the closure does not help much.\r\n\r\n> There are many fast paths in the wait API ([#1547 (comment)](https://github.com/asterinas/asterinas/pull/1547#issue-2630289939)). It can lead to locking multiple times if the condition is not satisfied. But I think this issue will soon be addressed in that PR.\r\n\r\n - Yes, #1547 will remove all fast paths in the `waiter` APIs. So fast paths will not be the problem.\r\n - Instead, the current solution will lead to multiple locks because\r\n   - After entering `pause_until` we have to check the condition, as we generally have to do this to avoid losing wakeup events (this is not a fast path, it is something we have to do for a general API for correctness purposes). However, in this scenario we don't need to, because the condition is checked before entering `pause_until`.\r\n   - Before exiting `pause_until`, we need to check the condition to avoid losing wakeup events. But no action is taken, resulting in another write lock after exiting `pause_until`.\r\n   - So in the current implementation, we'll take the lock at least four times (two for read and two for write) if the resource is not immediately available, but ideally we only need to take the lock two times."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T03:33:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 148,
+          "diff_hunk": "@@ -138,7 +135,17 @@ impl FlockList {\n                     return Ok(());\n                 }\n             }\n-            waiter.wait();\n+\n+            let (waiter, _) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let list = self.inner.read();\n+                if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+                    conflict_lock.waitqueue.enqueue(waiter.waker());\n+                    None\n+                } else {\n+                    Some(())\n+                }\n+            })?;",
+          "body": "However, if we include the entire `loop` in the `cond` closure, we cannot elegantly handle the `is_nonblocking==true` condition, which needs to return `EAGAIN,` but the `cond` closure cannot return it. And there is no API that has an extra `cancel_cond` argument for this purpose. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T04:04:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 148,
+          "diff_hunk": "@@ -138,7 +135,17 @@ impl FlockList {\n                     return Ok(());\n                 }\n             }\n-            waiter.wait();\n+\n+            let (waiter, _) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let list = self.inner.read();\n+                if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+                    conflict_lock.waitqueue.enqueue(waiter.waker());\n+                    None\n+                } else {\n+                    Some(())\n+                }\n+            })?;",
+          "body": "> However, if we include the entire `loop` in the `cond` closure, we cannot elegantly handle the `is_nonblocking==true` condition, which needs to return `EAGAIN,` but the `cond` closure cannot return it. And there is no API that has an extra `cancel_cond` argument for this purpose.\r\n\r\nWe can do this:\r\n```rust\r\nfn try_set_lock(..., waker: Option<&Waker>) -> Result<()> {\r\n    // do something\r\n    if need_block {\r\n        // enqueue waker\r\n        Err(EAGAIN)\r\n    } else {\r\n        Ok(())\r\n    }\r\n}\r\n\r\nfn set_lock(...) -> Result<()> {\r\n    if is_non_blocking {\r\n        return try_set_lock(..., None);\r\n    }\r\n\r\n    let (waiter, waker) = Waiter::new_pair();\r\n    waiter.pause_until(|| {\r\n        let result = try_set_lock(..., Some(&waker));\r\n        // ... return `None` if `result` is `Err(EAGAIN)`\r\n    })\r\n}\r\n```\r\n\r\nThis is a common pattern for handling nonblocking in our current codebase. You can have a look at the use cases of `Pollable::wait_events` for more examples. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T10:46:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 136,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),\n         }\n     }\n \n     /// Attempts to set a lock on the file.\n+    ///\n+    /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n+    /// If a conflicting lock exists:\n+    /// - If waker is not None, it is added to the conflicting lock's waitqueue, and the function returns EAGAIN.\n+    /// - If waker is None, the function returns EAGAIN.\n+    fn try_set_lock(&self, req_lock: &FlockItem, waker: Option<Arc<Waker>>) -> Result<()> {\n+        let mut list = self.inner.write();\n+        if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+            if let Some(waker) = waker {\n+                conflict_lock.waitqueue.enqueue(waker);\n+            }\n+            return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n+        } else {\n+            match list.iter().position(|l| req_lock.same_owner_with(l)) {\n+                Some(idx) => {\n+                    list[idx] = req_lock.clone();\n+                }\n+                None => {\n+                    list.push_front(req_lock.clone());\n+                }\n+            }\n+            Ok(())\n+        }\n+    }\n+\n+    /// Set a lock on the file.",
+          "body": "`Set` -> `Sets`"
+        },
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 115,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),\n         }\n     }\n \n     /// Attempts to set a lock on the file.\n+    ///\n+    /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n+    /// If a conflicting lock exists:\n+    /// - If waker is not None, it is added to the conflicting lock's waitqueue, and the function returns EAGAIN.\n+    /// - If waker is None, the function returns EAGAIN.",
+          "body": "```suggestion\r\n    /// If no conflicting locks exist, the lock is set and the function returns `Ok(())`.\r\n    /// If a conflicting lock exists:\r\n    /// - If waker is not `None`, it is added to the conflicting lock's waitqueue, and the function returns `EAGAIN`.\r\n    /// - If waker is `None`, the function returns `EAGAIN`.\r\n```\r\n\r\nThe backticks are missing.\r\n\r\n(I understand that many comments in these two files are poorly written. So to be \"consistent\" with existing bad comments, you can leave this for future work. But it is worth mentioning).\r\n"
+        },
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 106,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),",
+          "body": "This change needs to be reverted, I guess?"
+        },
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 151,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),\n         }\n     }\n \n     /// Attempts to set a lock on the file.\n+    ///\n+    /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n+    /// If a conflicting lock exists:\n+    /// - If waker is not None, it is added to the conflicting lock's waitqueue, and the function returns EAGAIN.\n+    /// - If waker is None, the function returns EAGAIN.\n+    fn try_set_lock(&self, req_lock: &FlockItem, waker: Option<Arc<Waker>>) -> Result<()> {\n+        let mut list = self.inner.write();\n+        if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+            if let Some(waker) = waker {\n+                conflict_lock.waitqueue.enqueue(waker);\n+            }\n+            return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n+        } else {\n+            match list.iter().position(|l| req_lock.same_owner_with(l)) {\n+                Some(idx) => {\n+                    list[idx] = req_lock.clone();\n+                }\n+                None => {\n+                    list.push_front(req_lock.clone());\n+                }\n+            }\n+            Ok(())\n+        }\n+    }\n+\n+    /// Set a lock on the file.\n+    ///\n     /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n     /// If is_nonblocking is true and a conflicting lock exists, the function returns EAGAIN.\n-    /// Otherwise, the function waits until the lock can be acquired.\n-    pub fn set_lock(&self, mut req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n+    /// Otherwise, the function waits until the lock can be acquired or until it is interrupted by a signal.\n+    pub fn set_lock(&self, req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n         debug!(\n             \"set_lock with Flock: {:?}, is_nonblocking: {}\",\n             req_lock, is_nonblocking\n         );\n-        loop {\n-            let (waiter, waker);\n-            {\n-                let mut list = self.inner.lock();\n-                if let Some(existing_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n-                    if is_nonblocking {\n-                        return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n-                    }\n-                    (waiter, waker) = Waiter::new_pair();\n-                    existing_lock.waitqueue.enqueue(waker);\n+        if is_nonblocking {\n+            self.try_set_lock(&req_lock, None)\n+        } else {\n+            let (waiter, waker) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let result = self.try_set_lock(&req_lock, Some(waker.clone()));",
+          "body": "Deferring the clone to the closure should be better, since it saves an atomic operation."
+        },
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 152,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),\n         }\n     }\n \n     /// Attempts to set a lock on the file.\n+    ///\n+    /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n+    /// If a conflicting lock exists:\n+    /// - If waker is not None, it is added to the conflicting lock's waitqueue, and the function returns EAGAIN.\n+    /// - If waker is None, the function returns EAGAIN.\n+    fn try_set_lock(&self, req_lock: &FlockItem, waker: Option<Arc<Waker>>) -> Result<()> {\n+        let mut list = self.inner.write();\n+        if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+            if let Some(waker) = waker {\n+                conflict_lock.waitqueue.enqueue(waker);\n+            }\n+            return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n+        } else {\n+            match list.iter().position(|l| req_lock.same_owner_with(l)) {\n+                Some(idx) => {\n+                    list[idx] = req_lock.clone();\n+                }\n+                None => {\n+                    list.push_front(req_lock.clone());\n+                }\n+            }\n+            Ok(())\n+        }\n+    }\n+\n+    /// Set a lock on the file.\n+    ///\n     /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n     /// If is_nonblocking is true and a conflicting lock exists, the function returns EAGAIN.\n-    /// Otherwise, the function waits until the lock can be acquired.\n-    pub fn set_lock(&self, mut req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n+    /// Otherwise, the function waits until the lock can be acquired or until it is interrupted by a signal.\n+    pub fn set_lock(&self, req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n         debug!(\n             \"set_lock with Flock: {:?}, is_nonblocking: {}\",\n             req_lock, is_nonblocking\n         );\n-        loop {\n-            let (waiter, waker);\n-            {\n-                let mut list = self.inner.lock();\n-                if let Some(existing_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n-                    if is_nonblocking {\n-                        return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n-                    }\n-                    (waiter, waker) = Waiter::new_pair();\n-                    existing_lock.waitqueue.enqueue(waker);\n+        if is_nonblocking {\n+            self.try_set_lock(&req_lock, None)\n+        } else {\n+            let (waiter, waker) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let result = self.try_set_lock(&req_lock, Some(waker.clone()));\n+                if result.is_err() {",
+          "body": "```suggestion\r\n               result.is_err_and(|err| err.errno() == Errno::EAGAIN)\r\n```\r\n\r\n`try_set_lock` does not currently return an error code other than `EAGAIN`, this is just in case future changes make it possible. This should be cheap and harmless enough.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T11:44:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 152,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),\n         }\n     }\n \n     /// Attempts to set a lock on the file.\n+    ///\n+    /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n+    /// If a conflicting lock exists:\n+    /// - If waker is not None, it is added to the conflicting lock's waitqueue, and the function returns EAGAIN.\n+    /// - If waker is None, the function returns EAGAIN.\n+    fn try_set_lock(&self, req_lock: &FlockItem, waker: Option<Arc<Waker>>) -> Result<()> {\n+        let mut list = self.inner.write();\n+        if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+            if let Some(waker) = waker {\n+                conflict_lock.waitqueue.enqueue(waker);\n+            }\n+            return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n+        } else {\n+            match list.iter().position(|l| req_lock.same_owner_with(l)) {\n+                Some(idx) => {\n+                    list[idx] = req_lock.clone();\n+                }\n+                None => {\n+                    list.push_front(req_lock.clone());\n+                }\n+            }\n+            Ok(())\n+        }\n+    }\n+\n+    /// Set a lock on the file.\n+    ///\n     /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n     /// If is_nonblocking is true and a conflicting lock exists, the function returns EAGAIN.\n-    /// Otherwise, the function waits until the lock can be acquired.\n-    pub fn set_lock(&self, mut req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n+    /// Otherwise, the function waits until the lock can be acquired or until it is interrupted by a signal.\n+    pub fn set_lock(&self, req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n         debug!(\n             \"set_lock with Flock: {:?}, is_nonblocking: {}\",\n             req_lock, is_nonblocking\n         );\n-        loop {\n-            let (waiter, waker);\n-            {\n-                let mut list = self.inner.lock();\n-                if let Some(existing_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n-                    if is_nonblocking {\n-                        return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n-                    }\n-                    (waiter, waker) = Waiter::new_pair();\n-                    existing_lock.waitqueue.enqueue(waker);\n+        if is_nonblocking {\n+            self.try_set_lock(&req_lock, None)\n+        } else {\n+            let (waiter, waker) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let result = self.try_set_lock(&req_lock, Some(waker.clone()));\n+                if result.is_err() {",
+          "body": "Using `result.is_err_and(|err| err.errno() == Errno::EAGAIN)` to break the wait is correct. But if `try_set_lock()` can return other error codes, like `ENOLCK` when the kernel runs out of memory, how should we handle these errors? `pause_until()` seems to return `Ok(())`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T11:49:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 152,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),\n         }\n     }\n \n     /// Attempts to set a lock on the file.\n+    ///\n+    /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n+    /// If a conflicting lock exists:\n+    /// - If waker is not None, it is added to the conflicting lock's waitqueue, and the function returns EAGAIN.\n+    /// - If waker is None, the function returns EAGAIN.\n+    fn try_set_lock(&self, req_lock: &FlockItem, waker: Option<Arc<Waker>>) -> Result<()> {\n+        let mut list = self.inner.write();\n+        if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+            if let Some(waker) = waker {\n+                conflict_lock.waitqueue.enqueue(waker);\n+            }\n+            return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n+        } else {\n+            match list.iter().position(|l| req_lock.same_owner_with(l)) {\n+                Some(idx) => {\n+                    list[idx] = req_lock.clone();\n+                }\n+                None => {\n+                    list.push_front(req_lock.clone());\n+                }\n+            }\n+            Ok(())\n+        }\n+    }\n+\n+    /// Set a lock on the file.\n+    ///\n     /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n     /// If is_nonblocking is true and a conflicting lock exists, the function returns EAGAIN.\n-    /// Otherwise, the function waits until the lock can be acquired.\n-    pub fn set_lock(&self, mut req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n+    /// Otherwise, the function waits until the lock can be acquired or until it is interrupted by a signal.\n+    pub fn set_lock(&self, req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n         debug!(\n             \"set_lock with Flock: {:?}, is_nonblocking: {}\",\n             req_lock, is_nonblocking\n         );\n-        loop {\n-            let (waiter, waker);\n-            {\n-                let mut list = self.inner.lock();\n-                if let Some(existing_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n-                    if is_nonblocking {\n-                        return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n-                    }\n-                    (waiter, waker) = Waiter::new_pair();\n-                    existing_lock.waitqueue.enqueue(waker);\n+        if is_nonblocking {\n+            self.try_set_lock(&req_lock, None)\n+        } else {\n+            let (waiter, waker) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let result = self.try_set_lock(&req_lock, Some(waker.clone()));\n+                if result.is_err() {",
+          "body": "Maybe `wait_events()` should be used in such case?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T11:55:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 152,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),\n         }\n     }\n \n     /// Attempts to set a lock on the file.\n+    ///\n+    /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n+    /// If a conflicting lock exists:\n+    /// - If waker is not None, it is added to the conflicting lock's waitqueue, and the function returns EAGAIN.\n+    /// - If waker is None, the function returns EAGAIN.\n+    fn try_set_lock(&self, req_lock: &FlockItem, waker: Option<Arc<Waker>>) -> Result<()> {\n+        let mut list = self.inner.write();\n+        if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+            if let Some(waker) = waker {\n+                conflict_lock.waitqueue.enqueue(waker);\n+            }\n+            return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n+        } else {\n+            match list.iter().position(|l| req_lock.same_owner_with(l)) {\n+                Some(idx) => {\n+                    list[idx] = req_lock.clone();\n+                }\n+                None => {\n+                    list.push_front(req_lock.clone());\n+                }\n+            }\n+            Ok(())\n+        }\n+    }\n+\n+    /// Set a lock on the file.\n+    ///\n     /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n     /// If is_nonblocking is true and a conflicting lock exists, the function returns EAGAIN.\n-    /// Otherwise, the function waits until the lock can be acquired.\n-    pub fn set_lock(&self, mut req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n+    /// Otherwise, the function waits until the lock can be acquired or until it is interrupted by a signal.\n+    pub fn set_lock(&self, req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n         debug!(\n             \"set_lock with Flock: {:?}, is_nonblocking: {}\",\n             req_lock, is_nonblocking\n         );\n-        loop {\n-            let (waiter, waker);\n-            {\n-                let mut list = self.inner.lock();\n-                if let Some(existing_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n-                    if is_nonblocking {\n-                        return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n-                    }\n-                    (waiter, waker) = Waiter::new_pair();\n-                    existing_lock.waitqueue.enqueue(waker);\n+        if is_nonblocking {\n+            self.try_set_lock(&req_lock, None)\n+        } else {\n+            let (waiter, waker) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let result = self.try_set_lock(&req_lock, Some(waker.clone()));\n+                if result.is_err() {",
+          "body": "We're likely to add deadlock detection for `range_lock` (https://github.com/asterinas/asterinas/issues/1467), so `try_set_lock()` will return `EDEADLK`. We should handle this case."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-07T11:57:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/flock.rs",
+          "line": 152,
+          "diff_hunk": "@@ -96,49 +96,65 @@ impl Debug for FlockItem {\n /// Represents a list of non-POSIX file advisory locks (FLOCK).\n /// The list is used to manage file locks and resolve conflicts between them.\n pub struct FlockList {\n-    inner: Mutex<VecDeque<FlockItem>>,\n+    inner: RwMutex<VecDeque<FlockItem>>,\n }\n \n impl FlockList {\n     /// Creates a new FlockList.\n     pub fn new() -> Self {\n         Self {\n-            inner: Mutex::new(VecDeque::new()),\n+            inner: RwMutex::new(VecDeque::new()),\n         }\n     }\n \n     /// Attempts to set a lock on the file.\n+    ///\n+    /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n+    /// If a conflicting lock exists:\n+    /// - If waker is not None, it is added to the conflicting lock's waitqueue, and the function returns EAGAIN.\n+    /// - If waker is None, the function returns EAGAIN.\n+    fn try_set_lock(&self, req_lock: &FlockItem, waker: Option<Arc<Waker>>) -> Result<()> {\n+        let mut list = self.inner.write();\n+        if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n+            if let Some(waker) = waker {\n+                conflict_lock.waitqueue.enqueue(waker);\n+            }\n+            return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n+        } else {\n+            match list.iter().position(|l| req_lock.same_owner_with(l)) {\n+                Some(idx) => {\n+                    list[idx] = req_lock.clone();\n+                }\n+                None => {\n+                    list.push_front(req_lock.clone());\n+                }\n+            }\n+            Ok(())\n+        }\n+    }\n+\n+    /// Set a lock on the file.\n+    ///\n     /// If no conflicting locks exist, the lock is set and the function returns Ok(()).\n     /// If is_nonblocking is true and a conflicting lock exists, the function returns EAGAIN.\n-    /// Otherwise, the function waits until the lock can be acquired.\n-    pub fn set_lock(&self, mut req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n+    /// Otherwise, the function waits until the lock can be acquired or until it is interrupted by a signal.\n+    pub fn set_lock(&self, req_lock: FlockItem, is_nonblocking: bool) -> Result<()> {\n         debug!(\n             \"set_lock with Flock: {:?}, is_nonblocking: {}\",\n             req_lock, is_nonblocking\n         );\n-        loop {\n-            let (waiter, waker);\n-            {\n-                let mut list = self.inner.lock();\n-                if let Some(existing_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {\n-                    if is_nonblocking {\n-                        return_errno_with_message!(Errno::EAGAIN, \"the file is locked\");\n-                    }\n-                    (waiter, waker) = Waiter::new_pair();\n-                    existing_lock.waitqueue.enqueue(waker);\n+        if is_nonblocking {\n+            self.try_set_lock(&req_lock, None)\n+        } else {\n+            let (waiter, waker) = Waiter::new_pair();\n+            waiter.pause_until(|| {\n+                let result = self.try_set_lock(&req_lock, Some(waker.clone()));\n+                if result.is_err() {",
+          "body": "> Using `result.is_err_and(|err| err.errno() == Errno::EAGAIN)` to break the wait is correct. But if `try_set_lock()` can return other error codes, like `ENOLCK` when the kernel runs out of memory, how should we handle these errors? `pause_until()` seems to return `Ok(())`.\r\n\r\nWe need to return `Some(result)`, and then call [`Result::flatten`](https://doc.rust-lang.org/std/result/enum.Result.html#method.flatten) after `pause_until`.\r\n\r\n> Maybe `wait_events()` should be used in such case?\r\n\r\nIt is semantically similar. However, there are no pollable instances, so we cannot use it."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-09T13:04:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/range_lock/mod.rs",
+          "line": 323,
+          "diff_hunk": "@@ -302,10 +317,10 @@ impl RangeLockList {\n                     next_idx += 1;\n                 } else {\n                     // Split overlapping locks\n-                    let overlap_with = pre_lock.overlap_with(&next_lock).unwrap();\n+                    let overlap_with = pre_lock.overlap_with(next_lock).unwrap();\n                     match overlap_with {\n                         OverlapWith::ToLeft => {\n-                            list[next_idx].set_start(pre_lock.end());\n+                            next_lock.set_start(pre_lock.end());",
+          "body": "Not introduced in this PR, so this is mostly a question: Won't the algorithm screw up the waiters in the queue? I can hardly see why this algorithm is correct with respect to the waiters in the queue.\r\n\r\nIn other words, if the start and end positions can be updated, how to guarantee that the waiters end up in the right queue?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-09T13:12:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/range_lock/mod.rs",
+          "line": 323,
+          "diff_hunk": "@@ -302,10 +317,10 @@ impl RangeLockList {\n                     next_idx += 1;\n                 } else {\n                     // Split overlapping locks\n-                    let overlap_with = pre_lock.overlap_with(&next_lock).unwrap();\n+                    let overlap_with = pre_lock.overlap_with(next_lock).unwrap();\n                     match overlap_with {\n                         OverlapWith::ToLeft => {\n-                            list[next_idx].set_start(pre_lock.end());\n+                            next_lock.set_start(pre_lock.end());",
+          "body": "If the range shrinks, it will wake up all waiters. These waiters will then `try_set_lock()` in `pause_until()`. If a conflict lock still exists, they'll re-enqueue a waker in the conflict lock's waitqueue.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/f93ba70c4b794742e415869fb35ff9c9fe057e01/kernel/src/fs/utils/range_lock/mod.rs#L114-L123"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-09T13:47:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/range_lock/mod.rs",
+          "line": 323,
+          "diff_hunk": "@@ -302,10 +317,10 @@ impl RangeLockList {\n                     next_idx += 1;\n                 } else {\n                     // Split overlapping locks\n-                    let overlap_with = pre_lock.overlap_with(&next_lock).unwrap();\n+                    let overlap_with = pre_lock.overlap_with(next_lock).unwrap();\n                     match overlap_with {\n                         OverlapWith::ToLeft => {\n-                            list[next_idx].set_start(pre_lock.end());\n+                            next_lock.set_start(pre_lock.end());",
+          "body": "Thanks for the explanation! This makes sense to me.\r\n\r\nFor the commented code, two locks of _different types_ are actually overlapping, but how would that ever be possible? I think read locks and write locks cannot overlap.\r\n\r\nAlso, the start of `next_lock` is updated, but `next_lock` and `pre_lock` have different types, so the type for the overlapping region is changed. Is this expected?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tangruize",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-09T13:52:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/range_lock/mod.rs",
+          "line": 323,
+          "diff_hunk": "@@ -302,10 +317,10 @@ impl RangeLockList {\n                     next_idx += 1;\n                 } else {\n                     // Split overlapping locks\n-                    let overlap_with = pre_lock.overlap_with(&next_lock).unwrap();\n+                    let overlap_with = pre_lock.overlap_with(next_lock).unwrap();\n                     match overlap_with {\n                         OverlapWith::ToLeft => {\n-                            list[next_idx].set_start(pre_lock.end());\n+                            next_lock.set_start(pre_lock.end());",
+          "body": "Yes, it is expected (taken from TLPI book).\r\n![tlpi](https://github.com/user-attachments/assets/bd05dd1b-a65e-4df4-9d63-e3a1bd5bc39e)\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-11-09T14:12:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/range_lock/mod.rs",
+          "line": 323,
+          "diff_hunk": "@@ -302,10 +317,10 @@ impl RangeLockList {\n                     next_idx += 1;\n                 } else {\n                     // Split overlapping locks\n-                    let overlap_with = pre_lock.overlap_with(&next_lock).unwrap();\n+                    let overlap_with = pre_lock.overlap_with(next_lock).unwrap();\n                     match overlap_with {\n                         OverlapWith::ToLeft => {\n-                            list[next_idx].set_start(pre_lock.end());\n+                            next_lock.set_start(pre_lock.end());",
+          "body": "Good to know! Thanks for the explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-09T14:13:51Z",
+      "body": "I have no other comments about the changes in this PR. Thank you for your efforts to address all of the above comments!\r\n\r\nMeanwhile, I'd like to note that we may want to change `Arc<WaitQueue>` to just `WaitQueue` in `RangeLockItem`. The `WaitQueue` should not be shared by multiple items, so it makes no sense to wrap it in the `Arc`.\r\n\r\nThis also means that we need to remove the `Clone` impl for `RangeLockItem`. Then we need to change some methods to simply take ownership of the `RangeLockItem` (instead of taking a reference and then cloning it), such as\r\n```rust\r\n    fn insert_lock_into_list(\r\n        list: &mut RwMutexWriteGuard<VecDeque<RangeLockItem>>,\r\n        list: &mut RwMutexWriteGuard<Vec<RangeLockItem>>,\r\n        lock: &RangeLockItem,\r\n    );\r\n```\r\n```rust\r\n    pub fn merge_with(&mut self, other: &Self);\r\n```\r\nTaking a reference in those places is pretty weird, IMO. The ownership should just be passed to the list (when inserting) or to another item (when merging), which makes much more sense.\r\n\r\nBut that is mostly outside the scope of this PR. I'd like to leave it as future work.\r\n\r\nI think another review by @grief8 is needed.",
+      "comments": []
+    },
+    {
+      "reviewer": "grief8",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-11T03:10:05Z",
+      "body": "These changes look to me! Thanks for your contribution.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-11-12T03:33:36Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "number": 3422,
+  "title": "Support `root` boot parameter",
+  "url": "https://github.com/asterinas/asterinas/pull/3422",
+  "author": "taosue",
+  "state": "CLOSED",
+  "created_at": "2026-06-22T10:06:27Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T10:10:42Z",
+      "body": "## Pull request overview\n\nThis PR adds Linux-compatible boot parameter support to control the initramfs entry point (`rdinit=`) and to mount a real root filesystem via `root=` (plus `rootfstype=`), aligning Asterinas boot behavior more closely with Linux.\n\n**Changes:**\n- Switch initramfs entry-point selection from `init=` to Linux-compatible `rdinit=`, and update QEMU/tests/OSDK configs accordingly.\n- Add early rootfs mounting from `root=/dev/...` by resolving block devices before `/dev` is mounted; probe/init fallback paths on the mounted rootfs.\n- Document the supported `root`-related kernel parameters and simplify the NixOS init handoff to rely on the default `/init` initramfs entry point.\n\n### Reviewed changes\n\nCopilot reviewed 14 out of 14 changed files in this pull request and generated 5 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/nixos/tests/containerization-and-virtualization/src/main.rs | Updates QEMU cmdline usage to `rdinit=` for Linux/Asterinas boot tests. |\r\n| osdk/src/config/test/OSDK.toml.full | Updates test OSDK kernel args from `init=` to `rdinit=`. |\r\n| OSDK.toml | Updates default OSDK run kernel args from `init=` to `rdinit=`. |\r\n| kernel/src/process/process/init_proc.rs | Makes init spawning use an explicit mount namespace and wires mount namespace into the init thread’s namespace proxy. |\r\n| kernel/src/init.rs | Implements boot-time selection between initramfs init (`rdinit`/`/init`) and real-root init (`root` + optional `init`/fallback probing). |\r\n| kernel/src/fs/vfs/path/mount_namespace.rs | Exposes `MountNamespace::new_with_root` to `crate::fs` for rootfs mounting support. |\r\n| kernel/src/fs/rootfs.rs | Adds `RootFsType` and mounts real rootfs from a `/dev/...` device via block-device lookup and filesystem type candidates. |\r\n| kernel/src/fs/fs_impls/ext2/fs.rs | Exposes `Ext2::open` to `crate::fs` so rootfs mounting can open ext2 volumes. |\r\n| kernel/src/device/mod.rs | Initializes block subsystem partition scanning in the first kthread (before rootfs mount). |\r\n| kernel/comps/block/src/partition.rs | Marks partition block devices via `is_partition()` to avoid re-parsing partition tables. |\r\n| kernel/comps/block/src/lib.rs | Adds block-device lookup by name and moves partition parsing into an explicit `init_in_first_kthread()` path. |\r\n| distro/etc_nixos/modules/core.nix | Simplifies initramfs handoff by relying on default `/init`; updates kernel-params and removes stage-2-init renaming. |\r\n| book/src/kernel/linux-compatibility/kernel-parameters.md | Documents `rdinit`, `root`, and `rootfstype` semantics and updates `init` documentation. |\r\n| book/src/distro/popular-applications/containerization-and-virtualization/README.md | Updates documented QEMU invocation to use `rdinit=`. |\n</details>\n\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 57,
+          "diff_hunk": "@@ -27,11 +33,40 @@ impl Read for BoxedReader<'_> {\n     }\n }\n \n-/// Unpack and prepare the rootfs from the initramfs CPIO buffer.\n+macro_rules! define_rootfs_types {\n+    ($($variant:ident => $name:literal),+ $(,)?) => {\n+        /// Identifies a root filesystem type candidate.\n+        pub enum RootFsType {\n+            $($variant),+\n+        }\n+\n+        impl RootFsType {\n+            /// Contains all supported root filesystem types.\n+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];\n+        }\n+\n+        impl FromStr for RootFsType {\n+            type Err = core::convert::Infallible;\n+\n+            fn from_str(type_name: &str) -> Result<Self, Self::Err> {\n+                match type_name {\n+                    $($name => Ok(Self::$variant),)+\n+                    _ => panic!(\"unsupported root filesystem type '{}'\", type_name),\n+                }\n+            }\n+        }",
+          "body": "`RootFsType::from_str` currently panics on unknown values while declaring `type Err = Infallible`. This turns a user-supplied `rootfstype=` typo into a kernel panic and bypasses the cmdline parser’s normal “invalid value” warning/ignore behavior. Return a real parse error instead of panicking."
+        },
+        {
+          "path": "kernel/src/init.rs",
+          "line": 262,
+          "diff_hunk": "@@ -170,5 +231,38 @@ pub(super) fn on_first_process_startup(ctx: &Context) {\n     crate::fs::init_in_first_process(ctx);\n }\n \n+static RDINIT_PATH: Once<String> = Once::new();\n+aster_cmdline::define_kv_param!(\"rdinit\", RDINIT_PATH);\n+\n+static ROOT_PATH: Once<String> = Once::new();\n+aster_cmdline::define_kv_param!(\"root\", ROOT_PATH);\n+\n+/// Contains root filesystem type candidates.\n+struct RootFsTypes(Vec<RootFsType>);\n+\n+impl RootFsTypes {\n+    /// Returns the root filesystem type candidates as a slice.\n+    fn as_slice(&self) -> &[RootFsType] {\n+        self.0.as_slice()\n+    }\n+}\n+\n+impl FromStr for RootFsTypes {\n+    type Err = core::convert::Infallible;\n+\n+    fn from_str(value: &str) -> Result<Self, Self::Err> {\n+        let candidates = value\n+            .split(',')\n+            .filter(|type_name| !type_name.is_empty())\n+            .map(str::parse)\n+            .collect::<Result<Vec<_>, _>>()?;\n+\n+        Ok(Self(candidates))\n+    }\n+}",
+          "body": "`RootFsTypes` parsing uses `Err = Infallible`, which prevents `rootfstype=` parse failures from being reported/ignored by the cmdline framework. After making `RootFsType` fallible, `RootFsTypes` should also be fallible and treat an empty candidate list (e.g. `rootfstype=`) as invalid so the kernel can fall back to the default type list."
+        },
+        {
+          "path": "kernel/src/init.rs",
+          "line": 159,
+          "diff_hunk": "@@ -135,13 +143,66 @@ fn first_kthread() {\n     let fs_resolver = init_mnt_ns.new_path_resolver();\n     init_in_first_kthread(&fs_resolver);\n \n+    enum BootInit<'a> {\n+        Initramfs(&'a str),\n+        Rootfs {\n+            mnt_ns: Arc<MountNamespace>,\n+            init_path: &'a str,\n+        },\n+    }\n+\n+    let initramfs_init = RDINIT_PATH.get().map(String::as_str).or_else(|| {\n+        fs_resolver\n+            .lookup(&FsPath::try_from(DEFAULT_INITRAMFS_INIT_PATH).unwrap())\n+            .is_ok()\n+            .then_some(DEFAULT_INITRAMFS_INIT_PATH)\n+    });",
+          "body": "If the cmdline contains `rdinit=` with an empty value, `RDINIT_PATH` becomes `Some(\"\")` and the kernel will try to execute an empty path instead of falling back to `/init` (or root=). Consider treating empty values as “not set”."
+        },
+        {
+          "path": "kernel/src/init.rs",
+          "line": 177,
+          "diff_hunk": "@@ -135,13 +143,66 @@ fn first_kthread() {\n     let fs_resolver = init_mnt_ns.new_path_resolver();\n     init_in_first_kthread(&fs_resolver);\n \n+    enum BootInit<'a> {\n+        Initramfs(&'a str),\n+        Rootfs {\n+            mnt_ns: Arc<MountNamespace>,\n+            init_path: &'a str,\n+        },\n+    }\n+\n+    let initramfs_init = RDINIT_PATH.get().map(String::as_str).or_else(|| {\n+        fs_resolver\n+            .lookup(&FsPath::try_from(DEFAULT_INITRAMFS_INIT_PATH).unwrap())\n+            .is_ok()\n+            .then_some(DEFAULT_INITRAMFS_INIT_PATH)\n+    });\n+\n+    let boot_init = if let Some(init_path) = initramfs_init {\n+        BootInit::Initramfs(init_path)\n+    } else {\n+        let root = ROOT_PATH\n+            .get()\n+            .expect(\"Neither an initramfs init nor root= was provided\");\n+        let rootfs_types = ROOTFS_TYPE\n+            .get()\n+            .map(|rootfs_types| rootfs_types.as_slice())\n+            .unwrap_or(RootFsType::ALL);\n+        let mnt_ns =\n+            rootfs::mount(root, rootfs_types).expect(\"Failed to mount the root filesystem\");\n+\n+        let init_path = INIT_PATH\n+            .get()\n+            .map(String::as_str)\n+            .or_else(|| {",
+          "body": "Similarly, `init=` with an empty value will currently suppress the default rootfs init probing and later fail with a less clear error. Treat empty `init=` as invalid/unset so the fallback paths are still tried."
+        },
+        {
+          "path": "book/src/kernel/linux-compatibility/kernel-parameters.md",
+          "line": 57,
+          "diff_hunk": "@@ -4,19 +4,64 @@ This section documents kernel command-line parameters supported by Asterinas.\n \n ## Inherited from Linux\n \n+### `rdinit`\n+\n+Run the specified initramfs binary as the first userspace process.\n+\n+Example:\n+```text\n+rdinit=/bin/busybox\n+```\n+\n+Notes:\n+- The value is the path to the executable in the initramfs root.\n+- If omitted, Asterinas will try to execute `/init` from the initramfs root.\n+\n+### `root`\n+\n+Mount the specified block device as the real root filesystem when no initramfs\n+init is selected to run.\n+\n+Example:\n+```text\n+root=/dev/vda2\n+```\n+\n+Notes:\n+- The value currently must name a registered block device under `/dev`, such as\n+  `/dev/vda2`.\n+- By default, the initramfs init is `/init`; `rdinit` overrides it with another\n+  path.\n+- If the selected initramfs init is present, that program is responsible for\n+  switching to the real root filesystem.\n+\n+### `rootfstype`\n+\n+Select the filesystem type used for the real root filesystem.\n+\n+Example:\n+```text\n+root=/dev/vda2 rootfstype=ext2\n+```\n+\n+Valid values:\n+- `ext2`\n+\n ### `init`\n \n-Run the specified binary as `init`.\n+Run the specified executable as the first userspace process from the real root\n+filesystem.\n \n Example:\n ```text\n-init=/bin/busybox\n+root=/dev/vda2 rootfstype=ext2 init=/nix/var/nix/profiles/system/stage-2-init",
+          "body": "The `init` example uses `.../stage-2-init`, but `distro/etc_nixos/modules/core.nix` now passes `init=/nix/var/nix/profiles/system/init` (and no longer renames `$out/init`). Update the example so readers don’t copy a path that no longer exists."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T10:18:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/rootfs.rs",
+          "line": 57,
+          "diff_hunk": "@@ -27,11 +33,40 @@ impl Read for BoxedReader<'_> {\n     }\n }\n \n-/// Unpack and prepare the rootfs from the initramfs CPIO buffer.\n+macro_rules! define_rootfs_types {\n+    ($($variant:ident => $name:literal),+ $(,)?) => {\n+        /// Identifies a root filesystem type candidate.\n+        pub enum RootFsType {\n+            $($variant),+\n+        }\n+\n+        impl RootFsType {\n+            /// Contains all supported root filesystem types.\n+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];\n+        }\n+\n+        impl FromStr for RootFsType {\n+            type Err = core::convert::Infallible;\n+\n+            fn from_str(type_name: &str) -> Result<Self, Self::Err> {\n+                match type_name {\n+                    $($name => Ok(Self::$variant),)+\n+                    _ => panic!(\"unsupported root filesystem type '{}'\", type_name),\n+                }\n+            }\n+        }",
+          "body": "Linux does not validate `rootfstype=` during command-line parsing. It keeps the string as mount candidates, then tries them during root mount. If none can mount the root filesystem, [the kernel panics](https://github.com/torvalds/linux/blob/ef0c9f75a19532d7675384708fc8621e10850104/init/do_mounts.c#L242). So panicking eventually is Linux-compatible, but panicking inside `FromStr` is earlier than Linux and inconsistent with the parser contract."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T10:21:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/init.rs",
+          "line": 159,
+          "diff_hunk": "@@ -135,13 +143,66 @@ fn first_kthread() {\n     let fs_resolver = init_mnt_ns.new_path_resolver();\n     init_in_first_kthread(&fs_resolver);\n \n+    enum BootInit<'a> {\n+        Initramfs(&'a str),\n+        Rootfs {\n+            mnt_ns: Arc<MountNamespace>,\n+            init_path: &'a str,\n+        },\n+    }\n+\n+    let initramfs_init = RDINIT_PATH.get().map(String::as_str).or_else(|| {\n+        fs_resolver\n+            .lookup(&FsPath::try_from(DEFAULT_INITRAMFS_INIT_PATH).unwrap())\n+            .is_ok()\n+            .then_some(DEFAULT_INITRAMFS_INIT_PATH)\n+    });",
+          "body": "This would not match Linux behavior. Linux does not treat an empty `rdinit=` as “not set” and fall back to the default `/init`."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T10:24:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/init.rs",
+          "line": 177,
+          "diff_hunk": "@@ -135,13 +143,66 @@ fn first_kthread() {\n     let fs_resolver = init_mnt_ns.new_path_resolver();\n     init_in_first_kthread(&fs_resolver);\n \n+    enum BootInit<'a> {\n+        Initramfs(&'a str),\n+        Rootfs {\n+            mnt_ns: Arc<MountNamespace>,\n+            init_path: &'a str,\n+        },\n+    }\n+\n+    let initramfs_init = RDINIT_PATH.get().map(String::as_str).or_else(|| {\n+        fs_resolver\n+            .lookup(&FsPath::try_from(DEFAULT_INITRAMFS_INIT_PATH).unwrap())\n+            .is_ok()\n+            .then_some(DEFAULT_INITRAMFS_INIT_PATH)\n+    });\n+\n+    let boot_init = if let Some(init_path) = initramfs_init {\n+        BootInit::Initramfs(init_path)\n+    } else {\n+        let root = ROOT_PATH\n+            .get()\n+            .expect(\"Neither an initramfs init nor root= was provided\");\n+        let rootfs_types = ROOTFS_TYPE\n+            .get()\n+            .map(|rootfs_types| rootfs_types.as_slice())\n+            .unwrap_or(RootFsType::ALL);\n+        let mnt_ns =\n+            rootfs::mount(root, rootfs_types).expect(\"Failed to mount the root filesystem\");\n+\n+        let init_path = INIT_PATH\n+            .get()\n+            .map(String::as_str)\n+            .or_else(|| {",
+          "body": "Similar to `rdinit`, Linux does not treat empty `init=` as unset."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "number": 1678,
+  "title": "Reduce the held time of scheduling policy lock",
+  "url": "https://github.com/asterinas/asterinas/pull/1678",
+  "author": "js2xxx",
+  "state": "MERGED",
+  "created_at": "2024-12-04T15:29:25Z",
+  "merged_at": "2024-12-30T01:38:48Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-28T07:23:14Z",
+      "body": "Sorry for the late reply. I thought you have more updates to this PR.",
+      "comments": [
+        {
+          "path": "kernel/src/sched/sched_class/policy.rs",
+          "line": 61,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+use core::num::NonZero;\n+\n+use super::real_time::RealTimePolicy;\n+use crate::sched::priority::{Nice, NiceRange, Priority, RangedU8};\n+\n+/// The User-chosen scheduling policy.\n+///\n+/// The scheduling policies are specified by the user, usually through its priority.\n+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]\n+pub enum SchedPolicy {\n+    Stop,\n+    RealTime {\n+        rt_prio: super::real_time::RtPrio,\n+        rt_policy: RealTimePolicy,\n+    },\n+    Fair(Nice),\n+    Idle,\n+}\n+\n+impl From<Priority> for SchedPolicy {\n+    fn from(priority: Priority) -> Self {\n+        match priority.range().get() {\n+            0 => SchedPolicy::Stop,\n+            rt @ 1..=99 => SchedPolicy::RealTime {\n+                rt_prio: RangedU8::new(rt),\n+                rt_policy: Default::default(),\n+            },\n+            100..=139 => SchedPolicy::Fair(priority.into()),\n+            _ => SchedPolicy::Idle,\n+        }\n+    }\n+}\n+\n+const TYPE_MASK: u64 = 0x0000_0000_0000_ffff;\n+const TYPE_SHIFT: u32 = 0;\n+\n+const TYPE_STOP: u64 = 0;\n+const TYPE_REAL_TIME: u64 = 1;\n+const TYPE_FAIR: u64 = 2;\n+const TYPE_IDLE: u64 = 3;\n+\n+const SUBTYPE_MASK: u64 = 0x0000_0000_00ff_0000;\n+const SUBTYPE_SHIFT: u32 = 16;\n+\n+const RT_PRIO_MASK: u64 = SUBTYPE_MASK;\n+const RT_PRIO_SHIFT: u32 = SUBTYPE_SHIFT;\n+\n+const FAIR_NICE_MASK: u64 = SUBTYPE_MASK;\n+const FAIR_NICE_SHIFT: u32 = SUBTYPE_SHIFT;\n+\n+const RT_TYPE_MASK: u64 = 0x0000_0000_ff00_0000;\n+const RT_TYPE_SHIFT: u32 = 24;\n+\n+const RT_TYPE_FIFO: u64 = 0;\n+const RT_TYPE_RR: u64 = 1;\n+\n+const RT_FACTOR_MASK: u64 = 0xffff_ffff_0000_0000;\n+const RT_FACTOR_SHIFT: u32 = 32;\n+\n+impl SchedPolicy {\n+    pub(super) fn from_raw(raw: u64) -> Self {",
+          "body": "These manually-written encoding/decoding methods of `from_raw` and `to_raw` are well intended, but they are unreadable, unmaintainable, and most importantly unnecessary.\r\n\r\nHere is an simple observation: on the critical paths for task scheduling, `SchedAttr::policy` is accessed only to know which class a task belongs to; not the details of the policies. So we can refactor struct `SchedPolicy` this way.\r\n\r\n```rust\r\npub struct SchedAttr {\r\n    policy: SchedPolicyState,\r\n}\r\n\r\nimpl SchedAttr {\r\n    pub fn policy_kind(&self) -> SchedPolicyKind {\r\n         self.policy.kind()\r\n    }\r\n}\r\n\r\nstruct SchedPolicyState {\r\n    kind: AtomicSchedPolicyKind,\r\n    policy: SpinLock<SchedPolicy>,\r\n}\r\n\r\nimpl SchedPolicyState {\r\n    pub fn kind(&self) -> SchedPolicyKind {\r\n        self.kind.load(Relaxed);\r\n    }\r\n\r\n    pub fn get_policy(&self) -> SchedPolicy {\r\n        *self.policy.lock()\r\n    }\r\n\r\n    pub fn set_policy(&self, new_policy: SchedPolicy) -> SchedPolicyKind {\r\n        let mut policy = self.policy.lock();\r\n        self.kind.load(new_policy.kind());\r\n        *policy = new_policy;\r\n    }\r\n}\r\n\r\n#[repr(u8)]\r\npub enum SchedPolicyKind {\r\n    Stop,\r\n    RealTime,\r\n    Fair,\r\n    Idle,\r\n}\r\n\r\ndefine_atomic_version_of_integer_like_type!(SchedPolicyKind, try_from = true, {\r\n    #[derive(Debug)]\r\n    pub struct AtomicSchedPolicyKind(AtomicU8);\r\n});\r\n\r\npub enum SchedPolicy {\r\n    Stop,\r\n    RealTime {\r\n        rt_prio: real_time::RtPrio,\r\n        rt_policy: RealTimePolicy,\r\n    },\r\n    Fair(Nice),\r\n    Idle,\r\n}\r\n\r\nimpl SchedPolicy {\r\n    pub fn kind(&self) -> SchedPolicyKind {\r\n          ...\r\n    }\r\n}\r\n```\r\n\r\nThe new `policy_kind` method on `SchedAttr` is much more light-weight than the original `policy` method. It is even more efficient than the newly-proposed `SchedPolicy::from_raw`, which involves branches."
+        },
+        {
+          "path": "kernel/src/sched/sched_class/mod.rs",
+          "line": 39,
+          "diff_hunk": "@@ -41,6 +41,8 @@ use super::{\n };\n use crate::thread::{AsThread, Thread};\n \n+type SchedEntity = (Arc<Task>, Arc<Thread>);",
+          "body": "I don't think this is wise. It saves some calls to `Arc::upgrade` in `Thread::task`, but adds memory footprint overhead in every place that stores `SchedEntity`. So this may not bring net positive result.\r\n\r\nI think you should consider maintaining an `Arc<Thread>` in `PerCpuClassRqSet::current`.\r\n\r\n```rust\r\nstruct PerCpuClassRqSet {\r\n    ...\r\n    current: Option<(Arc<Task>, Arc<Thread> /* this is new */, CurrentRuntime)>,\r\n}\r\n```\r\n\r\nThis only adds memory storage cost in only one place. In exchange, all the calls to `Task::as_thread` in the critical paths of `pick_next_current` and `update_current` can be avoided.\r\n\r\nThe `pick_next_current` method has another clone that is unnecessary.\r\n\r\n```rust\r\n    fn pick_next_current(&mut self) -> Option<&Arc<Task>> {\r\n        self.pick_next_thread().and_then(|next| {\r\n            let next_task = next.task();\r\n            if let Some((old_task, _)) = self\r\n                .current\r\n                // This clone is unnecessary because next_thread still exists, just inside current.0\r\n                .replace((next_task.clone(), CurrentRuntime::new()))\r\n            {\r\n                if Arc::ptr_eq(&old_task, &next_task) {\r\n                    return None;\r\n                }\r\n                let old = old_task.as_thread().unwrap();\r\n                self.enqueue_thread(old, None);\r\n            }\r\n            self.current.as_ref().map(|(task, _)| task)\r\n        })\r\n    }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-30T01:38:43Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

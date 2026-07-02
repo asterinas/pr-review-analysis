@@ -1,0 +1,132 @@
+{
+  "number": 2521,
+  "title": "Support executing memfd files and then `open(\"/proc/self/exe\")`",
+  "url": "https://github.com/asterinas/asterinas/pull/2521",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-10-23T11:55:29Z",
+  "merged_at": "2025-11-24T04:34:42Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-24T06:38:40Z",
+      "body": "## Pull Request Overview\n\nThis PR enables Asterinas to execute ELF binaries from memfd files and subsequently open `/proc/self/exe` to access the executed file. The implementation restructures the VFS to support pseudo files (files without concrete paths like pipes, sockets, memfds) in a way compatible with Linux's handling of these files.\n\n### Key Changes\n- Introduced `PseudoFile` trait for files without concrete paths, with an `open()` method for re-opening\n- Changed `FsResolver::lookup()` to return `FsItem` enum (either `Real(Path)` or `Pseudo(Arc<dyn PseudoFile>)`)\n- Modified `Process::executable_path` to `Process::executable_fsitem` to maintain reference count for pseudo files during execution\n\n### Reviewed Changes\n\nCopilot reviewed 42 out of 42 changed files in this pull request and generated 5 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| kernel/src/fs/file_handle.rs | Added `PseudoFile` trait definition with `open()` and `display_name()` methods |\r\n| kernel/src/fs/fs_resolver.rs | Introduced `FsItem` enum and modified lookup methods to return `FsItem` instead of `Path` |\r\n| kernel/src/vm/memfd.rs | Implemented `PseudoFile` for `MemfdFile` with proper `open()` logic and restructured internal storage |\r\n| kernel/src/process/process/mod.rs | Changed `executable_path: RwLock<String>` to `executable_fsitem: RwLock<FsItem>` |\r\n| kernel/src/fs/utils/inode.rs | Added `ReadLinkResult` enum to support symlinks pointing to pseudo files |\r\n| kernel/src/syscall/execve.rs | Updated to use `FsItem` and validate executables via inodes rather than paths |\r\n| kernel/src/process/program_loader/*.rs | Changed to operate on inodes rather than paths for ELF loading |\r\n| kernel/src/fs/procfs/pid/task/fd.rs | Updated to return pseudo files when reading `/proc/pid/fd/[fd]` symlinks |\r\n| test/src/apps/execve/execveat_memfd.c | Added test case for `execveat` with memfd and `MFD_CLOEXEC` |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 52,
+          "diff_hunk": "@@ -45,24 +50,20 @@ impl MemfdFile {\n             return_errno_with_message!(Errno::EINVAL, \"MemfdManager: `name` is too long.\");\n         }\n ",
+          "body": "The comment explaining Linux's `(deleted)` suffix behavior was removed, but this is important context for understanding why memfd names are formatted this way. Consider adding a brief comment explaining that the `(deleted)` suffix is now omitted since memfd files can be re-opened via `/proc/self/exe` after `execveat`.\n```suggestion\n\n        // The `(deleted)` suffix is omitted here, since memfd files can be re-opened via\n        // `/proc/self/exe` after `execveat`. This matches current Linux behavior.\n```"
+        },
+        {
+          "path": "kernel/src/fs/file_handle.rs",
+          "line": 133,
+          "diff_hunk": "@@ -116,6 +117,32 @@ pub trait FileLike: Pollable + Send + Sync + Any {\n     fn as_socket(&self) -> Option<&dyn Socket> {\n         None\n     }\n+\n+    /// Convert this file to a pseudo file.\n+    ///\n+    /// If this file is not a pseudo file, returns `None`.\n+    fn into_pseudo(self: Arc<Self>) -> Option<Arc<dyn PseudoFile>> {\n+        None\n+    }\n+\n+    fn inode(&self) -> Option<&Arc<dyn Inode>> {\n+        None\n+    }\n+}\n+\n+/// A pseudo file that do not have a corresponding `Path`.",
+          "body": "Corrected grammar: 'do not have' should be 'does not have' since 'file' is singular.\n```suggestion\n/// A pseudo file that does not have a corresponding `Path`.\n```"
+        },
+        {
+          "path": "kernel/src/syscall/execve.rs",
+          "line": 87,
+          "diff_hunk": "@@ -76,19 +76,22 @@ fn lookup_executable_file(\n         let fs_ref = ctx.thread_local.borrow_fs();\n         let fs_resolver = fs_ref.resolver().read();\n         if flags.contains(OpenFlags::AT_SYMLINK_NOFOLLOW) {\n-            fs_resolver.lookup_no_follow(&fs_path)?\n+            fs_resolver.lookup_fsitem_no_follow(&fs_path)?\n         } else {\n-            fs_resolver.lookup(&fs_path)?\n+            fs_resolver.lookup_fsitem(&fs_path)?\n         }\n     };\n \n-    check_executable_file(&path)?;\n+    let inode = fsitem\n+        .inode()\n+        .ok_or_else(|| Error::with_message(Errno::EACCES, \"the file do not have an inode\"))?;",
+          "body": "Corrected grammar: 'do not have' should be 'does not have' since 'file' is singular.\n```suggestion\n        .ok_or_else(|| Error::with_message(Errno::EACCES, \"the file does not have an inode\"))?;\n```"
+        },
+        {
+          "path": "kernel/src/process/program_loader/mod.rs",
+          "line": 62,
+          "diff_hunk": "@@ -58,11 +56,14 @@ impl ProgramToLoad {\n             let interpreter = {\n                 let filename = new_argv[0].to_str()?.to_string();\n                 let fs_path = FsPath::try_from(filename.as_str())?;\n-                fs_resolver.lookup(&fs_path)?\n+                fs_resolver.lookup_fsitem(&fs_path)?\n             };\n-            check_executable_file(&interpreter)?;\n-            return Self::build_from_file(\n-                interpreter,\n+            let interpreter_inode = interpreter.inode().ok_or_else(|| {\n+                Error::with_message(Errno::EACCES, \"the interpreter do not have an inode\")",
+          "body": "Corrected grammar: 'do not have' should be 'does not have' since 'interpreter' is singular.\n```suggestion\n                Error::with_message(Errno::EACCES, \"the interpreter does not have an inode\")\n```"
+        },
+        {
+          "path": "kernel/src/fs/named_pipe.rs",
+          "line": 31,
+          "diff_hunk": "@@ -22,29 +21,19 @@ impl NamedPipe {\n \n         Ok(Self { reader, writer })\n     }\n-}\n-\n-impl Pollable for NamedPipe {\n-    fn poll(&self, _mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {\n-        warn!(\"Named pipe doesn't support poll now, return IoEvents::empty for now.\");\n-        IoEvents::empty()\n-    }\n-}\n \n-impl FileLike for NamedPipe {\n-    fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n+    pub fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n         self.reader.read(writer)\n     }\n \n-    fn write(&self, reader: &mut VmReader) -> Result<usize> {\n+    pub fn write(&self, reader: &mut VmReader) -> Result<usize> {\n         self.writer.write(reader)\n     }",
+          "body": "The `FileLike` implementation for `NamedPipe` was removed but public `read()` and `write()` methods remain. Since `NamedPipe` is no longer `FileLike`, consider whether these public methods are still needed or if this struct's purpose has changed. If `NamedPipe` should not be directly usable as a file, these methods might be better as private helpers."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-20T09:20:33Z",
+      "body": "Thanks for adding support for executing memfd files. I just have some minor comments here.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_resolver.rs",
+          "line": 415,
+          "diff_hunk": "@@ -402,6 +403,20 @@ impl PathOrInode {\n             PathOrInode::Inode(inode) => inode,\n         }\n     }\n+\n+    pub fn display_name(&self) -> String {\n+        match self {\n+            PathOrInode::Path(path) => path.abs_path(),\n+            PathOrInode::Inode(inode) => {\n+                // FIXME: Add pseudo dentries to store the correct name.\n+                if let Some(memfd_inode) = inode.downcast_ref::<MemfdInode>() {\n+                    memfd_inode.name()\n+                } else {\n+                    String::from(\"[pseudo inode]\")",
+          "body": "I think we can avoid some code duplication by doing the following:\r\n```patch\r\ndiff --git a/kernel/src/fs/utils/inode.rs b/kernel/src/fs/utils/inode.rs\r\nindex 20c880202..7a458d134 100644\r\n--- a/kernel/src/fs/utils/inode.rs\r\n+++ b/kernel/src/fs/utils/inode.rs\r\n@@ -668,17 +668,11 @@ impl SymbolicLink {\r\n #[expect(clippy::to_string_trait_impl)]\r\n impl ToString for SymbolicLink {\r\n     fn to_string(&self) -> String {\r\n-        match self {\r\n-            SymbolicLink::Plain(s) => s.clone(),\r\n-            SymbolicLink::Path(path) => path.abs_path(),\r\n-            SymbolicLink::Inode(inode) => {\r\n-                // FIXME: Add pseudo dentries to store the correct name.\r\n-                if let Some(memfd_inode) = inode.downcast_ref::<MemfdInode>() {\r\n-                    memfd_inode.name().to_string()\r\n-                } else {\r\n-                    String::from(\"[pseudo inode]\")\r\n-                }\r\n-            }\r\n-        }\r\n+        let path_or_indode = match self {\r\n+            SymbolicLink::Plain(s) => return s.clone(),\r\n+            SymbolicLink::Path(path) => PathOrInode::Path(path),\r\n+            SymbolicLink::Inode(inode) => PathOrInode::Inode(inode),\r\n+        };\r\n+        path_or_inode.display_name()\r\n     }\r\n }\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/fs_resolver.rs",
+          "line": 413,
+          "diff_hunk": "@@ -410,7 +410,7 @@ impl PathOrInode {\n             PathOrInode::Inode(inode) => {\n                 // FIXME: Add pseudo dentries to store the correct name.\n                 if let Some(memfd_inode) = inode.downcast_ref::<MemfdInode>() {\n-                    memfd_inode.name()\n+                    memfd_inode.name().to_string()",
+          "body": "Move this change to the correct commit."
+        },
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 58,
+          "diff_hunk": "@@ -62,9 +61,10 @@ fn create_init_process(\n     let fs_path = FsPath::try_from(executable_path)?;\n     let elf_path = fs.resolver().read().lookup(&fs_path)?;\n \n+    let process_vm = new_vmar_and_map(PathOrInode::Path(elf_path.clone()));",
+          "body": "It seems that the first code block contains all the `Process::new` arguments in the correct order. Could you please avoid moving `let process_vm` here? Instead, could you make `let fs`, `let fs_path`, and `let elf_path` happen earlier?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 52,
+          "diff_hunk": "@@ -49,11 +49,11 @@ pub struct Vmar {\n \n impl Vmar {\n     /// Creates a new VMAR.\n-    pub fn new() -> Arc<Self> {\n+    pub fn new(executable_file: PathOrInode) -> Arc<Self> {",
+          "body": "I think it is slightly better to accept a `ProcessVm` instance here.\r\n\r\nMaybe `ProcessVm::new` can be made private after that."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/comm.rs",
+          "line": 31,
+          "diff_hunk": "@@ -26,7 +26,12 @@ impl CommFileOps {\n \n impl FileOps for CommFileOps {\n     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        let exe_path = self.0.executable_file().display_name();\n+        let vmar_guard = self.0.lock_vmar();\n+        let Some(vmar) = vmar_guard.as_ref() else {\n+            return_errno_with_message!(Errno::ESRCH, \"the process has exited\");",
+          "body": "This behavior is not correct. Linux will return an empty string."
+        },
+        {
+          "path": "kernel/src/fs/procfs/pid/task/exe.rs",
+          "line": 34,
+          "diff_hunk": "@@ -29,7 +29,12 @@ impl ExeSymOps {\n \n impl SymOps for ExeSymOps {\n     fn read_link(&self) -> Result<SymbolicLink> {\n-        let res = match self.0.executable_file() {\n+        let vmar_guard = self.0.lock_vmar();\n+        let Some(vmar) = vmar_guard.as_ref() else {\n+            return_errno_with_message!(Errno::ESRCH, \"the process has exited\");",
+          "body": "This behavior is not correct. Linux will report `ENOENT`."
+        },
+        {
+          "path": "test/src/apps/execve/execve_memfd.c",
+          "line": 56,
+          "diff_hunk": "@@ -0,0 +1,71 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <string.h>\n+#include <unistd.h>\n+#include <sys/stat.h>\n+#include <sys/mman.h>\n+#include <sys/wait.h>\n+#include <fcntl.h>\n+#include <errno.h>\n+#include <assert.h>\n+#include \"../test.h\"\n+\n+#define EXECUTABLE_PATH \"/test/execve/hello\"\n+#define MFD_NAME \"test_memfd_execve\"\n+\n+FN_TEST(memfd_noexec_seal)\n+{\n+\tint memfd = TEST_SUCC(\n+\t\tmemfd_create(MFD_NAME, MFD_CLOEXEC | MFD_NOEXEC_SEAL));\n+\n+\tTEST_RES(fcntl(memfd, F_GET_SEALS), _ret == F_SEAL_EXEC);\n+\n+\tstruct stat st;\n+\tTEST_RES(fstat(memfd, &st), (st.st_mode & 0777) == 0666);\n+\tTEST_ERRNO(fchmod(memfd, 0777), EPERM);\n+\n+\tTEST_SUCC(close(memfd));\n+}\n+END_TEST()\n+\n+FN_TEST(execveat_memfd)\n+{\n+\tint hello_fd = TEST_SUCC(open(EXECUTABLE_PATH, O_RDONLY));\n+\tint memfd = TEST_SUCC(\n+\t\tmemfd_create(MFD_NAME, MFD_CLOEXEC | MFD_ALLOW_SEALING));\n+\n+\tchar buffer[65536];\n+\tssize_t bytes_read;\n+\twhile ((bytes_read =\n+\t\t\tTEST_SUCC(read(hello_fd, buffer, sizeof(buffer))))) {\n+\t\tTEST_RES(write(memfd, buffer, bytes_read), _ret == bytes_read);\n+\t}\n+\tTEST_SUCC(close(hello_fd));\n+\n+\tTEST_SUCC(fcntl(memfd, F_ADD_SEALS, F_SEAL_EXEC));\n+\tTEST_RES(fcntl(memfd, F_GET_SEALS),\n+\t\t _ret == (F_SEAL_EXEC | F_SEAL_SHRINK | F_SEAL_GROW |\n+\t\t\t  F_SEAL_WRITE | F_SEAL_FUTURE_WRITE));\n+\n+\tpid_t pid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tstruct stat st;\n+\t\tCHECK_WITH(fstat(memfd, &st), (st.st_mode & 0777) == 0777);",
+          "body": "```c\r\n\t\tCHECK_WITH(fstat(memfd, &st), _ret >= 0 && (st.st_mode & 0777) == 0777);\r\n```"
+        },
+        {
+          "path": "kernel/src/process/execve.rs",
+          "line": 260,
+          "diff_hunk": "@@ -230,62 +230,62 @@ fn set_cpu_context(\n     debug!(\"user stack top: 0x{:x}\", elf_load_info.user_stack_top);\n }\n \n-/// Sets the UID and GID in the credentials according to the ELF file.\n+/// Sets the UID and GID in the credentials according to the ELF inode.\n ///\n /// The capabilities will be updated accordingly.\n fn apply_caps_from_exec(\n     process: &Process,\n     posix_thread: &PosixThread,\n-    elf_file: &Path,\n+    elf_inode: &Arc<dyn Inode>,\n ) -> Result<()> {\n-    // FIXME: We need to recalculate the capabilities during execve even the executable file\n+    // FIXME: We need to recalculate the capabilities during execve even the executable inode\n     // does not have setuid/setgid bit.\n     let credentials = posix_thread.credentials_mut();\n-    set_uid_from_elf(process, &credentials, elf_file)?;\n-    set_gid_from_elf(process, &credentials, elf_file)?;\n+    set_uid_from_elf(process, &credentials, elf_inode)?;\n+    set_gid_from_elf(process, &credentials, elf_inode)?;\n     credentials.set_keep_capabilities(false);\n \n     Ok(())\n }\n \n-/// Sets the UID in the credentials according to the ELF file.\n+/// Sets the UID in the credentials according to the ELF inode.\n ///\n-/// If the ELF file has the `set_uid` bit, the effective UID is set to the same value as the ELF\n-/// file's UID.\n+/// If the ELF inode has the `set_uid` bit, the effective UID is set to the same value as the ELF\n+/// inode's UID.\n fn set_uid_from_elf(\n     current: &Process,\n     credentials: &Credentials<WriteOp>,\n-    elf_file: &Path,\n+    elf_inode: &Arc<dyn Inode>,",
+          "body": "Actually, changes like this make me much more concerned about whether the methods in the `Inode` type are private.\r\n\r\nI think we can do this:\r\n```rust\r\n// fs/utils/inode.rs:\r\n\r\npub trait InodePrivate {\r\n    // private methods\r\n}\r\n\r\npub trait Inode: InodePrivate {\r\n    // public methods\r\n}\r\n\r\n// fs/utils/mod.rs:\r\n\r\npub(super) use inode::InodePrivate;\r\npub use inode::Inode;\r\n```\r\n\r\nBut it's of course outside of the scope of this PR..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-23T14:40:34Z",
+      "body": "Two minor comments. Otherwise LGTM. Thanks for your contribution!",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 108,
+          "diff_hunk": "@@ -89,29 +100,25 @@ fn set_session_and_group(process: &Arc<Process>) {\n fn create_init_task(\n     tid: Tid,\n     process: &Arc<Process>,\n-    executable_path: &str,\n+    fs: ThreadFsInfo,\n+    elf_path: Path,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<Arc<Task>> {\n     let credentials = Credentials::new_root();\n-    let fs = {\n-        let fs_resolver = MountNamespace::get_init_singleton().new_fs_resolver();\n-        ThreadFsInfo::new(fs_resolver)\n-    };\n+",
+          "body": "Since you decided to adjust the usage of blank lines here, I think this version is slightly better:\r\n```rust\r\n    let credentials = Credentials::new_root();\r\n\r\n    let elf_load_info = {\r\n        let fs_resolver = fs.resolver().read();\r\n        let program_to_load =\r\n            ProgramToLoad::build_from_inode(elf_path.inode(), &fs_resolver, argv, envp, 1)?;\r\n        let vmar = process.lock_vmar();\r\n        program_to_load.load_to_vmar(vmar.unwrap(), &fs_resolver)?\r\n    };\r\n    let mut user_ctx = UserContext::default();\r\n    user_ctx.set_instruction_pointer(elf_load_info.entry_point as _);\r\n    user_ctx.set_stack_pointer(elf_load_info.user_stack_top as _);\r\n\r\n    let thread_name = ThreadName::new_from_executable_path(&elf_path.abs_path());\r\n\r\n    let thread_builder = PosixThreadBuilder::new(tid, thread_name, Box::new(user_ctx), credentials)\r\n        .process(Arc::downgrade(process))\r\n        .fs(Arc::new(fs))\r\n        .is_init_process();\r\n    Ok(thread_builder.build())\r\n```\r\nSo it's clear that the first three code blocks construct `credentials`, `user_ctx`, and `thread_name`, which are three arguments of `PosixThreadBuilder::new`.\r\n\r\nThis patch is based on your changes:\r\n```patch\r\ndiff --git a/kernel/src/process/process/init_proc.rs b/kernel/src/process/process/init_proc.rs\r\nindex cc359233a..5e54dae60 100644\r\n--- a/kernel/src/process/process/init_proc.rs\r\n+++ b/kernel/src/process/process/init_proc.rs\r\n@@ -113,11 +113,12 @@ fn create_init_task(\r\n         let vmar = process.lock_vmar();\r\n         program_to_load.load_to_vmar(vmar.unwrap(), &fs_resolver)?\r\n     };\r\n-\r\n     let mut user_ctx = UserContext::default();\r\n     user_ctx.set_instruction_pointer(elf_load_info.entry_point as _);\r\n     user_ctx.set_stack_pointer(elf_load_info.user_stack_top as _);\r\n+\r\n     let thread_name = ThreadName::new_from_executable_path(&elf_path.abs_path());\r\n+\r\n     let thread_builder = PosixThreadBuilder::new(tid, thread_name, Box::new(user_ctx), credentials)\r\n         .process(Arc::downgrade(process))\r\n         .fs(Arc::new(fs))\r\n```"
+        },
+        {
+          "path": "kernel/src/process/signal/mod.rs",
+          "line": 120,
+          "diff_hunk": "@@ -117,8 +117,8 @@ pub fn handle_pending_signal(\n             match sig_default_action {\n                 SigDefaultAction::Core | SigDefaultAction::Term => {\n                     warn!(\n-                        \"{:?}: terminating on signal {}\",\n-                        ctx.process.executable_file().display_name(),\n+                        \"Pid {}: terminating on signal {}\",",
+          "body": "```suggestion\r\n                        \"PID {}: terminating on signal {}\",\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-24T02:49:16Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

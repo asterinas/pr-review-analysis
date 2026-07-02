@@ -1,0 +1,72 @@
+{
+  "number": 2853,
+  "title": "Fix the issue of `InodeBlockManager::read_blocks`",
+  "url": "https://github.com/asterinas/asterinas/pull/2853",
+  "author": "LordaeronESZ",
+  "state": "MERGED",
+  "created_at": "2026-01-06T17:11:28Z",
+  "merged_at": "2026-02-11T23:10:08Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-07T00:31:06Z",
+      "body": "Thanks for fixing the bug!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 1887,
+          "diff_hunk": "@@ -1857,33 +1857,53 @@ struct InodeBlockManager {\n }\n \n impl InodeBlockManager {\n-    /// Reads one or multiple blocks to the segment start from `bid` asynchronously.\n-    pub fn read_blocks_async(\n+    fn read_blocks_internal(\n         &self,\n         bid: Ext2Bid,\n         nblocks: usize,\n         writer: &mut VmWriter,\n-    ) -> Result<BioWaiter> {\n+    ) -> Result<(BioWaiter, Vec<BioSegment>)> {\n         debug_assert!(nblocks * BLOCK_SIZE <= writer.avail());\n         let mut bio_waiter = BioWaiter::new();\n+        let mut segments: Vec<BioSegment> = Vec::new();\n \n         for dev_range in DeviceRangeReader::new(self, bid..bid + nblocks as Ext2Bid)? {\n             let start_bid = dev_range.start as Ext2Bid;\n             let range_nblocks = dev_range.len();\n \n             let bio_segment = BioSegment::alloc(range_nblocks, BioDirection::FromDevice);\n-            bio_segment.reader().unwrap().read_fallible(writer)?;\n+            let waiter = self\n+                .fs()\n+                .read_blocks_async(start_bid, bio_segment.clone())?;\n \n-            let waiter = self.fs().read_blocks_async(start_bid, bio_segment)?;\n+            segments.push(bio_segment);\n             bio_waiter.concat(waiter);\n         }\n \n+        Ok((bio_waiter, segments))\n+    }\n+\n+    /// Reads one or multiple blocks to the segment start from `bid` asynchronously.\n+    pub fn read_blocks_async(",
+          "body": "When fixing this bug, you must have also realized that the current signature of `read_blocks_async` is impossible. That's why you have added a new method called `read_blocks_internal`, which returns `Vec<BioSegment>` in addition to `BioWaiter`.\r\n\r\nFor this reason, we should either \r\n1. Remove the `read_blocks_async` API, or\r\n2. Expose a revised `read_blocks_async` API (which is actually the so-called `read_blocks_internal`), or\r\n3. Extend `BioWaiter` so that `BioWaiter::wait` can automatically do the data copy.\r\n\r\nWe should analyze the pros and cons of these options (any more?), pick the best option, and execute it. Keeping an insane API is not an option.\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-12T02:03:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/block/src/bio.rs",
+          "line": 239,
+          "diff_hunk": "@@ -232,6 +232,28 @@ impl BioWaiter {\n         ret\n     }\n \n+    /// Waits for completion and copies data to the specified writer.\n+    ///\n+    /// This is a convenience method for the common case of copying data from\n+    /// completed I/O operations to a `VmWriter`.\n+    pub fn wait_and_copy_to(&self, writer: &mut VmWriter) -> Result<(), Error> {",
+          "body": "This method is sufficient to implement the required functionality, but its coupling with the target use case (copying back the data of a completed `BioWaiter`) is too strong. `BioWaiter::concat` allows one to merge multiple `BioWaiter` into one. This way, a single invocation of `BioWaiter::wait` can synchronize the processing of multiple BIO requests. These requests could be _unrelated_, _noncontiguous_, and _heterogeneous_.\r\n\r\nOn the other hand, `wait_and_copy_to` has a strong assumption about the BIO requests monitored by this `BioWaiter`: they must be read requests (otherwise, copyback woudn't make sense) and their target physical blocks must be contiguous. So this `wait_and_copy_to` method would not make a great API.\r\n\r\nInspired by your solution, I think a better API design is to add a `bios` method:\r\n\r\n```rust\r\nimpl BioWaiter {\r\n    /// Returns an iterator for the `Bio` requests associated with `self`.\r\n    pub fn bios(&self) -> impl Iterator<Item = &'a Bio> { ... }\r\n}\r\n```\r\n\r\nThis API is more self-contained, composable, and flexible. The user code would then looks like the following:\r\n\r\n\r\n```rust\r\n    pub fn read_blocks(&self, bid: Ext2Bid, nblocks: usize, writer: &mut VmWriter) -> Result<()> {\r\n        let bio_waiter = self.read_blocks_async(bid, nblocks, writer)?;\r\n        if Some(BioStatus::Complete) != bio_waiter.wait() {\r\n            return_errno!(Errno::EIO);\r\n        }\r\n\r\n        let bios = bio_waiter.bios();\r\n        todo!(\"copy back the data by using bios\");\r\n     }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-02-10T23:23:26Z",
+      "body": "There are still a few minor issues.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 1857,
+          "diff_hunk": "",
+          "body": "This fix raises a different question: the `writer` parameter is still in the signature of `read_blocks_async` yet is now completely unused. In other words, the API is now nonsensical (it takes a `writer` it never writes to), and should be cleaned up.\n\nI am wondering if `read_blocks_async` has any users outside this module. If not, you can simply make it private because the API is not easy to use correctly. If yes, add Rust doc for it to describe how to use the API correctly."
+        },
+        {
+          "path": "kernel/src/fs/ext2/inode.rs",
+          "line": 1885,
+          "diff_hunk": "@@ -1874,10 +1872,21 @@ impl InodeBlockManager {\n     }\n \n     pub fn read_blocks(&self, bid: Ext2Bid, nblocks: usize, writer: &mut VmWriter) -> Result<()> {\n-        match self.read_blocks_async(bid, nblocks, writer)?.wait() {\n-            Some(BioStatus::Complete) => Ok(()),\n-            _ => return_errno!(Errno::EIO),\n+        let bio_waiter = self.read_blocks_async(bid, nblocks, writer)?;\n+        if Some(BioStatus::Complete) != bio_waiter.wait() {\n+            return_errno!(Errno::EIO);\n+        }\n+\n+        for bio in bio_waiter.bios() {\n+            for segment in bio.segments() {\n+                segment\n+                    .reader()?\n+                    .read_fallible(writer)\n+                    .map_err(|(e, _)| Error::new(Errno::EIO))?;",
+          "body": "The `read_fallible` may return `PageFault`.\n\nhttps://github.com/asterinas/asterinas/blob/c9032ad97cbc002afcc5eab41c837a850fb70aa0/ostd/src/mm/io.rs#L400-L404\n\n In this case, returning `EIO` would be misleading."
+        },
+        {
+          "path": "kernel/comps/block/src/bio.rs",
+          "line": 209,
+          "diff_hunk": "@@ -204,6 +204,11 @@ impl BioWaiter {\n         self.bios.append(&mut other.bios);\n     }\n \n+    /// Returns an iterator for the `Bio` requests associated with `self`.\n+    pub fn bios(&self) -> impl Iterator<Item = Bio> {\n+        self.bios.iter().map(|bio_inner| Bio(bio_inner.clone()))",
+          "body": "For consistency, rename this method to `reqs` since we already have `req` and `nreqs` method."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-02-11T23:10:00Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

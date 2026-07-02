@@ -1,0 +1,82 @@
+{
+  "number": 3299,
+  "title": "Fix ext2 block-mapping writeback: persist allocations made during page-cache writeback",
+  "url": "https://github.com/asterinas/asterinas/pull/3299",
+  "author": "Fischer0522",
+  "state": "MERGED",
+  "created_at": "2026-05-29T10:10:18Z",
+  "merged_at": "2026-06-01T07:49:03Z",
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T02:41:35Z",
+      "body": "Thanks for fixing this sync bug!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/sync.rs",
+          "line": 101,
+          "diff_hunk": "@@ -99,23 +88,32 @@ impl Inode {\n         {\n             block_manager.truncate_to_byte_len(0);\n         }\n-        inner.write_back_desc(&fs, self.ino)?;\n+        inner.write_back_inode_desc(&fs, self.ino)?;\n \n         fs.free_inode(self.ino, self.type_)?;\n         Ok(true)\n     }\n }\n \n impl InodeInner {\n-    /// Serializes the descriptor to disk and clears the dirty flag.\n-    pub(super) fn write_back_desc(&mut self, fs: &Ext2, ino: Ext2Ino) -> Result<()> {\n-        let raw_block_ptrs = self.raw_block_ptrs();\n-        self.desc.block_ptrs = raw_block_ptrs.block_ptrs;\n-        self.desc.sector_count = raw_block_ptrs.sector_count;\n+    /// Serializes the descriptor to disk if dirty. Returns whether a write occurred.\n+    pub(super) fn write_back_inode_desc(&mut self, fs: &Ext2, ino: Ext2Ino) -> Result<bool> {\n+        let block_ptrs_is_dirty = self.block_manager().is_ok_and(|bm| bm.is_dirty());",
+          "body": "This logic should be put in `InodeInner::is_dirty`. "
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/sync.rs",
+          "line": 115,
+          "diff_hunk": "@@ -99,23 +88,32 @@ impl Inode {\n         {\n             block_manager.truncate_to_byte_len(0);\n         }\n-        inner.write_back_desc(&fs, self.ino)?;\n+        inner.write_back_inode_desc(&fs, self.ino)?;\n \n         fs.free_inode(self.ino, self.type_)?;\n         Ok(true)\n     }\n }\n \n impl InodeInner {\n-    /// Serializes the descriptor to disk and clears the dirty flag.\n-    pub(super) fn write_back_desc(&mut self, fs: &Ext2, ino: Ext2Ino) -> Result<()> {\n-        let raw_block_ptrs = self.raw_block_ptrs();\n-        self.desc.block_ptrs = raw_block_ptrs.block_ptrs;\n-        self.desc.sector_count = raw_block_ptrs.sector_count;\n+    /// Serializes the descriptor to disk if dirty. Returns whether a write occurred.\n+    pub(super) fn write_back_inode_desc(&mut self, fs: &Ext2, ino: Ext2Ino) -> Result<bool> {\n+        let block_ptrs_is_dirty = self.block_manager().is_ok_and(|bm| bm.is_dirty());\n+        if block_ptrs_is_dirty {\n+            let raw_block_ptrs = self.raw_block_ptrs();\n+            self.desc.block_ptrs = raw_block_ptrs.block_ptrs;\n+            self.desc.sector_count = raw_block_ptrs.sector_count;\n+        }\n+        if !self.is_dirty() && !block_ptrs_is_dirty {\n+            return Ok(false);\n+        }\n         let raw_inode = RawInode::from(&*self.desc);\n-        fs.write_inode_desc(ino, &raw_inode)?;\n+        fs.write_back_inode_desc(ino, &raw_inode)?;\n         self.clear_dirty();\n-        Ok(())\n+        if block_ptrs_is_dirty {\n+            self.block_manager()?.clear_dirty();\n+        }",
+          "body": "This logic should be put in `InodeInner::clear_dirty`."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/sync.rs",
+          "line": 36,
+          "diff_hunk": "",
+          "body": "It is not necessary to let `write_back_inode_desc` return `bool`, which will make the semantic weird.\n\n```rust\nlet is_dirty = inner.is_dirty;\nif is_dirty {\n    inner.write_back_inode_desc(...)?;\n}\n```\n\nOr I think `sync_all` doesn't need to return `is_dirty`. For the `Inode::sync_all` operation, it should always call `sync_inode_table`. After all, the current is_dirty judgment in the `Inode::sync_all` operation has a race condition. The `sync_inode_table` operation only flushes dirty pages; when clean, it should just incur an extra scanning cost."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-01T06:57:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/block_manager/block_ptr_tree.rs",
+          "line": 62,
+          "diff_hunk": "@@ -51,6 +51,16 @@ impl BlockPtrTree {\n         &self.raw_block_ptrs\n     }\n \n+    /// Returns whether the `RawBlockPtrs` is dirty.\n+    pub(in crate::fs::fs_impls::ext2::inode) fn is_dirty(&self) -> bool {\n+        self.raw_block_ptrs.is_dirty()\n+    }\n+\n+    /// Clears the dirty flag for the raw on-disk block pointer state.\n+    pub(in crate::fs::fs_impls::ext2::inode) fn clear_dirty(&mut self) {\n+        self.raw_block_ptrs.clear_dirty();\n+    }",
+          "body": "`pub(super)` is enough?"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/sync.rs",
+          "line": 92,
+          "diff_hunk": "@@ -99,21 +81,26 @@ impl Inode {\n         {\n             block_manager.truncate_to_byte_len(0);\n         }\n-        inner.write_back_desc(&fs, self.ino)?;\n+        inner.write_back_inode_desc(&fs, self.ino)?;\n \n         fs.free_inode(self.ino, self.type_)?;\n         Ok(true)\n     }\n }\n \n impl InodeInner {\n-    /// Serializes the descriptor to disk and clears the dirty flag.\n-    pub(super) fn write_back_desc(&mut self, fs: &Ext2, ino: Ext2Ino) -> Result<()> {\n+    /// Serializes the descriptor to disk if dirty. Returns whether a write occurred.",
+          "body": "The document should also be adjusted."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/sync.rs",
+          "line": 17,
+          "diff_hunk": "@@ -11,62 +11,44 @@ use super::{super::Ext2, Inode, InodeInner, RawInode};\n use crate::fs::ext2::{prelude::*, utils};\n \n impl Inode {\n-    /// Flushes xattr, data pages, and indirect blocks, then writes the inode descriptor back to\n-    /// the block group's inode table page cache.\n+    /// Flushes xattr, dirty data pages, indirect metadata, and dirty inode metadata.\n     ///\n-    /// Returns `true` if the descriptor was dirty and written back. The caller is responsible for\n-    /// flushing the inode table and the block device.\n-    pub(in crate::fs::fs_impls::ext2) fn sync_all(&self) -> Result<bool> {\n-        // `fsync` step 1: flush the xattr.\n+    /// This stages inode-table updates in the block group's inode-table page cache.\n+    /// The caller is responsible for flushing the inode table and block device.",
+          "body": "```suggestion\n    /// Flushes all dirty state owned by the inode.\n    ///\n    /// Writes xattrs, data pages, and indirect blocks back before staging dirty\n    /// inode metadata in the block group's inode-table page cache.\n```"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/inode/sync.rs",
+          "line": 39,
+          "diff_hunk": "@@ -11,62 +11,44 @@ use super::{super::Ext2, Inode, InodeInner, RawInode};\n use crate::fs::ext2::{prelude::*, utils};\n \n impl Inode {\n-    /// Flushes xattr, data pages, and indirect blocks, then writes the inode descriptor back to\n-    /// the block group's inode table page cache.\n+    /// Flushes xattr, dirty data pages, indirect metadata, and dirty inode metadata.\n     ///\n-    /// Returns `true` if the descriptor was dirty and written back. The caller is responsible for\n-    /// flushing the inode table and the block device.\n-    pub(in crate::fs::fs_impls::ext2) fn sync_all(&self) -> Result<bool> {\n-        // `fsync` step 1: flush the xattr.\n+    /// This stages inode-table updates in the block group's inode-table page cache.\n+    /// The caller is responsible for flushing the inode table and block device.\n+    pub(in crate::fs::fs_impls::ext2) fn sync_all(&self) -> Result<()> {\n+        // Step 1: flush the xattr.\n         if let Some(xattr) = &self.xattr {\n             xattr.flush()?;\n         }\n \n-        // `fsync` step 2: flush dirty data pages.\n+        // Step 2: flush dirty data pages.\n         let fs = self.fs()?;\n         let mut inner = self.inner.write();\n         inner.sync_data_pages()?;\n \n-        // `fsync` step 3: flush inode-local indirect metadata before\n-        // persisting inode-table state.\n+        // Step 3: flush inode-local indirect metadata before inode-table state.\n         inner.sync_indirect_blocks()?;\n \n-        // `fsync` step 4: persist inode metadata to the inode table page cache.\n-        let desc_is_dirty = if inner.is_dirty() {\n-            inner.write_back_desc(&fs, self.ino)?;\n-            true\n-        } else {\n-            false\n-        };\n-\n-        Ok(desc_is_dirty)\n+        // Step 4: persist inode metadata to the inode-table page cache.\n+        inner.write_back_inode_desc(&fs, self.ino)\n     }\n \n     /// Flushes dirty data pages, indirect blocks, and dirty inode metadata.\n     ///\n-    /// Returns `true` if the descriptor was dirty and written back. The caller is responsible for\n-    /// flushing the inode table and the block device.\n-    pub(in crate::fs::fs_impls::ext2) fn sync_data(&self) -> Result<bool> {\n+    /// This stages inode-table updates in the block group's inode-table page cache.\n+    /// The caller is responsible for flushing the inode table and block device.",
+          "body": "```suggestion\n    /// Flushes dirty file data and the metadata required to retrieve it.\n    ///\n    /// Writes data pages and indirect blocks back before staging dirty inode\n    /// metadata in the block group's inode-table page cache. This does not flush\n    /// xattrs.\n```"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/fs.rs",
+          "line": 272,
+          "diff_hunk": "",
+          "body": "The name of this method shoud keep consistent."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-01T07:48:43Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

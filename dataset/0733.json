@@ -1,0 +1,194 @@
+{
+  "number": 733,
+  "title": "Introduce CPU clock and CPU timer",
+  "url": "https://github.com/asterinas/asterinas/pull/733",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2024-04-03T08:39:36Z",
+  "merged_at": "2024-06-03T12:03:46Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-29T09:18:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/arch/x86/cpu.rs",
+          "line": 242,
+          "diff_hunk": "@@ -234,6 +237,11 @@ impl UserContext {\n     }\n }\n \n+cpu_local! {\n+    /// A flag that is used to determine whether the current state is in kernel mode.\n+    pub static IS_KERNEL_MODE: AtomicBool = AtomicBool::new(true);",
+          "body": "I didn't find any usage of `IS_KERNEL_MODE`, why do you introduce this variable?"
+        },
+        {
+          "path": "framework/aster-frame/src/task/task.rs",
+          "line": 36,
+          "diff_hunk": "@@ -32,13 +32,36 @@ pub struct CalleeRegs {\n     pub r15: u64,\n }\n \n-#[derive(Debug, Default, Clone, Copy)]\n+impl CalleeRegs {\n+    pub const fn default() -> Self {",
+          "body": "Accoring to Rust's naming convention, `default` should be the method of `Default` trait. If you do want a const constructor, you can use `new` or `new_empty`"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/posix_thread/builder.rs",
+          "line": 101,
+          "diff_hunk": "@@ -94,36 +93,29 @@ impl PosixThreadBuilder {\n             is_main_thread,\n         } = self;\n \n-        let real_timer = RealTimer::new(move || {\n-            let process = {\n-                let Some(current_thread) = thread_table::get_thread(tid) else {\n-                    return;\n-                };\n-                let posix_thread = current_thread.as_posix_thread().unwrap();\n-                posix_thread.process()\n-            };\n-\n-            let signal = KernelSignal::new(SIGALRM);\n-            process.enqueue_signal(signal);\n-        })\n-        .unwrap();\n-\n         let thread = Arc::new_cyclic(|thread_ref| {\n             let task = task::create_new_user_task(user_space, thread_ref.clone());\n             let status = ThreadStatus::Init;\n+\n+            let user_clock = Arc::new(CpuClock::new());\n+            let kernel_clock = Arc::new(CpuClock::new());\n+            let prof_clock = Arc::new(ProfClock::new(user_clock.clone(), kernel_clock));\n+            let prof_timer_manager = TimerManager::new(prof_clock.clone());",
+          "body": "The `clone` of `user_clock` can be removed"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process/mod.rs",
+          "line": 70,
+          "diff_hunk": "@@ -44,6 +63,105 @@ pub type Sid = u32;\n \n pub type ExitCode = i32;\n \n+/// A clock used to record the CPU time for processes and threads.\n+pub struct CpuClock {\n+    time: SpinLock<Duration>,\n+}\n+",
+          "body": "The whole code of `CpuClock` and `ProfClock` should be moved to a seperate module, maybe `process/prof_clock.rs`.\r\n\r\nFurther, I think `CpuClock` should be private in this seperatemodule. See my following comments.\r\n\r\n"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process/mod.rs",
+          "line": 105,
+          "diff_hunk": "@@ -44,6 +63,105 @@ pub type Sid = u32;\n \n pub type ExitCode = i32;\n \n+/// A clock used to record the CPU time for processes and threads.\n+pub struct CpuClock {\n+    time: SpinLock<Duration>,\n+}\n+\n+/// A profiling clock that contains a user CPU clock and a kernel CPU clock.\n+/// These two clock records the CPU time in user mode and kernel mode respectively.\n+pub struct ProfClock {\n+    user_clock: Arc<CpuClock>,\n+    kernel_clock: Arc<CpuClock>,\n+}\n+\n+impl CpuClock {\n+    /// Create a new `CpuClock`. The recorded time is initialized to 0.\n+    pub fn new() -> Self {\n+        Self {\n+            time: SpinLock::new(Duration::ZERO),\n+        }\n+    }\n+\n+    /// Add `interval` to the original recorded time to update the `CpuClock`.\n+    pub fn add_time(&self, interval: Duration) {\n+        *self.time.lock_irq_disabled() += interval;\n+    }\n+}\n+\n+impl Clock for CpuClock {\n+    fn read_time(&self) -> Duration {\n+        *self.time.lock_irq_disabled()\n+    }\n+}\n+\n+impl ProfClock {\n+    /// Create a new `ProfClock`. The recorded time is initialized to 0.\n+    pub fn new(user_clock: Arc<CpuClock>, kernel_clock: Arc<CpuClock>) -> Self {\n+        Self {\n+            user_clock,\n+            kernel_clock,\n+        }\n+    }",
+          "body": "The `new` method cannot ensure the provided parameter as zero. \r\n\r\nI think the `new` method should initialize `user_clock` and `kernel_clock` itself.\r\n\r\n```rust\r\npub fn new() -> Self {\r\n        let user_clock = Arc::new(CpuClock::new());\r\n        let kernel_clock = Arc::new(CpuClock::new);\r\n        Self {\r\n            user_clock,\r\n            kernel_clock,\r\n        }\r\n    }\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process/mod.rs",
+          "line": 271,
+          "diff_hunk": "@@ -98,31 +232,70 @@ impl Process {\n         sig_dispositions: Arc<Mutex<SigDispositions>>,\n         resource_limits: ResourceLimits,\n         nice: Nice,\n-    ) -> Self {\n+    ) -> Arc<Self> {\n         let children_pauser = {\n             // SIGCHID does not interrupt pauser. Child process will\n             // resume paused parent when doing exit.\n             let sigmask = SigMask::from(SIGCHLD);\n             Pauser::new_with_mask(sigmask)\n         };\n \n-        Self {\n-            pid,\n-            threads: Mutex::new(threads),\n-            executable_path: RwLock::new(executable_path),\n-            process_vm,\n-            children_pauser,\n-            status: Mutex::new(ProcessStatus::Uninit),\n-            parent: Mutex::new(parent),\n-            children: Mutex::new(BTreeMap::new()),\n-            process_group: Mutex::new(Weak::new()),\n-            file_table,\n-            fs,\n-            umask,\n-            sig_dispositions,\n-            resource_limits: Mutex::new(resource_limits),\n-            nice: Atomic::new(nice),\n-        }\n+        let process = Arc::new_cyclic(|process_ref: &Weak<Process>| {\n+            let current_process = process_ref.clone();\n+            let sent_signal = move || {\n+                let signal = KernelSignal::new(SIGALRM);\n+                if let Some(process) = current_process.upgrade() {\n+                    process.enqueue_signal(signal);\n+                }\n+            };\n+\n+            let work_sent_signal = {\n+                let work_func = Box::new(sent_signal);\n+                let work_item = Arc::new(WorkItem::new(work_func));\n+                move || {\n+                    submit_work_item(\n+                        work_item.clone(),\n+                        crate::thread::work_queue::WorkPriority::High,\n+                    );\n+                }\n+            };\n+\n+            let realtime_timer_manager = id_to_global_manager(&ClockID::CLOCK_REALTIME).unwrap();\n+            let real_timer = realtime_timer_manager.create_timer(work_sent_signal.clone());\n+\n+            let user_clock = Arc::new(CpuClock::new());\n+            let kernel_clock = Arc::new(CpuClock::new());\n+            let prof_clock = Arc::new(ProfClock::new(user_clock.clone(), kernel_clock));\n+\n+            let virtual_timer =\n+                TimerManager::new(user_clock.clone()).create_timer(work_sent_signal.clone());",
+          "body": "I think both `ProfTimer` and `VirtualTimer` should be created from `ProfClock`, to ensure the these timers shares the proper clock with `ProfClock`.\r\n```rust\r\nimpl ProfClock {\r\n     fn create_prof_timer(&self) -> TimerManager;\r\n     fn create_virtual_timer(&self) -> TimerManager;\r\n}\r\n```\r\n\r\nBy this way, `CpuClock` will be totally internal details and does not need to be exposed"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/signal/c_types.rs",
+          "line": 214,
+          "diff_hunk": "@@ -198,3 +208,53 @@ pub struct SignalCpuContext {\n     pub fpregs_on_heap: u64,\n     pub fpregs: Vaddr, // *mut FpRegs,\n }\n+\n+#[derive(Clone, Copy, Pod)]\n+#[repr(C)]\n+pub struct _sigev_thread {",
+          "body": "Why does the struct begin with underscore?"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/setitimer.rs",
+          "line": 34,
+          "diff_hunk": "@@ -0,0 +1,59 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::time::Duration;\n+\n+use super::{SyscallReturn, SYS_SETITIMER};\n+use crate::{\n+    log_syscall_entry,\n+    prelude::*,\n+    time::{\n+        timer::{itimerval_t, ItimerType},\n+        timeval_t,\n+    },\n+    util::{read_val_from_user, write_val_to_user},\n+};\n+\n+pub fn sys_setitimer(\n+    itimer_type: i32,\n+    new_itimerval_addr: Vaddr,\n+    old_itimerval_addr: Vaddr,\n+) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_SETITIMER);\n+    debug!(\n+        \"itimer_type = {}, new_itimerval_addr = 0x{:x}, old_itimerval_addr = 0x{:x}, \",\n+        itimer_type, new_itimerval_addr, old_itimerval_addr\n+    );\n+\n+    if new_itimerval_addr == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"Invalid pointer to new value\");\n+    }",
+          "body": "Error messages are typically concise lowercase sentences without trailing punctuation. Please also refine other messages."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/signal/c_types.rs",
+          "line": 220,
+          "diff_hunk": "@@ -198,3 +208,53 @@ pub struct SignalCpuContext {\n     pub fpregs_on_heap: u64,\n     pub fpregs: Vaddr, // *mut FpRegs,\n }\n+\n+#[derive(Clone, Copy, Pod)]\n+#[repr(C)]\n+pub struct _sigev_thread {\n+    pub function: Vaddr,\n+    pub attribute: Vaddr,\n+}\n+\n+pub const SIGEV_PAD_SIZE: usize =\n+    (64 - size_of::<i32>() * 2 + size_of::<sigval_t>()) / size_of::<i32>();",
+          "body": "How does this constant be computed? Counld you please add some ducoment? "
+        },
+        {
+          "path": "kernel/aster-nix/src/time/timer.rs",
+          "line": 81,
+          "diff_hunk": "@@ -0,0 +1,232 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use alloc::{\n+    boxed::Box,\n+    collections::BinaryHeap,\n+    sync::{Arc, Weak},\n+    vec::Vec,\n+};\n+use core::time::Duration;\n+\n+use aster_frame::{arch::register_timer_interrupt_callback, sync::SpinLock};\n+\n+use super::{clock::Clock, timer_callback::TimerCallback, timespec_t, timeval_t};\n+use crate::prelude::*;\n+/// A timer with periodic functionality.\n+///\n+/// Setting the timer will trigger a callback function upon expiration of\n+/// the set time. If the timer has a interval time set, it will use\n+/// the interval time to configure a new timing after expiration.\n+pub struct IntervalTimer {\n+    interval: SpinLock<Duration>,\n+    timer_manager: Arc<TimerManager>,\n+    registered_callback: Box<dyn Fn() + Send + Sync>,\n+    timer_callback: SpinLock<Weak<TimerCallback>>,\n+}\n+\n+impl IntervalTimer {\n+    /// Create a `IntervalTimer` instance from a [`TimerManager`].\n+    /// The generated [`TimerCallback`] of this timer will be managed by the `TimerManager`.\n+    fn new<F>(registered_callback: F, timer_manager: Arc<TimerManager>) -> Arc<Self>\n+    where\n+        F: Fn() + Send + Sync + 'static,\n+    {\n+        Arc::new(Self {\n+            interval: SpinLock::new(Duration::ZERO),\n+            timer_manager,\n+            registered_callback: Box::new(registered_callback),\n+            timer_callback: SpinLock::new(Weak::default()),\n+        })\n+    }\n+\n+    /// Set the interval time for this timer.\n+    /// The timer will be reset with the interval time upon expiration.\n+    pub fn set_interval(&self, interval: Duration) {\n+        *self.interval.lock_irq_disabled() = interval;\n+    }\n+\n+    /// Clear the [`TimerCallback`] generated by this timer.\n+    pub fn clear(&self) {\n+        let timer_callback = self.timer_callback.lock_irq_disabled();\n+        if let Some(timer_callback) = timer_callback.upgrade() {\n+            timer_callback.cancel();\n+        }\n+    }\n+\n+    /// Set the timer with a timeout.\n+    ///\n+    /// It will generate a [`TimerCallback`], which will generally execute the callback\n+    /// function when reaching timeout.\n+    pub fn set_timer(self: &Arc<Self>, timeout: Duration, is_abs_time: bool) {\n+        let expired_time = if is_abs_time {\n+            timeout\n+        } else {\n+            let now = self.timer_manager.clock().read_time();\n+            now + timeout\n+        };\n+        let timer_weak = Arc::downgrade(self);\n+        let new_timer_callback = Arc::new(TimerCallback::new(\n+            expired_time,\n+            Box::new(move || interval_timer_callback(&timer_weak)),\n+        ));\n+\n+        let mut timer_callback = self.timer_callback.lock_irq_disabled();\n+        if let Some(timer_callback) = timer_callback.upgrade() {\n+            timer_callback.cancel();\n+        }\n+        self.timer_manager.insert(new_timer_callback.clone());\n+        *timer_callback = Arc::downgrade(&new_timer_callback);",
+          "body": "How do you like replacing the order of line 77 and line 78 to avoid cloning `new_timer_callback`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-29T09:42:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/arch/x86/cpu.rs",
+          "line": 242,
+          "diff_hunk": "@@ -234,6 +237,11 @@ impl UserContext {\n     }\n }\n \n+cpu_local! {\n+    /// A flag that is used to determine whether the current state is in kernel mode.\n+    pub static IS_KERNEL_MODE: AtomicBool = AtomicBool::new(true);",
+          "body": "https://github.com/asterinas/asterinas/blob/5f90a4e8b6ad2a6a59393ef2d20fd54c464b6b46/kernel/aster-nix/src/process/process/mod.rs#L145\r\n\r\n`IS_KERNEL_MODE` is used to determine whether the cpu time should be added to the user clock or the kernel clock."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-29T09:48:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/signal/c_types.rs",
+          "line": 214,
+          "diff_hunk": "@@ -198,3 +208,53 @@ pub struct SignalCpuContext {\n     pub fpregs_on_heap: u64,\n     pub fpregs: Vaddr, // *mut FpRegs,\n }\n+\n+#[derive(Clone, Copy, Pod)]\n+#[repr(C)]\n+pub struct _sigev_thread {",
+          "body": "Well this is for being consistent with Linux. This struct is not used in other place."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-29T11:07:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/arch/x86/cpu.rs",
+          "line": 242,
+          "diff_hunk": "@@ -234,6 +237,11 @@ impl UserContext {\n     }\n }\n \n+cpu_local! {\n+    /// A flag that is used to determine whether the current state is in kernel mode.\n+    pub static IS_KERNEL_MODE: AtomicBool = AtomicBool::new(true);",
+          "body": "This code may not work as expected. \r\n\r\nThe problem is that every timer interrupt occurs, `self.user_context.run()` will also return.\r\n\r\n```rust\r\n// set IS_KERNEL_MODE false\r\n\r\nself.user_context.run();\r\n// If interrupt happens when running user code,\r\n// the `user_context.run()` will return\r\n\r\n// set IS_KERNEL_MODE true\r\n\r\n// call irq callbacks\r\n```\r\n\r\nSo even timer interrupt happens when running user code, `IS_KERNEL_MODE` is true."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-29T11:15:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/arch/x86/cpu.rs",
+          "line": 242,
+          "diff_hunk": "@@ -234,6 +237,11 @@ impl UserContext {\n     }\n }\n \n+cpu_local! {\n+    /// A flag that is used to determine whether the current state is in kernel mode.\n+    pub static IS_KERNEL_MODE: AtomicBool = AtomicBool::new(true);",
+          "body": "Get it, This value should be set in the path that handles kernel interruption. "
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-30T07:49:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/process/process/mod.rs",
+          "line": 271,
+          "diff_hunk": "@@ -98,31 +232,70 @@ impl Process {\n         sig_dispositions: Arc<Mutex<SigDispositions>>,\n         resource_limits: ResourceLimits,\n         nice: Nice,\n-    ) -> Self {\n+    ) -> Arc<Self> {\n         let children_pauser = {\n             // SIGCHID does not interrupt pauser. Child process will\n             // resume paused parent when doing exit.\n             let sigmask = SigMask::from(SIGCHLD);\n             Pauser::new_with_mask(sigmask)\n         };\n \n-        Self {\n-            pid,\n-            threads: Mutex::new(threads),\n-            executable_path: RwLock::new(executable_path),\n-            process_vm,\n-            children_pauser,\n-            status: Mutex::new(ProcessStatus::Uninit),\n-            parent: Mutex::new(parent),\n-            children: Mutex::new(BTreeMap::new()),\n-            process_group: Mutex::new(Weak::new()),\n-            file_table,\n-            fs,\n-            umask,\n-            sig_dispositions,\n-            resource_limits: Mutex::new(resource_limits),\n-            nice: Atomic::new(nice),\n-        }\n+        let process = Arc::new_cyclic(|process_ref: &Weak<Process>| {\n+            let current_process = process_ref.clone();\n+            let sent_signal = move || {\n+                let signal = KernelSignal::new(SIGALRM);\n+                if let Some(process) = current_process.upgrade() {\n+                    process.enqueue_signal(signal);\n+                }\n+            };\n+\n+            let work_sent_signal = {\n+                let work_func = Box::new(sent_signal);\n+                let work_item = Arc::new(WorkItem::new(work_func));\n+                move || {\n+                    submit_work_item(\n+                        work_item.clone(),\n+                        crate::thread::work_queue::WorkPriority::High,\n+                    );\n+                }\n+            };\n+\n+            let realtime_timer_manager = id_to_global_manager(&ClockID::CLOCK_REALTIME).unwrap();\n+            let real_timer = realtime_timer_manager.create_timer(work_sent_signal.clone());\n+\n+            let user_clock = Arc::new(CpuClock::new());\n+            let kernel_clock = Arc::new(CpuClock::new());\n+            let prof_clock = Arc::new(ProfClock::new(user_clock.clone(), kernel_clock));\n+\n+            let virtual_timer =\n+                TimerManager::new(user_clock.clone()).create_timer(work_sent_signal.clone());",
+          "body": "> By this way, CpuClock will be totally internal details and does not need to be exposed\r\n\r\nI move these details into `cpu_clock.rs` and make both `CpuClock` and `ProfClock` public (see the file modifications for more details). This is because the `CpuClock` is a more basic concept and `ProfClock` is actually a kind of `CpuClock`.\r\n\r\nBy this way, `ProfClock` can directly expose the user cpu clock and kernel cpu clock for usage, reducing the complexities of APIs."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-16T12:11:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/handler.rs",
+          "line": 131,
+          "diff_hunk": "@@ -124,6 +125,12 @@ impl TdxTrapFrame for TrapFrame {\n     }\n }\n \n+cpu_local! {\n+    /// A flag that is used to determine whether an interruption from kernel space is being handled.\n+    pub static IS_KERNEL_INTERRUPTION: AtomicBool = AtomicBool::new(false);\n+    static IN_INTERRUPT_CONTEXT: AtomicBool = AtomicBool::new(false);",
+          "body": "Do not expose `AtomicBool` static variables directly. They may be updated directly by the Framework users. This is not what we want. Provide an function instead.\r\n\r\n```rust\r\n/// Returns true if the code is within the context of an IRQ handler\r\n/// and the IRQ occurs while the CPU is executing in the kernel mode.\r\n/// Otherwise, it returns false.\r\npub fn is_kernel_interrupted() -> bool { .. }\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process/mod.rs",
+          "line": 160,
+          "diff_hunk": "@@ -94,6 +142,22 @@ pub struct Process {\n     // Signal\n     /// Sig dispositions\n     sig_dispositions: Arc<Mutex<SigDispositions>>,\n+\n+    // Clocks and Timers\n+    /// The profiling clock in current process. This clock contains\n+    /// a user CPU clock and a kernel CPU clock.\n+    prof_clock: Arc<ProfClock>,\n+    /// The timer counts down in real (i.e., wall clock) time\n+    real_timer: Arc<IntervalTimer>,\n+    /// The timer based on the user CPU clock.\n+    virtual_timer: Arc<IntervalTimer>,\n+    /// The timer based on the profiling clock.\n+    prof_timer: Arc<IntervalTimer>,\n+    /// A self-increasing usize to allocate the timer ID.\n+    timer_id_allocator: AtomicUsize,\n+    /// Manage all the posix timers that be created by the `timer_create()` syscall\n+    /// in this process.\n+    posix_timers: Mutex<XArray<Arc<IntervalTimer>>>,",
+          "body": "It is possible to group all clocks, timers, and related stuff in a new abstraction. There seems to be too many details at the process level. This new abstraction can hide implementation details like `timer_id_allocator`. And `add_timer` and `del_time` methods can be added to it."
+        },
+        {
+          "path": "kernel/aster-nix/src/process/process/mod.rs",
+          "line": 730,
+          "diff_hunk": "@@ -626,6 +709,41 @@ impl Process {\n             ProcessStatus::Zombie(term_status) => Some(term_status.as_u32()),\n         }\n     }\n+\n+    // ******************* Clock and Timer ********************\n+    /// Return a reference to the profiling clock of the current process.\n+    pub fn prof_clock(&self) -> &Arc<ProfClock> {\n+        &self.prof_clock\n+    }\n+\n+    /// Create a timer based on the profiling CPU clock of the current process.\n+    pub fn create_prof_timer<F>(&self, func: F) -> Arc<IntervalTimer>\n+    where\n+        F: Fn() + Send + Sync + 'static,\n+    {\n+        self.prof_timer.timer_manager().create_timer(func)\n+    }\n+\n+    /// Add a posix timer to the managed `posix_timers`, and allocate a timer ID for this timer.\n+    /// Return the timer ID.\n+    pub fn add_posix_timer(&self, posix_timer: Arc<IntervalTimer>) -> usize {\n+        let timer_id = self.timer_id_allocator.fetch_add(1, Ordering::SeqCst);",
+          "body": "Have you considered using `IdAlloc`? One good characteristic of `IdAlloc` is that it always return the smallest available ID. I haven't tested the IDs returned by `timer_create`. But it is quite possible that Linux's behavior is to return the smallest available ID. One good thing about this behavior is that looking up a timer given its ID can be reduced to getting the ID-th element from an array, which is more efficient than looking up a hash map/table."
+        },
+        {
+          "path": "kernel/aster-nix/src/time/mod.rs",
+          "line": 90,
+          "diff_hunk": "@@ -78,13 +78,25 @@ pub fn now_as_duration(clock_id: &ClockID) -> Result<Duration> {\n     if let Some(clock) = id_to_global_clock(clock_id) {\n         Ok(clock.read_time())\n     } else {\n-        warn!(\n-            \"unsupported clock_id: {:?}, treat it as CLOCK_REALTIME\",\n-            clock_id\n-        );\n-        Ok(id_to_global_clock(&ClockID::CLOCK_REALTIME)\n-            .unwrap()\n-            .read_time())\n+        match clock_id {\n+            ClockID::CLOCK_PROCESS_CPUTIME_ID => {\n+                let process = current!();\n+                Ok(process.prof_clock().read_time())\n+            }\n+            ClockID::CLOCK_THREAD_CPUTIME_ID => {\n+                let thread = Thread::current();\n+                Ok(thread.as_posix_thread().unwrap().prof_clock().read_time())\n+            }\n+            _ => {",
+          "body": "There are more clock IDs than the ones implemented here. This is how musl libc implements its `pthread_getcpuclockid`.\r\n\r\nhttps://github.com/bminor/musl/blob/007997299248b8682dcbb73595c53dfe86071c83/src/time/clock_getcpuclockid.c#L6C1-L15C2\r\n\r\nIt seems that Linux has an encoding to represent the per-thread clock with the negative values clock IDs. I don't know the exact rule. You may have to read Linux code.\r\n\r\nIt is ok to leave this feature as a TODO. It is your call."
+        },
+        {
+          "path": "kernel/aster-nix/src/time/timer.rs",
+          "line": 64,
+          "diff_hunk": "@@ -61,9 +61,13 @@ impl IntervalTimer {\n     ///\n     /// It will generate a [`TimerCallback`], which will generally execute the callback\n     /// function when reaching timeout.\n-    pub fn set_timeout(self: &Arc<Self>, timeout: Duration) {\n-        let now = self.timer_manager.clock().read_time();\n-        let expired_time = now + timeout;\n+    pub fn set_timeout(self: &Arc<Self>, timeout: Duration, is_abs_time: bool) {",
+          "body": "Avoid using boolean values as arguments. Put yourself in the shoes of a reader who come across with code like below.\r\n\r\n```rust\r\ntimer.set_timeout(*interval, false);\r\n```\r\n\r\nWithout reading the documentation, the reader (or a six-month-later you) would have no idea what this `false` is supposed to mean.\r\n\r\nConsider the code below, which is more obvious in its meaning, right?\r\n\r\n```rust\r\ntimer.set_timeout(Timeout::After(interval));\r\n```\r\n\r\n`Timeout` is defined as follows.\r\n\r\n```rust\r\n/// A timeout, represented in one of the two ways.\r\nenum Timeout {\r\n    /// The timeout is reached _after_ the `duration` time is elapsed.\r\n    After(Duration),\r\n    /// The timeout is reached _when_ the clock's time is equal to `duration`.\r\n    When(Duration),\r\n}\r\n```\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-03T12:03:40Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

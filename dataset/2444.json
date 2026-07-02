@@ -1,0 +1,190 @@
+{
+  "number": 2444,
+  "title": "Fix some `mprotect` issues",
+  "url": "https://github.com/asterinas/asterinas/pull/2444",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-09-21T09:49:30Z",
+  "merged_at": "2025-09-24T03:14:13Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-21T09:54:12Z",
+      "body": "## Pull Request Overview\n\nAddresses incorrect mprotect behavior, especially for MAP_PRIVATE mappings, and introduces MAY_* permission semantics to gate future mprotect changes.\n- Introduces MAY_READ/MAY_WRITE/MAY_EXEC and enforces them via VmPerms::check_perms\n- Fixes MAP_PRIVATE mprotect(PROT_WRITE) to avoid making file-backed PTEs writable directly (defer COW via write fault)\n- Plumbs may_perms through mmap and VMAR mapping paths; enables LTP mprotect01\n\n### Reviewed Changes\n\nCopilot reviewed 5 out of 5 changed files in this pull request and generated 5 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/src/syscall/ltp/testcases/all.txt | Enables the mprotect01 test to validate new behavior. |\r\n| kernel/src/vm/vmar/vm_mapping.rs | Adds is_cow_mapping and updates protect() to withhold W bit when transitioning to write on COW mappings. |\r\n| kernel/src/vm/vmar/mod.rs | Ensures mprotect respects MAY_* bits; default map options now carry all MAY_*; adds may_perms() setter; validates perms. |\r\n| kernel/src/vm/perms.rs | Defines MAY_* bits; adds check_perms, get_may_perms, all_may_perms, and all_perms helpers. |\r\n| kernel/src/syscall/mmap.rs | Sets MAY_* bits for mappings and restricts MAY_WRITE on MAP_SHARED when file isn’t writable. |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 643,
+          "diff_hunk": "@@ -629,11 +636,16 @@ impl VmMapping {\n \n     /// Change the perms of the mapping.\n     pub(super) fn protect(self, vm_space: &VmSpace, perms: VmPerms) -> Self {\n+        let mut new_flags = PageFlags::from(perms);\n+        if self.is_cow_mapping() && (perms - self.perms).contains(VmPerms::WRITE) {\n+            new_flags.remove(PageFlags::W);\n+        }\n+",
+          "body": "Withholding the W bit for the entire mapping when transitioning to WRITE will force a write fault on every page, including anonymous or already-private pages that don't require COW. This can cause avoidable fault storms for large ranges. Consider refining the condition to only clear W for pages that still reference shared/file-backed content, or at least limit the optimization to file-backed ranges. If per-page inspection is not available here, narrow is_cow_mapping() to exclude anonymous-only mappings to reduce the blast radius."
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 648,
+          "diff_hunk": "@@ -629,11 +636,16 @@ impl VmMapping {\n \n     /// Change the perms of the mapping.\n     pub(super) fn protect(self, vm_space: &VmSpace, perms: VmPerms) -> Self {\n+        let mut new_flags = PageFlags::from(perms);\n+        if self.is_cow_mapping() && (perms - self.perms).contains(VmPerms::WRITE) {\n+            new_flags.remove(PageFlags::W);\n+        }\n+\n         let preempt_guard = disable_preempt();\n         let range = self.range();\n         let mut cursor = vm_space.cursor_mut(&preempt_guard, &range).unwrap();\n \n-        let op = |flags: &mut PageFlags, _cache: &mut CachePolicy| *flags = perms.into();\n+        let op = |flags: &mut PageFlags, _cache: &mut CachePolicy| *flags = new_flags;",
+          "body": "Withholding the W bit for the entire mapping when transitioning to WRITE will force a write fault on every page, including anonymous or already-private pages that don't require COW. This can cause avoidable fault storms for large ranges. Consider refining the condition to only clear W for pages that still reference shared/file-backed content, or at least limit the optimization to file-backed ranges. If per-page inspection is not available here, narrow is_cow_mapping() to exclude anonymous-only mappings to reduce the blast radius."
+        },
+        {
+          "path": "kernel/src/vm/perms.rs",
+          "line": 38,
+          "diff_hunk": "@@ -4,15 +4,51 @@ use aster_rights::Rights;\n use bitflags::bitflags;\n use ostd::mm::PageFlags;\n \n+use crate::prelude::*;\n+\n bitflags! {\n     /// The memory access permissions of memory mappings.\n+    // NOTE: `check_perms` hardcodes `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n     pub struct VmPerms: u32 {\n         /// Readable.\n         const READ    = 1 << 0;\n         /// Writable.\n         const WRITE   = 1 << 1;\n         /// Executable.\n         const EXEC   = 1 << 2;\n+        /// May be protected to readable.\n+        const MAY_READ = 1 << 3;\n+        /// May be protected to writable.\n+        const MAY_WRITE = 1 << 4;\n+        /// May be protected to executable.\n+        const MAY_EXEC = 1 << 5;\n+    }\n+}\n+\n+impl VmPerms {\n+    /// Check whether all requested permissions (`READ`, `WRITE`, `EXEC`) are\n+    /// allowed by their corresponding `MAY_*` capabilities.\n+    pub fn check_perms(&self) -> Result<()> {\n+        let requested = (*self & Self::all_perms()).bits;\n+        // NOTE: `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n+        let allowed = self.bits >> 3;\n+        if (requested & !allowed) != 0 {\n+            return_errno_with_message!(Errno::EACCES, \"permission denied\");\n+        }\n+",
+          "body": "check_perms relies on a hardcoded shift (MAY_* >> 3 == *), which is brittle. To avoid bit-layout coupling, compare flags explicitly instead: e.g., reject if READ && !MAY_READ, WRITE && !MAY_WRITE, EXEC && !MAY_EXEC. This makes the function robust even if bit positions change.\n```suggestion\n        if self.contains(Self::READ) && !self.contains(Self::MAY_READ) {\n            return_errno_with_message!(Errno::EACCES, \"permission denied\");\n        }\n        if self.contains(Self::WRITE) && !self.contains(Self::MAY_WRITE) {\n            return_errno_with_message!(Errno::EACCES, \"permission denied\");\n        }\n        if self.contains(Self::EXEC) && !self.contains(Self::MAY_EXEC) {\n            return_errno_with_message!(Errno::EACCES, \"permission denied\");\n        }\n```"
+        },
+        {
+          "path": "kernel/src/vm/perms.rs",
+          "line": 40,
+          "diff_hunk": "@@ -4,15 +4,51 @@ use aster_rights::Rights;\n use bitflags::bitflags;\n use ostd::mm::PageFlags;\n \n+use crate::prelude::*;\n+\n bitflags! {\n     /// The memory access permissions of memory mappings.\n+    // NOTE: `check_perms` hardcodes `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n     pub struct VmPerms: u32 {\n         /// Readable.\n         const READ    = 1 << 0;\n         /// Writable.\n         const WRITE   = 1 << 1;\n         /// Executable.\n         const EXEC   = 1 << 2;\n+        /// May be protected to readable.\n+        const MAY_READ = 1 << 3;\n+        /// May be protected to writable.\n+        const MAY_WRITE = 1 << 4;\n+        /// May be protected to executable.\n+        const MAY_EXEC = 1 << 5;\n+    }\n+}\n+\n+impl VmPerms {\n+    /// Check whether all requested permissions (`READ`, `WRITE`, `EXEC`) are\n+    /// allowed by their corresponding `MAY_*` capabilities.\n+    pub fn check_perms(&self) -> Result<()> {\n+        let requested = (*self & Self::all_perms()).bits;\n+        // NOTE: `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n+        let allowed = self.bits >> 3;\n+        if (requested & !allowed) != 0 {\n+            return_errno_with_message!(Errno::EACCES, \"permission denied\");",
+          "body": "The error message is too generic to diagnose permission mismatches. Consider including which requested permissions exceeded capabilities, e.g., 'requested={:?}, allowed={:?}' using readable sets of READ/WRITE/EXEC versus MAY_*."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 866,
+          "diff_hunk": "@@ -849,6 +852,12 @@ impl<'a, R1, R2> VmarMapOptions<'a, R1, R2> {\n         }\n     }\n \n+    /// Sets the `VmPerms::MAY*` memory access permissions of the mapping.\n+    pub fn may_perms(mut self, may_perms: VmPerms) -> Self {\n+        self.perms = (self.perms - VmPerms::all_may_perms()) | may_perms;\n+        self",
+          "body": "Please document that VmarMapOptions::new defaults to enabling all MAY_* bits (see line 844), and that this method replaces (not merges) the existing MAY_* set. Calling sites for MAP_SHARED with a non-writable file must explicitly narrow MAY_WRITE via may_perms to prevent future mprotect(PROT_WRITE)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-23T03:30:52Z",
+      "body": "Thanks for your contribution! Just some minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/perms.rs",
+          "line": 52,
+          "diff_hunk": "@@ -4,15 +4,51 @@ use aster_rights::Rights;\n use bitflags::bitflags;\n use ostd::mm::PageFlags;\n \n+use crate::prelude::*;\n+\n bitflags! {\n     /// The memory access permissions of memory mappings.\n+    // NOTE: `check_perms` hardcodes `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n     pub struct VmPerms: u32 {\n         /// Readable.\n         const READ    = 1 << 0;\n         /// Writable.\n         const WRITE   = 1 << 1;\n         /// Executable.\n         const EXEC   = 1 << 2;\n+        /// May be protected to readable.\n+        const MAY_READ = 1 << 3;\n+        /// May be protected to writable.\n+        const MAY_WRITE = 1 << 4;\n+        /// May be protected to executable.\n+        const MAY_EXEC = 1 << 5;\n+    }\n+}\n+\n+impl VmPerms {\n+    /// Check whether all requested permissions (`READ`, `WRITE`, `EXEC`) are\n+    /// allowed by their corresponding `MAY_*` capabilities.\n+    pub fn check_perms(&self) -> Result<()> {\n+        let requested = (*self & Self::all_perms()).bits;\n+        // NOTE: `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n+        let allowed = self.bits >> 3;\n+        if (requested & !allowed) != 0 {\n+            return_errno_with_message!(Errno::EACCES, \"permission denied\");\n+        }\n+\n+        Ok(())\n+    }\n+\n+    pub fn get_may_perms(&self) -> VmPerms {\n+        *self & Self::all_may_perms()\n+    }\n+\n+    pub const fn all_may_perms() -> Self {\n+        Self::from_bits(Self::MAY_READ.bits | Self::MAY_WRITE.bits | Self::MAY_EXEC.bits).unwrap()\n+    }\n+\n+    const fn all_perms() -> Self {\n+        Self::from_bits(Self::READ.bits | Self::WRITE.bits | Self::EXEC.bits).unwrap()\n     }",
+          "body": "Instead of defining two functions for `all_perms` and `all_may_perms`, just including these two values in `VmPerms`.\r\n\r\n```rust\r\npub struct VmPerms: u32 {\r\n        /// Readable.\r\n        const READ    = 1 << 0;\r\n        /// Writable.\r\n        const WRITE   = 1 << 1;\r\n        /// Executable.\r\n        const EXEC   = 1 << 2;\r\n        /// May be protected to readable.\r\n        const MAY_READ = 1 << 3;\r\n        /// May be protected to writable.\r\n        const MAY_WRITE = 1 << 4;\r\n        /// May be protected to executable.\r\n        const MAY_EXEC = 1 << 5;\r\n        \r\n        const ALL_PERMS = Self::READ.bits | Self::WRITE.bits | Self::EXEC.bits;\r\n        const ALL_MAY_PERMS =  Self::MAY_READ.bits | Self::MAY_WRITE.bits | Self::MAY_EXEC.bits;\r\n    }\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/perms.rs",
+          "line": 34,
+          "diff_hunk": "@@ -4,15 +4,51 @@ use aster_rights::Rights;\n use bitflags::bitflags;\n use ostd::mm::PageFlags;\n \n+use crate::prelude::*;\n+\n bitflags! {\n     /// The memory access permissions of memory mappings.\n+    // NOTE: `check_perms` hardcodes `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n     pub struct VmPerms: u32 {\n         /// Readable.\n         const READ    = 1 << 0;\n         /// Writable.\n         const WRITE   = 1 << 1;\n         /// Executable.\n         const EXEC   = 1 << 2;\n+        /// May be protected to readable.\n+        const MAY_READ = 1 << 3;\n+        /// May be protected to writable.\n+        const MAY_WRITE = 1 << 4;\n+        /// May be protected to executable.\n+        const MAY_EXEC = 1 << 5;\n+    }\n+}\n+\n+impl VmPerms {\n+    /// Check whether all requested permissions (`READ`, `WRITE`, `EXEC`) are\n+    /// allowed by their corresponding `MAY_*` capabilities.\n+    pub fn check_perms(&self) -> Result<()> {\n+        let requested = (*self & Self::all_perms()).bits;\n+        // NOTE: `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n+        let allowed = self.bits >> 3;",
+          "body": "This magic bit operation can be avoided? We can simplify it as below to make it more clear\r\n\r\n```rust\r\nlet requested = *self & Self::ALL_PERMS;\r\nlet allowed = *self & Self::MAY_PERMS;\r\n\r\nif !allowed.contains(requested) {\r\n    return_errno_with_message!(Errno::EACCES, \"permission denied\");\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 468,
+          "diff_hunk": "@@ -465,9 +465,12 @@ impl Vmar_ {\n         }\n \n         for (vm_mapping_addr, vm_mapping_perms) in protect_mappings {\n-            if perms == vm_mapping_perms {\n+            if perms == vm_mapping_perms - VmPerms::all_may_perms() {",
+          "body": "Using `&` is clearer than `-` here?\r\n\r\n```suggestion\r\n            if perms == vm_mapping_perms & VmPerms::all_perms() {\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 640,
+          "diff_hunk": "@@ -629,11 +636,16 @@ impl VmMapping {\n \n     /// Change the perms of the mapping.\n     pub(super) fn protect(self, vm_space: &VmSpace, perms: VmPerms) -> Self {\n+        let mut new_flags = PageFlags::from(perms);\n+        if self.is_cow_mapping() && (perms - self.perms).contains(VmPerms::WRITE) {",
+          "body": "Can we write it in the following form to make it more clear?\r\n```suggestion\r\n        if self.is_cow_mapping() && !self.perms.contains(VmPerms::WRITE) {\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 867,
+          "diff_hunk": "@@ -849,6 +852,19 @@ impl<'a, R1, R2> VmarMapOptions<'a, R1, R2> {\n         }\n     }\n \n+    /// Sets the `VmPerms::MAY*` memory access permissions of the mapping.\n+    ///\n+    /// The default value is `MAY_READ | MAY_WRITE | MAY_EXEC`.\n+    ///\n+    /// The provided `may_perms` must be a subset of all the may-permissions,\n+    /// and must include the may-permissions corresponding to already requested\n+    /// normal permissions (`READ | WRITE | EXEC`).\n+    pub fn may_perms(mut self, may_perms: VmPerms) -> Self {\n+        debug_assert!(VmPerms::all_may_perms().contains(may_perms));\n+        self.perms = (self.perms - VmPerms::all_may_perms()) | may_perms;\n+        self\n+    }",
+          "body": "I think we should keep `may_perms` and `perms` as two separate fields on `VmMapOptions`. The setter methods for `VmMapOptions` should only assign values and not perform validation. Validation of permission bits should happen once, when `VmMapOptions::build()` is called.\r\n\r\nWe should allow callers to configure `may_perms` freely, and perform all consistency and validity checks in `build()`.\r\n\r\n```rust\r\nstruct VmarMapOption {\r\n    perms: VmPerms,\r\n    may_perms: VmPerms,\r\n    ....\r\n}\r\n\r\nimpl VmMapOptions {\r\n    fn build(self) -> Result<VmMapping> {\r\n        if !VmPerms::all_may_perms().contains(self.may_perms) || !VmPerms::all_perms().contains(self.perms){\r\n             return_errno!(Errno::EACCES);\r\n        }\r\n\r\n        let vmperms = self.vmperms | self.may_perms;\r\n        vmperms.check_perms()?\r\n    }\r\n}\r\n```\r\n\r\n"
+        },
+        {
+          "path": "kernel/src/vm/perms.rs",
+          "line": 31,
+          "diff_hunk": "@@ -4,15 +4,51 @@ use aster_rights::Rights;\n use bitflags::bitflags;\n use ostd::mm::PageFlags;\n \n+use crate::prelude::*;\n+\n bitflags! {\n     /// The memory access permissions of memory mappings.\n+    // NOTE: `check_perms` hardcodes `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n     pub struct VmPerms: u32 {\n         /// Readable.\n         const READ    = 1 << 0;\n         /// Writable.\n         const WRITE   = 1 << 1;\n         /// Executable.\n         const EXEC   = 1 << 2;\n+        /// May be protected to readable.\n+        const MAY_READ = 1 << 3;\n+        /// May be protected to writable.\n+        const MAY_WRITE = 1 << 4;\n+        /// May be protected to executable.\n+        const MAY_EXEC = 1 << 5;\n+    }\n+}\n+\n+impl VmPerms {\n+    /// Check whether all requested permissions (`READ`, `WRITE`, `EXEC`) are\n+    /// allowed by their corresponding `MAY_*` capabilities.\n+    pub fn check_perms(&self) -> Result<()> {",
+          "body": "`Check whether` -> `Checks whether`\r\n\r\n`check_perms` -> `check`. We don't need to mention perms in the method name, since it belongs to `VmPerms`."
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 207,
+          "diff_hunk": "@@ -200,6 +200,13 @@ impl VmMapping {\n \n         Ok(())\n     }\n+\n+    /// Returns whether this mapping is a COW mapping.\n+    ///\n+    /// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/include/linux/mm.h#L1470-L1473>\n+    fn is_cow_mapping(&self) -> bool {",
+          "body": "```suggestion\r\n    fn is_cow(&self) -> bool {\r\n```\r\n\r\nWe don't need to mention mapping since it belongs to `VmMapping`."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-23T03:43:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/perms.rs",
+          "line": 34,
+          "diff_hunk": "@@ -4,15 +4,51 @@ use aster_rights::Rights;\n use bitflags::bitflags;\n use ostd::mm::PageFlags;\n \n+use crate::prelude::*;\n+\n bitflags! {\n     /// The memory access permissions of memory mappings.\n+    // NOTE: `check_perms` hardcodes `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n     pub struct VmPerms: u32 {\n         /// Readable.\n         const READ    = 1 << 0;\n         /// Writable.\n         const WRITE   = 1 << 1;\n         /// Executable.\n         const EXEC   = 1 << 2;\n+        /// May be protected to readable.\n+        const MAY_READ = 1 << 3;\n+        /// May be protected to writable.\n+        const MAY_WRITE = 1 << 4;\n+        /// May be protected to executable.\n+        const MAY_EXEC = 1 << 5;\n+    }\n+}\n+\n+impl VmPerms {\n+    /// Check whether all requested permissions (`READ`, `WRITE`, `EXEC`) are\n+    /// allowed by their corresponding `MAY_*` capabilities.\n+    pub fn check_perms(&self) -> Result<()> {\n+        let requested = (*self & Self::all_perms()).bits;\n+        // NOTE: `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n+        let allowed = self.bits >> 3;",
+          "body": "This `allowed.contains(requested)` check will always fail, since `allowed & requested` is always 0."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-23T03:50:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 640,
+          "diff_hunk": "@@ -629,11 +636,16 @@ impl VmMapping {\n \n     /// Change the perms of the mapping.\n     pub(super) fn protect(self, vm_space: &VmSpace, perms: VmPerms) -> Self {\n+        let mut new_flags = PageFlags::from(perms);\n+        if self.is_cow_mapping() && (perms - self.perms).contains(VmPerms::WRITE) {",
+          "body": "The semantics here is that if we want to protect a non-writable COW mapping as writable, we do not modify the writable bit in the PTE immediately, but instead delay this change until a write page fault occurs. Therefore, we could write `if self.is_cow_mapping() && (perms - self.perms).contains(VmPerms::WRITE)` here, or alternatively write `if self.is_cow_mapping() && !self.perms.contains(VmPerms::WRITE) && perms.contains(VmPerms::WRITE)`. Which do you think is clearer?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-23T04:24:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/perms.rs",
+          "line": 34,
+          "diff_hunk": "@@ -4,15 +4,51 @@ use aster_rights::Rights;\n use bitflags::bitflags;\n use ostd::mm::PageFlags;\n \n+use crate::prelude::*;\n+\n bitflags! {\n     /// The memory access permissions of memory mappings.\n+    // NOTE: `check_perms` hardcodes `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n     pub struct VmPerms: u32 {\n         /// Readable.\n         const READ    = 1 << 0;\n         /// Writable.\n         const WRITE   = 1 << 1;\n         /// Executable.\n         const EXEC   = 1 << 2;\n+        /// May be protected to readable.\n+        const MAY_READ = 1 << 3;\n+        /// May be protected to writable.\n+        const MAY_WRITE = 1 << 4;\n+        /// May be protected to executable.\n+        const MAY_EXEC = 1 << 5;\n+    }\n+}\n+\n+impl VmPerms {\n+    /// Check whether all requested permissions (`READ`, `WRITE`, `EXEC`) are\n+    /// allowed by their corresponding `MAY_*` capabilities.\n+    pub fn check_perms(&self) -> Result<()> {\n+        let requested = (*self & Self::all_perms()).bits;\n+        // NOTE: `MAY_READ >> 3 == READ`, and so for r/w/x bits.\n+        let allowed = self.bits >> 3;",
+          "body": "It's my mistake. Just ignore it."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-23T04:29:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 640,
+          "diff_hunk": "@@ -629,11 +636,16 @@ impl VmMapping {\n \n     /// Change the perms of the mapping.\n     pub(super) fn protect(self, vm_space: &VmSpace, perms: VmPerms) -> Self {\n+        let mut new_flags = PageFlags::from(perms);\n+        if self.is_cow_mapping() && (perms - self.perms).contains(VmPerms::WRITE) {",
+          "body": "> Therefore, we could write if self.is_cow_mapping() && (perms - self.perms).contains(VmPerms::WRITE) here, or alternatively write if self.is_cow_mapping() && !self.perms.contains(VmPerms::WRITE) && perms.contains(VmPerms::WRITE). Which do you think is clearer?\r\n\r\nYes, the latter is clearer to me. But `perms.contains(VmPerms::WRITE)` can be ommiteed, which results in the suggested form. If `perms` does not contain `VmPerms::WRITE`, `new_flags` will not contain `PageFlags::W`, so `new_flags.remove(PageFlags::W)` is just a no-op, which doesn't matter."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-23T04:43:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 640,
+          "diff_hunk": "@@ -629,11 +636,16 @@ impl VmMapping {\n \n     /// Change the perms of the mapping.\n     pub(super) fn protect(self, vm_space: &VmSpace, perms: VmPerms) -> Self {\n+        let mut new_flags = PageFlags::from(perms);\n+        if self.is_cow_mapping() && (perms - self.perms).contains(VmPerms::WRITE) {",
+          "body": "Thanks for your explanation! I now realized your suggestion."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-23T07:23:26Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-23T08:15:36Z",
+      "body": "LGTM! Thanks for the contribution.",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-24T03:12:55Z",
+      "body": "LGTM! Thanks for the contribution.",
+      "comments": []
+    }
+  ]
+}

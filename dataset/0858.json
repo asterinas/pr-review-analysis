@@ -1,0 +1,153 @@
+{
+  "number": 858,
+  "title": "Add full epoll_pwait",
+  "url": "https://github.com/asterinas/asterinas/pull/858",
+  "author": "StanPlatinum",
+  "state": "MERGED",
+  "created_at": "2024-05-17T10:23:03Z",
+  "merged_at": "2024-06-08T09:23:06Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-03T11:17:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 159,
+          "diff_hunk": "@@ -132,17 +140,60 @@ pub fn sys_epoll_wait(\n     Ok(SyscallReturn::Return(epoll_events.len() as _))\n }\n \n+fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {\n+    let current = current!();\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let root_vmar = current.root_vmar();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+    let old_sig_mask_value = sig_mask.as_u64();\n+\n+    if set_ptr != 0 {\n+        let new_set = root_vmar.read_val::<u64>(set_ptr)?;\n+        sig_mask.set(new_set);\n+    }\n+\n+    Ok(old_sig_mask_value)\n+}",
+          "body": "The statement `root_vmar.read_val::<u64>(set_ptr)` will return errors, so it should be executed before other statements that won't return errors. If some error occurs, there's no need to executing some statements. So I suggest refactoring the code as follows:\r\n```rust\r\nlet new_set: Option<u64> = if set_ptr != 0 {\r\n    read_val_from_user(set_ptr)?\r\n} else {\r\n    None\r\n};\r\n\r\nlet current_thread = current_thread!();\r\nlet posix_thread = current_thread.as_posix_thread().unwrap();\r\nlet mut sig_mask = posix_thread.sig_mask().lock();\r\n\r\nlet old_sig_mask_value = sig_mask.as_u64();\r\n\r\nif let Some(new_set) = new_set {\r\n    sig_mask.set(new_set);\r\n}\r\n\r\nOk(old_sig_mask_value)\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 112,
+          "diff_hunk": "@@ -106,21 +104,31 @@ pub fn sys_epoll_wait(\n     } else {\n         None\n     };\n-    debug!(\n-        \"epfd = {}, events_addr = 0x{:x}, max_events = {}, timeout = {:?}\",\n-        epfd, events_addr, max_events, timeout\n-    );\n \n     let current = current!();\n-    let file = {\n-        let file_table = current.file_table().lock();\n-        file_table.get_file(epfd)?.clone()\n-    };\n-    let epoll_file = file\n+    let file_table = current.file_table().lock();\n+    let epoll_file = file_table\n+        .get_file(epfd)?\n         .downcast_ref::<EpollFile>()\n         .ok_or(Error::with_message(Errno::EINVAL, \"not epoll file\"))?;\n     let epoll_events = epoll_file.wait(max_events, timeout.as_ref())?;",
+          "body": "Is it better to avoid locking file table when waiting? Like\r\n\r\n```rust\r\nlet epoll_file = {\r\n    let file_table = current.file_table().lock();\r\n    file_table\r\n        .get_file(epfd)?\r\n        .downcast_ref::<EpollFile>()\r\n        .ok_or(Error::with_message(Errno::EINVAL, \"not epoll file\"))?\r\n}\r\nlet epoll_events = epoll_file.wait(max_events, timeout.as_ref())?;\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 159,
+          "diff_hunk": "@@ -132,17 +140,60 @@ pub fn sys_epoll_wait(\n     Ok(SyscallReturn::Return(epoll_events.len() as _))\n }\n \n+fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {\n+    let current = current!();\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let root_vmar = current.root_vmar();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+    let old_sig_mask_value = sig_mask.as_u64();\n+\n+    if set_ptr != 0 {\n+        let new_set = root_vmar.read_val::<u64>(set_ptr)?;\n+        sig_mask.set(new_set);\n+    }\n+\n+    Ok(old_sig_mask_value)\n+}\n+\n+fn restore_signal_mask(sig_mask_val: u64) -> Result<()> {",
+          "body": "`restore_signal_mask` does not return errors, so return `Result` is useless. Just return nothing."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 184,
+          "diff_hunk": "@@ -132,17 +140,60 @@ pub fn sys_epoll_wait(\n     Ok(SyscallReturn::Return(epoll_events.len() as _))\n }\n \n+fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {\n+    let current = current!();\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let root_vmar = current.root_vmar();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+    let old_sig_mask_value = sig_mask.as_u64();\n+\n+    if set_ptr != 0 {\n+        let new_set = root_vmar.read_val::<u64>(set_ptr)?;\n+        sig_mask.set(new_set);\n+    }\n+\n+    Ok(old_sig_mask_value)\n+}\n+\n+fn restore_signal_mask(sig_mask_val: u64) -> Result<()> {\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+\n+    sig_mask.set(sig_mask_val);\n+\n+    Ok(())\n+}\n+\n pub fn sys_epoll_pwait(\n     epfd: FileDesc,\n     events_addr: Vaddr,\n     max_events: i32,\n     timeout: i32,\n-    sigmask: Vaddr, //TODO: handle sigmask\n+    sigmask: Vaddr,\n ) -> Result<SyscallReturn> {\n-    if sigmask != 0 {\n-        warn!(\"epoll_pwait cannot handle signal mask, yet\");\n+    debug!(\n+        \"epfd = {}, events_addr = 0x{:x}, max_events = {}, timeout = {:?}, sigmask = 0x{:x}\",\n+        epfd, events_addr, max_events, timeout, sigmask\n+    );\n+\n+    let old_sig_mask_value = set_signal_mask(sigmask)?;\n+\n+    // Call do_epoll_wait to carry out the waiting process for events\n+    let ready_events = do_epoll_wait(epfd, max_events, timeout)?;",
+          "body": "If `do_epoll_wait` returns errors, I think `restore_signal_mask` should also be called. So we may not return early here."
+        },
+        {
+          "path": "regression/apps/scripts/test_epoll_pwait.sh",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,31 @@\n+#!/bin/sh",
+          "body": "This script won't be executed in regression test, right?\r\n\r\nAdd the `./test_epoll_pwait.sh` to `run_regression_test.sh`"
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 176,
+          "diff_hunk": "@@ -132,17 +140,60 @@ pub fn sys_epoll_wait(\n     Ok(SyscallReturn::Return(epoll_events.len() as _))\n }\n \n+fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {\n+    let current = current!();\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let root_vmar = current.root_vmar();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+    let old_sig_mask_value = sig_mask.as_u64();\n+\n+    if set_ptr != 0 {\n+        let new_set = root_vmar.read_val::<u64>(set_ptr)?;\n+        sig_mask.set(new_set);\n+    }\n+\n+    Ok(old_sig_mask_value)\n+}\n+\n+fn restore_signal_mask(sig_mask_val: u64) -> Result<()> {\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+\n+    sig_mask.set(sig_mask_val);\n+\n+    Ok(())\n+}\n+\n pub fn sys_epoll_pwait(\n     epfd: FileDesc,\n     events_addr: Vaddr,\n     max_events: i32,\n     timeout: i32,\n-    sigmask: Vaddr, //TODO: handle sigmask\n+    sigmask: Vaddr,\n ) -> Result<SyscallReturn> {",
+          "body": "`sys_epoll_pwait` does accept [the sixth parameter](https://www.chromium.org/chromium-os/developer-library/reference/linux-constants/syscalls/#x86_64_281).\r\n\r\n```C\r\nsize_t sigsetsize\r\n```\r\n\r\nAlthough this paramter is always the same, I think the value of this parameter should also be checked."
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-04T06:24:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 112,
+          "diff_hunk": "@@ -106,21 +104,31 @@ pub fn sys_epoll_wait(\n     } else {\n         None\n     };\n-    debug!(\n-        \"epfd = {}, events_addr = 0x{:x}, max_events = {}, timeout = {:?}\",\n-        epfd, events_addr, max_events, timeout\n-    );\n \n     let current = current!();\n-    let file = {\n-        let file_table = current.file_table().lock();\n-        file_table.get_file(epfd)?.clone()\n-    };\n-    let epoll_file = file\n+    let file_table = current.file_table().lock();\n+    let epoll_file = file_table\n+        .get_file(epfd)?\n         .downcast_ref::<EpollFile>()\n         .ok_or(Error::with_message(Errno::EINVAL, \"not epoll file\"))?;\n     let epoll_events = epoll_file.wait(max_events, timeout.as_ref())?;",
+          "body": "Thanks! \r\n\r\nBut when I revised the code as follows.\r\n```rust\r\n    let epoll_file = {\r\n        let file_table = current.file_table().lock();\r\n        file_table\r\n            .get_file(epfd)?\r\n            .downcast_ref::<EpollFile>()\r\n            .ok_or(Error::with_message(Errno::EINVAL, \"not epoll file\"))?\r\n            .clone()\r\n    };\r\n```\r\n\r\nIt says `file_table` dropped here while still borrowed.\r\nSo I still keep the original code as it is.\r\nAny comments?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-04T06:30:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 159,
+          "diff_hunk": "@@ -132,17 +140,60 @@ pub fn sys_epoll_wait(\n     Ok(SyscallReturn::Return(epoll_events.len() as _))\n }\n \n+fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {\n+    let current = current!();\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let root_vmar = current.root_vmar();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+    let old_sig_mask_value = sig_mask.as_u64();\n+\n+    if set_ptr != 0 {\n+        let new_set = root_vmar.read_val::<u64>(set_ptr)?;\n+        sig_mask.set(new_set);\n+    }\n+\n+    Ok(old_sig_mask_value)\n+}\n+\n+fn restore_signal_mask(sig_mask_val: u64) -> Result<()> {",
+          "body": "Revised."
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-04T06:32:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 159,
+          "diff_hunk": "@@ -132,17 +140,60 @@ pub fn sys_epoll_wait(\n     Ok(SyscallReturn::Return(epoll_events.len() as _))\n }\n \n+fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {\n+    let current = current!();\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let root_vmar = current.root_vmar();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+    let old_sig_mask_value = sig_mask.as_u64();\n+\n+    if set_ptr != 0 {\n+        let new_set = root_vmar.read_val::<u64>(set_ptr)?;\n+        sig_mask.set(new_set);\n+    }\n+\n+    Ok(old_sig_mask_value)\n+}",
+          "body": "Thanks for the valuable advice! \r\n\r\nAnd then there is no need to call `let root_vmar = current.root_vmar();`, which is better for performance.\r\n\r\nThe code has been revised as follows.\r\n```rust\r\n    let new_set: Option<u64> = if set_ptr != 0 {\r\n        Some(read_val_from_user::<u64>(set_ptr)?)\r\n    } else {\r\n        None\r\n    };\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-04T09:48:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 184,
+          "diff_hunk": "@@ -132,17 +140,60 @@ pub fn sys_epoll_wait(\n     Ok(SyscallReturn::Return(epoll_events.len() as _))\n }\n \n+fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {\n+    let current = current!();\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let root_vmar = current.root_vmar();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+    let old_sig_mask_value = sig_mask.as_u64();\n+\n+    if set_ptr != 0 {\n+        let new_set = root_vmar.read_val::<u64>(set_ptr)?;\n+        sig_mask.set(new_set);\n+    }\n+\n+    Ok(old_sig_mask_value)\n+}\n+\n+fn restore_signal_mask(sig_mask_val: u64) -> Result<()> {\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+\n+    sig_mask.set(sig_mask_val);\n+\n+    Ok(())\n+}\n+\n pub fn sys_epoll_pwait(\n     epfd: FileDesc,\n     events_addr: Vaddr,\n     max_events: i32,\n     timeout: i32,\n-    sigmask: Vaddr, //TODO: handle sigmask\n+    sigmask: Vaddr,\n ) -> Result<SyscallReturn> {\n-    if sigmask != 0 {\n-        warn!(\"epoll_pwait cannot handle signal mask, yet\");\n+    debug!(\n+        \"epfd = {}, events_addr = 0x{:x}, max_events = {}, timeout = {:?}, sigmask = 0x{:x}\",\n+        epfd, events_addr, max_events, timeout, sigmask\n+    );\n+\n+    let old_sig_mask_value = set_signal_mask(sigmask)?;\n+\n+    // Call do_epoll_wait to carry out the waiting process for events\n+    let ready_events = do_epoll_wait(epfd, max_events, timeout)?;",
+          "body": "Thanks!\r\n\r\nI modified it as follows.\r\n```rust\r\n    let ready_events = match do_epoll_wait(epfd, max_events, timeout) {\r\n        Ok(events) => {\r\n            restore_signal_mask(old_sig_mask_value);\r\n            events\r\n        }\r\n        Err(e) => {\r\n            // Restore the signal mask even if an error occurs\r\n            restore_signal_mask(old_sig_mask_value);\r\n            return Err(e);\r\n        }\r\n    };\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-04T11:16:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "regression/apps/scripts/test_epoll_pwait.sh",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,31 @@\n+#!/bin/sh",
+          "body": "Added."
+        }
+      ]
+    },
+    {
+      "reviewer": "StanPlatinum",
+      "state": "COMMENTED",
+      "submitted_at": "2024-06-04T11:25:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/epoll.rs",
+          "line": 176,
+          "diff_hunk": "@@ -132,17 +140,60 @@ pub fn sys_epoll_wait(\n     Ok(SyscallReturn::Return(epoll_events.len() as _))\n }\n \n+fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {\n+    let current = current!();\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let root_vmar = current.root_vmar();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+    let old_sig_mask_value = sig_mask.as_u64();\n+\n+    if set_ptr != 0 {\n+        let new_set = root_vmar.read_val::<u64>(set_ptr)?;\n+        sig_mask.set(new_set);\n+    }\n+\n+    Ok(old_sig_mask_value)\n+}\n+\n+fn restore_signal_mask(sig_mask_val: u64) -> Result<()> {\n+    let current_thread = current_thread!();\n+    let posix_thread = current_thread.as_posix_thread().unwrap();\n+    let mut sig_mask = posix_thread.sig_mask().lock();\n+\n+    sig_mask.set(sig_mask_val);\n+\n+    Ok(())\n+}\n+\n pub fn sys_epoll_pwait(\n     epfd: FileDesc,\n     events_addr: Vaddr,\n     max_events: i32,\n     timeout: i32,\n-    sigmask: Vaddr, //TODO: handle sigmask\n+    sigmask: Vaddr,\n ) -> Result<SyscallReturn> {",
+          "body": "Yes, right. Thanks for the reminder!\r\n\r\nI've noticed that in https://man7.org/linux/man-pages/man2/epoll_pwait.2.html, it says:\r\n```\r\n   C library/kernel differences\r\n       The raw epoll_pwait() and epoll_pwait2() system calls have a\r\n       sixth argument, size_t sigsetsize, which specifies the size in\r\n       bytes of the sigmask argument.  The glibc epoll_pwait() wrapper\r\n       function specifies this argument as a fixed value (equal to\r\n       sizeof(sigset_t)).\r\n```\r\n\r\nWhile I wonder why I can run my test script successfully with the 5-arguments-implementation ...\r\nThe test script is using `libc`, though."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-07T07:29:33Z",
+      "body": "LGTM！Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-08T09:23:01Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

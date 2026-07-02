@@ -1,0 +1,200 @@
+{
+  "number": 599,
+  "title": "Add support for setpriority and getpriority",
+  "url": "https://github.com/asterinas/asterinas/pull/599",
+  "author": "liqinggd",
+  "state": "MERGED",
+  "created_at": "2024-01-23T09:32:02Z",
+  "merged_at": "2024-03-04T01:47:44Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-01-31T02:56:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/syscall/set_get_priority.rs",
+          "line": 120,
+          "diff_hunk": "@@ -0,0 +1,124 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::{SyscallReturn, SYS_GET_PRIORITY, SYS_SET_PRIORITY};\n+use crate::{\n+    log_syscall_entry,\n+    prelude::*,\n+    process::{credentials, process_table, Pgid, Pid, Process, Uid},\n+    sched::nice::{Nice, RlimitNice},\n+};\n+\n+pub fn sys_set_priority(which: i32, who: u32, prio: i32) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_SET_PRIORITY);\n+    let prio_target = PriorityTarget::new(which, who)?;\n+    let nice = Nice::from(prio);\n+    debug!(\n+        \"set_priority prio_target: {:?}, nice: {:?}\",\n+        prio_target, nice\n+    );\n+\n+    let processes = get_processes(prio_target)?;\n+    for process in processes.iter() {\n+        *process.nice().lock() = nice;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+pub fn sys_get_priority(which: i32, who: u32) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_GET_PRIORITY);\n+    let prio_target = PriorityTarget::new(which, who)?;\n+    debug!(\"get_priority prio_target: {:?}\", prio_target);\n+\n+    let processes = get_processes(prio_target)?;\n+    let highest_prio = {\n+        let mut nice = Nice::lowest_priority();\n+        for process in processes.iter() {\n+            let proc_nice = process.nice().lock();\n+            // Returns the highest priority enjoyed by the processes\n+            if *proc_nice < nice {\n+                nice = *proc_nice;\n+            }\n+        }\n+\n+        // The system call returns nice values translated to the range 40 to 1,\n+        // since a negative return value would be interpreted as an error.\n+        RlimitNice::from(nice)\n+    };\n+\n+    Ok(SyscallReturn::Return(highest_prio.to_raw() as _))\n+}\n+\n+fn get_processes(prio_target: PriorityTarget) -> Result<Vec<Arc<Process>>> {\n+    Ok(match prio_target {\n+        PriorityTarget::Process(pid) => {\n+            let process = process_table::get_process(&pid).ok_or(Error::new(Errno::ESRCH))?;\n+            vec![process]\n+        }\n+        PriorityTarget::ProcessGroup(pgid) => {\n+            let process_group =\n+                process_table::get_process_group(&pgid).ok_or(Error::new(Errno::ESRCH))?;\n+            let processes = process_group.get_all_processes();\n+            if processes.is_empty() {\n+                return_errno!(Errno::ESRCH);\n+            }\n+            processes\n+        }\n+        PriorityTarget::User(uid) => {\n+            let processes = process_table::get_user_processes(&uid);\n+            if processes.is_empty() {\n+                return_errno!(Errno::ESRCH);\n+            }\n+            processes\n+        }\n+    })\n+}\n+\n+#[derive(Debug)]\n+enum PriorityTarget {\n+    Process(Pid),\n+    ProcessGroup(Pgid),\n+    User(Uid),\n+}\n+\n+impl PriorityTarget {\n+    fn new(which: i32, who: u32) -> Result<Self> {\n+        let which = c_prio_which::try_from(which)\n+            .map_err(|_| Error::with_message(Errno::EINVAL, \"invalid which value\"))?;\n+        Ok(match which {\n+            c_prio_which::PRIO_PROCESS => {\n+                let pid = if who == 0 {\n+                    current!().pid()\n+                } else {\n+                    who as Pid\n+                };\n+                Self::Process(pid)\n+            }\n+            c_prio_which::PRIO_PGRP => {\n+                let pgid = if who == 0 {\n+                    current!().pgid()\n+                } else {\n+                    who as Pgid\n+                };\n+                Self::ProcessGroup(pgid)\n+            }\n+            c_prio_which::PRIO_USER => {\n+                let uid = if who == 0 {\n+                    credentials().ruid()\n+                } else {\n+                    Uid::new(who)\n+                };\n+                Self::User(uid)\n+            }\n+        })\n+    }\n+}\n+\n+#[allow(non_camel_case_types)]\n+#[derive(Clone, Debug, TryFromInt)]\n+#[repr(i32)]\n+enum c_prio_which {",
+          "body": "Sometimes we choose lower-case names to be compatible with the C definition. But there is not a C type called `c_prio_which`. So in this specific case, using the lower-case name is not wise. I suggest calling it `Which`. It is ok to give a short name as it is an internal type only used in this module. So the short name won't cause any ambiguity."
+        },
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 21,
+          "diff_hunk": "@@ -0,0 +1,101 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct Nice {\n+    raw: i32,\n+}\n+\n+impl Nice {\n+    const MIN: i32 = -20;\n+\n+    const MAX: i32 = 19;\n+\n+    /// Returns the highest priority.\n+    pub fn highest_priority() -> Self {",
+          "body": "I think having the `highest_priority` and `lowest_priority` methods are redundant with the `MAX` and `MIN`. From the user side, typing `Nice::MAX` is faster than `Nice::highest_priority()`. The same argument can be made to `RlimitNice`.\r\n\r\n```rust\r\nimpl Nice {\r\n    /// The maximum nice, whose value is 19.\r\n    pub const MAX: Self = Nice { raw: 19 };\r\n}\r\n```"
+        },
+        {
+          "path": "services/libs/aster-std/src/process/process/process_group.rs",
+          "line": 74,
+          "diff_hunk": "@@ -69,6 +69,11 @@ impl ProcessGroup {\n         self.pgid\n     }\n \n+    /// Returns all processes in the group.\n+    pub fn get_all_processes(&self) -> Vec<Arc<Process>> {\n+        self.inner.lock().processes.values().cloned().collect()",
+          "body": "When the operation on each process is light-weight enough (like setting a nice value), dumping all processes into a `Vec` seems too costly. I think a more desirable approach is adding an `iter` method.\r\n\r\n```rust\r\npub struct Iter<'a> {\r\n    inner: MutexGuard<'a, ProcessGroupInner>\r\n}\r\n\r\n/// Returns an iterator for the processes within the group.\r\npub fn iter(&self) -> Iter<'a> {\r\n    ...\r\n}\r\n```\r\n\r\n\r\nThis way the user can enjoy the flexibility of choosing between two approaches:\r\n1. Holding the internal lock while iterating the member processes. No copying or creating `Vec`.\r\n2. Calling the `collect` method on the iterator to return a `Vec`.\r\n\r\nI recommend adding the `iter` method to process table, process group, and process."
+        },
+        {
+          "path": "services/libs/aster-std/src/process/process/mod.rs",
+          "line": 77,
+          "diff_hunk": "@@ -71,6 +72,9 @@ pub struct Process {\n     umask: Arc<RwLock<FileCreationMask>>,\n     /// resource limits\n     resource_limits: Mutex<ResourceLimits>,\n+    /// Scheduling priority\n+    /// According to POSIX, the nice value is a per-process setting.\n+    nice: Mutex<Nice>,",
+          "body": "Using `Mutex` looks to too heavy-weight. I can't think of any use cases where the nice value must be accessed within a critical section. How about wrapping an `AtomicU8` inside `Nice`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-01T02:49:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/syscall/set_get_priority.rs",
+          "line": 120,
+          "diff_hunk": "@@ -0,0 +1,124 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::{SyscallReturn, SYS_GET_PRIORITY, SYS_SET_PRIORITY};\n+use crate::{\n+    log_syscall_entry,\n+    prelude::*,\n+    process::{credentials, process_table, Pgid, Pid, Process, Uid},\n+    sched::nice::{Nice, RlimitNice},\n+};\n+\n+pub fn sys_set_priority(which: i32, who: u32, prio: i32) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_SET_PRIORITY);\n+    let prio_target = PriorityTarget::new(which, who)?;\n+    let nice = Nice::from(prio);\n+    debug!(\n+        \"set_priority prio_target: {:?}, nice: {:?}\",\n+        prio_target, nice\n+    );\n+\n+    let processes = get_processes(prio_target)?;\n+    for process in processes.iter() {\n+        *process.nice().lock() = nice;\n+    }\n+\n+    Ok(SyscallReturn::Return(0))\n+}\n+\n+pub fn sys_get_priority(which: i32, who: u32) -> Result<SyscallReturn> {\n+    log_syscall_entry!(SYS_GET_PRIORITY);\n+    let prio_target = PriorityTarget::new(which, who)?;\n+    debug!(\"get_priority prio_target: {:?}\", prio_target);\n+\n+    let processes = get_processes(prio_target)?;\n+    let highest_prio = {\n+        let mut nice = Nice::lowest_priority();\n+        for process in processes.iter() {\n+            let proc_nice = process.nice().lock();\n+            // Returns the highest priority enjoyed by the processes\n+            if *proc_nice < nice {\n+                nice = *proc_nice;\n+            }\n+        }\n+\n+        // The system call returns nice values translated to the range 40 to 1,\n+        // since a negative return value would be interpreted as an error.\n+        RlimitNice::from(nice)\n+    };\n+\n+    Ok(SyscallReturn::Return(highest_prio.to_raw() as _))\n+}\n+\n+fn get_processes(prio_target: PriorityTarget) -> Result<Vec<Arc<Process>>> {\n+    Ok(match prio_target {\n+        PriorityTarget::Process(pid) => {\n+            let process = process_table::get_process(&pid).ok_or(Error::new(Errno::ESRCH))?;\n+            vec![process]\n+        }\n+        PriorityTarget::ProcessGroup(pgid) => {\n+            let process_group =\n+                process_table::get_process_group(&pgid).ok_or(Error::new(Errno::ESRCH))?;\n+            let processes = process_group.get_all_processes();\n+            if processes.is_empty() {\n+                return_errno!(Errno::ESRCH);\n+            }\n+            processes\n+        }\n+        PriorityTarget::User(uid) => {\n+            let processes = process_table::get_user_processes(&uid);\n+            if processes.is_empty() {\n+                return_errno!(Errno::ESRCH);\n+            }\n+            processes\n+        }\n+    })\n+}\n+\n+#[derive(Debug)]\n+enum PriorityTarget {\n+    Process(Pid),\n+    ProcessGroup(Pgid),\n+    User(Uid),\n+}\n+\n+impl PriorityTarget {\n+    fn new(which: i32, who: u32) -> Result<Self> {\n+        let which = c_prio_which::try_from(which)\n+            .map_err(|_| Error::with_message(Errno::EINVAL, \"invalid which value\"))?;\n+        Ok(match which {\n+            c_prio_which::PRIO_PROCESS => {\n+                let pid = if who == 0 {\n+                    current!().pid()\n+                } else {\n+                    who as Pid\n+                };\n+                Self::Process(pid)\n+            }\n+            c_prio_which::PRIO_PGRP => {\n+                let pgid = if who == 0 {\n+                    current!().pgid()\n+                } else {\n+                    who as Pgid\n+                };\n+                Self::ProcessGroup(pgid)\n+            }\n+            c_prio_which::PRIO_USER => {\n+                let uid = if who == 0 {\n+                    credentials().ruid()\n+                } else {\n+                    Uid::new(who)\n+                };\n+                Self::User(uid)\n+            }\n+        })\n+    }\n+}\n+\n+#[allow(non_camel_case_types)]\n+#[derive(Clone, Debug, TryFromInt)]\n+#[repr(i32)]\n+enum c_prio_which {",
+          "body": "OK"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-01T02:55:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/process/process/process_group.rs",
+          "line": 74,
+          "diff_hunk": "@@ -69,6 +69,11 @@ impl ProcessGroup {\n         self.pgid\n     }\n \n+    /// Returns all processes in the group.\n+    pub fn get_all_processes(&self) -> Vec<Arc<Process>> {\n+        self.inner.lock().processes.values().cloned().collect()",
+          "body": "In the beginning, I just followed the method of `get_all_processes` in process_table, the `iter` method is  better.\r\n\r\nDone with adding the `iter()` method."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-01T02:56:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/process/process/mod.rs",
+          "line": 77,
+          "diff_hunk": "@@ -71,6 +72,9 @@ pub struct Process {\n     umask: Arc<RwLock<FileCreationMask>>,\n     /// resource limits\n     resource_limits: Mutex<ResourceLimits>,\n+    /// Scheduling priority\n+    /// According to POSIX, the nice value is a per-process setting.\n+    nice: Mutex<Nice>,",
+          "body": "Yes, using `Mutex` seems too heavy, I changed it to AtomicU8 inside `Nice`."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-01T02:57:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 21,
+          "diff_hunk": "@@ -0,0 +1,101 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct Nice {\n+    raw: i32,\n+}\n+\n+impl Nice {\n+    const MIN: i32 = -20;\n+\n+    const MAX: i32 = 19;\n+\n+    /// Returns the highest priority.\n+    pub fn highest_priority() -> Self {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-02T07:27:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/process/process/process_group.rs",
+          "line": 112,
+          "diff_hunk": "@@ -90,3 +98,21 @@ impl ProcessGroup {\n         self.inner.lock().session.upgrade()\n     }\n }\n+\n+/// An iterator over the processes of the process group.\n+pub struct ProcessGroupIter<'a> {\n+    inner: MutexGuard<'a, Inner>,\n+    idx: usize,\n+}\n+\n+impl<'a> Iterator for ProcessGroupIter<'a> {\n+    type Item = Arc<Process>;\n+\n+    fn next(&mut self) -> Option<Self::Item> {\n+        let process = self.inner.processes.values().nth(self.idx);",
+          "body": "Try to use the iterator of `BTreeMap` for efficiency"
+        },
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,141 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+use core::sync::atomic::{AtomicU8, Ordering};\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+pub struct Nice {\n+    // Use `u8` with the range [0, 39] to represent the real range [-20, 19]\n+    value: AtomicU8,\n+}\n+\n+impl Nice {\n+    /// The minimum nice, whose value is -20.\n+    pub fn min_value() -> Self {",
+          "body": "Mark the method `const`"
+        },
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,141 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+use core::sync::atomic::{AtomicU8, Ordering};\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+pub struct Nice {\n+    // Use `u8` with the range [0, 39] to represent the real range [-20, 19]\n+    value: AtomicU8,",
+          "body": "Use `i8`."
+        },
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,141 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+use core::sync::atomic::{AtomicU8, Ordering};\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+pub struct Nice {\n+    // Use `u8` with the range [0, 39] to represent the real range [-20, 19]\n+    value: AtomicU8,\n+}\n+\n+impl Nice {",
+          "body": "Use `Atomic<Nice>`"
+        },
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 119,
+          "diff_hunk": "@@ -0,0 +1,141 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+use core::sync::atomic::{AtomicU8, Ordering};\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+pub struct Nice {\n+    // Use `u8` with the range [0, 39] to represent the real range [-20, 19]\n+    value: AtomicU8,\n+}\n+\n+impl Nice {\n+    /// The minimum nice, whose value is -20.\n+    pub fn min_value() -> Self {\n+        Self {\n+            value: AtomicU8::new(0),\n+        }\n+    }\n+\n+    /// The maximum nice, whose value is 19.\n+    pub fn max_value() -> Self {\n+        Self {\n+            value: AtomicU8::new(39),\n+        }\n+    }\n+\n+    /// Returns the raw value with in range [-20, 19]\n+    pub fn as_i32(&self) -> i32 {\n+        (self.value.load(Ordering::Relaxed) as i32) - 20\n+    }\n+\n+    /// Updates the nice value with `new_value`.\n+    pub fn update(&self, new_value: &Nice) {\n+        let new_value = new_value.value.load(Ordering::Relaxed);\n+        self.value.store(new_value, Ordering::Relaxed);\n+    }\n+}\n+\n+impl Debug for Nice {\n+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {\n+        f.debug_struct(\"Nice\")\n+            .field(\"value\", &self.as_i32())\n+            .finish()\n+    }\n+}\n+\n+impl Default for Nice {\n+    fn default() -> Self {\n+        Self {\n+            // The default nice value is 0.\n+            value: AtomicU8::new(20),\n+        }\n+    }\n+}\n+\n+impl Clone for Nice {\n+    fn clone(&self) -> Self {\n+        let value = self.value.load(Ordering::Relaxed);\n+        Self {\n+            value: AtomicU8::new(value),\n+        }\n+    }\n+}\n+\n+impl PartialEq for Nice {\n+    fn eq(&self, other: &Self) -> bool {\n+        self.as_i32() == other.as_i32()\n+    }\n+}\n+\n+impl Eq for Nice {}\n+\n+impl PartialOrd for Nice {\n+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {\n+        Some(self.cmp(other))\n+    }\n+}\n+\n+impl Ord for Nice {\n+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {\n+        self.as_i32().cmp(&other.as_i32())\n+    }\n+}\n+\n+impl From<i32> for Nice {\n+    fn from(raw: i32) -> Self {\n+        if raw <= Self::min_value().as_i32() {\n+            Self::min_value()\n+        } else if raw >= Self::max_value().as_i32() {\n+            Self::max_value()\n+        } else {\n+            Self {\n+                value: AtomicU8::new((raw + 20) as u8),\n+            }\n+        }\n+    }\n+}\n+\n+impl From<RlimitNice> for Nice {\n+    fn from(rlimit_nice: RlimitNice) -> Self {\n+        let raw: i32 = 20 - rlimit_nice.to_raw() as i32;\n+        Self {\n+            value: AtomicU8::new((raw + 20) as u8),\n+        }\n+    }\n+}\n+\n+/// The process scheduling priority value used in rlimit.\n+///\n+/// It is a value in the range 40 to 1, with 40 being the highest priority\n+/// and 1 being the lowest priority. The greater values give a process a higher\n+/// scheduling priority.\n+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct RlimitNice {",
+          "body": "Call this `Priority` and explain its relationship with `Nice`."
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-18T08:19:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/process/process/process_group.rs",
+          "line": 112,
+          "diff_hunk": "@@ -90,3 +98,21 @@ impl ProcessGroup {\n         self.inner.lock().session.upgrade()\n     }\n }\n+\n+/// An iterator over the processes of the process group.\n+pub struct ProcessGroupIter<'a> {\n+    inner: MutexGuard<'a, Inner>,\n+    idx: usize,\n+}\n+\n+impl<'a> Iterator for ProcessGroupIter<'a> {\n+    type Item = Arc<Process>;\n+\n+    fn next(&mut self) -> Option<Self::Item> {\n+        let process = self.inner.processes.values().nth(self.idx);",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-18T08:19:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 14,
+          "diff_hunk": "@@ -0,0 +1,141 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+use core::sync::atomic::{AtomicU8, Ordering};\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+pub struct Nice {\n+    // Use `u8` with the range [0, 39] to represent the real range [-20, 19]\n+    value: AtomicU8,",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-18T08:19:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,141 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+use core::sync::atomic::{AtomicU8, Ordering};\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+pub struct Nice {\n+    // Use `u8` with the range [0, 39] to represent the real range [-20, 19]\n+    value: AtomicU8,\n+}\n+\n+impl Nice {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-02-18T08:19:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/libs/aster-std/src/sched/nice.rs",
+          "line": 119,
+          "diff_hunk": "@@ -0,0 +1,141 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use crate::prelude::*;\n+\n+use core::sync::atomic::{AtomicU8, Ordering};\n+\n+/// The process scheduling priority value.\n+///\n+/// It is a value in the range -20 to 19, with -20 being the highest priority\n+/// and 19 being the lowest priority. The smaller values give a process a higher\n+/// scheduling priority.\n+pub struct Nice {\n+    // Use `u8` with the range [0, 39] to represent the real range [-20, 19]\n+    value: AtomicU8,\n+}\n+\n+impl Nice {\n+    /// The minimum nice, whose value is -20.\n+    pub fn min_value() -> Self {\n+        Self {\n+            value: AtomicU8::new(0),\n+        }\n+    }\n+\n+    /// The maximum nice, whose value is 19.\n+    pub fn max_value() -> Self {\n+        Self {\n+            value: AtomicU8::new(39),\n+        }\n+    }\n+\n+    /// Returns the raw value with in range [-20, 19]\n+    pub fn as_i32(&self) -> i32 {\n+        (self.value.load(Ordering::Relaxed) as i32) - 20\n+    }\n+\n+    /// Updates the nice value with `new_value`.\n+    pub fn update(&self, new_value: &Nice) {\n+        let new_value = new_value.value.load(Ordering::Relaxed);\n+        self.value.store(new_value, Ordering::Relaxed);\n+    }\n+}\n+\n+impl Debug for Nice {\n+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {\n+        f.debug_struct(\"Nice\")\n+            .field(\"value\", &self.as_i32())\n+            .finish()\n+    }\n+}\n+\n+impl Default for Nice {\n+    fn default() -> Self {\n+        Self {\n+            // The default nice value is 0.\n+            value: AtomicU8::new(20),\n+        }\n+    }\n+}\n+\n+impl Clone for Nice {\n+    fn clone(&self) -> Self {\n+        let value = self.value.load(Ordering::Relaxed);\n+        Self {\n+            value: AtomicU8::new(value),\n+        }\n+    }\n+}\n+\n+impl PartialEq for Nice {\n+    fn eq(&self, other: &Self) -> bool {\n+        self.as_i32() == other.as_i32()\n+    }\n+}\n+\n+impl Eq for Nice {}\n+\n+impl PartialOrd for Nice {\n+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {\n+        Some(self.cmp(other))\n+    }\n+}\n+\n+impl Ord for Nice {\n+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {\n+        self.as_i32().cmp(&other.as_i32())\n+    }\n+}\n+\n+impl From<i32> for Nice {\n+    fn from(raw: i32) -> Self {\n+        if raw <= Self::min_value().as_i32() {\n+            Self::min_value()\n+        } else if raw >= Self::max_value().as_i32() {\n+            Self::max_value()\n+        } else {\n+            Self {\n+                value: AtomicU8::new((raw + 20) as u8),\n+            }\n+        }\n+    }\n+}\n+\n+impl From<RlimitNice> for Nice {\n+    fn from(rlimit_nice: RlimitNice) -> Self {\n+        let raw: i32 = 20 - rlimit_nice.to_raw() as i32;\n+        Self {\n+            value: AtomicU8::new((raw + 20) as u8),\n+        }\n+    }\n+}\n+\n+/// The process scheduling priority value used in rlimit.\n+///\n+/// It is a value in the range 40 to 1, with 40 being the highest priority\n+/// and 1 being the lowest priority. The greater values give a process a higher\n+/// scheduling priority.\n+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]\n+pub struct RlimitNice {",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-03-04T01:47:40Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

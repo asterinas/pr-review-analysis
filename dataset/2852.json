@@ -1,0 +1,212 @@
+{
+  "number": 2852,
+  "title": "Introduce `DmaStream::alloc` to reduce memory copy in TDX",
+  "url": "https://github.com/asterinas/asterinas/pull/2852",
+  "author": "taosue",
+  "state": "MERGED",
+  "created_at": "2026-01-06T07:35:27Z",
+  "merged_at": "2026-01-08T06:38:51Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-06T07:38:08Z",
+      "body": "## Pull request overview\n\nThis PR introduces `DmaStream::alloc` and `DmaStream::alloc_uninitialized` methods to optimize DMA operations in TDX environments by eliminating unnecessary memory copies through bounce buffers. The optimization adds a new `Inner::Kva` variant to `DmaStream` that directly allocates and maps memory for DMA access, avoiding the extra copy that was previously required when using the `Inner::Both` variant. Performance benchmarks show significant improvements: 156.9% for small file creation/deletion, 27.4% for file copy bandwidth, and 23.8% for sequential write bandwidth.\n\nKey changes:\n- Added `DmaStream::alloc` (zeroed) and `DmaStream::alloc_uninitialized` methods that create DMA streams with the new `Inner::Kva` variant\n- Extended `alloc_kva` utility function to support both zeroed and uninitialized memory allocation\n- Updated virtio drivers and block I/O components to use the new allocation methods instead of manually allocating segments and mapping them\n\n### Reviewed changes\n\nCopilot reviewed 7 out of 7 changed files in this pull request and generated 1 comment.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| ostd/src/mm/dma/dma_stream.rs | Introduces `alloc` and `alloc_uninitialized` methods, adds `Inner::Kva` variant, and implements all necessary trait methods for the new variant |\r\n| ostd/src/mm/dma/util.rs | Adds `zeroed` parameter to `alloc_kva` to support both zeroed and uninitialized memory allocation |\r\n| ostd/src/mm/dma/dma_coherent.rs | Updates `alloc_kva` call to pass `true` for the new `zeroed` parameter, maintaining existing behavior |\r\n| kernel/comps/virtio/src/device/input/device.rs | Simplifies event table allocation by using `DmaStream::alloc` instead of manual segment allocation and mapping |\r\n| kernel/comps/virtio/src/device/console/device.rs | Updates send and receive buffer allocation to use `DmaStream::alloc` |\r\n| kernel/comps/virtio/src/device/block/device.rs | Updates block request and response buffer allocation to use `DmaStream::alloc` |\r\n| kernel/comps/block/src/bio.rs | Updates BIO segment allocation to use `DmaStream::alloc_uninitialized` for both individual segments and the pool |\n</details>\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 110,
+          "diff_hunk": "@@ -85,10 +85,30 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory and zeroes all bytes for streaming\n+    /// DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_impl::<true>(nframes, is_cache_coherent)\n+    }\n+\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The memory content is uninitialized. The `is_cache_coherent` argument\n+    /// specifies whether the target device that the DMA mapping is prepared for\n+    /// can access the main memory in a CPU cache coherent way or not.\n+    pub fn alloc_uninitialized(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_impl::<false>(nframes, is_cache_coherent)\n+    }",
+          "body": "The newly introduced `alloc` and `alloc_uninitialized` methods lack test coverage. The test file `ostd/src/mm/dma/test.rs` contains comprehensive tests for `DmaCoherent::alloc` and `DmaStream::map`, but no tests for these new methods. Consider adding tests that verify:\n1. Basic allocation and size verification for both `alloc` and `alloc_uninitialized`\n2. Read/write operations through the new `Inner::Kva` variant\n3. Sync operations (sync_to_device/sync_from_device) for the new code path\n4. Split operation on DmaStream created via `alloc`\n\nThis is especially important because the new methods introduce the `Inner::Kva` variant which has a different code path through various trait implementations."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-07T03:51:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 192,
+          "diff_hunk": "@@ -149,6 +169,36 @@ impl<D: DmaDirection> DmaStream<D> {\n         self.sync_impl(byte_range, false)\n     }\n \n+    fn alloc_impl<const ZEROED: bool>(\n+        nframes: usize,\n+        is_cache_coherent: bool,\n+    ) -> Result<Self, Error> {\n+        let cvm = cvm_need_private_protection();\n+\n+        let (inner, paddr_range) = if is_cache_coherent && !cvm {\n+            let segment: USegment = FrameAllocOptions::new()\n+                .zeroed(ZEROED)\n+                .alloc_segment(nframes)?\n+                .into();\n+            let paddr_range = segment.paddr_range();\n+\n+            (Inner::Segment(segment), paddr_range)\n+        } else {\n+            let (kva, paddr) = alloc_kva(nframes, is_cache_coherent, ZEROED)?;\n+\n+            (Inner::Kva(kva, paddr), paddr..paddr + nframes * PAGE_SIZE)\n+        };\n+\n+        let map_daddr = unsafe { prepare_dma(&paddr_range) };",
+          "body": "Add safety comments to it?\n\n```\n// SAFETY: The physical address range is untyped DMA memory before `drop`.\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-07T06:30:06Z",
+      "body": "Great job! I especially appreciate the performance numbers.",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 100,
+          "diff_hunk": "@@ -85,10 +85,30 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory and zeroes all bytes for streaming\n+    /// DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_impl::<true>(nframes, is_cache_coherent)",
+          "body": "I don't think taking the `zeroed` argument as a type parameter can be justified. Make it a normal value argument."
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 111,
+          "diff_hunk": "@@ -85,10 +85,30 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory and zeroes all bytes for streaming\n+    /// DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {",
+          "body": "Add a section in the Rust doc to compare `alloc` with segment allocation plus `map`.\r\n\r\nAdd unit tests for the two new APIs."
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 108,
+          "diff_hunk": "@@ -85,10 +85,30 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory and zeroes all bytes for streaming\n+    /// DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_impl::<true>(nframes, is_cache_coherent)\n+    }\n+\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The memory content is uninitialized. The `is_cache_coherent` argument\n+    /// specifies whether the target device that the DMA mapping is prepared for\n+    /// can access the main memory in a CPU cache coherent way or not.\n+    pub fn alloc_uninitialized(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {",
+          "body": "Simplify the name to `alloc_uninit`. Rust std include many methods with the `_uninit` suffix."
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 94,
+          "diff_hunk": "@@ -85,10 +85,30 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory and zeroes all bytes for streaming\n+    /// DMA access.",
+          "body": "The summary sentences of `DmaStream::alloc` and `DmaStream::alloc_uninit` are asymmetric and should be re-written."
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 105,
+          "diff_hunk": "@@ -85,10 +85,30 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory and zeroes all bytes for streaming\n+    /// DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_impl::<true>(nframes, is_cache_coherent)\n+    }\n+\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The memory content is uninitialized. The `is_cache_coherent` argument",
+          "body": "Do not repeat yourself. Rewrite the doc this way.\r\n\r\n```rust\r\n/// This method is same as [`DmaStream::alloc`]\r\n/// except that it skips zeroing the memory of newly-allocated DMA region.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-07T20:40:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 137,
+          "diff_hunk": "@@ -85,10 +85,61 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    ///\n+    /// # Comparison with [`DmaStream::map`]\n+    ///\n+    /// This method is semantically equivalent to allocating a [`USegment`] via\n+    /// [`FrameAllocOptions::alloc_segment`] and then mapping it with\n+    /// [`DmaStream::map`]. However, [`DmaStream::alloc`] combines these two\n+    /// operations and can be more efficient in certain scenarios, particularly\n+    /// on TDX which avoids the overhead of bounce buffers.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).and_then(|dma| {\n+            dma.writer()?.fill_zeros(dma.size());\n+            Ok(dma)\n+        })\n+    }\n+\n+    /// This method is same as [`DmaStream::alloc`]\n+    /// except that it skips zeroing the memory of newly-allocated DMA region.\n+    pub fn alloc_uninit(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        let cvm = cvm_need_private_protection();\n+\n+        let (inner, paddr_range) = if (can_sync_dma() || is_cache_coherent) && !cvm {\n+            let segment: USegment = FrameAllocOptions::new()\n+                .zeroed(false)\n+                .alloc_segment(nframes)?\n+                .into();\n+            let paddr_range = segment.paddr_range();\n+\n+            (Inner::Segment(segment), paddr_range)\n+        } else {\n+            let (kva, paddr) = alloc_kva(nframes, can_sync_dma() || is_cache_coherent)?;",
+          "body": "`alloc_kva` internally allocates a zeroed segment. In this case, `DmaStream::alloc` will zero out the DMA segment _twice_. To resolve this redundancy, extends `alloc_kva` with an extra argument to specify if a newly-allocated KVA is zeroed."
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 115,
+          "diff_hunk": "@@ -85,10 +85,61 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    ///\n+    /// # Comparison with [`DmaStream::map`]\n+    ///\n+    /// This method is semantically equivalent to allocating a [`USegment`] via\n+    /// [`FrameAllocOptions::alloc_segment`] and then mapping it with\n+    /// [`DmaStream::map`]. However, [`DmaStream::alloc`] combines these two\n+    /// operations and can be more efficient in certain scenarios, particularly\n+    /// on TDX which avoids the overhead of bounce buffers.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).and_then(|dma| {\n+            dma.writer()?.fill_zeros(dma.size());",
+          "body": "Note that the `writer` method will return an error if `D` is `FromDevice`. This is because we do not allow `DmaStream<FromDevice>` to obtain a writer:\r\n\r\nhttps://github.com/asterinas/asterinas/blob/922b204280440203d0e5f9d6a06040df64d1e7e5/ostd/src/mm/dma/dma_stream.rs#L311-L314\r\n\r\nThis means that `DmaStream::<FromDevice>::alloc()` always fails.\r\n\r\nThis compels me to search the codebase and see if there are indeed no users of `DmaStream::<FromDevice>::alloc()`. From this PR, it appears that there must be no such users, otherwise the CI would fail.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/922b204280440203d0e5f9d6a06040df64d1e7e5/kernel/comps/network/src/dma_pool.rs#L145-L149\r\n\r\nBut I found out that the network stack is using `DmaStream<FrameDevice>` for `RxBuffer`.  And the use pattern in `DmaPool` does allow us to replace `DmaStream::map` with `DmaStream::alloc`.\r\n\r\n@lrh2000 Does `RxBuffer` rely on buffers being initialized to zeros beforehand?\r\n\r\nIf not, we should replace the use of `DmaStream::<FromDevice>::map` in `DmaPool<FromDevice>` with `DmaStream::<FromDevice>::alloc_uninit`, with comments to stress why non-zeroed buffers are ok.\r\n\r\nIn addition, we need to update the Rust doc of `DmaStream::alloc` to stress two points:\r\n1. The memory of a newly-allocated DMA buffer from this method is initialized to zeros. Currently, this point is missing in the Rust doc.\r\n2. The zeroing `DmaStream::alloc` method is permitted only when `D` is `ToDevice` or `FromAndToDevice` (not `FromDevice`). This restriction is aligned with the fact that `DmaStream::writer` is permitted only when `D` is `ToDevice` or `FromAndToDevice`.\r\n\r\nI am not sure if `DmaStream::<FromDevice>::alloc` has any legit use case. If so, we will have to make it work.\r\n"
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 46,
+          "diff_hunk": "@@ -41,10 +41,20 @@ impl DmaCoherent {\n     /// that the DMA mapping is prepared for can access the main memory in a\n     /// CPU cache coherent way or not.\n     pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).inspect(|dma| {",
+          "body": "My comments for `DmaStream` also apply to `DmaCoherent`."
+        }
+      ]
+    },
+    {
+      "reviewer": "taosue",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-08T01:51:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 137,
+          "diff_hunk": "@@ -85,10 +85,61 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    ///\n+    /// # Comparison with [`DmaStream::map`]\n+    ///\n+    /// This method is semantically equivalent to allocating a [`USegment`] via\n+    /// [`FrameAllocOptions::alloc_segment`] and then mapping it with\n+    /// [`DmaStream::map`]. However, [`DmaStream::alloc`] combines these two\n+    /// operations and can be more efficient in certain scenarios, particularly\n+    /// on TDX which avoids the overhead of bounce buffers.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).and_then(|dma| {\n+            dma.writer()?.fill_zeros(dma.size());\n+            Ok(dma)\n+        })\n+    }\n+\n+    /// This method is same as [`DmaStream::alloc`]\n+    /// except that it skips zeroing the memory of newly-allocated DMA region.\n+    pub fn alloc_uninit(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        let cvm = cvm_need_private_protection();\n+\n+        let (inner, paddr_range) = if (can_sync_dma() || is_cache_coherent) && !cvm {\n+            let segment: USegment = FrameAllocOptions::new()\n+                .zeroed(false)\n+                .alloc_segment(nframes)?\n+                .into();\n+            let paddr_range = segment.paddr_range();\n+\n+            (Inner::Segment(segment), paddr_range)\n+        } else {\n+            let (kva, paddr) = alloc_kva(nframes, can_sync_dma() || is_cache_coherent)?;",
+          "body": "I assume `alloc_kva` doesn't need to zero the segment, so I added `zeroed(false)` to `alloc_kva`. Is it necessary to add the `zeroed` argument?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-08T02:21:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 115,
+          "diff_hunk": "@@ -85,10 +85,61 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    ///\n+    /// # Comparison with [`DmaStream::map`]\n+    ///\n+    /// This method is semantically equivalent to allocating a [`USegment`] via\n+    /// [`FrameAllocOptions::alloc_segment`] and then mapping it with\n+    /// [`DmaStream::map`]. However, [`DmaStream::alloc`] combines these two\n+    /// operations and can be more efficient in certain scenarios, particularly\n+    /// on TDX which avoids the overhead of bounce buffers.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).and_then(|dma| {\n+            dma.writer()?.fill_zeros(dma.size());",
+          "body": "> And the use pattern in `DmaPool` does allow us to replace `DmaStream::map` with `DmaStream::alloc`.\r\n\r\nI tend not to replace it. Direct access to the segment enables the network stack to parse and generate network packets more flexibly. This unified approach works for virtual interfaces, which should not have a DMA stream. This is similar to what was previously mentioned at https://github.com/asterinas/asterinas/pull/2351#issuecomment-3538858324.\r\n\r\nOtherwise, we'll have to create an `enum` between `Segment` and `DmaStream`, and every access to the packet will need to be dispatched to a concrete enum variant. Even worse, under the current design, we cannot modify the packet because `DmaStream` disallows writing if `!D::CAN_WRITE_TO_DEVICE`. However, in some scenarios (e.g., eBPF programs), an incoming packet can be modified before being sent to the network stack.\r\n\r\nIt's a more complex story. I'd prefer to leave the code as it is. There are still too many TODOs in our network stack.\r\n\r\n> I am not sure if `DmaStream::<FromDevice>::alloc` has any legit use case. If so, we will have to make it work.\r\n\r\nIf a device fills a buffer only partially, we want the remaining part to be zero-padded. In that case, we could use `DmaStream::<FromDevice>::alloc` to zero the entire buffer in advance. Does this seem like a use case?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-08T05:13:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 51,
+          "diff_hunk": "@@ -37,14 +37,26 @@ enum Inner {\n impl DmaCoherent {\n     /// Allocates a region of physical memory for coherent DMA access.\n     ///\n+    /// The memory of the newly-allocated DMA buffer is initialized to zeros.\n+    ///\n     /// The `is_cache_coherent` argument specifies whether the target device\n     /// that the DMA mapping is prepared for can access the main memory in a\n     /// CPU cache coherent way or not.\n     pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).inspect(|dma| {\n+            dma.writer().fill_zeros(dma.size());\n+        })\n+    }\n+\n+    /// This method is same as [`DmaCoherent::alloc`]",
+          "body": "Please keep the [summary sentence](https://github.com/rust-lang/rfcs/blob/master/text/1574-more-api-documentation-conventions.md#summary-sentence).\n\n```rust\n    /// Allocates a region of physical memory for coherent DMA access\n    /// without initialization.\n    ///\n    /// This method is same as [`DmaCoherent::alloc`] ......\n```\n"
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 117,
+          "diff_hunk": "@@ -85,10 +85,65 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The memory of the newly-allocated DMA buffer is initialized to zeros.\n+    /// This method is only available when `D` is [`ToDevice`] or\n+    /// [`FromAndToDevice`], as zeroing requires write access to the buffer.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    ///\n+    /// # Comparison with [`DmaStream::map`]\n+    ///\n+    /// This method is semantically equivalent to allocating a [`USegment`] via\n+    /// [`FrameAllocOptions::alloc_segment`] and then mapping it with\n+    /// [`DmaStream::map`]. However, [`DmaStream::alloc`] combines these two\n+    /// operations and can be more efficient in certain scenarios, particularly\n+    /// on TDX which avoids the overhead of bounce buffers.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).and_then(|dma| {\n+            dma.writer()?.fill_zeros(dma.size());\n+            Ok(dma)\n+        })\n+    }\n+\n+    /// This method is same as [`DmaStream::alloc`]",
+          "body": "Same here."
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 97,
+          "diff_hunk": "@@ -85,10 +85,65 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The memory of the newly-allocated DMA buffer is initialized to zeros.\n+    /// This method is only available when `D` is [`ToDevice`] or\n+    /// [`FromAndToDevice`], as zeroing requires write access to the buffer.",
+          "body": "Like `sync_to_device`, you can add a const assertion here?\n```rust\n        const { assert!(D::CAN_WRITE_TO_DEVICE) };\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-08T05:22:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 51,
+          "diff_hunk": "@@ -37,14 +37,26 @@ enum Inner {\n impl DmaCoherent {\n     /// Allocates a region of physical memory for coherent DMA access.\n     ///\n+    /// The memory of the newly-allocated DMA buffer is initialized to zeros.\n+    ///\n     /// The `is_cache_coherent` argument specifies whether the target device\n     /// that the DMA mapping is prepared for can access the main memory in a\n     /// CPU cache coherent way or not.\n     pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).inspect(|dma| {\n+            dma.writer().fill_zeros(dma.size());\n+        })\n+    }\n+\n+    /// This method is same as [`DmaCoherent::alloc`]",
+          "body": "Also, it seems that we'll have to write `is the same as` to be correct in English grammar?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-08T05:31:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 115,
+          "diff_hunk": "@@ -85,10 +85,61 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    ///\n+    /// # Comparison with [`DmaStream::map`]\n+    ///\n+    /// This method is semantically equivalent to allocating a [`USegment`] via\n+    /// [`FrameAllocOptions::alloc_segment`] and then mapping it with\n+    /// [`DmaStream::map`]. However, [`DmaStream::alloc`] combines these two\n+    /// operations and can be more efficient in certain scenarios, particularly\n+    /// on TDX which avoids the overhead of bounce buffers.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).and_then(|dma| {\n+            dma.writer()?.fill_zeros(dma.size());",
+          "body": "> Direct access to the segment enables the network stack to parse and generate network packets more flexibly.\r\n\r\nGot it. Thanks for explaining.\r\n\r\n> Does this seem like a use case?\r\n\r\nIn theory, yes. But it sounds a bit hyperthetical.\r\n\r\nI am thinking introducing `force_writer` and `force_reader` methods, which allows the user to bypass the type-level constraints, providing flexibility when it is needed. But I guess that this can be done in a separate PR. So for now, I think it is sufficient to improve the Rust doc.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-08T05:52:47Z",
+      "body": "Otherwise the changes seem good to me. Thanks for your contribution!",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 109,
+          "diff_hunk": "@@ -85,10 +85,70 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The memory of the newly-allocated DMA buffer is initialized to zeros.\n+    /// This method is only available when `D` is [`ToDevice`] or\n+    /// [`FromAndToDevice`], as zeroing requires write access to the buffer.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    ///\n+    /// # Comparison with [`DmaStream::map`]\n+    ///\n+    /// This method is semantically equivalent to allocating a [`USegment`] via\n+    /// [`FrameAllocOptions::alloc_segment`] and then mapping it with\n+    /// [`DmaStream::map`]. However, [`DmaStream::alloc`] combines these two\n+    /// operations and can be more efficient in certain scenarios, particularly\n+    /// on TDX which avoids the overhead of bounce buffers.",
+          "body": "According to https://github.com/asterinas/asterinas/pull/2351#discussion_r2649734164, maybe we don't want to mention TDX here?\n```suggestion\n    /// operations and can be more efficient in certain scenarios, particularly\n    /// in confidential VMs, where the overhead of bounce buffers can be\n    /// avoided.\n```"
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_stream.rs",
+          "line": 115,
+          "diff_hunk": "@@ -85,10 +85,61 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {\n #[derive(Debug)]\n enum Inner {\n     Segment(USegment),\n+    Kva(KVirtArea, Paddr),\n     Both(KVirtArea, Paddr, USegment),\n }\n \n impl<D: DmaDirection> DmaStream<D> {\n+    /// Allocates a region of physical memory for streaming DMA access.\n+    ///\n+    /// The `is_cache_coherent` argument specifies whether the target device\n+    /// that the DMA mapping is prepared for can access the main memory in a\n+    /// CPU cache coherent way or not.\n+    ///\n+    /// # Comparison with [`DmaStream::map`]\n+    ///\n+    /// This method is semantically equivalent to allocating a [`USegment`] via\n+    /// [`FrameAllocOptions::alloc_segment`] and then mapping it with\n+    /// [`DmaStream::map`]. However, [`DmaStream::alloc`] combines these two\n+    /// operations and can be more efficient in certain scenarios, particularly\n+    /// on TDX which avoids the overhead of bounce buffers.\n+    pub fn alloc(nframes: usize, is_cache_coherent: bool) -> Result<Self, Error> {\n+        Self::alloc_uninit(nframes, is_cache_coherent).and_then(|dma| {\n+            dma.writer()?.fill_zeros(dma.size());",
+          "body": "> I am thinking introducing `force_writer` and `force_reader` methods, which allows the user to bypass the type-level constraints, providing flexibility when it is needed. But I guess that this can be done in a separate PR. So for now, I think it is sufficient to improve the Rust doc.\n\nYes. Agree."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-08T06:38:25Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

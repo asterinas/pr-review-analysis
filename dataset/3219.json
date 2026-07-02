@@ -1,0 +1,64 @@
+{
+  "number": 3219,
+  "title": "Fix reachable unwrap panic in mount ID allocator",
+  "url": "https://github.com/asterinas/asterinas/pull/3219",
+  "author": "avasummer",
+  "state": "MERGED",
+  "created_at": "2026-05-12T12:31:35Z",
+  "merged_at": "2026-05-15T02:03:59Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-13T02:47:00Z",
+      "body": "Thanks for fixing the bug. This is a minimal fix to eliminate ID exhaustion.\n\nWhile reviewing the code, I reached the conclusion that the entire mount ID allocation logic must be overhauled to (1) get rid of the hardcoded upper bound for mount IDs, (2) support the 64-bit unique mount IDs in addition to the legacy 32-bit ones, and (3) support looking up `Mount` with unique mount IDs. In Linux, the mount ID allocator is based on Xarray. And Linux's mount ID allocator may return `ENOSPC` (if the number of mount IDs reaches an upper bound specified by a user-specified policy) or `ENOMEM` (if Xarray fails to allocate new nodes). ",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 206,
+          "diff_hunk": "@@ -186,8 +184,11 @@ impl MountNamespace {\n // detached from their parents and cleared of their mountpoints.\n impl Drop for MountNamespace {\n     fn drop(&mut self) {\n+        let Some(root) = self.root.get() else {\n+            return;\n+        };\n         let mut worklist = VecDeque::new();",
+          "body": "Add some comments and insert a blank line:\n\n```rust\n        let Some(root) = self.root.get() else {\n            // The constructor must be incomplete\n            // and thus the subsequent cleanup logic can be skipped.\n            return;\n        };\n\n```"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/pseudofs/anon_inodefs.rs",
+          "line": 48,
+          "diff_hunk": "@@ -40,7 +40,7 @@ impl AnonInodeFs {\n     pub fn mount_node() -> &'static Arc<Mount> {\n         static ANON_INODEFS_MOUNT: Once<Arc<Mount>> = Once::new();\n \n-        ANON_INODEFS_MOUNT.call_once(|| Mount::new_pseudo(Self::singleton().clone()))\n+        ANON_INODEFS_MOUNT.call_once(|| Mount::new_pseudo(Self::singleton().clone()).unwrap())",
+          "body": "We can't be sure when such lazy initialization might be called. If this is done after the kernel already gets up and running for a while, the mount ID may still be exhausted and cause panicking. So I suggest for each and every the anon inode FS modules under `pseoudofs`, add an `init` function and let the `init` function of the `pseoduofs` module invokes them.\n\n```rust\n// file: pseudofs.rs\n\npub(super) fn init() {\n    crate::fs::vfs::registry::register(&PipeFsType).unwrap();\n    crate::fs::vfs::registry::register(&SockFsType).unwrap();\n    // Note: `AnonInodeFs` does not need to be registered in the FS registry.\n    // Reference: <https://elixir.bootlin.com/linux/v6.16.5/A/ident/anon_inode_fs_type>\n\n    anon_inodefs::init();\n    nsfs::init();\n    pidfdfs::init();\n    pipefs::init();\n    sockfs::init();\n}\n```\n\nEach per-pseudofs init function calls the `call_once` of all static `ONCE` objects of the module to ensure their initialization eagerly, rather than the current lazy-initialization on first use."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 239,
+          "diff_hunk": "@@ -234,10 +234,15 @@ impl Mount {\n         parent_mount: Option<Weak<Mount>>,\n         mnt_ns: Weak<MountNamespace>,\n         source: Option<String>,\n-    ) -> Arc<Self> {\n-        let id = ID_ALLOCATOR.get().unwrap().lock().alloc().unwrap();\n-\n-        Arc::new_cyclic(|weak_self| Self {\n+    ) -> Result<Arc<Self>> {\n+        let id = ID_ALLOCATOR\n+            .get()",
+          "body": "**Two-phase namespace init duplication; same alloc block also duplicated** (significant): Two related cleanups land naturally together. First, the five-line `ID_ALLOCATOR.get().unwrap().lock().alloc().ok_or_else(|| Error::new(Errno::ENOMEM))?` block now appears verbatim in `Mount::new` (lines 238-243) and `Mount::clone_mount` (lines 334-339). Extracting a `fn alloc_mount_id() -> Result<usize>` keeps the error mapping in one place and shrinks both constructors to one line:\n\n```rust\nfn alloc_mount_id() -> Result<usize> {\n    ID_ALLOCATOR\n        .get()\n        .unwrap()\n        .lock()\n        .alloc()\n        .ok_or_else(|| Error::with_message(Errno::ENOMEM, \"mount ID pool exhausted\"))\n}\n```\n\nSecond, `MountNamespace::get_init_singleton` and `MountNamespace::new_clone` now share an identical four-step pattern: (1) allocate an `Arc<MountNamespace>` with `root: Once::new()`; (2) build a root mount weakly-referencing it; (3) `call_once` to install the root; (4) return the `Arc`. A helper hides the `Once` plumbing in one place and makes it structurally impossible for a future namespace constructor to forget the `call_once`:\n\n```rust\nfn new_with_root<F>(owner: Arc<UserNamespace>, build_root: F) -> Result<Arc<Self>>\nwhere\n    F: FnOnce(&Weak<Self>) -> Result<Arc<Mount>>,\n{\n    let new_ns = Arc::new(Self {\n        root: Once::new(),\n        owner,\n        stashed_dentry: StashedDentry::new(),\n    });\n    let root = build_root(&Arc::downgrade(&new_ns))?;\n    new_ns.root.call_once(|| root);\n    Ok(new_ns)\n}\n```\n\nWith this in place, `Drop`'s `if self.root.get().is_none() { return; }` becomes load-bearing only for the helper-internal failure window — currently it exists *because* construction is open-coded twice."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 398,
+          "diff_hunk": "@@ -379,7 +395,7 @@ impl Mount {\n                     continue;\n                 }\n                 let new_child_mount =\n-                    old_child_mount.clone_mount(old_child_mount.root_dentry(), new_ns);\n+                    old_child_mount.clone_mount(old_child_mount.root_dentry(), new_ns)?;",
+          "body": "**Partial new tree on `Err` leaks mountpoint counts on source dentries** (significant): When `old_child_mount.clone_mount(...)?` at line 398 returns `Err` mid-loop, prior successful iterations of the loop body have already called `new_child_mount.set_mountpoint(...)` (line 405), which invokes `inc_mount_count()` on the source dentries (the *old* tree's dentries, shared with the new mounts). On error, the partial new tree drops via local-variable scope, but `Mount::Drop` (line 632) only frees the mount ID; it does not call `clear_mountpoint()`, so the matching `dec_mount_count()` never runs. The result is permanently elevated `mount_count` on the source dentries, which keeps `DentryFlags::MOUNTED` set and corrupts subsequent `is_mountpoint()` checks. The original code couldn't trigger this because it `.unwrap()`ed and aborted; making `clone_mount_tree` fallible exposes the latent ordering bug.\n\nFixe: Make `Mount::Drop` idempotently clear its own mountpoint — `clear_mountpoint()` already no-ops if the mountpoint is `None`, and `MountNamespace::Drop` calls `clear_mountpoint()` before any `Mount` is dropped, so the new behavior is a no-op on the success path:\n\n```rust\nimpl Drop for Mount {\n    fn drop(&mut self) {\n        self.clear_mountpoint();\n        ID_ALLOCATOR.get().unwrap().lock().free(self.id);\n    }\n}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-14T12:53:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/pseudofs/anon_inodefs.rs",
+          "line": 19,
+          "diff_hunk": "@@ -15,6 +15,10 @@ use crate::{\n     process::{Gid, Uid},\n };\n \n+pub(super) fn init() {\n+    AnonInodeFs::mount_node();",
+          "body": "A comment should be inserted here. A reader should be surprised to see calling a getter method without using the returned object:\r\n\r\n```rust\r\n    // Touch the mount node to trigger the initialization of all singletons.\r\n    let _ = AnonInodeFs::mount_node();\r\n```\r\n\r\nThis argument applies to all the affected `init` functions."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-15T02:03:49Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

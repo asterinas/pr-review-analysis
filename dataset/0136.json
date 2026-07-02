@@ -1,0 +1,533 @@
+{
+  "number": 136,
+  "title": "Support Shebang executable; load elf from file",
+  "url": "https://github.com/asterinas/asterinas/pull/136",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2023-03-08T09:55:45Z",
+  "merged_at": "2023-03-15T02:41:02Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-09T01:55:12Z",
+      "body": "I have concerns about the [spilt kernel thread from process](https://github.com/jinzhao-dev/jinux/pull/136/commits/905cf5a214fa2e267ff53174552a0a42454d8089) commit.\r\n\r\nWhy should kernel threads have a parent-child relationship? And why kernel threads should be identified IDs in a table just like POSIX threads or processes? What is the rationale behind these design decisions? We need to do better than giving a weak argument like \"this is what Linux does\". We have the privilege to build a new Rust kernel from scratch and let's take this opportunity to rethink the old and classic way of writing an OS.\r\n\r\nHere is some argument against treating kernel threads like user threads.\r\n\r\n1. Kernel threads are invisible to the user space. So APIs for kernel threads can be different than user threads.\r\n2. User programs have no better way to identify an object other than using a number (like `tid`). So the kernel has to maintain a lookup table. But in a Rust kernel, we can refer to an object directly by holding a smart pointer of it (like `Arc`). This is more CPU efficient (no lookup overhead), and consumes basically the same amount of memory (holding an `Arc` is same as holding a pointer).\r\n3. One key reason for maintain a parent-child relationship between POSIX threads/processes is to kill all children of a thread/process and send signals between a parent and its children. But we cannot _kill_ kernel threads, which will corrupt kernel data structures; we can only _join_ kernel threads. And in kernel, we have more and better options for passing events or doing synchronization (e.g., `WaitQueue`) between kernel threads than sending (POSIX-style) signals. And these options won't be helped by maintaining tids and parent-child relationships for kernel threads.\r\n",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-13T13:30:51Z",
+      "body": "Good job on enabling shell scripts and showing this new ability by driving tests with a script. There are a number of minor issues that need to be addressed before merging this PR.",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 74,
+          "diff_hunk": "@@ -104,8 +105,8 @@ pub fn init_thread() {\n \n     loop {\n         // We don't have preemptive scheduler now.\n-        // The long running init process should yield its own execution to allow other tasks to go on.\n-        let _ = wait_child_exit(ProcessFilter::Any, WaitOptions::empty());\n+        // The long running init thread should yield its own execution to allow other tasks to go on.\n+        Thread::yield_now();",
+          "body": "I thought that `wait_child_exit` makes sense. Why is it changed to `yield_now`?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 67,
+          "diff_hunk": "@@ -62,15 +63,15 @@ pub fn init_thread() {\n         current_thread!().tid()\n     );\n     // driver::pci::virtio::block::block_device_test();\n-    let process = Process::spawn_kernel_process(|| {\n+    let thread = Thread::spawn_kernel_thread(|| {\n         println!(\"[kernel] Hello world from kernel!\");\n         let current = current_thread!();\n-        let pid = current.tid();\n-        debug!(\"current pid = {}\", pid);\n+        let tid = current.tid();\n+        debug!(\"current tid = {}\", tid);\n     });\n     info!(\n         \"[jinux-std/lib.rs] spawn kernel thread, tid = {}\",\n-        process.pid()\n+        thread.tid()\n     );",
+          "body": "Consider adding a `join` method for `KernelThread`. And wait for this thread to finish.\r\n\r\n```rust\r\nthread.join();\r\n```"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 85,
+          "diff_hunk": "@@ -116,6 +117,6 @@ fn read_ramdisk_content() -> &'static [u8] {\n /// first process never return\n #[controlled]\n pub fn run_first_process() -> ! {\n-    Process::spawn_kernel_process(init_thread);\n+    Thread::spawn_kernel_thread(init_thread);",
+          "body": "The init process is indeed a process, not a kernel thread. It is visible to the user space and behaviors more like a process. And the init process should be spawned by loading a user program.\r\n\r\nThis is only a temporary change, right?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 424,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,\n+    argv: Vec<CString>,\n+    envp: Vec<CString>,\n+    fs_resolver: &FsResolver,\n+    root_vmar: Vmar<Full>,\n+    recursion_limit: usize,\n+) -> Result<()> {\n+    use crate::fs::fs_resolver::AT_FDCWD;\n+    let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n+    let file = fs_resolver.open(&fs_path, AccessMode::O_RDONLY as u32, 0)?;\n+    // read the first page of file header\n+    let mut file_header_buffer = [0u8; PAGE_SIZE];\n+    file.read(&mut file_header_buffer)?;\n+    if recursion_limit > 0\n+        && file_header_buffer.starts_with(b\"!#\")\n+        && file_header_buffer.contains(&b'\\n')\n+    {\n+        return set_up_root_vmar_for_shebang(\n+            argv,\n+            envp,\n+            &file_header_buffer,\n+            fs_resolver,\n+            root_vmar,\n+            recursion_limit,\n+        );\n+    }\n+\n+    todo!()\n+}\n+\n+fn set_up_root_vmar_for_shebang(",
+          "body": "Please be consistent with yourself: stick with `setup` or `set_up`."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/thread/kernel_thread.rs",
+          "line": 14,
+          "diff_hunk": "@@ -1,28 +1,30 @@\n use jinux_frame::task::Task;\n \n-use crate::{prelude::*, process::Process};\n+use crate::prelude::*;\n \n use super::{allocate_tid, status::ThreadStatus, thread_table, Thread};\n-pub struct KernelThread {\n-    process: Weak<Process>,\n-}\n-\n-impl KernelThread {\n-    pub fn new(process: Weak<Process>) -> Self {\n-        Self { process }\n-    }\n \n-    pub fn process(&self) -> Arc<Process> {\n-        self.process.upgrade().unwrap()\n-    }\n-}\n+/// This struct is used to mark a thread is a kernel thread\n+pub struct KernelThread;\n \n pub trait KernelThreadExt {\n+    /// whether the thread is a kernel thread\n     fn is_kernel_thread(&self) -> bool;\n+    /// get the kernel_thread structure\n     fn kernel_thread(&self) -> &KernelThread;",
+          "body": "Need to rethink this interface. The `kernel_thread` interface is at odds with a `KernelThread` marker struct. If `KernelThread` is only a marker without any data, then what's the point of returning it with the `kernel_thread` method?\r\n\r\nIn my opinion, we are probably find it useful to put some data (e.g., a kernel object ID, a thread name) into `KernelThread`. So `KernelThread` won't be empty. It just happens to be empty---for now. So should remove the comments that claims the type is only a \"marker\".\r\n\r\nFurthermore, I suggest merging `is_kernel_thread` and `kernel_thread` methods into a new method `as_kernel_thread`, which returns `Option<&KernelThread>`. The revised interface is easier to use.\r\n\r\nCompare the user code using the old interface.\r\n\r\n```rust\r\nif thread.is_kernel_thread() {\r\n    let kernel_thread = thread.kernel_thread();\r\n    todo!(\"do sth with the kernel thread\");\r\n}\r\n```\r\n\r\nwith that using the new interface.\r\n\r\n```rust\r\nif let(kernel_thread) = thread.as_kernel_thread() {\r\n    todo!(\"do sth with the kernel thread\");\r\n}\r\n```\r\n"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 392,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)",
+          "body": "\"the interpreter game\" looks like a typo. You meant \"the interpreter\"?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 421,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,\n+    argv: Vec<CString>,\n+    envp: Vec<CString>,\n+    fs_resolver: &FsResolver,\n+    root_vmar: Vmar<Full>,\n+    recursion_limit: usize,\n+) -> Result<()> {\n+    use crate::fs::fs_resolver::AT_FDCWD;\n+    let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n+    let file = fs_resolver.open(&fs_path, AccessMode::O_RDONLY as u32, 0)?;\n+    // read the first page of file header\n+    let mut file_header_buffer = [0u8; PAGE_SIZE];\n+    file.read(&mut file_header_buffer)?;\n+    if recursion_limit > 0\n+        && file_header_buffer.starts_with(b\"!#\")\n+        && file_header_buffer.contains(&b'\\n')\n+    {\n+        return set_up_root_vmar_for_shebang(\n+            argv,\n+            envp,\n+            &file_header_buffer,\n+            fs_resolver,\n+            root_vmar,\n+            recursion_limit,\n+        );\n+    }\n+\n+    todo!()",
+          "body": "Try to make commits atomic and self-contained next time :)"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/elf/elf_file.rs",
+          "line": 55,
+          "diff_hunk": "@@ -45,6 +45,42 @@ impl Elf {\n             program_headers,\n         })\n     }\n+\n+    // The following info is used to setup init stack\n+    /// the entry point of the elf\n+    pub fn entry_point(&self) -> Vaddr {\n+        self.elf_header.pt2.entry_point as Vaddr\n+    }\n+    /// page header table offset\n+    pub fn ph_off(&self) -> u64 {",
+          "body": "PH is short for program header, not page header."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/name.rs",
+          "line": 19,
+          "diff_hunk": "@@ -14,10 +14,9 @@ impl ThreadName {\n         }\n     }\n \n-    pub fn new_from_elf_path(elf_path: &CStr) -> Result<Self> {\n+    pub fn new_from_executable_path(elf_path: &str) -> Result<Self> {\n         let mut thread_name = ThreadName::new();\n         let elf_file_name = elf_path",
+          "body": "Since the function name is changed, the names of the local variables should also be changed accordingly to make them consistent."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/posix_thread_ext.rs",
+          "line": 43,
+          "diff_hunk": "@@ -26,20 +28,28 @@ impl PosixThreadExt for Thread {\n     /// This function should only be called when launch shell()\n     fn new_posix_thread_from_elf(\n         root_vmar: &Vmar<Full>,\n-        elf_path: CString,\n-        elf_file_content: &'static [u8],\n+        fs_resolver: &FsResolver,\n+        executable_path: String,\n         process: Weak<Process>,\n         argv: Vec<CString>,\n         envp: Vec<CString>,\n     ) -> Arc<Self> {\n-        let elf_load_info = load_elf_to_root_vmar(elf_file_content, &root_vmar, argv, envp)\n-            .expect(\"Load Elf failed\");\n+        let elf_load_info = setup_root_vmar(\n+            executable_path.clone(),\n+            argv,\n+            envp,\n+            fs_resolver,\n+            root_vmar,\n+            1,\n+        )\n+        .unwrap();",
+          "body": "Why `setup_root_vmar` is infallable?"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 408,
+          "diff_hunk": "@@ -395,14 +397,15 @@ pub fn setup_root_vmar(\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n     fs_resolver: &FsResolver,\n-    root_vmar: Vmar<Full>,\n+    root_vmar: &Vmar<Full>,\n     recursion_limit: usize,\n-) -> Result<()> {\n+) -> Result<ElfLoadInfo> {\n     use crate::fs::fs_resolver::AT_FDCWD;\n     let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n     let file = fs_resolver.open(&fs_path, AccessMode::O_RDONLY as u32, 0)?;\n     // read the first page of file header\n     let mut file_header_buffer = [0u8; PAGE_SIZE];\n+    file.seek(SeekFrom::Start(0))?;",
+          "body": "This is unnecessary. Any newly-opened file has its cursor points to offset 0."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 409,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,\n+    argv: Vec<CString>,\n+    envp: Vec<CString>,\n+    fs_resolver: &FsResolver,\n+    root_vmar: Vmar<Full>,\n+    recursion_limit: usize,\n+) -> Result<()> {\n+    use crate::fs::fs_resolver::AT_FDCWD;\n+    let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n+    let file = fs_resolver.open(&fs_path, AccessMode::O_RDONLY as u32, 0)?;\n+    // read the first page of file header\n+    let mut file_header_buffer = [0u8; PAGE_SIZE];\n+    file.read(&mut file_header_buffer)?;\n+    if recursion_limit > 0\n+        && file_header_buffer.starts_with(b\"!#\")\n+        && file_header_buffer.contains(&b'\\n')",
+          "body": "To improve readability, wrap the above lines and the first few lines of `set_up_root_vmar_for_shebang` into a high-level function called `parse_shebang_line`.\r\n\r\n```rust\r\n/// Try to parse a buffer as a shebang line.\r\n///\r\n/// If the buffer starts with `#!` and its header is a valid shebang sequence, \r\n/// then the function returns `Some(Ok(parts))`,\r\n/// where `parts` is a `Vec` that contains the path of and the arguments for the interpreter.\r\n/// If the buffer starts with `#!` but some error occurs while parsing the file, \r\n/// then `Some(Err(_))` is returned.\r\n/// If the buffer does not start with `#!`, then `None` is returned.\r\nfn parse_shebang_line(buffer: &[u8]) -> Result<Option<Vec<String>>> {\r\n    todo!()\r\n}\r\n```\r\n\r\nNow that we have this helper function, the recursive logic can be expressed in a more concise and clear way, eliminating the need for an intermediate function `set_up_root_vmar_for_shebang`.\r\n\r\n```rust\r\npub fn setup_root_vmar(\r\n    executable_path: String,\r\n    argv: Vec<CString>,\r\n    envp: Vec<CString>,\r\n    fs_resolver: &FsResolver,\r\n    root_vmar: &Vmar<Full>,\r\n    recursion_limit: usize,\r\n) -> Result<ElfLoadInfo> {\r\n    let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\r\n    let file = fs_resolver.open(&fs_path, AccessMode::O_RDONLY as u32, 0)?;\r\n    let file_header = {\r\n        let mut file_header_buffer = [0u8; PAGE_SIZE];\r\n        file.read(&mut file_header_buffer)?;\r\n        file_header_buffer\r\n    };\r\n\r\n    if let Some(shebang_line_res) = parse_shebang_line(&file_header) {\r\n        if recursion_limit == 0 {\r\n            return_errno_with_message!(\r\n                Errno::EINVAL,\r\n                \"the recursieve limit is reached\"\r\n            );\r\n        }\r\n\r\n        let mut new_argv = shebang_line_res?;\r\n        new_argv.extend_with_slice(&argv);\r\n        let interpreter = new_argv[0].to_str()?.to_string(); \r\n        return setup_root_vmar(\r\n            interpreter,\r\n            new_argv,\r\n            envp,\r\n            fs_resolver,\r\n            root_vmar,\r\n            recursion_limit - 1\r\n        );\r\n    }\r\n\r\n    let elf_file = Arc::new(FileHandle::new_inode_handle(file));\r\n    load_elf_to_root_vmar(&file_header, elf_file, &root_vmar, argv, envp)\r\n}\r\n```"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 394,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,",
+          "body": "No need to pass `String`. Pass `str` instead."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 398,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,\n+    argv: Vec<CString>,\n+    envp: Vec<CString>,\n+    fs_resolver: &FsResolver,\n+    root_vmar: Vmar<Full>,",
+          "body": "Pass `&Vmar<Full>` instead to avoid unnecessary clone.\r\n\r\nThe function is called `setup_root_vmar`, but the `Vmar` argument is buried among the many arguments. To emphasize the function updates the given `Vmar`, I suggest putting the `Vmar` as the first argument."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/elf/elf_segment_pager.rs",
+          "line": 46,
+          "diff_hunk": "@@ -11,50 +15,70 @@ use super::load_elf::ElfSegment;\n pub struct ElfSegmentPager {\n     /// The pager size\n     pager_size: usize,\n-    /// data for current segment\n-    segment_data: &'static [u8],\n+    /// the back up file\n+    file: Arc<FileHandle>,\n+    /// file offset\n+    file_offset: usize,\n+    /// file size\n+    file_size: usize,\n     /// The offset for the segment data.\n     /// The pager always starts at page-align address, while the segment data may start at any address.\n     /// So the offset will be the segment data start address % PAGE_SIZE\n-    offset: usize,\n+    page_offset: usize,\n }\n \n impl ElfSegmentPager {\n-    pub fn new(elf_file_content: &'static [u8], elf_segment: &ElfSegment) -> Self {\n+    pub fn new(file: Arc<FileHandle>, elf_segment: &ElfSegment) -> Self {\n         let start = elf_segment.start_address().align_down(PAGE_SIZE);\n         let end = elf_segment.end_address().align_up(PAGE_SIZE);\n         let pager_size = end - start;\n         let offset = elf_segment.start_address() % PAGE_SIZE;\n-        let elf_file_segment =\n-            &elf_file_content[elf_segment.offset..elf_segment.offset + elf_segment.file_size];\n         Self {\n             pager_size,\n-            segment_data: elf_file_segment,\n-            offset,\n+            file,\n+            file_offset: elf_segment.offset,\n+            file_size: elf_segment.file_size,\n+            page_offset: offset,\n         }\n     }\n+\n+    pub fn read_file(&self, data_write_range: Range<usize>) -> Result<[u8; PAGE_SIZE]> {\n+        let mut buf = [0u8; PAGE_SIZE];",
+          "body": "Remember that the kernel stack is small and fixed. For Linux, it is 8KB. Jinux's stack size is larger. But it is still fixed. Thus, we should avoid allocate pages on the stack. Use `Box<[u8; PAGE_SIZE]>` instead."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/elf/elf_segment_pager.rs",
+          "line": 14,
+          "diff_hunk": "@@ -11,50 +15,70 @@ use super::load_elf::ElfSegment;\n pub struct ElfSegmentPager {",
+          "body": "I suppose `ElfSegmentPager` is only a temporary solution and should be removed. I has already added an issue #114."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/elf/elf_segment_pager.rs",
+          "line": 45,
+          "diff_hunk": "@@ -11,50 +15,70 @@ use super::load_elf::ElfSegment;\n pub struct ElfSegmentPager {\n     /// The pager size\n     pager_size: usize,\n-    /// data for current segment\n-    segment_data: &'static [u8],\n+    /// the back up file\n+    file: Arc<FileHandle>,\n+    /// file offset\n+    file_offset: usize,\n+    /// file size\n+    file_size: usize,\n     /// The offset for the segment data.\n     /// The pager always starts at page-align address, while the segment data may start at any address.\n     /// So the offset will be the segment data start address % PAGE_SIZE\n-    offset: usize,\n+    page_offset: usize,\n }\n \n impl ElfSegmentPager {\n-    pub fn new(elf_file_content: &'static [u8], elf_segment: &ElfSegment) -> Self {\n+    pub fn new(file: Arc<FileHandle>, elf_segment: &ElfSegment) -> Self {\n         let start = elf_segment.start_address().align_down(PAGE_SIZE);\n         let end = elf_segment.end_address().align_up(PAGE_SIZE);\n         let pager_size = end - start;\n         let offset = elf_segment.start_address() % PAGE_SIZE;\n-        let elf_file_segment =\n-            &elf_file_content[elf_segment.offset..elf_segment.offset + elf_segment.file_size];\n         Self {\n             pager_size,\n-            segment_data: elf_file_segment,\n-            offset,\n+            file,\n+            file_offset: elf_segment.offset,\n+            file_size: elf_segment.file_size,\n+            page_offset: offset,\n         }\n     }\n+\n+    pub fn read_file(&self, data_write_range: Range<usize>) -> Result<[u8; PAGE_SIZE]> {",
+          "body": "I cannot find any use of this method. And its interface looks strange to me. (Why _reading_ the content of a file from a data _write_ range???)"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/posix_thread_ext.rs",
+          "line": 20,
+          "diff_hunk": "@@ -14,8 +16,8 @@ pub trait PosixThreadExt {\n     fn posix_thread(&self) -> &PosixThread;\n     fn new_posix_thread_from_elf(\n         root_vmar: &Vmar<Full>,\n-        elf_path: CString,\n-        elf_file_content: &'static [u8],\n+        fs_resolver: &FsResolver,\n+        executable_path: String,",
+          "body": "Whenever possible pass references to avoid cloning."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/name.rs",
+          "line": 45,
+          "diff_hunk": "@@ -41,6 +43,6 @@ impl ThreadName {\n     }\n \n     pub fn get_name(&self) -> Result<Option<&CStr>> {",
+          "body": "In Rust, getter methods do not begin with `get_`."
+        },
+        {
+          "path": "src/apps/scripts/hello.sh",
+          "line": 15,
+          "diff_hunk": "@@ -1,3 +1,15 @@\n #!/bin/sh\n-echo \"first arg: $0\"\n-echo \"hello world from script\"\n\\ No newline at end of file\n+echo \"Running tests......\"\n+# run tests\n+echo \"Running hello_world/hello_world\"\n+hello_world/hello_world\n+echo \"Running fork/fork\"\n+fork/fork\n+echo \"Running execve/execve\"\n+execve/execve\n+echo \"Running fork_c/fork\"\n+fork_c/fork\n+echo \"Runnning signal_c/signal_test\"\n+signal_c/signal_test\n+echo \"Runnning pthread/pthread_test\"\n+pthread/pthread_test",
+          "body": "I don't get it. What's the point of having a script that is almost identical with `runtest.sh`"
+        },
+        {
+          "path": "src/apps/runtest.sh",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,15 @@\n+#!/bin/sh",
+          "body": "Name this file `run_tests.sh` to be more correct in grammar and accurate in meaning."
+        },
+        {
+          "path": "src/apps/runtest.sh",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,15 @@\n+#!/bin/sh\n+echo \"Running tests......\"\n+# run tests\n+echo \"Running hello_world/hello_world\"\n+hello_world/hello_world\n+echo \"Running fork/fork\"\n+fork/fork\n+echo \"Running execve/execve\"\n+execve/execve\n+echo \"Running fork_c/fork\"\n+fork_c/fork\n+echo \"Runnning signal_c/signal_test\"\n+signal_c/signal_test\n+echo \"Runnning pthread/pthread_test\"\n+pthread/pthread_test",
+          "body": "I am wondering if the shell can execute loops? It would be better if this script can be written with an array of test names and a loop that iterates the array."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-13T13:38:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 396,
+          "diff_hunk": "@@ -435,15 +383,79 @@ impl Process {\n }\n \n /// Get the init process\n-pub fn get_init_process() -> Arc<Process> {\n-    let mut current_process = current!();\n-    while current_process.pid() != 0 {\n-        let process = current_process\n-            .parent\n-            .lock()\n-            .upgrade()\n-            .expect(\"[Internal Error] init process cannot be None\");\n-        current_process = process;\n-    }\n-    current_process\n+pub fn get_init_process() -> Option<Arc<Process>> {\n+    process_table::pid_to_process(INIT_PROCESS_PID)\n+}\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(",
+          "body": "Consider merging `setup_root_vmar` into `load_elf_to_root_vmar` or the `elf` module. The `setup_root_vmar` function does not seem to belong to `process/mod.rs`.\r\n\r\nIf you believe the `elf` module should not handle shebang (and you are right), then consider having a module called `loader` or `program_loader`, which includes both `elf` and `shebang` modules.\r\n\r\nThe bottom line is that the caller side should be read like this.\r\n\r\n```rust\r\n        let elf_load_info = load_elf_to_root_vmar(\r\n            executable_path.clone(),\r\n            argv,\r\n            envp,\r\n            fs_resolver,\r\n            root_vmar,\r\n            1,\r\n        )\r\n```\r\n\r\nNot like this\r\n\r\n```rust\r\n        let elf_load_info = setup_root_vmar(\r\n            executable_path.clone(),\r\n            argv,\r\n            envp,\r\n            fs_resolver,\r\n            root_vmar,\r\n            1,\r\n        )\r\n```\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:50:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 74,
+          "diff_hunk": "@@ -104,8 +105,8 @@ pub fn init_thread() {\n \n     loop {\n         // We don't have preemptive scheduler now.\n-        // The long running init process should yield its own execution to allow other tasks to go on.\n-        let _ = wait_child_exit(ProcessFilter::Any, WaitOptions::empty());\n+        // The long running init thread should yield its own execution to allow other tasks to go on.\n+        Thread::yield_now();",
+          "body": "Because the init thread is now a kernel thread now, which does not have children. It is a temprory use and will be refactored when we have a true init process."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:51:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 85,
+          "diff_hunk": "@@ -116,6 +117,6 @@ fn read_ramdisk_content() -> &'static [u8] {\n /// first process never return\n #[controlled]\n pub fn run_first_process() -> ! {\n-    Process::spawn_kernel_process(init_thread);\n+    Thread::spawn_kernel_thread(init_thread);",
+          "body": " Yes, it is a temprory use and will be refactored when we have a true init process."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:52:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/posix_thread_ext.rs",
+          "line": 43,
+          "diff_hunk": "@@ -26,20 +28,28 @@ impl PosixThreadExt for Thread {\n     /// This function should only be called when launch shell()\n     fn new_posix_thread_from_elf(\n         root_vmar: &Vmar<Full>,\n-        elf_path: CString,\n-        elf_file_content: &'static [u8],\n+        fs_resolver: &FsResolver,\n+        executable_path: String,\n         process: Weak<Process>,\n         argv: Vec<CString>,\n         envp: Vec<CString>,\n     ) -> Arc<Self> {\n-        let elf_load_info = load_elf_to_root_vmar(elf_file_content, &root_vmar, argv, envp)\n-            .expect(\"Load Elf failed\");\n+        let elf_load_info = setup_root_vmar(\n+            executable_path.clone(),\n+            argv,\n+            envp,\n+            fs_resolver,\n+            root_vmar,\n+            1,\n+        )\n+        .unwrap();",
+          "body": "Because the function `new_posix_thread_from_executable` is called inside `Arc::new_cyclic`, which does not support returning Result now. I open a new issue for it."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:54:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/apps/runtest.sh",
+          "line": 15,
+          "diff_hunk": "@@ -0,0 +1,15 @@\n+#!/bin/sh\n+echo \"Running tests......\"\n+# run tests\n+echo \"Running hello_world/hello_world\"\n+hello_world/hello_world\n+echo \"Running fork/fork\"\n+fork/fork\n+echo \"Running execve/execve\"\n+execve/execve\n+echo \"Running fork_c/fork\"\n+fork_c/fork\n+echo \"Runnning signal_c/signal_test\"\n+signal_c/signal_test\n+echo \"Runnning pthread/pthread_test\"\n+pthread/pthread_test",
+          "body": "Yes, `ash` can execute loops. The ash scripts cannot define array, but can loop over a string which contains all test names. Fixed now."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:55:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/lib.rs",
+          "line": 67,
+          "diff_hunk": "@@ -62,15 +63,15 @@ pub fn init_thread() {\n         current_thread!().tid()\n     );\n     // driver::pci::virtio::block::block_device_test();\n-    let process = Process::spawn_kernel_process(|| {\n+    let thread = Thread::spawn_kernel_thread(|| {\n         println!(\"[kernel] Hello world from kernel!\");\n         let current = current_thread!();\n-        let pid = current.tid();\n-        debug!(\"current pid = {}\", pid);\n+        let tid = current.tid();\n+        debug!(\"current tid = {}\", tid);\n     });\n     info!(\n         \"[jinux-std/lib.rs] spawn kernel thread, tid = {}\",\n-        process.pid()\n+        thread.tid()\n     );",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:56:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 424,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,\n+    argv: Vec<CString>,\n+    envp: Vec<CString>,\n+    fs_resolver: &FsResolver,\n+    root_vmar: Vmar<Full>,\n+    recursion_limit: usize,\n+) -> Result<()> {\n+    use crate::fs::fs_resolver::AT_FDCWD;\n+    let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n+    let file = fs_resolver.open(&fs_path, AccessMode::O_RDONLY as u32, 0)?;\n+    // read the first page of file header\n+    let mut file_header_buffer = [0u8; PAGE_SIZE];\n+    file.read(&mut file_header_buffer)?;\n+    if recursion_limit > 0\n+        && file_header_buffer.starts_with(b\"!#\")\n+        && file_header_buffer.contains(&b'\\n')\n+    {\n+        return set_up_root_vmar_for_shebang(\n+            argv,\n+            envp,\n+            &file_header_buffer,\n+            fs_resolver,\n+            root_vmar,\n+            recursion_limit,\n+        );\n+    }\n+\n+    todo!()\n+}\n+\n+fn set_up_root_vmar_for_shebang(",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:56:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/thread/kernel_thread.rs",
+          "line": 14,
+          "diff_hunk": "@@ -1,28 +1,30 @@\n use jinux_frame::task::Task;\n \n-use crate::{prelude::*, process::Process};\n+use crate::prelude::*;\n \n use super::{allocate_tid, status::ThreadStatus, thread_table, Thread};\n-pub struct KernelThread {\n-    process: Weak<Process>,\n-}\n-\n-impl KernelThread {\n-    pub fn new(process: Weak<Process>) -> Self {\n-        Self { process }\n-    }\n \n-    pub fn process(&self) -> Arc<Process> {\n-        self.process.upgrade().unwrap()\n-    }\n-}\n+/// This struct is used to mark a thread is a kernel thread\n+pub struct KernelThread;\n \n pub trait KernelThreadExt {\n+    /// whether the thread is a kernel thread\n     fn is_kernel_thread(&self) -> bool;\n+    /// get the kernel_thread structure\n     fn kernel_thread(&self) -> &KernelThread;",
+          "body": "Fixed\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:56:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 392,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:56:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/elf/elf_file.rs",
+          "line": 55,
+          "diff_hunk": "@@ -45,6 +45,42 @@ impl Elf {\n             program_headers,\n         })\n     }\n+\n+    // The following info is used to setup init stack\n+    /// the entry point of the elf\n+    pub fn entry_point(&self) -> Vaddr {\n+        self.elf_header.pt2.entry_point as Vaddr\n+    }\n+    /// page header table offset\n+    pub fn ph_off(&self) -> u64 {",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:56:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/name.rs",
+          "line": 19,
+          "diff_hunk": "@@ -14,10 +14,9 @@ impl ThreadName {\n         }\n     }\n \n-    pub fn new_from_elf_path(elf_path: &CStr) -> Result<Self> {\n+    pub fn new_from_executable_path(elf_path: &str) -> Result<Self> {\n         let mut thread_name = ThreadName::new();\n         let elf_file_name = elf_path",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:57:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 408,
+          "diff_hunk": "@@ -395,14 +397,15 @@ pub fn setup_root_vmar(\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n     fs_resolver: &FsResolver,\n-    root_vmar: Vmar<Full>,\n+    root_vmar: &Vmar<Full>,\n     recursion_limit: usize,\n-) -> Result<()> {\n+) -> Result<ElfLoadInfo> {\n     use crate::fs::fs_resolver::AT_FDCWD;\n     let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n     let file = fs_resolver.open(&fs_path, AccessMode::O_RDONLY as u32, 0)?;\n     // read the first page of file header\n     let mut file_header_buffer = [0u8; PAGE_SIZE];\n+    file.seek(SeekFrom::Start(0))?;",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:57:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 409,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,\n+    argv: Vec<CString>,\n+    envp: Vec<CString>,\n+    fs_resolver: &FsResolver,\n+    root_vmar: Vmar<Full>,\n+    recursion_limit: usize,\n+) -> Result<()> {\n+    use crate::fs::fs_resolver::AT_FDCWD;\n+    let fs_path = FsPath::new(AT_FDCWD, &executable_path)?;\n+    let file = fs_resolver.open(&fs_path, AccessMode::O_RDONLY as u32, 0)?;\n+    // read the first page of file header\n+    let mut file_header_buffer = [0u8; PAGE_SIZE];\n+    file.read(&mut file_header_buffer)?;\n+    if recursion_limit > 0\n+        && file_header_buffer.starts_with(b\"!#\")\n+        && file_header_buffer.contains(&b'\\n')",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:57:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 394,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:57:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 398,
+          "diff_hunk": "@@ -382,3 +383,77 @@ impl Process {\n pub fn get_init_process() -> Option<Arc<Process>> {\n     process_table::pid_to_process(INIT_PROCESS_PID)\n }\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(\n+    executable_path: String,\n+    argv: Vec<CString>,\n+    envp: Vec<CString>,\n+    fs_resolver: &FsResolver,\n+    root_vmar: Vmar<Full>,",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:57:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/elf/elf_segment_pager.rs",
+          "line": 46,
+          "diff_hunk": "@@ -11,50 +15,70 @@ use super::load_elf::ElfSegment;\n pub struct ElfSegmentPager {\n     /// The pager size\n     pager_size: usize,\n-    /// data for current segment\n-    segment_data: &'static [u8],\n+    /// the back up file\n+    file: Arc<FileHandle>,\n+    /// file offset\n+    file_offset: usize,\n+    /// file size\n+    file_size: usize,\n     /// The offset for the segment data.\n     /// The pager always starts at page-align address, while the segment data may start at any address.\n     /// So the offset will be the segment data start address % PAGE_SIZE\n-    offset: usize,\n+    page_offset: usize,\n }\n \n impl ElfSegmentPager {\n-    pub fn new(elf_file_content: &'static [u8], elf_segment: &ElfSegment) -> Self {\n+    pub fn new(file: Arc<FileHandle>, elf_segment: &ElfSegment) -> Self {\n         let start = elf_segment.start_address().align_down(PAGE_SIZE);\n         let end = elf_segment.end_address().align_up(PAGE_SIZE);\n         let pager_size = end - start;\n         let offset = elf_segment.start_address() % PAGE_SIZE;\n-        let elf_file_segment =\n-            &elf_file_content[elf_segment.offset..elf_segment.offset + elf_segment.file_size];\n         Self {\n             pager_size,\n-            segment_data: elf_file_segment,\n-            offset,\n+            file,\n+            file_offset: elf_segment.offset,\n+            file_size: elf_segment.file_size,\n+            page_offset: offset,\n         }\n     }\n+\n+    pub fn read_file(&self, data_write_range: Range<usize>) -> Result<[u8; PAGE_SIZE]> {\n+        let mut buf = [0u8; PAGE_SIZE];",
+          "body": "Fixed. "
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:58:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/elf/elf_segment_pager.rs",
+          "line": 45,
+          "diff_hunk": "@@ -11,50 +15,70 @@ use super::load_elf::ElfSegment;\n pub struct ElfSegmentPager {\n     /// The pager size\n     pager_size: usize,\n-    /// data for current segment\n-    segment_data: &'static [u8],\n+    /// the back up file\n+    file: Arc<FileHandle>,\n+    /// file offset\n+    file_offset: usize,\n+    /// file size\n+    file_size: usize,\n     /// The offset for the segment data.\n     /// The pager always starts at page-align address, while the segment data may start at any address.\n     /// So the offset will be the segment data start address % PAGE_SIZE\n-    offset: usize,\n+    page_offset: usize,\n }\n \n impl ElfSegmentPager {\n-    pub fn new(elf_file_content: &'static [u8], elf_segment: &ElfSegment) -> Self {\n+    pub fn new(file: Arc<FileHandle>, elf_segment: &ElfSegment) -> Self {\n         let start = elf_segment.start_address().align_down(PAGE_SIZE);\n         let end = elf_segment.end_address().align_up(PAGE_SIZE);\n         let pager_size = end - start;\n         let offset = elf_segment.start_address() % PAGE_SIZE;\n-        let elf_file_segment =\n-            &elf_file_content[elf_segment.offset..elf_segment.offset + elf_segment.file_size];\n         Self {\n             pager_size,\n-            segment_data: elf_file_segment,\n-            offset,\n+            file,\n+            file_offset: elf_segment.offset,\n+            file_size: elf_segment.file_size,\n+            page_offset: offset,\n         }\n     }\n+\n+    pub fn read_file(&self, data_write_range: Range<usize>) -> Result<[u8; PAGE_SIZE]> {",
+          "body": "Fixed. The function was removed."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:58:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/posix_thread_ext.rs",
+          "line": 20,
+          "diff_hunk": "@@ -14,8 +16,8 @@ pub trait PosixThreadExt {\n     fn posix_thread(&self) -> &PosixThread;\n     fn new_posix_thread_from_elf(\n         root_vmar: &Vmar<Full>,\n-        elf_path: CString,\n-        elf_file_content: &'static [u8],\n+        fs_resolver: &FsResolver,\n+        executable_path: String,",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:58:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/name.rs",
+          "line": 45,
+          "diff_hunk": "@@ -41,6 +43,6 @@ impl ThreadName {\n     }\n \n     pub fn get_name(&self) -> Result<Option<&CStr>> {",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:58:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/apps/scripts/hello.sh",
+          "line": 15,
+          "diff_hunk": "@@ -1,3 +1,15 @@\n #!/bin/sh\n-echo \"first arg: $0\"\n-echo \"hello world from script\"\n\\ No newline at end of file\n+echo \"Running tests......\"\n+# run tests\n+echo \"Running hello_world/hello_world\"\n+hello_world/hello_world\n+echo \"Running fork/fork\"\n+fork/fork\n+echo \"Running execve/execve\"\n+execve/execve\n+echo \"Running fork_c/fork\"\n+fork_c/fork\n+echo \"Runnning signal_c/signal_test\"\n+signal_c/signal_test\n+echo \"Runnning pthread/pthread_test\"\n+pthread/pthread_test",
+          "body": "Fixed. The file was removed."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T07:58:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/apps/runtest.sh",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,15 @@\n+#!/bin/sh",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T08:12:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/mod.rs",
+          "line": 396,
+          "diff_hunk": "@@ -435,15 +383,79 @@ impl Process {\n }\n \n /// Get the init process\n-pub fn get_init_process() -> Arc<Process> {\n-    let mut current_process = current!();\n-    while current_process.pid() != 0 {\n-        let process = current_process\n-            .parent\n-            .lock()\n-            .upgrade()\n-            .expect(\"[Internal Error] init process cannot be None\");\n-        current_process = process;\n-    }\n-    current_process\n+pub fn get_init_process() -> Option<Arc<Process>> {\n+    process_table::pid_to_process(INIT_PROCESS_PID)\n+}\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter program(the program behind !#) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter program.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter game is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(",
+          "body": "Fixed"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T09:10:49Z",
+      "body": "Bravo! I think we are now very close to complete this PR. There are only a few minor issues that I hope can be addressed.",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/posix_thread/posix_thread_ext.rs",
+          "line": 43,
+          "diff_hunk": "@@ -26,20 +28,28 @@ impl PosixThreadExt for Thread {\n     /// This function should only be called when launch shell()\n     fn new_posix_thread_from_elf(\n         root_vmar: &Vmar<Full>,\n-        elf_path: CString,\n-        elf_file_content: &'static [u8],\n+        fs_resolver: &FsResolver,\n+        executable_path: String,\n         process: Weak<Process>,\n         argv: Vec<CString>,\n         envp: Vec<CString>,\n     ) -> Arc<Self> {\n-        let elf_load_info = load_elf_to_root_vmar(elf_file_content, &root_vmar, argv, envp)\n-            .expect(\"Load Elf failed\");\n+        let elf_load_info = setup_root_vmar(\n+            executable_path.clone(),\n+            argv,\n+            envp,\n+            fs_resolver,\n+            root_vmar,\n+            1,\n+        )\n+        .unwrap();",
+          "body": "But `new_posix_thread_from_executable` does not need to be executed inside the closure passed to `Arc::new_cyclic`. The fields of a POSIX thread can be created outside the closure (so that their creation can be fallible) and only moved into the closure to assemble the struct of the POSIX thread."
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/mod.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,54 @@\n+pub mod elf;\n+mod shebang;\n+\n+use crate::fs::file_handle::FileHandle;\n+use crate::fs::fs_resolver::{FsPath, FsResolver, AT_FDCWD};\n+use crate::fs::utils::AccessMode;\n+use crate::prelude::*;\n+use crate::rights::Full;\n+use crate::vm::vmar::Vmar;\n+\n+use self::elf::{load_elf_to_root_vmar, ElfLoadInfo};\n+use self::shebang::parse_shebang_line;\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter(the program behind #!) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(",
+          "body": "The `program_loader` module looks neat.\r\n\r\nOne thing that bothers me is this name of `setup_root_vmar`. Setup, as a verb, is kind of vague. The root VMAR needs a lot of \"setup\" to get it ready for executing a program as a process, including loading the program image into the VMAR, preparing the stack and heap, initializing the env vars and aux tables, etc. This so-called `setup_root_vmar` function only performs the first step, i.e., loading the program image.\r\n\r\nSo I suggest calling it `load_program_to_root_vmar`. The verb \"load program\" is more accurate than \"setup\".\r\n\r\n**Readability tips.** Choose your verbs carefully. Always prefer more accurate and specific ones. Next time when choosing a function name, spend a decent time to figure out the most appropriate verb. It pays off.\r\n"
+        },
+        {
+          "path": "src/apps/scripts/run_tests.sh",
+          "line": 13,
+          "diff_hunk": "@@ -0,0 +1,13 @@\n+#!/bin/sh\n+\n+set -e\n+\n+echo \"Running tests......\"\n+tests=\"hello_world/hello_world fork/fork execve/execve fork_c/fork signal_c/signal_test pthread/pthread_test\"\n+\n+for testcase in ${tests}\n+do \n+    echo \"Running test ${testcase}......\"\n+    ${testcase}\n+done\n+echo \"All tests passed\"",
+          "body": "Great! Good to see that Jinux is now able to run non-trivial scripts!"
+        },
+        {
+          "path": "src/services/libs/jinux-std/src/user_apps.rs",
+          "line": 21,
+          "diff_hunk": "@@ -18,42 +18,6 @@ impl UserApp {\n     }\n }\n \n-pub fn get_all_apps() -> Result<Vec<UserApp>> {\n-    let mut res = Vec::with_capacity(16);\n-\n-    // Most simple hello world, written in assembly\n-    let asm_hello_world = UserApp::new(\"hello_world/hello_world\")?;\n-    res.push(asm_hello_world);\n-\n-    // Hello world, written in C language.\n-    // Since glibc requires the elf path starts with \"/\", and we don't have filesystem now.\n-    // So we manually add a leading \"/\" for app written in C language.\n-    let hello_c = UserApp::new(\"/hello_c/hello\")?;\n-    res.push(hello_c);\n-\n-    // Fork process, written in assembly\n-    let asm_fork = UserApp::new(\"fork/fork\")?;\n-    res.push(asm_fork);\n-\n-    // Execve, written in C language.\n-    let execve_c = UserApp::new(\"/execve/execve\")?;\n-    res.push(execve_c);\n-\n-    // Fork new process, written in C language. (Fork in glibc uses syscall clone actually)\n-    let fork_c = UserApp::new(\"/fork_c/fork\")?;\n-    res.push(fork_c);\n-\n-    // signal test\n-    let signal_test = UserApp::new(\"/signal_c/signal_test\")?;\n-    res.push(signal_test);\n-\n-    // pthread test\n-    let pthread_test = UserApp::new(\"/pthread/pthread_test\")?;\n-    res.push(pthread_test);\n-\n-    Ok(res)\n-}\n-\n pub fn get_busybox_app() -> Result<UserApp> {",
+          "body": "How about removing `user_apps` module completely?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T11:54:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/user_apps.rs",
+          "line": 21,
+          "diff_hunk": "@@ -18,42 +18,6 @@ impl UserApp {\n     }\n }\n \n-pub fn get_all_apps() -> Result<Vec<UserApp>> {\n-    let mut res = Vec::with_capacity(16);\n-\n-    // Most simple hello world, written in assembly\n-    let asm_hello_world = UserApp::new(\"hello_world/hello_world\")?;\n-    res.push(asm_hello_world);\n-\n-    // Hello world, written in C language.\n-    // Since glibc requires the elf path starts with \"/\", and we don't have filesystem now.\n-    // So we manually add a leading \"/\" for app written in C language.\n-    let hello_c = UserApp::new(\"/hello_c/hello\")?;\n-    res.push(hello_c);\n-\n-    // Fork process, written in assembly\n-    let asm_fork = UserApp::new(\"fork/fork\")?;\n-    res.push(asm_fork);\n-\n-    // Execve, written in C language.\n-    let execve_c = UserApp::new(\"/execve/execve\")?;\n-    res.push(execve_c);\n-\n-    // Fork new process, written in C language. (Fork in glibc uses syscall clone actually)\n-    let fork_c = UserApp::new(\"/fork_c/fork\")?;\n-    res.push(fork_c);\n-\n-    // signal test\n-    let signal_test = UserApp::new(\"/signal_c/signal_test\")?;\n-    res.push(signal_test);\n-\n-    // pthread test\n-    let pthread_test = UserApp::new(\"/pthread/pthread_test\")?;\n-    res.push(pthread_test);\n-\n-    Ok(res)\n-}\n-\n pub fn get_busybox_app() -> Result<UserApp> {",
+          "body": "Fixed. The whole module was removed, only run busybox was left"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-03-14T11:55:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "src/services/libs/jinux-std/src/process/program_loader/mod.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,54 @@\n+pub mod elf;\n+mod shebang;\n+\n+use crate::fs::file_handle::FileHandle;\n+use crate::fs::fs_resolver::{FsPath, FsResolver, AT_FDCWD};\n+use crate::fs::utils::AccessMode;\n+use crate::prelude::*;\n+use crate::rights::Full;\n+use crate::vm::vmar::Vmar;\n+\n+use self::elf::{load_elf_to_root_vmar, ElfLoadInfo};\n+use self::shebang::parse_shebang_line;\n+\n+/// Set up root vmar for an executable.\n+/// About recursion_limit: recursion limit is used to limit th recursion depth of shebang executables.\n+/// If the interpreter(the program behind #!) of shebang executable is also a shebang,\n+/// then it will trigger recursion. We will try to setup root vmar for the interpreter.\n+/// I guess for most cases, setting the recursion_limit as 1 should be enough.\n+/// because the interpreter is usually an elf binary(e.g., /bin/bash)\n+pub fn setup_root_vmar(",
+          "body": "Fixed."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-03-15T02:40:56Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

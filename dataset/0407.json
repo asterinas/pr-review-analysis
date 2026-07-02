@@ -1,0 +1,114 @@
+{
+  "number": 407,
+  "title": "Support virtio console device",
+  "url": "https://github.com/asterinas/asterinas/pull/407",
+  "author": "sdww0",
+  "state": "MERGED",
+  "created_at": "2023-09-06T15:10:49Z",
+  "merged_at": "2023-11-23T01:15:38Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-30T11:45:47Z",
+      "body": "This PR looks good to me. I only have some minor comments.\r\n\r\nTwo general questions:\r\n1. Does it replaces the old IO interface based on serial port? Since I did not see any changes towards the `print` macro for console output.\r\n2. For keyboard input, can the `virtio console` co-exist with serial input? If can, which driver is responsible to deal with it.",
+      "comments": [
+        {
+          "path": "runner/src/main.rs",
+          "line": 97,
+          "diff_hunk": "@@ -92,7 +92,11 @@ pub const COMMON_ARGS: &[&str] = &[\n     \"-monitor\",\n     \"vc\",\n     \"-serial\",\n-    \"mon:stdio\",\n+    \"chardev:mux\",",
+          "body": "What does `chardev:mut` mean?  What's the difference between `chardev:mux` and `mon:stdio`?"
+        },
+        {
+          "path": "services/comps/virtio/src/device/console/device.rs",
+          "line": 49,
+          "diff_hunk": "@@ -0,0 +1,142 @@\n+use core::hint::spin_loop;\n+\n+use alloc::{boxed::Box, fmt::Debug, string::ToString, sync::Arc, vec::Vec};\n+use jinux_console::ConsoleCallback;\n+use jinux_frame::{config::PAGE_SIZE, io_mem::IoMem, sync::SpinLock, trap::TrapFrame};\n+use jinux_util::safe_ptr::SafePtr;\n+use log::debug;\n+\n+use crate::{\n+    device::{console::config::ConsoleFeatures, VirtioDeviceError},\n+    queue::VirtQueue,\n+    transport::VirtioTransport,\n+};\n+\n+use super::{config::VirtioConsoleConfig, DEVICE_NAME};\n+\n+pub struct ConsoleDevice {\n+    config: SafePtr<VirtioConsoleConfig, IoMem>,\n+    transport: Box<dyn VirtioTransport>,\n+    receive_queue: SpinLock<VirtQueue>,\n+    transmit_queue: SpinLock<VirtQueue>,\n+    buffer: SpinLock<Box<[u8; PAGE_SIZE]>>,\n+    callbacks: SpinLock<Vec<&'static ConsoleCallback>>,\n+}\n+\n+impl jinux_console::ConsoleDevice for ConsoleDevice {\n+    fn send(&self, value: &[u8]) {\n+        let mut transmit_lock = self.transmit_queue.lock();\n+        transmit_lock.add(&[value], &[]).unwrap();\n+        if transmit_lock.should_notify() {\n+            transmit_lock.notify();\n+        }\n+        while !transmit_lock.can_pop() {\n+            spin_loop();\n+        }\n+        transmit_lock.pop_used().unwrap();\n+    }\n+\n+    fn recv(&self) -> Option<Vec<u8>> {\n+        let mut receive_lock = self.receive_queue.lock();\n+        if !receive_lock.can_pop() {\n+            return None;\n+        }\n+        let (_, len) = receive_lock.pop_used().unwrap();\n+\n+        let mut values = Vec::with_capacity(len as usize);\n+        let mut buffer_lock = self.buffer.lock();\n+        let buffer: &mut [u8; 4096] = buffer_lock.as_mut();\n+        values.extend_from_slice(&buffer[0..len as usize]);",
+          "body": "line 46 and 49 can be merged as one:\r\n```\r\nlet values = (&buffer[..len as usize]).to_vec();\r\n```\r\n\r\nAnd the usage of `buffer` confuses me. A `SpinLock` is used to lock `buffer` and the lock is acquired before the buffer is added to VirtQueue. Then, the lock is dropped before the buffer is poped.  So the lock does not prevent the buffer being added to VirtQueue more than once. Will it cause any problem?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-03T01:05:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/comps/virtio/src/device/console/device.rs",
+          "line": 49,
+          "diff_hunk": "@@ -0,0 +1,142 @@\n+use core::hint::spin_loop;\n+\n+use alloc::{boxed::Box, fmt::Debug, string::ToString, sync::Arc, vec::Vec};\n+use jinux_console::ConsoleCallback;\n+use jinux_frame::{config::PAGE_SIZE, io_mem::IoMem, sync::SpinLock, trap::TrapFrame};\n+use jinux_util::safe_ptr::SafePtr;\n+use log::debug;\n+\n+use crate::{\n+    device::{console::config::ConsoleFeatures, VirtioDeviceError},\n+    queue::VirtQueue,\n+    transport::VirtioTransport,\n+};\n+\n+use super::{config::VirtioConsoleConfig, DEVICE_NAME};\n+\n+pub struct ConsoleDevice {\n+    config: SafePtr<VirtioConsoleConfig, IoMem>,\n+    transport: Box<dyn VirtioTransport>,\n+    receive_queue: SpinLock<VirtQueue>,\n+    transmit_queue: SpinLock<VirtQueue>,\n+    buffer: SpinLock<Box<[u8; PAGE_SIZE]>>,\n+    callbacks: SpinLock<Vec<&'static ConsoleCallback>>,\n+}\n+\n+impl jinux_console::ConsoleDevice for ConsoleDevice {\n+    fn send(&self, value: &[u8]) {\n+        let mut transmit_lock = self.transmit_queue.lock();\n+        transmit_lock.add(&[value], &[]).unwrap();\n+        if transmit_lock.should_notify() {\n+            transmit_lock.notify();\n+        }\n+        while !transmit_lock.can_pop() {\n+            spin_loop();\n+        }\n+        transmit_lock.pop_used().unwrap();\n+    }\n+\n+    fn recv(&self) -> Option<Vec<u8>> {\n+        let mut receive_lock = self.receive_queue.lock();\n+        if !receive_lock.can_pop() {\n+            return None;\n+        }\n+        let (_, len) = receive_lock.pop_used().unwrap();\n+\n+        let mut values = Vec::with_capacity(len as usize);\n+        let mut buffer_lock = self.buffer.lock();\n+        let buffer: &mut [u8; 4096] = buffer_lock.as_mut();\n+        values.extend_from_slice(&buffer[0..len as usize]);",
+          "body": "Is the following form valid?\r\n\r\n```rust\r\nlet values = buffer[..len as usize].to_vec();\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-08T20:48:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "services/comps/console/src/lib.rs",
+          "line": 18,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+//! The console device of jinux\n+#![no_std]\n+#![forbid(unsafe_code)]\n+#![feature(fn_traits)]\n+\n+extern crate alloc;\n+\n+use alloc::{collections::BTreeMap, fmt::Debug, string::String, sync::Arc, vec::Vec};\n+use core::any::Any;\n+\n+use component::{init_component, ComponentInitError};\n+use jinux_frame::sync::SpinLock;\n+use spin::Once;\n+\n+pub type ConsoleCallback = dyn Fn(&[u8]) + Send + Sync;\n+\n+pub trait ConsoleDevice: Send + Sync + Any + Debug {\n+    fn send(&self, value: &[u8]);",
+          "body": "I think `chars` or `data` or `buf` is a better argument name than `value`."
+        },
+        {
+          "path": "services/comps/console/src/lib.rs",
+          "line": 19,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+//! The console device of jinux\n+#![no_std]\n+#![forbid(unsafe_code)]\n+#![feature(fn_traits)]\n+\n+extern crate alloc;\n+\n+use alloc::{collections::BTreeMap, fmt::Debug, string::String, sync::Arc, vec::Vec};\n+use core::any::Any;\n+\n+use component::{init_component, ComponentInitError};\n+use jinux_frame::sync::SpinLock;\n+use spin::Once;\n+\n+pub type ConsoleCallback = dyn Fn(&[u8]) + Send + Sync;\n+\n+pub trait ConsoleDevice: Send + Sync + Any + Debug {\n+    fn send(&self, value: &[u8]);\n+    fn recv(&self) -> Option<Vec<u8>>;",
+          "body": "The current function signature of `recv` requires heap allocation. But it is common for the caller to have already prepared the buffer to store the received data. So using the following function signature is more efficient.\r\n\r\n```rust\r\nfn recv(&self, buf: &mut [u8]) -> Option<usize>\r\n```\r\n\r\n"
+        },
+        {
+          "path": "services/comps/console/src/lib.rs",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+//! The console device of jinux\n+#![no_std]\n+#![forbid(unsafe_code)]\n+#![feature(fn_traits)]\n+\n+extern crate alloc;\n+\n+use alloc::{collections::BTreeMap, fmt::Debug, string::String, sync::Arc, vec::Vec};\n+use core::any::Any;\n+\n+use component::{init_component, ComponentInitError};\n+use jinux_frame::sync::SpinLock;\n+use spin::Once;\n+\n+pub type ConsoleCallback = dyn Fn(&[u8]) + Send + Sync;\n+\n+pub trait ConsoleDevice: Send + Sync + Any + Debug {",
+          "body": "How about renaming this trait to `AnyConsoleDevice`? Actually, I think any trait that abstracts a class of devices can and should follow this naming pattern so that the trait and a type that implements the trait have distinguishable names."
+        },
+        {
+          "path": "services/comps/console/src/lib.rs",
+          "line": 52,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+//! The console device of jinux\n+#![no_std]\n+#![forbid(unsafe_code)]\n+#![feature(fn_traits)]\n+\n+extern crate alloc;\n+\n+use alloc::{collections::BTreeMap, fmt::Debug, string::String, sync::Arc, vec::Vec};\n+use core::any::Any;\n+\n+use component::{init_component, ComponentInitError};\n+use jinux_frame::sync::SpinLock;\n+use spin::Once;\n+\n+pub type ConsoleCallback = dyn Fn(&[u8]) + Send + Sync;\n+\n+pub trait ConsoleDevice: Send + Sync + Any + Debug {\n+    fn send(&self, value: &[u8]);\n+    fn recv(&self) -> Option<Vec<u8>>;\n+    fn register_callback(&self, callback: &'static ConsoleCallback);\n+    fn handle_irq(&self);\n+}\n+\n+pub fn register_device(name: String, device: Arc<dyn ConsoleDevice>) {\n+    COMPONENT.get().unwrap().devices.lock().insert(name, device);\n+}\n+\n+pub fn get_device(str: &String) -> Option<Arc<dyn ConsoleDevice>> {\n+    COMPONENT.get().unwrap().devices.lock().get(str).cloned()\n+}\n+\n+pub fn all_devices() -> Vec<(String, Arc<dyn ConsoleDevice>)> {\n+    let lock = COMPONENT.get().unwrap().devices.lock();\n+    let mut vec = Vec::new();\n+    for (name, device) in lock.iter() {\n+        vec.push((name.clone(), device.clone()));\n+    }\n+    vec\n+}\n+\n+static COMPONENT: Once<Component> = Once::new();\n+\n+#[init_component]\n+fn component_init() -> Result<(), ComponentInitError> {\n+    let a = Component::init()?;\n+    COMPONENT.call_once(|| a);\n+    Ok(())\n+}\n+\n+#[derive(Debug)]\n+struct Component {\n+    devices: SpinLock<BTreeMap<String, Arc<dyn ConsoleDevice>>>,",
+          "body": "`console_table` or `console_map` is more accurate than `devices` as the former packs more information into the name."
+        },
+        {
+          "path": "services/comps/console/src/lib.rs",
+          "line": 33,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+//! The console device of jinux\n+#![no_std]\n+#![forbid(unsafe_code)]\n+#![feature(fn_traits)]\n+\n+extern crate alloc;\n+\n+use alloc::{collections::BTreeMap, fmt::Debug, string::String, sync::Arc, vec::Vec};\n+use core::any::Any;\n+\n+use component::{init_component, ComponentInitError};\n+use jinux_frame::sync::SpinLock;\n+use spin::Once;\n+\n+pub type ConsoleCallback = dyn Fn(&[u8]) + Send + Sync;\n+\n+pub trait ConsoleDevice: Send + Sync + Any + Debug {\n+    fn send(&self, value: &[u8]);\n+    fn recv(&self) -> Option<Vec<u8>>;\n+    fn register_callback(&self, callback: &'static ConsoleCallback);\n+    fn handle_irq(&self);\n+}\n+\n+pub fn register_device(name: String, device: Arc<dyn ConsoleDevice>) {\n+    COMPONENT.get().unwrap().devices.lock().insert(name, device);\n+}\n+\n+pub fn get_device(str: &String) -> Option<Arc<dyn ConsoleDevice>> {\n+    COMPONENT.get().unwrap().devices.lock().get(str).cloned()\n+}\n+\n+pub fn all_devices() -> Vec<(String, Arc<dyn ConsoleDevice>)> {\n+    let lock = COMPONENT.get().unwrap().devices.lock();",
+          "body": "Do not name lock guard as `lock`. I have seen such names for several times. It is not descriptive. Use the object behind the lock has the name. For example, here the name should be `consoles`."
+        },
+        {
+          "path": "services/comps/console/src/lib.rs",
+          "line": 36,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+//! The console device of jinux\n+#![no_std]\n+#![forbid(unsafe_code)]\n+#![feature(fn_traits)]\n+\n+extern crate alloc;\n+\n+use alloc::{collections::BTreeMap, fmt::Debug, string::String, sync::Arc, vec::Vec};\n+use core::any::Any;\n+\n+use component::{init_component, ComponentInitError};\n+use jinux_frame::sync::SpinLock;\n+use spin::Once;\n+\n+pub type ConsoleCallback = dyn Fn(&[u8]) + Send + Sync;\n+\n+pub trait ConsoleDevice: Send + Sync + Any + Debug {\n+    fn send(&self, value: &[u8]);\n+    fn recv(&self) -> Option<Vec<u8>>;\n+    fn register_callback(&self, callback: &'static ConsoleCallback);\n+    fn handle_irq(&self);\n+}\n+\n+pub fn register_device(name: String, device: Arc<dyn ConsoleDevice>) {\n+    COMPONENT.get().unwrap().devices.lock().insert(name, device);\n+}\n+\n+pub fn get_device(str: &String) -> Option<Arc<dyn ConsoleDevice>> {\n+    COMPONENT.get().unwrap().devices.lock().get(str).cloned()\n+}\n+\n+pub fn all_devices() -> Vec<(String, Arc<dyn ConsoleDevice>)> {\n+    let lock = COMPONENT.get().unwrap().devices.lock();\n+    let mut vec = Vec::new();\n+    for (name, device) in lock.iter() {\n+        vec.push((name.clone(), device.clone()));",
+          "body": "The for loop can be reduced to an one-liner.\r\n\r\n```\r\nlock.iter().collect()\r\n```"
+        },
+        {
+          "path": "services/comps/console/src/lib.rs",
+          "line": 28,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+//! The console device of jinux\n+#![no_std]\n+#![forbid(unsafe_code)]\n+#![feature(fn_traits)]\n+\n+extern crate alloc;\n+\n+use alloc::{collections::BTreeMap, fmt::Debug, string::String, sync::Arc, vec::Vec};\n+use core::any::Any;\n+\n+use component::{init_component, ComponentInitError};\n+use jinux_frame::sync::SpinLock;\n+use spin::Once;\n+\n+pub type ConsoleCallback = dyn Fn(&[u8]) + Send + Sync;\n+\n+pub trait ConsoleDevice: Send + Sync + Any + Debug {\n+    fn send(&self, value: &[u8]);\n+    fn recv(&self) -> Option<Vec<u8>>;\n+    fn register_callback(&self, callback: &'static ConsoleCallback);\n+    fn handle_irq(&self);\n+}\n+\n+pub fn register_device(name: String, device: Arc<dyn ConsoleDevice>) {\n+    COMPONENT.get().unwrap().devices.lock().insert(name, device);\n+}\n+\n+pub fn get_device(str: &String) -> Option<Arc<dyn ConsoleDevice>> {",
+          "body": "Take `&str` as the argument type, which is more general than `&String`. Using `&String` as the argument leads to ugly code like this.\r\n\r\n```rust\r\nfn handle_console_input(_: &TrapFrame) {\r\n    // A completely unnecessary duplication of String\r\n    jinux_console::get_device(&DEVICE_NAME.to_string())\r\n        .unwrap()\r\n        .handle_irq();\r\n}\r\n```\r\n\r\nThere are multiple locations that have the exact same problem. Search `&String` in the codebase and replace them with `&str`. Also, remember to fix all locations of `&A_STRING.to_string()`."
+        },
+        {
+          "path": "services/comps/virtio/src/device/console/device.rs",
+          "line": 28,
+          "diff_hunk": "@@ -0,0 +1,141 @@\n+use core::hint::spin_loop;\n+\n+use alloc::{boxed::Box, fmt::Debug, string::ToString, sync::Arc, vec::Vec};\n+use jinux_console::ConsoleCallback;\n+use jinux_frame::{config::PAGE_SIZE, io_mem::IoMem, sync::SpinLock, trap::TrapFrame};\n+use jinux_util::safe_ptr::SafePtr;\n+use log::debug;\n+\n+use crate::{\n+    device::{console::config::ConsoleFeatures, VirtioDeviceError},\n+    queue::VirtQueue,\n+    transport::VirtioTransport,\n+};\n+\n+use super::{config::VirtioConsoleConfig, DEVICE_NAME};\n+\n+pub struct ConsoleDevice {\n+    config: SafePtr<VirtioConsoleConfig, IoMem>,\n+    transport: Box<dyn VirtioTransport>,\n+    receive_queue: SpinLock<VirtQueue>,\n+    transmit_queue: SpinLock<VirtQueue>,\n+    buffer: SpinLock<Box<[u8; PAGE_SIZE]>>,\n+    callbacks: SpinLock<Vec<&'static ConsoleCallback>>,\n+}\n+\n+impl jinux_console::ConsoleDevice for ConsoleDevice {\n+    fn send(&self, value: &[u8]) {\n+        let mut transmit_lock = self.transmit_queue.lock();",
+          "body": "Again, usually we do not to emphasize the fact that a variable refers to a lock guard by mentioning \"lock\" in its name. A lock guard type like `SpinLockGuard<T>` implements `Deref<T>` to look and behave like `T`. So for most of the time, a variable of type `SpinLockGuard<T>` should be treated as a `T`, not as `SpinLockGuard<_>`. And naturally, its name should follow the name of `T`.\r\n\r\nSo here the variable name should be `transmit_queue` or `tx_queue`."
+        },
+        {
+          "path": "services/comps/console/src/lib.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+//! The console device of jinux\n+#![no_std]\n+#![forbid(unsafe_code)]\n+#![feature(fn_traits)]\n+\n+extern crate alloc;\n+\n+use alloc::{collections::BTreeMap, fmt::Debug, string::String, sync::Arc, vec::Vec};\n+use core::any::Any;\n+\n+use component::{init_component, ComponentInitError};\n+use jinux_frame::sync::SpinLock;\n+use spin::Once;\n+\n+pub type ConsoleCallback = dyn Fn(&[u8]) + Send + Sync;\n+\n+pub trait ConsoleDevice: Send + Sync + Any + Debug {\n+    fn send(&self, value: &[u8]);\n+    fn recv(&self) -> Option<Vec<u8>>;\n+    fn register_callback(&self, callback: &'static ConsoleCallback);",
+          "body": "This is the receive callback. The current interface does not allow registering send callbacks. The send method will be blocking if the send queue is full. But at the device level, no I/O methods should be blocking. The block interface suffers the same problem. This problem should be fixed in future PRs."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-11-23T01:15:32Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

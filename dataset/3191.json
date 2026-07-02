@@ -1,0 +1,60 @@
+{
+  "number": 3191,
+  "title": "Fix sendfile handling of short writes",
+  "url": "https://github.com/asterinas/asterinas/pull/3191",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2026-04-30T10:12:44Z",
+  "merged_at": "2026-05-14T04:41:21Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-13T06:51:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/sendfile.rs",
+          "line": 159,
+          "diff_hunk": "@@ -95,25 +91,42 @@ pub fn sys_sendfile(\n             break;\n         }\n \n-        // Note: `sendfile` allows sending partial data,\n-        // so short reads and short writes are all acceptable\n-        let write_res = out_file.write_bytes(&buffer[..read_len]);\n-\n-        match write_res {\n-            Ok(len) => {\n-                total_len += len;\n-                if len < BUFFER_SIZE {\n-                    break;\n+        // Once this chunk has been read from the input file, drain it to the\n+        // output before reading the next chunk so that short writes do not drop\n+        // the unwritten tail.\n+        let mut remaining = &buffer[..read_len];\n+        let mut write_offset = 0;\n+        while !remaining.is_empty() {\n+            match out_file.write_bytes(remaining) {\n+                Ok(0) => {\n+                    if total_len > 0 {\n+                        warn!(\"zero-length write on non-empty buffer\");\n+                        break;\n+                    }\n+                    return_errno_with_message!(Errno::EIO, \"zero-length write on non-empty buffer\");\n                 }\n-            }\n-            Err(e) => {\n-                if total_len > 0 {\n-                    warn!(\"error occurs when trying to write file: {:?}\", e);\n-                    break;\n+                Ok(len) => {\n+                    total_len += len;\n+                    write_offset += len;\n+                    remaining = &remaining[len..];\n+                }\n+                Err(e) => {\n+                    if total_len > 0 {\n+                        warn!(\"error occurs when trying to write file: {:?}\", e);\n+                        break;\n+                    }\n+                    return Err(e);\n                 }\n-                return Err(e);\n             }\n         }\n+\n+        if let Some(offset) = offset.as_mut() {\n+            *offset += write_offset;\n+        }\n+\n+        if !remaining.is_empty() {\n+            break;\n+        }",
+          "body": "I check the Linux implementation about sendfile. It looks like Linux also allows short write. So the problem should be that we should correct the in file position if short write occurs.\n\n```diff\ndiff --git a/kernel/src/syscall/sendfile.rs b/kernel/src/syscall/sendfile.rs\nindex a0c93479f..2cd25f07c 100644\n--- a/kernel/src/syscall/sendfile.rs\n+++ b/kernel/src/syscall/sendfile.rs\n@@ -4,8 +4,13 @@ use ostd::mm::VmIo;\n \n use super::SyscallReturn;\n use crate::{\n-    fs,\n-    fs::file::file_table::{RawFileDesc, WithFileTable},\n+    fs::{\n+        self,\n+        file::{\n+            InodeHandle, SeekFrom,\n+            file_table::{RawFileDesc, WithFileTable},\n+        },\n+    },\n     prelude::*,\n };\n \n@@ -55,10 +60,37 @@ pub fn sys_sendfile(\n         count = MAX_COUNT;\n     }--\n \n+    // FIXME: We should also check whether the out file is a named pipe.\n+    let outfile_is_pipe = out_file\n+        .downcast_ref::<InodeHandle>()\n+        .is_some_and(|inode_handle| {\n+            inode_handle\n+                .path()\n+                .inode()\n+                .downcast_ref::<AnonPipeInode>()\n+                .is_some()\n+        });\n+\n+    // If the output file is a pipe, Linux requires the input file to be seekable.\n+    // See <https://elixir.bootlin.com/linux/v7.0/source/fs/splice.c#L1038>.\n+    // If the output file is not a pipe, the input file does not need to be seekable,\n+    // so we simply store the offset if available.\n+    // The saved offset is used to restore the correct file position in case a short write occurs.\n+    let origin_f_pos = if outfile_is_pipe {\n+        Some(\n+            in_file\n+                .seek(SeekFrom::Current(0))\n+                .map_err(|_| Error::with_message(Errno::EINVAL, \"the in_file is not seekable\"))?,\n+        )\n+    } else {\n+        in_file.seek(SeekFrom::Current(0)).ok()\n+    };\n+\n     const BUFFER_SIZE: usize = PAGE_SIZE;\n     let mut buffer = vec![0u8; BUFFER_SIZE].into_boxed_slice();\n     let mut total_len = 0;\n     let mut offset = offset.map(|offset| offset as usize);\n+    let mut short_write_occurs = false;\n \n     while total_len < count {\n         // The offset decides how to read from `in_file`.\n@@ -103,12 +135,14 @@ pub fn sys_sendfile(\n             Ok(len) => {\n                 total_len += len;\n                 if len < BUFFER_SIZE {\n+                    short_write_occurs = true;\n                     break;\n                 }\n             }\n             Err(e) => {\n                 if total_len > 0 {\n                     warn!(\"error occurs when trying to write file: {:?}\", e);\n+                    short_write_occurs = true;\n                     break;\n                 }\n                 return Err(e);\n@@ -118,6 +152,17 @@ pub fn sys_sendfile(\n \n     if let Some(offset) = offset {\n         ctx.user_space().write_val(offset_ptr, &(offset as isize))?;\n+    } else if short_write_occurs {\n+        if let Some(origin_f_pos) = origin_f_pos {\n+            // Seek `in_file` to the position corresponding to the last byte actually transferred.\n+            // Note: since the file offset lock is not held between saving `origin_f_pos` and this\n+            // point, a race condition may occur if another thread reads from the same file\n+            // concurrently. Linux permits this behavior and leaves it to userspace to avoid such races.\n+            let new_f_pos = origin_f_pos + total_len;\n+            in_file.seek(SeekFrom::Start(new_f_pos))?;\n+        } else {\n+            error!(\"the file position of in_file may be incorrect due to a short write\");\n+        }\n     }\n \n     fs::vfs::notify::on_access(&in_file);\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-13T06:58:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/sendfile.rs",
+          "line": 159,
+          "diff_hunk": "@@ -95,25 +91,42 @@ pub fn sys_sendfile(\n             break;\n         }\n \n-        // Note: `sendfile` allows sending partial data,\n-        // so short reads and short writes are all acceptable\n-        let write_res = out_file.write_bytes(&buffer[..read_len]);\n-\n-        match write_res {\n-            Ok(len) => {\n-                total_len += len;\n-                if len < BUFFER_SIZE {\n-                    break;\n+        // Once this chunk has been read from the input file, drain it to the\n+        // output before reading the next chunk so that short writes do not drop\n+        // the unwritten tail.\n+        let mut remaining = &buffer[..read_len];\n+        let mut write_offset = 0;\n+        while !remaining.is_empty() {\n+            match out_file.write_bytes(remaining) {\n+                Ok(0) => {\n+                    if total_len > 0 {\n+                        warn!(\"zero-length write on non-empty buffer\");\n+                        break;\n+                    }\n+                    return_errno_with_message!(Errno::EIO, \"zero-length write on non-empty buffer\");\n                 }\n-            }\n-            Err(e) => {\n-                if total_len > 0 {\n-                    warn!(\"error occurs when trying to write file: {:?}\", e);\n-                    break;\n+                Ok(len) => {\n+                    total_len += len;\n+                    write_offset += len;\n+                    remaining = &remaining[len..];\n+                }\n+                Err(e) => {\n+                    if total_len > 0 {\n+                        warn!(\"error occurs when trying to write file: {:?}\", e);\n+                        break;\n+                    }\n+                    return Err(e);\n                 }\n-                return Err(e);\n             }\n         }\n+\n+        if let Some(offset) = offset.as_mut() {\n+            *offset += write_offset;\n+        }\n+\n+        if !remaining.is_empty() {\n+            break;\n+        }",
+          "body": "If no bytes are successfully written, we should also correct the in file position. The above patch forgets about this case, you can also fix it..."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-14T03:32:05Z",
+      "body": "LGTM! Just one small issue.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/sendfile.rs",
+          "line": 155,
+          "diff_hunk": "@@ -102,22 +129,45 @@ pub fn sys_sendfile(\n         match write_res {\n             Ok(len) => {\n                 total_len += len;\n-                if len < BUFFER_SIZE {\n+                if let Some(offset) = offset.as_mut() {\n+                    *offset += len;\n+                }\n+                if len < read_len {\n+                    short_write_occurs = true;\n                     break;\n                 }\n             }\n             Err(e) => {\n                 if total_len > 0 {\n                     warn!(\"error occurs when trying to write file: {:?}\", e);\n+                    short_write_occurs = true;\n                     break;\n                 }\n+\n+                if let Some(origin_f_pos) = origin_f_pos\n+                    && offset.is_none()\n+                {\n+                    in_file.seek(SeekFrom::Start(origin_f_pos))?;\n+                }",
+          "body": "If `origin_f_pos` is `None` and offset is not `None`, we should also print an error message like line 169 for consistency?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-14T04:41:14Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

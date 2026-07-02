@@ -1,0 +1,246 @@
+{
+  "number": 811,
+  "title": "Avoid unnecessary TLB flushing during user-kernel switching ",
+  "url": "https://github.com/asterinas/asterinas/pull/811",
+  "author": "anbo225",
+  "state": "MERGED",
+  "created_at": "2024-05-06T09:22:51Z",
+  "merged_at": "2024-06-03T07:37:11Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-09T03:14:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 127,
+          "diff_hunk": "@@ -117,9 +117,34 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // kernel/user thread ->  kernel thread             : false\n+    // user thread        -> user thread (Same process) : false\n+    // ...                                              : true\n+    let should_switch_mm = match next_task.user_space() {\n+        None => false,\n+        Some(next_user_space) => {\n+            let mut switch_mm = true;\n+            if let Some(cur_task) = current_task() {",
+          "body": "Take the processor's guard early in this function (`PROCESSOR.lock()`) and use it throughout this to avoid locking it multiple times (e.g., `current_task`)."
+        },
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 121,
+          "diff_hunk": "@@ -117,9 +117,34 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // kernel/user thread ->  kernel thread             : false\n+    // user thread        -> user thread (Same process) : false",
+          "body": "This is a good insight 👍 \r\n\r\nBut the docs needs to be revised for concept consistency. In `aster-frame`, we deal with tasks and vm space; in `aster-nix`, we deal with threads and processes. So do not mention threads and processes here.\r\n\r\n```rust\r\n// If the current and next tasks meet the following conditions,\r\n// then we can safely skip switching page table for improved performance.\r\n//\r\n// Current task         | Next task                 | Should switch page table?\r\n// ----------------------------------------------------------------------------\r\n// any                  | w/o a user space          | No\r\n// w/ a user space.     | w/ the same user space    | No\r\n//\r\n// In the table above, w/ is short for with and w/o is for without.\r\n```"
+        },
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 145,
+          "diff_hunk": "@@ -117,9 +117,34 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // kernel/user thread ->  kernel thread             : false\n+    // user thread        -> user thread (Same process) : false\n+    // ...                                              : true\n+    let should_switch_mm = match next_task.user_space() {\n+        None => false,\n+        Some(next_user_space) => {\n+            let mut switch_mm = true;\n+            if let Some(cur_task) = current_task() {\n+                if cur_task\n+                    .user_space()\n+                    .is_some_and(|cur_userspace| Arc::ptr_eq(cur_userspace, next_user_space))\n+                {\n+                    switch_mm = false;\n+                }\n+            }\n+            switch_mm\n+        }\n+    };\n+\n     // change the current task to the next task\n     PROCESSOR.lock().current = Some(next_task.clone());\n+\n     unsafe {\n+        if should_switch_mm {\n+            if let Some(user_space) = next_task.user_space() {\n+                user_space.vm_space().activate()",
+          "body": "Use `unwrap` instead because if `should_switch_mm == true`, then the `vm_space` must exist.\r\n\r\n```rust\r\nlet user_space = next_task.user_space().unwrap();\r\nuser_space.vm_space().activate();\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T03:48:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No",
+          "body": "I think the current approach is acceptable. However, I would like to ask, why not do this optimization at `VmSpace::activate`? We can load the register pointing to the page table root (`cr3` on x86), check if the page table root is the same as the `VmSpace` we're trying to activate, and only trigger the page table reload if the answer is negative.\r\n\r\nMy feeling is that the overhead of doing the check in `switch_to_task()` or doing the check in `VmSpace::activate` is comparable. However, the latter approach can additionally avoid page table reloads in the case where the context switches look like `user task A -> kernel task B -> user task A`.\r\n\r\nChanging the semantics of `VmSpace::activate` to \"activate if not already activated\" makes a lot of sense to me, and if we really want to force-activate a `VmSpace` (to flush TLB?) we can always have another method."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T03:53:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No",
+          "body": "Your suggestion makes sense. And someone can do it after #713 is merged. Or perhaps I can immediately do it now."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-05-10T04:21:03Z",
+      "body": "I have no other comments for this PR. Changes in this PR already look good to me, some issues will be fixed in either #821 or #713. As those issues are not introduced in this PR, not fixing them in this PR is pretty okay.",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No\n+    //\n+    // In the table above, w/ is short for with and w/o is for without.\n+    let should_switch_mm = match next_task.user_space() {\n+        None => false,\n+        Some(next_user_space) => {\n+            let mut switch_mm = true;\n+            if let Some(ref cur_task) = current_task {\n+                if cur_task\n+                    .user_space()\n+                    .is_some_and(|cur_userspace| Arc::ptr_eq(cur_userspace, next_user_space))\n+                {\n+                    switch_mm = false;\n+                }\n+            }\n+            switch_mm\n+        }\n+    };\n+\n     // change the current task to the next task\n     PROCESSOR.lock().current = Some(next_task.clone());\n+\n     unsafe {\n+        if should_switch_mm {\n+            let user_space = next_task.user_space().unwrap();\n+            user_space.vm_space().activate();\n+        }\n         context_switch(current_task_cx_ptr, next_task_cx_ptr);",
+          "body": "The `context_switch` function may never return when the previous task exits. So `current_task` and `next_task` must be dropped before calling `context_switch` to avoid resource leakage.\r\n\r\nIgnoring this comment is pretty much fine, as I will do when I rebase #821.\r\n\r\nActually, I've added comments in #821 to emphasize this point. Have a look at https://github.com/lrh2000/asterinas/commit/fe84db307f138828e06631c70e4cfedcae2e3dd0#diff-31b4cc1d8756834466e8c9d51c750d62acae54b484bd20669e4891245ddccff1L132-R146"
+        },
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 114,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No\n+    //\n+    // In the table above, w/ is short for with and w/o is for without.\n+    let should_switch_mm = match next_task.user_space() {\n+        None => false,\n+        Some(next_user_space) => {\n+            let mut switch_mm = true;\n+            if let Some(ref cur_task) = current_task {\n+                if cur_task\n+                    .user_space()\n+                    .is_some_and(|cur_userspace| Arc::ptr_eq(cur_userspace, next_user_space))\n+                {\n+                    switch_mm = false;\n+                }\n+            }\n+            switch_mm\n+        }\n+    };",
+          "body": "I was just wondering if the code would be clearer if we changed the type of `should_switch_mm` to an `Option<&VmSpace>`. For example, we can write:\r\n```rust\r\n    let vm_to_switch = next_task\r\n        .user_space()\r\n        .filter(|next_user_space| {\r\n            !current_task\r\n                .and_then(|task| task.user_space())\r\n                .is_some_and(|cur_user_space| Arc::ptr_eq(cur_userspace, next_user_space))\r\n        })\r\n        .map(|next_user_space| next_user_space.vm_space());\r\n\r\n    // ...\r\n\r\n    if let Some(vm_space) = vm_to_switch {\r\n        vm_space.activate();\r\n    }\r\n```\r\n\r\nBut it seems that the current code in this PR is clear enough, so the clarity is not really improved too much. So feel free to ignore this comment if you don't think doing so is better."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T05:51:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No",
+          "body": "Agree. Putting the two optimizations in two places makes sense."
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T06:55:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 114,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No\n+    //\n+    // In the table above, w/ is short for with and w/o is for without.\n+    let should_switch_mm = match next_task.user_space() {\n+        None => false,\n+        Some(next_user_space) => {\n+            let mut switch_mm = true;\n+            if let Some(ref cur_task) = current_task {\n+                if cur_task\n+                    .user_space()\n+                    .is_some_and(|cur_userspace| Arc::ptr_eq(cur_userspace, next_user_space))\n+                {\n+                    switch_mm = false;\n+                }\n+            }\n+            switch_mm\n+        }\n+    };",
+          "body": "I prefer your coding style and update accordingly.\r\n\r\n\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T07:16:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No\n+    //\n+    // In the table above, w/ is short for with and w/o is for without.\n+    let should_switch_mm = match next_task.user_space() {\n+        None => false,\n+        Some(next_user_space) => {\n+            let mut switch_mm = true;\n+            if let Some(ref cur_task) = current_task {\n+                if cur_task\n+                    .user_space()\n+                    .is_some_and(|cur_userspace| Arc::ptr_eq(cur_userspace, next_user_space))\n+                {\n+                    switch_mm = false;\n+                }\n+            }\n+            switch_mm\n+        }\n+    };\n+\n     // change the current task to the next task\n     PROCESSOR.lock().current = Some(next_task.clone());\n+\n     unsafe {\n+        if should_switch_mm {\n+            let user_space = next_task.user_space().unwrap();\n+            user_space.vm_space().activate();\n+        }\n         context_switch(current_task_cx_ptr, next_task_cx_ptr);",
+          "body": "Agreed, it would be more suitable to address this issue in #821.\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T07:41:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No",
+          "body": "Agree. @junyang-zh  Could you handle this after #713 is merged??"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T08:27:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 131,
+          "diff_hunk": "@@ -117,9 +119,32 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No\n+    //\n+    // In the table above, w/ is short for with and w/o is for without.\n+    let vm_to_switch = next_task",
+          "body": "Rename `vm_to_switch` to `next_vm_space` as the latter is more consistent with other variable names (like `next_task` and `vm_space.activate`)"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-10T08:30:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -117,9 +119,39 @@ fn switch_to_task(next_task: Arc<Task>) {\n \n     let next_task_cx_ptr = &next_task.inner_ctx() as *const TaskContext;\n \n+    // If the current and next tasks meet the following conditions,\n+    // then we can safely skip switching page table for improved performance.\n+    //\n+    // Current task         | Next task                 | Should switch page table?\n+    // ----------------------------------------------------------------------------\n+    // any                  | w/o a user space          | No\n+    // w/ a user space.     | w/ the same user space    | No",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-15T08:34:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/user.rs",
+          "line": 138,
+          "diff_hunk": "@@ -138,7 +138,6 @@ impl<'a> UserMode<'a> {\n     /// After handling the user event and updating the user-mode CPU context,\n     /// this method can be invoked again to go back to the user space.\n     pub fn execute(&mut self) -> UserEvent {\n-        self.user_space.vm_space().activate();\n         debug_assert!(Arc::ptr_eq(&self.current, &Task::current()));\n         self.context.execute()\n     }",
+          "body": "@junyang-zh  After rebasing the master code, we need to flush the TLB whenever there's a user-kernel switch to pass the syscall test.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-16T05:29:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/user.rs",
+          "line": 138,
+          "diff_hunk": "@@ -138,7 +138,6 @@ impl<'a> UserMode<'a> {\n     /// After handling the user event and updating the user-mode CPU context,\n     /// this method can be invoked again to go back to the user space.\n     pub fn execute(&mut self) -> UserEvent {\n-        self.user_space.vm_space().activate();\n         debug_assert!(Arc::ptr_eq(&self.current, &Task::current()));\n         self.context.execute()\n     }",
+          "body": "But why?"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-21T09:03:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/user.rs",
+          "line": 138,
+          "diff_hunk": "@@ -138,7 +138,6 @@ impl<'a> UserMode<'a> {\n     /// After handling the user event and updating the user-mode CPU context,\n     /// this method can be invoked again to go back to the user space.\n     pub fn execute(&mut self) -> UserEvent {\n-        self.user_space.vm_space().activate();\n         debug_assert!(Arc::ptr_eq(&self.current, &Task::current()));\n         self.context.execute()\n     }",
+          "body": "For the gVisor syscall test, we cannot use sed to locate the correct blocklist. I suspect that the #713 (https://github.com/asterinas/asterinas/pull/713) is missing some necessary code to invalidate TLB.  Further investigations are needed. \r\n![89c6623ce8a780c05bb56de00a6c06b](https://github.com/asterinas/asterinas/assets/3907705/b7e80f33-0eaa-4978-8ee4-29355eb1650e) \r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-21T21:30:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -123,6 +123,10 @@ fn switch_to_task(next_task: Arc<Task>) {\n     //    context and the next task context.\n     // 2. The next task context is a valid task context.\n     unsafe {\n+        if let Some(next_user_space) = next_task.user_space() {\n+            next_user_space.vm_space().activate();\n+        }",
+          "body": "Actually, `VmSpace::activate` is no longer unsafe after #713 (which is quite reasonable), so maybe move it out of the unsafe block?"
+        }
+      ]
+    },
+    {
+      "reviewer": "anbo225",
+      "state": "COMMENTED",
+      "submitted_at": "2024-05-27T07:19:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 128,
+          "diff_hunk": "@@ -123,6 +123,10 @@ fn switch_to_task(next_task: Arc<Task>) {\n     //    context and the next task context.\n     // 2. The next task context is a valid task context.\n     unsafe {\n+        if let Some(next_user_space) = next_task.user_space() {\n+            next_user_space.vm_space().activate();\n+        }",
+          "body": "Done"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-06-03T07:37:03Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

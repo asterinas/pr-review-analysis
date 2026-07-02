@@ -1,0 +1,549 @@
+{
+  "number": 2408,
+  "title": "Support sealing memfd files",
+  "url": "https://github.com/asterinas/asterinas/pull/2408",
+  "author": "vvvvsv",
+  "state": "MERGED",
+  "created_at": "2025-09-05T08:48:57Z",
+  "merged_at": "2025-11-04T05:02:07Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-05T08:50:25Z",
+      "body": "## Pull Request Overview\n\nThis PR introduces file sealing support for memfd files, enabling the enforcement of immutable constraints on file operations through various seal flags. The implementation includes tracking writable memory mappings to support the `F_SEAL_WRITE` functionality.\n\n- Implements file sealing mechanism with support for all major seal types (SEAL, SHRINK, GROW, WRITE, FUTURE_WRITE, EXEC)\n- Adds writable mapping tracking infrastructure to VMOs and memory mappings\n- Updates memfd_create syscall to support sealing-related flags (MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL, MFD_EXEC)\n\n### Reviewed Changes\n\nCopilot reviewed 12 out of 12 changed files in this pull request and generated 4 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/src/syscall/gvisor/blocklists/memfd_test | Removes blocklisted sealing tests that are now supported |\r\n| kernel/src/vm/vmo/options.rs | Initializes writable mapping status for new VMOs |\r\n| kernel/src/vm/vmo/mod.rs | Adds WritableMappingStatus tracking infrastructure |\r\n| kernel/src/vm/vmar/vm_mapping.rs | Implements writable mapping counter increment/decrement |\r\n| kernel/src/vm/vmar/mod.rs | Updates mapping operations to track writable mappings |\r\n| kernel/src/vm/memfd.rs | Adds FileSeals implementation and seal enforcement in file operations |\r\n| kernel/src/syscall/mmap.rs | Updates mmap to check sealing constraints for shared writable mappings |\r\n| kernel/src/syscall/memfd_create.rs | Adds support for sealing-related flags in memfd_create |\r\n| kernel/src/syscall/fcntl.rs | Implements F_ADD_SEALS and F_GET_SEALS fcntl commands |\r\n| kernel/src/fs/inode_handle/mod.rs | Updates mappable signature to accept shared writable parameter |\r\n| kernel/src/fs/inode_handle/dyn_cap.rs | Updates FileLike trait implementation for new mappable signature |\r\n| kernel/src/fs/file_handle.rs | Updates FileLike trait with sealing support and new mappable signature |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/memfd_create.rs",
+          "line": 23,
+          "diff_hunk": "@@ -17,6 +17,10 @@ bitflags! {\n         const MFD_ALLOW_SEALING = 1 << 1;\n         /// Create in the hugetlbfs.\n         const MFD_HUGETLB = 1 << 2;\n+        /// Not executable and sealed to prevent changing to executable.\n+        const MFD_NOEXEC_SEAL = 1<<3;\n+        /// Executable.\n+        const MFD_EXEC = 1<<4;",
+          "body": "Missing spaces around the `<<` operator. Should be `1 << 3` and `1 << 4` for consistency with the existing code style."
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 516,
+          "diff_hunk": "@@ -502,3 +509,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, It uses an `AtomicIsize` counter with the following rules:",
+          "body": "Incorrect capitalization. 'It' should be lowercase: 'Internally, it uses an `AtomicIsize` counter with the following rules:'\n```suggestion\n/// Internally, it uses an `AtomicIsize` counter with the following rules:\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 555,
+          "diff_hunk": "@@ -502,3 +509,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, It uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;\n+        Ok(())\n+    }\n+\n+    /// Denies any future writable mapping.\n+    ///\n+    /// Fails with `EBUSY` if there are still active writable mappings.\n+    pub fn deny(&self) -> Result<()> {\n+        // Decrease unless positive\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v <= 0).then(|| v - 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EBUSY))?;\n+        Ok(())\n+    }\n+\n+    /// Increment the writable mapping counter.\n+    ///\n+    /// Typically used when splitting an existing mapping, or forking a process.\n+    pub fn increment(&self) {\n+        self.0.fetch_add(1, Ordering::Release);",
+          "body": "The `increment` method should validate that the counter is not negative before incrementing, as incrementing when writable mappings are denied could lead to inconsistent state.\n```suggestion\n    pub fn increment(&self) -> Result<()> {\n        // Only increment if counter is non-negative\n        self.0\n            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n                (v >= 0).then(|| v + 1)\n            })\n            .map_err(|_| Error::new(Errno::EPERM))?;\n        Ok(())\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 562,
+          "diff_hunk": "@@ -502,3 +509,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, It uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;\n+        Ok(())\n+    }\n+\n+    /// Denies any future writable mapping.\n+    ///\n+    /// Fails with `EBUSY` if there are still active writable mappings.\n+    pub fn deny(&self) -> Result<()> {\n+        // Decrease unless positive\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v <= 0).then(|| v - 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EBUSY))?;\n+        Ok(())\n+    }\n+\n+    /// Increment the writable mapping counter.\n+    ///\n+    /// Typically used when splitting an existing mapping, or forking a process.\n+    pub fn increment(&self) {\n+        self.0.fetch_add(1, Ordering::Release);\n+    }\n+\n+    /// Decrement the writable mapping counter.\n+    ///\n+    /// Typically used when unmapping a region, exiting a process, or merging mappings.\n+    pub fn decrement(&self) {\n+        self.0.fetch_sub(1, Ordering::Release);",
+          "body": "The `decrement` method should validate that the counter is positive before decrementing to prevent underflow and maintain consistency.\n```suggestion\n    pub fn decrement(&self) -> Result<()> {\n        // Decrement only if positive, otherwise return error\n        self.0\n            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n                (v > 0).then(|| v - 1)\n            })\n            .map_err(|_| Error::new(Errno::EBUSY))?;\n        Ok(())\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-08T03:17:11Z",
+      "body": "Thank you for implementing the memfd sealing feature! The semantic implementation in this PR is very meticulous. However, I think the current approach might be problematic. The main issue is that I believe we shouldn't add seemingly generic statistical APIs to `VMO` and `VmMapping` when they are actually only serving memfd. \r\n\r\nOf course, without some refactoring of the current code, there doesn’t seem to be a great way to implement this. A better approach I can think of is after introducing an `InodeLike` trait, which would allow replacing the `Inode` in `VmMapping` with `InodeLike`. Then, the `InodeLike` trait could decide whether to implement these statistical functions.\r\n\r\n```rust\r\ntrait InodeLike {\r\n    ....\r\n    pub fn writable_mapping_status(&self) -> Option<WritableMappingStatus> {\r\n        None\r\n    }\r\n}\r\n```\r\n\r\nWhat do you think? ",
+      "comments": []
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T02:51:01Z",
+      "body": "Thank you for driving this PR forward! I feel that some of the current APIs using boolean parameters are a bit unusual, and we might need to find some better implementation approaches.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 145,
+          "diff_hunk": "@@ -133,9 +138,18 @@ fn do_sys_mmap(\n                 vm_may_perms.remove(VmPerms::MAY_WRITE);\n             }\n \n+            let is_shared_maywrite = VmMapping::is_shared_maywrite(\n+                option.typ() == MMapType::Shared,\n+                vm_perms | vm_may_perms,\n+            );\n+            let mappable = file.mappable(is_shared_maywrite)?;",
+          "body": "I think adding this parameter to the `mappable` API isn't ideal. Firstly, this parameter is only needed for certain types of files. Secondly, the semantics of this parameter are quite complex, which would make the semantics of the `mappable` API become complicated as well. \r\n\r\nI wonder if it would be better to add some related check APIs to `MemfdFile`, and then perform a downcast with checks like in line 146 to call the corresponding check APIs. Would this approach be better?"
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 44,
+          "diff_hunk": "@@ -37,10 +37,11 @@ pub struct MemfdFile {\n     offset: Mutex<usize>,\n     access_mode: AccessMode,\n     status_flags: AtomicU32,\n+    seals: Mutex<FileSeals>,\n }\n \n impl MemfdFile {\n-    pub fn new(name: &str) -> Result<Self> {\n+    pub fn new(name: &str, allow_sealing: bool, executable: bool) -> Result<Self> {",
+          "body": "Can we use `MemfdFlags` as the parameter? Then, retrieve the corresponding `allow_sealing` and `executable` within the `new` function. This should make the semantics of this API clearer."
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 426,
+          "diff_hunk": "@@ -419,6 +420,14 @@ impl VmarInner {\n     }\n }\n \n+impl Drop for VmarInner {\n+    fn drop(&mut self) {\n+        for vm_mapping in self.vm_mappings.iter() {\n+            vm_mapping.decrement_vmo_writable_mapping();",
+          "body": "Why this logic is in the `drop` of `VmarInner` instead of `VmMapping`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T03:09:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 426,
+          "diff_hunk": "@@ -419,6 +420,14 @@ impl VmarInner {\n     }\n }\n \n+impl Drop for VmarInner {\n+    fn drop(&mut self) {\n+        for vm_mapping in self.vm_mappings.iter() {\n+            vm_mapping.decrement_vmo_writable_mapping();",
+          "body": "The `impl Drop for VmarInner` is to correctly decrement the writable mapping count when a process exits. This approach avoid placing this logic in the `drop` method of `VmMapping` to reduce overhead. For example, when merging two `VmMappings` 0..4096 and 4096..8192, if we increment the writable mapping count when creating 0..8192 and then perform two separate decrements when dropping 0..4096 and 4096..8192, it would be less efficient than simply doing a single decrement during the merge."
+        }
+      ]
+    },
+    {
+      "reviewer": "sempervictus",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T04:03:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 426,
+          "diff_hunk": "@@ -419,6 +420,14 @@ impl VmarInner {\n     }\n }\n \n+impl Drop for VmarInner {\n+    fn drop(&mut self) {\n+        for vm_mapping in self.vm_mappings.iter() {\n+            vm_mapping.decrement_vmo_writable_mapping();",
+          "body": "This sort of unbalanced ref counting is also common in UAF patterns and might be best to guard against in the api (sorry, don't mean to be a killjoy - something about how everything looks like a nail to the hammer applies though)"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T05:20:24Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 426,
+          "diff_hunk": "@@ -419,6 +420,14 @@ impl VmarInner {\n     }\n }\n \n+impl Drop for VmarInner {\n+    fn drop(&mut self) {\n+        for vm_mapping in self.vm_mappings.iter() {\n+            vm_mapping.decrement_vmo_writable_mapping();",
+          "body": "> This sort of unbalanced ref counting is also common in UAF patterns\r\n\r\nThis kind of API design can indeed be misused, but balanced ref counting (increment at `VmMapping::new` and decrement at `VmMapping::drop`) would introduce more overhead and also does not match the semantics of `VmMapping`.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/899db770f62234e89590ce1ae35067f7082107a5/kernel/src/vm/vmar/vm_mapping.rs#L47-L50\r\n\r\nLinux also uses this kind of ref counting method to track writable mappings: https://elixir.bootlin.com/linux/v6.14.7/source/include/linux/fs.h#L590-L624.\r\n\r\nMaybe adding a regression test that covers all `increment_vmo_writable_mapping` and `decrement_vmo_writable_mapping` calls to prevent future misuse would be a better approach?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-29T16:11:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 426,
+          "diff_hunk": "@@ -419,6 +420,14 @@ impl VmarInner {\n     }\n }\n \n+impl Drop for VmarInner {\n+    fn drop(&mut self) {\n+        for vm_mapping in self.vm_mappings.iter() {\n+            vm_mapping.decrement_vmo_writable_mapping();",
+          "body": "> Linux also uses this kind of ref counting method to track writable mappings\r\n\r\nLinux has no choice. There are no deconstructors for C structs.\r\n\r\nI would like to see something like this, but I haven't checked whether it can be implemented in the current architecture.\r\n```rust\r\nstruct Vmo {\r\n    // `Some(_)` if the tracking is needed (e.g., memfd files?), `None` if it is not needed.\r\n    writable_status: Option<AtomicI32>,\r\n}\r\n\r\nstruct MappedVmo {\r\n    vmo: Arc<Vmo>,\r\n    // True if `may_write && match(vmo.writable_status, Some(_))`.\r\n    is_writable_tracked: bool,\r\n}\r\n\r\nimpl MappedVmo {\r\n    fn new(vmo: Arc<Vmo>, may_write: bool) -> Self {\r\n        if may_write && let Some(writable_status) = vmo.writable_status.as_ref() {\r\n            writable_status.fetch_add(1, Ordering::Relaxed);\r\n            Self { vmo, is_writable_tracked: true }\r\n        } else {\r\n            Self { vmo, is_writable_tracked: false }\r\n        }\r\n    }\r\n}\r\n\r\nimpl Drop for MappedVmo {\r\n    fn drop(&mut self) {\r\n        if self.is_writable_tracked {\r\n            self.vmo.writable_status.unwrap().fetch_sub(-1, Ordering::Relaxed);\r\n        }\r\n    }\r\n}\r\n```\r\n\r\n**Summary:**\r\n - Avoid unncessary `Arc`s. I don't see why we want to have `Arc<WritableMappingStatus>`.\r\n - Mange the counters in a simpler structure, if possible. The above suggests to mange it inside `MappedVmo`.\r\n - `track_vmo_writable_mapping_status` seems to be a property of a `Vmo`, right? It's _not_ something that needs to be set in `VmarMapOptions`.\r\n\r\n> For example, when merging two `VmMappings` 0..4096 and 4096..8192, if we increment the writable mapping count when creating 0..8192 and then perform two separate decrements when dropping 0..4096 and 4096..8192, it would be less efficient than simply doing a single decrement during the merge.\r\n\r\nIf the performance really matters, it is possible to take the ownership of `MappedVmo` (given `VmMapping` does not implement `Drop`) so we can avoid unnecessary `Drop`s of `MappedVmo`s?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-09T03:35:18Z",
+      "body": "The current version looks good, I only have a few minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 145,
+          "diff_hunk": "@@ -133,6 +138,14 @@ fn do_sys_mmap(\n                 vm_may_perms.remove(VmPerms::MAY_WRITE);\n             }\n \n+            let is_shared_maywrite = VmMapping::is_shared_maywrite(\n+                option.typ() == MMapType::Shared,\n+                vm_perms | vm_may_perms,\n+            );\n+            if file.downcast_ref::<MemfdFile>().is_some() && is_shared_maywrite {",
+          "body": "Does `is_shared_maywrite` has other users except `MemfdFile`? If not, you can move the assignment in 141 line in the block."
+        },
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 141,
+          "diff_hunk": "@@ -133,6 +138,14 @@ fn do_sys_mmap(\n                 vm_may_perms.remove(VmPerms::MAY_WRITE);\n             }\n \n+            let is_shared_maywrite = VmMapping::is_shared_maywrite(",
+          "body": "I think let `is_shared_maywrite` be a method of `VmMapping` is a little bit weird. users may doubt why this method does not use the `perms` in `VmMapping`. Maybe using a helper function instead is better."
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 546,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;\n+        Ok(())\n+    }\n+\n+    /// Denies any future writable mapping.\n+    ///\n+    /// Fails with `EBUSY` if there are still active writable mappings.\n+    pub fn deny(&self) -> Result<()> {\n+        // Decrease unless positive\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v <= 0).then(|| v - 1)",
+          "body": "It seems like this might allow continuously decreasing the count through add_seal? Could we just fix the deny value to -1?"
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 552,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;\n+        Ok(())\n+    }\n+\n+    /// Denies any future writable mapping.\n+    ///\n+    /// Fails with `EBUSY` if there are still active writable mappings.\n+    pub fn deny(&self) -> Result<()> {\n+        // Decrease unless positive\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v <= 0).then(|| v - 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EBUSY))?;\n+        Ok(())\n+    }\n+\n+    /// Increment the writable mapping counter.",
+          "body": "-> Increments"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-13T02:32:35Z",
+      "body": "LGTM! Thanks for the contribution.",
+      "comments": []
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-13T05:40:29Z",
+      "body": "Some random style problems as well as several incorrect behavior, I think.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 222,
+          "diff_hunk": "@@ -138,10 +210,57 @@ impl FileLike for MemfdFile {\n     }\n \n     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {\n+        let seals = self.seals.lock();\n+        if seals.contains(FileSeals::F_SEAL_GROW)\n+            && offset.checked_add(len).ok_or(Error::new(Errno::EINVAL))? > self.inode.size()\n+        {\n+            return_errno_with_message!(Errno::EPERM, \"File is sealed against growing\");\n+        }\n+        if seals.intersects(FileSeals::F_SEAL_WRITE | FileSeals::F_SEAL_FUTURE_WRITE)\n+            && mode == FallocMode::PunchHoleKeepSize\n+        {\n+            return_errno_with_message!(Errno::EPERM, \"File is sealed against writing\");",
+          "body": "Replace all `File is` in all error messages with `the file is`."
+        },
+        {
+          "path": "kernel/src/syscall/fcntl.rs",
+          "line": 176,
+          "diff_hunk": "@@ -154,6 +157,60 @@ fn handle_setown(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn>\n     Ok(SyscallReturn::Return(0))\n }\n \n+fn handle_addseal(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> {\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, fd);\n+    let memfd_file = file.downcast_ref::<MemfdFile>().ok_or(Error::with_message(\n+        Errno::EINVAL,\n+        \"file seals can only be applied to memfd files\",\n+    ))?;\n+\n+    let mut file_seals = memfd_file.seals().lock();\n+    if file_seals.contains(FileSeals::F_SEAL_SEAL) {\n+        return_errno_with_message!(Errno::EPERM, \"File is sealed against sealing\");\n+    }\n+\n+    let mut new_seals = FileSeals::from_bits(arg as u32)\n+        .ok_or(Error::with_message(Errno::EINVAL, \"invalid seals\"))?;\n+\n+    if new_seals.contains(FileSeals::F_SEAL_EXEC)",
+          "body": "The implementation below `FileSeals::from_bits` should belong to a method in `MemfdFile`, right?\r\n - Methods like `file.inode()` can be removed, I believe.\r\n - `seals(&self) -> &Mutex<FileSeals>` expose some internal states in a bad way. I think it can be removed then, too."
+        },
+        {
+          "path": "kernel/src/syscall/fcntl.rs",
+          "line": 163,
+          "diff_hunk": "@@ -154,6 +157,60 @@ fn handle_setown(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn>\n     Ok(SyscallReturn::Return(0))\n }\n \n+fn handle_addseal(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> {\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, fd);\n+    let memfd_file = file.downcast_ref::<MemfdFile>().ok_or(Error::with_message(",
+          "body": "It seems the current practice is to use `ok_or_else(|| Error::with_message(...))`, right? It's more of a consistency issue (I suppose the compiler should be able to optimize both versions of the code, though)."
+        },
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 145,
+          "diff_hunk": "@@ -133,6 +138,12 @@ fn do_sys_mmap(\n                 vm_may_perms.remove(VmPerms::MAY_WRITE);\n             }\n \n+            if file.downcast_ref::<MemfdFile>().is_some()\n+                && is_shared_maywrite(option.typ() == MMapType::Shared, vm_perms | vm_may_perms)\n+            {\n+                options = options.track_vmo_writable_mapping_status();\n+            }",
+          "body": "This implementation is incorrect. Please search \"mm: Add an F_SEAL_FUTURE_WRITE seal to memfd\" and understand the Linux's behavior first."
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 513,
+          "diff_hunk": "@@ -510,8 +510,8 @@ impl VmMapping {\n             MappedMemory::Vmo(vmo) => {\n                 let at_offset = vmo.offset() + (at - self.map_to_addr);\n                 (\n-                    MappedMemory::Vmo(MappedVmo::new(vmo.vmo().dup()?, vmo.offset())),\n-                    MappedMemory::Vmo(MappedVmo::new(vmo.vmo().dup()?, at_offset)),\n+                    MappedMemory::Vmo(vmo.dup()?),",
+          "body": "Looks like we can use `match self.mapped_mem` and remove this `dup()`?"
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 532,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {",
+          "body": "Since you're using `Acquire`/`Release`/`AcqRel`, please tell me which other variables do you want to synchronize with this variable? I cannot easily see anything from the code."
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 535,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;",
+          "body": "```suggestion\r\n            .map_err(|_| Error::with_message(Errno::EPERM, \"writable mappings have been denied\"))?;\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 548,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;\n+        Ok(())\n+    }\n+\n+    /// Denies any future writable mapping.\n+    ///\n+    /// Fails with `EBUSY` if there are still active writable mappings.\n+    pub fn deny(&self) -> Result<()> {\n+        // Decrease unless positive\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v <= 0).then_some(-1)\n+            })\n+            .map_err(|_| Error::new(Errno::EBUSY))?;",
+          "body": "```rust\r\n            .map_err(|_| Error::with_message(Errno::EBUSY, \"there are still active writable mappings\"))?;\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 529,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;\n+        Ok(())\n+    }\n+\n+    /// Denies any future writable mapping.\n+    ///\n+    /// Fails with `EBUSY` if there are still active writable mappings.\n+    pub fn deny(&self) -> Result<()> {\n+        // Decrease unless positive\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v <= 0).then_some(-1)",
+          "body": "What's the overflowing behavior?"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 968,
+          "diff_hunk": "@@ -958,6 +960,15 @@ impl<'a, R1, R2> VmarMapOptions<'a, R1, R2> {\n         self.handle_page_faults_around = true;\n         self\n     }\n+\n+    /// Sets the mapping to be tracked within the VMO's writable mapping status.\n+    ///\n+    /// Used only when the VMO's writable mappings need to be tracked, and this\n+    /// mapping is writable to the VMO.\n+    pub fn track_vmo_writable_mapping_status(mut self) -> Self {",
+          "body": "I'm still curious if we can remove this in favor of squashing the information in `Option<WritableMappingStatus>` (i.e., it's a `None` if and only if we don't need to perform the writable tracking)."
+        },
+        {
+          "path": "kernel/src/syscall/memfd_create.rs",
+          "line": 37,
+          "diff_hunk": "@@ -41,10 +26,20 @@ pub fn sys_memfd_create(name_addr: Vaddr, flags: u32, ctx: &Context) -> Result<S\n         let file_table = ctx.thread_local.borrow_file_table();\n         let mut file_table_locked = file_table.unwrap().write();\n \n-        // FIXME: Support `MFD_ALLOW_SEALING` and `MFD_HUGETLB`.\n-        if memfd_flags.contains(MemfdFlags::MFD_ALLOW_SEALING) {\n-            warn!(\"sealing not supported\");\n+        // FIXME: Support `MFD_HUGETLB`.\n+        if memfd_flags.contains(MemfdFlags::MFD_HUGETLB) {\n+            warn!(\"`MFD_HUGETLB` not supported\");\n         }\n+\n+        if memfd_flags.contains(MemfdFlags::MFD_NOEXEC_SEAL | MemfdFlags::MFD_EXEC) {\n+            return_errno_with_message!(\n+                Errno::EINVAL,\n+                \"Both `MFD_NOEXEC_SEAL` and `MFD_EXEC` are set\"",
+          "body": "```suggestion\r\n                \"`MFD_EXEC` and `MFD_NOEXEC_SEAL` cannot be specified together\"\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 187,
+          "diff_hunk": "@@ -106,15 +153,40 @@ impl FileLike for MemfdFile {\n     }\n \n     fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {\n+        if !reader.has_remain() {\n+            return Ok(0);\n+        }\n+\n+        let seals = self.seals.lock();\n+        if seals.intersects(FileSeals::F_SEAL_WRITE | FileSeals::F_SEAL_FUTURE_WRITE) {\n+            return_errno_with_message!(Errno::EPERM, \"File is sealed against writing\");\n+        }\n+\n         if self.status_flags().contains(StatusFlags::O_APPEND) {\n             // If the file has the O_APPEND flag, the offset is ignored\n             offset = self.inode.size();\n         }\n \n+        if seals.contains(FileSeals::F_SEAL_GROW) {\n+            let file_size = self.inode.size();\n+            if offset >= file_size {\n+                return_errno_with_message!(Errno::EPERM, \"File is sealed against growing\");\n+            } else {\n+                reader.limit(file_size - offset);\n+            }\n+        }\n+\n         self.inode.write_at(offset, reader)\n     }\n \n     fn resize(&self, new_size: usize) -> Result<()> {\n+        let seals = self.seals.lock();\n+        if seals.contains(FileSeals::F_SEAL_SHRINK) && new_size < self.inode.size() {\n+            return_errno_with_message!(Errno::EPERM, \"File is sealed against shrinking\");\n+        }\n+        if seals.contains(FileSeals::F_SEAL_GROW) && new_size > self.inode.size() {",
+          "body": "Are you sure that doing so is enough? `write_at` cannot make the file size grow?"
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 215,
+          "diff_hunk": "@@ -138,10 +210,57 @@ impl FileLike for MemfdFile {\n     }\n \n     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {\n+        let seals = self.seals.lock();\n+        if seals.contains(FileSeals::F_SEAL_GROW)\n+            && offset.checked_add(len).ok_or(Error::new(Errno::EINVAL))? > self.inode.size()",
+          "body": "The overflow check should be done (and have been done) in `sys_fallocate`. No need to do it here."
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 77,
+          "diff_hunk": "@@ -53,16 +54,50 @@ impl MemfdFile {\n         //\n         // Reference: <https://github.com/torvalds/linux/blob/379f604cc3dc2c865dc2b13d81faa166b6df59ec/mm/shmem.c#L5803-L5837>\n         let name = format!(\"/memfd:{} (deleted)\", name);\n-        let inode = new_detached_inode(mkmod!(a+rwx), Uid::new_root(), Gid::new_root());\n+\n+        let (allow_sealing, executable) = if memfd_flags.contains(MemfdFlags::MFD_NOEXEC_SEAL) {\n+            (true, false)\n+        } else {\n+            (memfd_flags.contains(MemfdFlags::MFD_ALLOW_SEALING), true)\n+        };\n+\n+        let mut mode = mkmod!(a+rw);\n+        if executable {\n+            mode = chmod!(mode, a+x);\n+        }\n+        let inode = new_detached_inode(mode, Uid::new_root(), Gid::new_root());\n+\n+        let mut seals = if allow_sealing {\n+            FileSeals::empty()\n+        } else {\n+            FileSeals::F_SEAL_SEAL\n+        };\n+        if !executable {\n+            seals |= FileSeals::F_SEAL_EXEC;\n+        }",
+          "body": "I'd like to see:\r\n```rust\r\n        let mut seals = FileSeals::empty();\r\n        if allow_sealing {\r\n            seals |= FileSeals::F_SEAL_SEAL;\r\n        }\r\n        if !executable {\r\n            seals |= FileSeals::F_SEAL_EXEC;\r\n        }\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 64,
+          "diff_hunk": "@@ -53,16 +54,50 @@ impl MemfdFile {\n         //\n         // Reference: <https://github.com/torvalds/linux/blob/379f604cc3dc2c865dc2b13d81faa166b6df59ec/mm/shmem.c#L5803-L5837>\n         let name = format!(\"/memfd:{} (deleted)\", name);\n-        let inode = new_detached_inode(mkmod!(a+rwx), Uid::new_root(), Gid::new_root());\n+\n+        let (allow_sealing, executable) = if memfd_flags.contains(MemfdFlags::MFD_NOEXEC_SEAL) {\n+            (true, false)\n+        } else {\n+            (memfd_flags.contains(MemfdFlags::MFD_ALLOW_SEALING), true)\n+        };\n+\n+        let mut mode = mkmod!(a+rw);",
+          "body": "No need to be `mut`?\r\n```rust\r\n    let mode = if executable {\r\n        mkmod!(a+rwx)\r\n    } else {\r\n        mkmod!(a+rw)\r\n    };\r\n```"
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 40,
+          "diff_hunk": "@@ -37,10 +37,11 @@ pub struct MemfdFile {\n     offset: Mutex<usize>,\n     access_mode: AccessMode,\n     status_flags: AtomicU32,\n+    seals: Mutex<FileSeals>,",
+          "body": "https://man7.org/linux/man-pages/man2/F_ADD_SEALS.2const.html\r\n>       Seals are a property of an inode.  Thus, all open file descriptors\r\n>       referring to the same inode share the same set of seals.\r\n>       Furthermore, seals can never be removed, only added.\r\n\r\nSo this is also incorrect.\r\n\r\n(But given that we don't really have support for opening an existing memfd file from procfs, I doubt whether we can create multiple file descriptions pointing to the same underlying memfd file now?)"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-30T08:20:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 187,
+          "diff_hunk": "@@ -106,15 +153,40 @@ impl FileLike for MemfdFile {\n     }\n \n     fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {\n+        if !reader.has_remain() {\n+            return Ok(0);\n+        }\n+\n+        let seals = self.seals.lock();\n+        if seals.intersects(FileSeals::F_SEAL_WRITE | FileSeals::F_SEAL_FUTURE_WRITE) {\n+            return_errno_with_message!(Errno::EPERM, \"File is sealed against writing\");\n+        }\n+\n         if self.status_flags().contains(StatusFlags::O_APPEND) {\n             // If the file has the O_APPEND flag, the offset is ignored\n             offset = self.inode.size();\n         }\n \n+        if seals.contains(FileSeals::F_SEAL_GROW) {\n+            let file_size = self.inode.size();\n+            if offset >= file_size {\n+                return_errno_with_message!(Errno::EPERM, \"File is sealed against growing\");\n+            } else {\n+                reader.limit(file_size - offset);\n+            }\n+        }\n+\n         self.inode.write_at(offset, reader)\n     }\n \n     fn resize(&self, new_size: usize) -> Result<()> {\n+        let seals = self.seals.lock();\n+        if seals.contains(FileSeals::F_SEAL_SHRINK) && new_size < self.inode.size() {\n+            return_errno_with_message!(Errno::EPERM, \"File is sealed against shrinking\");\n+        }\n+        if seals.contains(FileSeals::F_SEAL_GROW) && new_size > self.inode.size() {",
+          "body": "> `write_at` cannot make the file size grow?\r\n\r\nYes, it can grow the inode size. This is handled by\r\n\r\n```rust\r\n    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {\r\n        // ...\r\n        if seals.contains(FileSeals::F_SEAL_GROW) {\r\n            let file_size = self.inode.size();\r\n            if offset >= file_size {\r\n                return_errno_with_message!(Errno::EPERM, \"the file is sealed against growing\");\r\n            } else {\r\n                reader.limit(file_size - offset);\r\n            }\r\n        }\r\n        // ...\r\n    }\r\n\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-30T08:20:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 968,
+          "diff_hunk": "@@ -958,6 +960,15 @@ impl<'a, R1, R2> VmarMapOptions<'a, R1, R2> {\n         self.handle_page_faults_around = true;\n         self\n     }\n+\n+    /// Sets the mapping to be tracked within the VMO's writable mapping status.\n+    ///\n+    /// Used only when the VMO's writable mappings need to be tracked, and this\n+    /// mapping is writable to the VMO.\n+    pub fn track_vmo_writable_mapping_status(mut self) -> Self {",
+          "body": "We can restrict that only the VMOs of memfd files have `WritableMappingStatus`. However, even if we do this, we still need an `is_writable_tracked: bool` field in `MappedVmo` to ensure that only shared may_write mappings are counted.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-30T08:20:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 529,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;\n+        Ok(())\n+    }\n+\n+    /// Denies any future writable mapping.\n+    ///\n+    /// Fails with `EBUSY` if there are still active writable mappings.\n+    pub fn deny(&self) -> Result<()> {\n+        // Decrease unless positive\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v <= 0).then_some(-1)",
+          "body": "How can this overflow? I think there need to be 2^63 `VmMapping`s to make `WritableMappingStatus(AtomicIsize)` overflow. That is at least 2^25 PB memory."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-30T08:20:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 532,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {",
+          "body": "These memory orderings are used to synchronize the `AtomicIsize` counter itself.\r\n\r\nIn `map`, the `Ordering::AcqRel` on success ensures that all previous `deny` operations are visible to this `map`, and that this `map` itself becomes visible to all following `deny` operations. On failure, `Ordering::Acquire` ensures that all previous `deny` operations are visible when re-reading the AtomicIsize. Vice versa for the orderings in `deny`.\r\n\r\nThe `Ordering::Release` in `increment` and `decrement` ensures that themselves are visible to following `deny` operations. We don't need to check the previous status in these two methods, since they are only used when splitting / merging / unmapping `VmMapping`s, or when forking a process.\r\n\r\nPlease correct me if this is problematic. :)"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-31T03:11:57Z",
+      "body": "Thanks for the revision.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 529,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v >= 0).then(|| v + 1)\n+            })\n+            .map_err(|_| Error::new(Errno::EPERM))?;\n+        Ok(())\n+    }\n+\n+    /// Denies any future writable mapping.\n+    ///\n+    /// Fails with `EBUSY` if there are still active writable mappings.\n+    pub fn deny(&self) -> Result<()> {\n+        // Decrease unless positive\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n+                (v <= 0).then_some(-1)",
+          "body": "Sorry. It seems that I was previously misunderstanding something. It does not seem possible to overflow."
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 532,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {",
+          "body": "> These memory orderings are used to synchronize the `AtomicIsize` counter itself.\r\n\r\nhttps://en.cppreference.com/w/cpp/atomic/memory_order.html\r\n\r\n>> Modification order\r\n>> \r\n>> All modifications to any particular atomic variable occur in a total order that is specific to this one atomic variable. \r\n\r\nThere are always a total order for modifications on a specific atomic variable. `Relaxed` ordering is enough for this.\r\n\r\n`Acquire`/`Release` orderings are used to synchronize between one atomic variable and other evaluations:\r\nhttps://github.com/asterinas/asterinas/blob/31cb7433eb3d239dfbd2237ea963aeae8b4f0b21/ostd/src/sync/wait.rs#L12-L16\r\n\r\n`wake_up` is an `Release` operation and `wait` is an `Acquire` operation, so if `wait()` was woke up by `wake_up`, then `if cond` must succeed. "
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 968,
+          "diff_hunk": "@@ -958,6 +960,15 @@ impl<'a, R1, R2> VmarMapOptions<'a, R1, R2> {\n         self.handle_page_faults_around = true;\n         self\n     }\n+\n+    /// Sets the mapping to be tracked within the VMO's writable mapping status.\n+    ///\n+    /// Used only when the VMO's writable mappings need to be tracked, and this\n+    /// mapping is writable to the VMO.\n+    pub fn track_vmo_writable_mapping_status(mut self) -> Self {",
+          "body": "Yes, but I mean we can remove `VmarMapOptions::track_vmo_writable_mappings`?\r\n\r\nGiven that we now have `MemfdInode`, I think this is doable.\r\n\r\nIn other words, whether the writable mappings should be tracked is a property of the inode (or the VMO). It is not a property of the VMAR, so ideally it should not be related to `VmarMapOptions` at all."
+        },
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 145,
+          "diff_hunk": "@@ -133,6 +138,12 @@ fn do_sys_mmap(\n                 vm_may_perms.remove(VmPerms::MAY_WRITE);\n             }\n \n+            if file.downcast_ref::<MemfdFile>().is_some()\n+                && is_shared_maywrite(option.typ() == MMapType::Shared, vm_perms | vm_may_perms)\n+            {\n+                options = options.track_vmo_writable_mapping_status();\n+            }",
+          "body": "https://github.com/asterinas/asterinas/pull/2408#discussion_r2425240258\r\n\r\nDid you check the code?\r\nhttps://github.com/torvalds/linux/commit/ab3948f58ff841e51feb845720624665ef5b7ef3#diff-aee5d0aa0580491cb1f642a45ce36019da360f0b335a41064136951121f5435aR2203-R2208"
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 456,
+          "diff_hunk": "@@ -448,6 +451,11 @@ impl Vmo {\n         locked_pages.store(page_idx as u64, page);\n         Ok(())\n     }\n+\n+    /// Returns the status of writable mappings of the VMO.\n+    pub fn writable_mapping_status(&self) -> &Option<WritableMappingStatus> {",
+          "body": "All `WritableMappingStatus`-related methods/types can be `pub(super)`?"
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 39,
+          "diff_hunk": "@@ -12,66 +15,252 @@ use crate::{\n     fs::{\n         file_handle::{FileLike, Mappable},\n         inode_handle::{do_fallocate_util, do_resize_util, do_seek_util},\n-        ramfs::new_detached_inode,\n+        ramfs::{new_detached_inode, RamFs},\n         utils::{\n-            mkmod, AccessMode, FallocMode, Inode, InodeMode, IoctlCmd, Metadata, SeekFrom,\n-            StatusFlags,\n+            chmod, mkmod, AccessMode, Extension, FallocMode, FileSystem, Inode, InodeMode,\n+            InodeType, IoctlCmd, Metadata, SeekFrom, StatusFlags, XattrName, XattrNamespace,\n+            XattrSetFlags,\n         },\n     },\n     prelude::*,\n     process::{\n         signal::{PollHandle, Pollable},\n         Gid, Uid,\n     },\n+    vm::{perms::VmPerms, vmo::Vmo},\n };\n \n /// Maximum file name length for `memfd_create`, excluding the final `\\0` byte.\n ///\n /// See <https://man7.org/linux/man-pages/man2/memfd_create.2.html>\n pub const MAX_MEMFD_NAME_LEN: usize = 249;\n \n-pub struct MemfdFile {\n+pub struct MemfdInode {\n     inode: Arc<dyn Inode>,",
+          "body": "In fact, we can have this?\r\n```rust\r\npub struct MemfdInode {\r\n    inode: RamInode,\r\n    name: String,\r\n    seals: Mutex<FileSeals>,\r\n}\r\n```\r\n\r\nA practical difficulty is that we need to work around this field (since the `Arc` does not exist at all):\r\nhttps://github.com/asterinas/asterinas/blob/31cb7433eb3d239dfbd2237ea963aeae8b4f0b21/kernel/src/fs/ramfs/fs.rs#L109\r\n\r\nThe field is used in:\r\nhttps://github.com/asterinas/asterinas/blob/31cb7433eb3d239dfbd2237ea963aeae8b4f0b21/kernel/src/fs/ramfs/fs.rs#L305\r\nhttps://github.com/asterinas/asterinas/blob/31cb7433eb3d239dfbd2237ea963aeae8b4f0b21/kernel/src/fs/ramfs/fs.rs#L354\r\nhttps://github.com/asterinas/asterinas/blob/31cb7433eb3d239dfbd2237ea963aeae8b4f0b21/kernel/src/fs/ramfs/fs.rs#L809\r\nhttps://github.com/asterinas/asterinas/blob/31cb7433eb3d239dfbd2237ea963aeae8b4f0b21/kernel/src/fs/ramfs/fs.rs#L925\r\nNone of the four methods should be accessible in the memfd case. If one is reachable, then exposing the inner `RamInode` in an unexpected way is also a bug in our code."
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 198,
+          "diff_hunk": "@@ -12,66 +15,252 @@ use crate::{\n     fs::{\n         file_handle::{FileLike, Mappable},\n         inode_handle::{do_fallocate_util, do_resize_util, do_seek_util},\n-        ramfs::new_detached_inode,\n+        ramfs::{new_detached_inode, RamFs},\n         utils::{\n-            mkmod, AccessMode, FallocMode, Inode, InodeMode, IoctlCmd, Metadata, SeekFrom,\n-            StatusFlags,\n+            chmod, mkmod, AccessMode, Extension, FallocMode, FileSystem, Inode, InodeMode,\n+            InodeType, IoctlCmd, Metadata, SeekFrom, StatusFlags, XattrName, XattrNamespace,\n+            XattrSetFlags,\n         },\n     },\n     prelude::*,\n     process::{\n         signal::{PollHandle, Pollable},\n         Gid, Uid,\n     },\n+    vm::{perms::VmPerms, vmo::Vmo},\n };\n \n /// Maximum file name length for `memfd_create`, excluding the final `\\0` byte.\n ///\n /// See <https://man7.org/linux/man-pages/man2/memfd_create.2.html>\n pub const MAX_MEMFD_NAME_LEN: usize = 249;\n \n-pub struct MemfdFile {\n+pub struct MemfdInode {\n     inode: Arc<dyn Inode>,\n     #[expect(dead_code)]\n     name: String,\n+    seals: Mutex<FileSeals>,\n+}\n+\n+impl MemfdInode {\n+    pub fn add_seals(&self, mut new_seals: FileSeals) -> Result<()> {\n+        let mut seals = self.seals.lock();\n+\n+        if seals.contains(FileSeals::F_SEAL_SEAL) {\n+            return_errno_with_message!(Errno::EPERM, \"the file is sealed against sealing\");\n+        }\n+\n+        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/mm/memfd.c#L262-L266>\n+        if new_seals.contains(FileSeals::F_SEAL_EXEC)\n+            && self\n+                .mode()\n+                .unwrap()\n+                .intersects(InodeMode::from_bits_truncate(0o111))\n+        {\n+            new_seals |= FileSeals::F_SEAL_SHRINK\n+                | FileSeals::F_SEAL_GROW\n+                | FileSeals::F_SEAL_WRITE\n+                | FileSeals::F_SEAL_FUTURE_WRITE;\n+        }\n+\n+        if new_seals.contains(FileSeals::F_SEAL_WRITE) {\n+            let page_cache = self.page_cache().unwrap();\n+            page_cache\n+                .writable_mapping_status()\n+                .as_ref()\n+                .unwrap()\n+                .deny()?;\n+        }\n+\n+        *seals |= new_seals;\n+\n+        Ok(())\n+    }\n+\n+    pub fn get_seals(&self) -> FileSeals {\n+        *self.seals.lock()\n+    }\n+\n+    /// Checks whether writing to this memfd inode is allowed.\n+    ///\n+    /// This method restricts the `may_perms` if needed.\n+    pub fn check_writable(&self, perms: VmPerms, may_perms: &mut VmPerms) -> Result<()> {\n+        let seals = self.seals.lock();\n+        if seals.intersects(FileSeals::F_SEAL_WRITE | FileSeals::F_SEAL_FUTURE_WRITE) {\n+            if perms.contains(VmPerms::WRITE) {\n+                return_errno_with_message!(Errno::EPERM, \"the file is sealed against writing\");\n+            }\n+            // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/mm/memfd.c#L356>\n+            may_perms.remove(VmPerms::MAY_WRITE);\n+        }\n+        Ok(())\n+    }\n+}\n+\n+#[inherit_methods(from = \"self.inode\")]\n+impl Inode for MemfdInode {\n+    fn metadata(&self) -> Metadata;\n+    fn size(&self) -> usize;\n+    fn atime(&self) -> Duration;\n+    fn set_atime(&self, time: Duration);\n+    fn mtime(&self) -> Duration;\n+    fn set_mtime(&self, time: Duration);\n+    fn ctime(&self) -> Duration;\n+    fn set_ctime(&self, time: Duration);\n+    fn ino(&self) -> u64;\n+    fn type_(&self) -> InodeType;\n+    fn mode(&self) -> Result<InodeMode>;\n+    fn owner(&self) -> Result<Uid>;\n+    fn set_owner(&self, uid: Uid) -> Result<()>;\n+    fn group(&self) -> Result<Gid>;\n+    fn set_group(&self, gid: Gid) -> Result<()>;\n+    fn page_cache(&self) -> Option<Arc<Vmo>>;\n+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize>;\n+    fn read_direct_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize>;\n+    fn write_direct_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize>;\n+    fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents;\n+    fn ioctl(&self, cmd: IoctlCmd, arg: usize) -> Result<i32>;\n+    fn extension(&self) -> Option<&Extension>;\n+    fn set_xattr(\n+        &self,\n+        name: XattrName,\n+        value_reader: &mut VmReader,\n+        flags: XattrSetFlags,\n+    ) -> Result<()>;\n+    fn get_xattr(&self, name: XattrName, value_writer: &mut VmWriter) -> Result<usize>;\n+    fn list_xattr(&self, namespace: XattrNamespace, list_writer: &mut VmWriter) -> Result<usize>;\n+    fn remove_xattr(&self, name: XattrName) -> Result<()>;\n+\n+    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {\n+        if !reader.has_remain() {\n+            return Ok(0);\n+        }\n+\n+        let seals = self.seals.lock();\n+        if seals.intersects(FileSeals::F_SEAL_WRITE | FileSeals::F_SEAL_FUTURE_WRITE) {\n+            return_errno_with_message!(Errno::EPERM, \"the file is sealed against writing\");\n+        }\n+\n+        if seals.contains(FileSeals::F_SEAL_GROW) {\n+            let file_size = self.inode.size();\n+            if offset >= file_size {\n+                return_errno_with_message!(Errno::EPERM, \"the file is sealed against growing\");\n+            } else {\n+                reader.limit(file_size - offset);\n+            }\n+        }\n+\n+        self.inode.write_at(offset, reader)\n+    }\n+\n+    fn resize(&self, new_size: usize) -> Result<()> {\n+        let seals = self.seals.lock();\n+        if seals.contains(FileSeals::F_SEAL_SHRINK) && new_size < self.inode.size() {\n+            return_errno_with_message!(Errno::EPERM, \"the file is sealed against shrinking\");\n+        }\n+        if seals.contains(FileSeals::F_SEAL_GROW) && new_size > self.inode.size() {\n+            return_errno_with_message!(Errno::EPERM, \"the file is sealed against growing\");\n+        }\n+\n+        self.inode.resize(new_size)\n+    }\n+\n+    fn set_mode(&self, mode: InodeMode) -> Result<()> {\n+        let seals = self.seals.lock();\n+        if seals.contains(FileSeals::F_SEAL_EXEC)\n+            && (self.mode().unwrap() ^ mode).intersects(InodeMode::from_bits_truncate(0o111))\n+        {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the file is sealed against modifying executable bits\"\n+            );\n+        }\n+\n+        self.inode.set_mode(mode)\n+    }\n+\n+    fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {\n+        let seals = self.seals.lock();\n+        if seals.contains(FileSeals::F_SEAL_GROW) && offset + len > self.inode.size() {\n+            return_errno_with_message!(Errno::EPERM, \"the file is sealed against growing\");\n+        }\n+        if seals.intersects(FileSeals::F_SEAL_WRITE | FileSeals::F_SEAL_FUTURE_WRITE)\n+            && mode == FallocMode::PunchHoleKeepSize\n+        {\n+            return_errno_with_message!(Errno::EPERM, \"the file is sealed against writing\");\n+        }\n+\n+        self.inode.fallocate(mode, offset, len)\n+    }\n+\n+    fn fs(&self) -> Arc<dyn FileSystem> {\n+        // FIXME: Add `AnonInodeFs` and link memfd inodes to it.\n+        RamFs::new()",
+          "body": "I don't think constructing a new FS on each `fs()` call can be the correct semantics of the `fs()` method."
+        },
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 533,
+          "diff_hunk": "@@ -528,7 +528,9 @@ impl WritableMappingStatus {\n             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {\n                 (v <= 0).then_some(-1)\n             })\n-            .map_err(|_| Error::with_message(Errno::EBUSY, \"there are still active writable mappings\"))?;\n+            .map_err(|_| {\n+                Error::with_message(Errno::EBUSY, \"there are still active writable mappings\")\n+            })?;",
+          "body": "Move the format changes to the correct commit."
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-31T05:42:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 145,
+          "diff_hunk": "@@ -133,6 +138,12 @@ fn do_sys_mmap(\n                 vm_may_perms.remove(VmPerms::MAY_WRITE);\n             }\n \n+            if file.downcast_ref::<MemfdFile>().is_some()\n+                && is_shared_maywrite(option.typ() == MMapType::Shared, vm_perms | vm_may_perms)\n+            {\n+                options = options.track_vmo_writable_mapping_status();\n+            }",
+          "body": "This check is in the commit \"Support sealing memfd files\", since it is part of the sealing mechanism.\r\n\r\nhttps://github.com/asterinas/asterinas/blob/8d85c9dfa99159b177abae006f5ad6a5641c9819/kernel/src/vm/memfd.rs#L84-L98\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-31T05:52:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmo/mod.rs",
+          "line": 532,
+          "diff_hunk": "@@ -502,3 +510,56 @@ pub fn get_page_idx_range(vmo_offset_range: &Range<usize>) -> Range<usize> {\n     let end = vmo_offset_range.end.align_up(PAGE_SIZE);\n     (start / PAGE_SIZE)..(end / PAGE_SIZE)\n }\n+\n+/// The status of writable mappings of a VMO, i.e., shared mappings that may\n+/// include the `PROT_WRITE` permission.\n+///\n+/// Internally, it uses an `AtomicIsize` counter with the following rules:\n+///\n+/// - **Positive values**: number of active writable mappings.\n+/// - **Zero**: no writable mappings, and writable mappings are still allowed.\n+/// - **Negative values**: writable mappings are denied.\n+#[derive(Debug, Default)]\n+pub struct WritableMappingStatus(AtomicIsize);\n+\n+impl WritableMappingStatus {\n+    /// Builds a new writable mapping.\n+    ///\n+    /// Fails with `EPERM` if writable mappings have been denied.\n+    pub fn map(&self) -> Result<()> {\n+        // Increase unless negative\n+        self.0\n+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {",
+          "body": "Thanks for your explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-03T01:56:17Z",
+      "body": "Perhaps we should discuss whether we want `MemfdInode` to live under `vm/memfd.rs` or `fs/ramfs/memfd.rs`. Honestly, I think the latter is more natural. Otherwise, the changes seem mostly good.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 99,
+          "diff_hunk": "@@ -96,7 +96,7 @@ impl FileSystem for RamFs {\n }\n \n /// An inode of `RamFs`.\n-struct RamInode {\n+pub struct RamInode {",
+          "body": "So is there a reason why we want to define `Memfd`-related (especially `MemfdInode`) stuffs under `vm/` instead of under `fs/`?\r\n\r\n```rust\r\n/// Creates a RAM inode that is detached from any `RamFs`, and resides in a `MemfdInode`.\r\npub fn new_detached_inode_in_memfd(mode: InodeMode, uid: Uid, gid: Gid) -> Arc<dyn Inode> {\r\n```\r\n\r\nThe comment also seems to suggest that the `MemfdInode` should be located near it."
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 256,
+          "diff_hunk": "@@ -134,14 +225,32 @@ impl FileLike for MemfdFile {\n     }\n \n     fn seek(&self, pos: SeekFrom) -> Result<usize> {\n-        do_seek_util(&self.inode, &self.offset, pos)\n+        do_seek_util(&self.memfd_inode, &self.offset, pos)\n     }\n \n     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {\n-        do_fallocate_util(&self.inode, self.status_flags(), mode, offset, len)\n+        do_fallocate_util(&self.memfd_inode, self.status_flags(), mode, offset, len)\n     }\n \n     fn mappable(&self) -> Result<Mappable> {\n-        Ok(Mappable::Inode(self.inode.clone()))\n+        Ok(Mappable::Inode(self.memfd_inode.clone()))\n     }\n }\n+\n+bitflags! {\n+    pub struct MemfdFlags: u32 {\n+        /// Close on exec.\n+        const MFD_CLOEXEC = 1 << 0;\n+        /// Allow sealing operations on this file.\n+        const MFD_ALLOW_SEALING = 1 << 1;\n+        /// Create in the hugetlbfs.\n+        const MFD_HUGETLB = 1 << 2;\n+        /// Not executable and sealed to prevent changing to executable.\n+        const MFD_NOEXEC_SEAL = 1 << 3;\n+        /// Executable.\n+        const MFD_EXEC = 1 << 4;\n+    }\n+}\n+\n+// FIXME: This is a dummy implementation. Implement AnonInodeFs properly.\n+static ANON_INODE_FS: Once<Arc<RamFs>> = Once::new();",
+          "body": "You can define this static variable in `fs()`, so you won't need to write the same FIXME comment twice."
+        },
+        {
+          "path": "kernel/src/syscall/mmap.rs",
+          "line": 145,
+          "diff_hunk": "@@ -133,6 +138,12 @@ fn do_sys_mmap(\n                 vm_may_perms.remove(VmPerms::MAY_WRITE);\n             }\n \n+            if file.downcast_ref::<MemfdFile>().is_some()\n+                && is_shared_maywrite(option.typ() == MMapType::Shared, vm_perms | vm_may_perms)\n+            {\n+                options = options.track_vmo_writable_mapping_status();\n+            }",
+          "body": "Oh yes. Thanks for the explanation!"
+        },
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 1305,
+          "diff_hunk": "@@ -1292,6 +1299,12 @@ pub fn get_intersected_range(range1: &Range<usize>, range2: &Range<usize>) -> Ra\n     range1.start.max(range2.start)..range1.end.min(range2.end)\n }\n \n+/// Returns whether a [`VmMapping`] described by the given flags is shared and\n+/// potentially writable.\n+fn is_shared_maywrite(is_shared: bool, perms: VmPerms) -> bool {\n+    is_shared && perms.contains(VmPerms::MAY_WRITE)",
+          "body": "Actually I cannot see why using this method is more clearer than directly writing `is_shared && perms.contains(VmPerms::MAY_WRITE)`? This method is used only once?"
+        },
+        {
+          "path": "kernel/src/syscall/fcntl.rs",
+          "line": 173,
+          "diff_hunk": "@@ -154,6 +157,39 @@ fn handle_setown(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn>\n     Ok(SyscallReturn::Return(0))\n }\n \n+fn handle_addseal(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> {\n+    let new_seals = FileSeals::from_bits(arg as u32)\n+        .ok_or_else(|| Error::with_message(Errno::EINVAL, \"invalid seals\"))?;\n+\n+    let mut file_table = ctx.thread_local.borrow_file_table_mut();\n+    let file = get_file_fast!(&mut file_table, fd);\n+    let memfd_file = file.downcast_ref::<MemfdFile>().ok_or_else(|| {\n+        Error::with_message(\n+            Errno::EINVAL,\n+            \"file seals can only be applied to memfd files\",\n+        )\n+    })?;\n+\n+    memfd_file.memfd_inode().add_seals(new_seals)?;",
+          "body": "https://github.com/google/gvisor/blob/feddee9574d7d57fffb79d5b3a31ac85927ba72e/test/syscalls/linux/memfd.cc#L504-L510\r\n\r\nSo I think we should still have `memfd_file.add_seals()`/`memfd.get_seals()` instead of exposing `memfd_inode` directly?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-03T06:00:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 1305,
+          "diff_hunk": "@@ -1292,6 +1299,12 @@ pub fn get_intersected_range(range1: &Range<usize>, range2: &Range<usize>) -> Ra\n     range1.start.max(range2.start)..range1.end.min(range2.end)\n }\n \n+/// Returns whether a [`VmMapping`] described by the given flags is shared and\n+/// potentially writable.\n+fn is_shared_maywrite(is_shared: bool, perms: VmPerms) -> bool {\n+    is_shared && perms.contains(VmPerms::MAY_WRITE)",
+          "body": "https://elixir.bootlin.com/linux/v6.16.5/A/ident/vma_is_shared_maywrite\r\nhttps://elixir.bootlin.com/linux/v6.16.5/source/mm/madvise.c#L1026\r\n\r\nThis method will also needed by `madvise(MADV_REMOVE)`. I think adding it can make the semantics clearer."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-03T23:58:37Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/mod.rs",
+          "line": 1305,
+          "diff_hunk": "@@ -1292,6 +1299,12 @@ pub fn get_intersected_range(range1: &Range<usize>, range2: &Range<usize>) -> Ra\n     range1.start.max(range2.start)..range1.end.min(range2.end)\n }\n \n+/// Returns whether a [`VmMapping`] described by the given flags is shared and\n+/// potentially writable.\n+fn is_shared_maywrite(is_shared: bool, perms: VmPerms) -> bool {\n+    is_shared && perms.contains(VmPerms::MAY_WRITE)",
+          "body": "So why is `is_shared_maywrite(is_shared, may_perm)` clearer than `is_shared && may_perm.contains(VmPerms::MAY_WRITE)`?\r\n\r\nFor `madvise`, it should be a method of `VmMapping`:\r\n```rust\r\nimpl VmMapping {\r\n    fn is_shared_maywrite(&self) -> bool {\r\n        self.is_shared && self.perms.contains(VmPerms::MAY_WRITE)\r\n    }\r\n}\r\n```\r\nIt will be much better than `fn is_shared_maywrite(is_shared: bool, perms: VmPerms) -> bool`..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-04T00:12:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 153,
+          "diff_hunk": "@@ -150,6 +150,10 @@ impl Inner {\n         Self::NamedPipe(NamedPipe::new().unwrap())\n     }\n \n+    fn new_file_in_memfd(this: Weak<MemfdInode>) -> Self {",
+          "body": "Be consistent. I don't agree that the `new_*` methods should be marked as `pub`, but let's follow the existing practice of this type... (All maybe all of these can be changed to `pub(self)`.)"
+        },
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 1261,
+          "diff_hunk": "@@ -1246,11 +1255,16 @@ impl Inode for RamInode {\n     }\n }\n \n-/// Creates a RAM inode that is detached from any `RamFs`.\n+/// Creates a RAM inode that is detached from any `RamFs`, and resides in a `MemfdInode`.\n ///\n // TODO: Add \"anonymous inode fs\" and link the inode to it.\n-pub fn new_detached_inode(mode: InodeMode, uid: Uid, gid: Gid) -> Arc<dyn Inode> {\n-    RamInode::new_file_detached(mode, uid, gid)\n+pub fn new_detached_inode_in_memfd(",
+          "body": "I prefer to remove this method in the last commit. Mark `new_file_detached_in_memfd` as `pub(super)` instead. Move the doc comments to it."
+        },
+        {
+          "path": "kernel/src/vm/memfd.rs",
+          "line": 274,
+          "diff_hunk": "@@ -152,6 +263,17 @@ impl MemfdFile {\n         })\n     }\n \n+    pub fn add_seals(&self, new_seals: FileSeals) -> Result<()> {\n+        if !self.access_mode.is_writable() {\n+            return_errno_with_message!(Errno::EPERM, \"the file is not opened writable\");\n+        }\n+        self.memfd_inode().add_seals(new_seals)",
+          "body": "So `MemfdInode::{add_,get_}seals` can be `pub(self)`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "vvvvsv",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-04T00:29:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 153,
+          "diff_hunk": "@@ -150,6 +150,10 @@ impl Inner {\n         Self::NamedPipe(NamedPipe::new().unwrap())\n     }\n \n+    fn new_file_in_memfd(this: Weak<MemfdInode>) -> Self {",
+          "body": "How about marking all these `new*` methods `pub(self)` in this PR?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-04T01:11:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/ramfs/fs.rs",
+          "line": 153,
+          "diff_hunk": "@@ -150,6 +150,10 @@ impl Inner {\n         Self::NamedPipe(NamedPipe::new().unwrap())\n     }\n \n+    fn new_file_in_memfd(this: Weak<MemfdInode>) -> Self {",
+          "body": "> How about marking all these `new*` methods `pub(self)` in this PR?\r\n\r\nI'm of course okay with it :("
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-04T01:20:47Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-04T02:39:07Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

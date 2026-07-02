@@ -1,0 +1,265 @@
+{
+  "number": 3402,
+  "title": "Add global lock for mount tree topology",
+  "url": "https://github.com/asterinas/asterinas/pull/3402",
+  "author": "avasummer",
+  "state": "OPEN",
+  "created_at": "2026-06-16T15:40:10Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T06:42:22Z",
+      "body": "Thanks for trying to address the existing race issues in mount! First, I think you may need to provide a clear semantic-level definition of this newly introduced lock.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 349,
+          "diff_hunk": "@@ -345,7 +346,12 @@ impl Path {\n \n         self.mount.sync()?;\n \n-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();\n+        let _tree_guard = current_mnt_ns.namespace_lock().write();",
+          "body": "The `mountpoint` is obtained without holding the `namespace_lock`, so there maybe some operations like `move_mount` make the `mountpoint` out of date?"
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 102,
+          "diff_hunk": "@@ -96,6 +98,11 @@ impl MountNamespace {\n         self.root.as_ref().unwrap()\n     }\n \n+    /// Returns the lock that serializes mount tree structural mutations.\n+    pub(super) fn namespace_lock(&self) -> &RwMutex<()> {",
+          "body": "It seems that you only use the write lock of the `namespace_lock`. \n\nI think we need some semantic-level documentation here to describe what properties this lock is intended to protect. You may also need to consider whether there are places that require a consistent view (such as clone operations) and therefore should acquire the read lock here."
+        }
+      ]
+    },
+    {
+      "reviewer": "avasummer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T08:07:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 349,
+          "diff_hunk": "@@ -345,7 +346,12 @@ impl Path {\n \n         self.mount.sync()?;\n \n-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();\n+        let _tree_guard = current_mnt_ns.namespace_lock().write();",
+          "body": "This scenario was considered, it would return `ENOENT` from `do_unmount` if the mountpoint stale, though `EINVAL` is more appropriate. I can move the `mountpoint()` inside the lock, while keeping the original outside for root mount case."
+        }
+      ]
+    },
+    {
+      "reviewer": "avasummer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T08:29:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 102,
+          "diff_hunk": "@@ -96,6 +98,11 @@ impl MountNamespace {\n         self.root.as_ref().unwrap()\n     }\n \n+    /// Returns the lock that serializes mount tree structural mutations.\n+    pub(super) fn namespace_lock(&self) -> &RwMutex<()> {",
+          "body": "The comment now is \"the lock that serializes mount tree structural mutations\". Would it make sense to extend the semantics to \"protects mount tree topology\" that write side for mutations, read side for consistent snapshots? I'll add the read lock to `new_clone`. Happy to discuss the documentation wording in a follow-up comment."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T09:15:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 102,
+          "diff_hunk": "@@ -96,6 +98,11 @@ impl MountNamespace {\n         self.root.as_ref().unwrap()\n     }\n \n+    /// Returns the lock that serializes mount tree structural mutations.\n+    pub(super) fn namespace_lock(&self) -> &RwMutex<()> {",
+          "body": "> Would it make sense to extend the semantics to \"protects mount tree topology\" that write side for mutations, read side for consistent snapshots? \r\n\r\nThis makes more senses to me. \r\n\r\n>  I'll add the read lock to `new_clone`\r\n\r\nBesides `new_clone`, I think some other opeartions like `PathResolver::collect_visible_mounts` should also take the read lock.\r\n\r\n---\r\n\r\nI have checked the Linux's source code:\r\nhttps://codebrowser.dev/linux/linux/fs/namespace.c.html#namespace_sem\r\n\r\nIt seems that Linux defines such lock as a global lock. I think it should be fine for now to implement the lock directly as a global lock, and this would also help later when implementing a cross-namespace propagation mechanism for mounts. What do you think?\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T02:56:26Z",
+      "body": "Thanks for continuing to move this PR forward. I have some suggestions that I hope will help further improve it. If you have any questions about these comments or run into any difficulties with the implementation, please let me know.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 251,
+          "diff_hunk": "@@ -246,14 +247,10 @@ impl Path {\n                 return false;\n             };\n \n-            owned = Path::new(\n-                parent_mount,\n-                current\n-                    .mount\n-                    .mountpoint()\n-                    .expect(\"Mounts with parents must have a mount point\")\n-                    .clone(),\n-            );",
+          "body": "Here we actually prefer the original `expect`/`unwrap` style, because in this case an actual panic would only happen if there is a bug in the mount system. In such situations, a panic helps us detect the bug. Besides, such pattern will have a better performance since it does not have error handling. We only prefer error handling in cases that may legitimately fail during execution."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 343,
+          "diff_hunk": "@@ -345,7 +343,15 @@ impl Path {\n \n         self.mount.sync()?;\n \n-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();",
+          "body": "Same here, if it should not fail, just use `expect`/`unwrap`. You can also check the other similar changes."
+        },
+        {
+          "path": "test/initramfs/src/regression/fs/mount/mount_race.c",
+          "line": 99,
+          "diff_hunk": "@@ -0,0 +1,99 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <errno.h>\n+#include <pthread.h>\n+#include <sched.h>\n+#include <stdatomic.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <string.h>\n+#include <sys/mount.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#define ITERATIONS 100000\n+#define RACE_DIR \"/tmp/mount_race\"\n+#define MOUNT_A RACE_DIR \"/a\"\n+#define MOUNT_B RACE_DIR \"/a/b\"\n+\n+static atomic_int running = 1;\n+static atomic_int started = 0;\n+\n+static void ensure_dir(const char *path)\n+{\n+\tif (mkdir(path, 0755) < 0 && errno != EEXIST) {\n+\t\tfprintf(stderr, \"mkdir(%s): %s\\n\", path, strerror(errno));\n+\t\texit(1);\n+\t}\n+}\n+\n+static void *thread_parent(void *arg)\n+{\n+\t(void)arg;\n+\n+\twhile (!started)\n+\t\tsched_yield();\n+\n+\tfor (int i = 0; i < ITERATIONS && running; i++) {\n+\t\tif (mount(\"tmpfs\", MOUNT_A, \"tmpfs\", 0, \"size=1M\") != 0)\n+\t\t\tcontinue;\n+\t\tmkdir(MOUNT_B, 0755);\n+\t\tumount2(MOUNT_A, MNT_DETACH);\n+\t}\n+\n+\trunning = 0;\n+\treturn NULL;\n+}\n+\n+static void *thread_child(void *arg)\n+{\n+\t(void)arg;\n+\n+\twhile (!started)\n+\t\tsched_yield();\n+\n+\tfor (int i = 0; i < ITERATIONS && running; i++) {\n+\t\tif (mount(\"tmpfs\", MOUNT_B, \"tmpfs\", 0, \"size=1M\") == 0) {\n+\t\t\tumount2(MOUNT_B, MNT_DETACH);\n+\t\t}\n+\t}\n+\n+\trunning = 0;\n+\treturn NULL;\n+}\n+\n+int main(void)\n+{\n+\tif (unshare(CLONE_NEWNS) != 0) {\n+\t\tfprintf(stderr, \"unshare(CLONE_NEWNS): %s\\n\", strerror(errno));\n+\t\treturn 1;\n+\t}\n+\n+\tensure_dir(RACE_DIR);\n+\tensure_dir(MOUNT_A);\n+\n+\tif (mount(\"tmpfs\", MOUNT_A, \"tmpfs\", 0, \"size=1M\") != 0) {\n+\t\tfprintf(stderr, \"initial mount: %s\\n\", strerror(errno));\n+\t\treturn 1;\n+\t}\n+\tensure_dir(MOUNT_B);\n+\n+\tpthread_t t1, t2;\n+\tif (pthread_create(&t1, NULL, thread_parent, NULL) != 0 ||\n+\t    pthread_create(&t2, NULL, thread_child, NULL) != 0) {\n+\t\tperror(\"pthread_create\");\n+\t\treturn 1;\n+\t}\n+\n+\tstarted = 1;\n+\n+\tpthread_join(t1, NULL);\n+\tpthread_join(t2, NULL);\n+\n+\tfprintf(stderr,\n+\t\t\"mount_race: survived %d iterations without kernel panic\\n\",\n+\t\tITERATIONS);\n+\treturn 0;\n+}",
+          "body": "You can check the other tests in `/regression`. We prefer to use `FN_TEST` framework (see `.../regression/common/test.h` for details). "
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 218,
+          "diff_hunk": "@@ -208,6 +208,9 @@ impl Drop for MountNamespace {\n             // and thus the subsequent cleanup logic can be skipped.\n             return;\n         };\n+\n+        let _tree_guard = MOUNT_TREE_LOCK.write();\n+",
+          "body": "This locking approach is semantically correct, but a better, more Rust-idiomatic way would be to use an abstraction to enforce that certain operations can only be performed while holding this global write lock or read lock. You can refer to the `CgroupMembership` abstraction; similarly, here we could perhaps have:\n\n```rust\n // in mount.rs\n\n /// Provides synchronized access to mount topology.\n  pub(super) struct MountTopology {\n      _private: (),\n  }\n\n  fn global_mount_topology() -> &'static RwMutex<MountTopology> {\n      static MOUNT_TOPOLOGY: RwMutex<MountTopology> =\n          RwMutex::new(MountTopology { _private: () });\n      &MOUNT_TOPOLOGY\n  }\n\n  impl MountTopology {\n      /// Acquires the write side of the mount topology lock.\n      ///\n      /// Use this for operations that may change the mount topology,\n      /// including the parent-child links, mountpoints, mount propagation state, \n      /// or namespace-visible mount trees.\n      pub(super) fn write_lock() -> RwMutexWriteGuard<'static, Self> {\n          global_mount_topology().write()\n      }\n\n      /// Acquires the read side of the mount topology lock.\n      ///\n      /// Use this for operations that need a stable view of mount topology\n      /// without changing it.\n      pub(super) fn read_lock() -> RwMutexReadGuard<'static, Self> {\n          global_mount_topology().read()\n      }\n  }\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "avasummer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T09:04:15Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 251,
+          "diff_hunk": "@@ -246,14 +247,10 @@ impl Path {\n                 return false;\n             };\n \n-            owned = Path::new(\n-                parent_mount,\n-                current\n-                    .mount\n-                    .mountpoint()\n-                    .expect(\"Mounts with parents must have a mount point\")\n-                    .clone(),\n-            );",
+          "body": "I think `mountpoint().unwrap()` can panic in a legitimate case. `do_unmount` clears the child's mountpoint but does not clear its parent pointer. In `find_corresponding_mount() `, it traces the parent chain and panics.\r\n```rust\r\n    pub(super) fn find_corresponding_mount(\r\n        &self,\r\n        mnt_ns: &Arc<MountNamespace>,\r\n    ) -> Option<Arc<Self>> {\r\n        // Collect the ancestors from self to the root mount (The root mount is not included).\r\n        let mut ancestors = VecDeque::new();\r\n        let mut current = self.this();\r\n        while let Some(weak_parent) = current.parent() {\r\n            ancestors.push_front(current.clone());\r\n            current = weak_parent.upgrade().unwrap();\r\n        }\r\n\r\n        let mut target_mount = mnt_ns.root().clone();\r\n        while let Some(ancestor) = ancestors.pop_front() {\r\n            // Find the child mount that matches the mountpoint of ancestor.\r\n            let mount_point = ancestor.mountpoint().unwrap();\r\n```\r\n\r\n The code below can reproduce it:\r\n```\r\n[    23.237] ERROR : Uncaught panic:\r\n        called `Option::unwrap()` on a `None` value\r\n        at /root/asterinas/kernel/src/fs/vfs/path/mount.rs:601\r\n```\r\n\r\n```c\r\n#define _GNU_SOURCE\r\n\r\n#include <errno.h>\r\n#include <pthread.h>\r\n#include <sched.h>\r\n#include <stdatomic.h>\r\n#include <stdio.h>\r\n#include <stdlib.h>\r\n#include <string.h>\r\n#include <sys/mount.h>\r\n#include <sys/stat.h>\r\n#include <sys/wait.h>\r\n#include <unistd.h>\r\n\r\n#define ITERATIONS 50000\r\n#define MNT_A \"/tmp/unshare_race/a\"\r\n#define MNT_B \"/tmp/unshare_race/a/b\"\r\n\r\nstatic atomic_int running = 1;\r\nstatic atomic_int started = 0;\r\n\r\nstatic void ensure_dir(const char *path)\r\n{\r\n\tif (mkdir(path, 0755) < 0 && errno != EEXIST) {\r\n\t\tfprintf(stderr, \"mkdir(%s): %s\\n\", path, strerror(errno));\r\n\t\texit(1);\r\n\t}\r\n}\r\n\r\n// Thread A: repeatedly umount/mount at MNT_A, clearing its mountpoint.\r\nstatic void *thread_umount(void *arg)\r\n{\r\n\t(void)arg;\r\n\r\n\twhile (!started)\r\n\t\tsched_yield();\r\n\r\n\tfor (int i = 0; i < ITERATIONS && running; i++) {\r\n\t\tumount2(MNT_A, MNT_DETACH);\r\n\t\tmount(\"tmpfs\", MNT_A, \"tmpfs\", 0, \"size=1M\");\r\n\t\tmkdir(MNT_B, 0755);\r\n\t}\r\n\r\n\trunning = 0;\r\n\treturn NULL;\r\n}\r\n\r\n// Thread B: repeatedly unshare(CLONE_NEWNS), which internally calls\r\n// switch_to_mnt_ns → find_corresponding_mount, traversing the old\r\n// namespace's parent chain.\r\nstatic void *thread_unshare(void *arg)\r\n{\r\n\t(void)arg;\r\n\r\n\twhile (!started)\r\n\t\tsched_yield();\r\n\r\n\tfor (int i = 0; i < ITERATIONS && running; i++) {\r\n\t\tpid_t pid = fork();\r\n\t\tif (pid == 0) {\r\n\t\t\t// Set cwd inside the mount tree so find_corresponding_mount\r\n\t\t\t// traverses through mount A's parent chain.\r\n\t\t\tif (chdir(MNT_B) == 0)\r\n\t\t\t\tunshare(CLONE_NEWNS);\r\n\t\t\t_exit(0);\r\n\t\t}\r\n\t\tif (pid > 0)\r\n\t\t\twaitpid(pid, NULL, 0);\r\n\t}\r\n\r\n\trunning = 0;\r\n\treturn NULL;\r\n}\r\n\r\nint main(void)\r\n{\r\n\tensure_dir(\"/tmp/unshare_race\");\r\n\tensure_dir(MNT_A);\r\n\r\n\tif (mount(\"tmpfs\", MNT_A, \"tmpfs\", 0, \"size=1M\") != 0) {\r\n\t\tfprintf(stderr, \"initial mount: %s\\n\", strerror(errno));\r\n\t\treturn 1;\r\n\t}\r\n\tensure_dir(MNT_B);\r\n\tif (mount(\"tmpfs\", MNT_B, \"tmpfs\", 0, \"size=1M\") != 0) {\r\n\t\tfprintf(stderr, \"initial mount B: %s\\n\", strerror(errno));\r\n\t\treturn 1;\r\n\t}\r\n\r\n\tpthread_t t1, t2;\r\n\tif (pthread_create(&t1, NULL, thread_umount, NULL) != 0 ||\r\n\t    pthread_create(&t2, NULL, thread_unshare, NULL) != 0) {\r\n\t\tperror(\"pthread_create\");\r\n\t\treturn 1;\r\n\t}\r\n\r\n\tstarted = 1;\r\n\r\n\tpthread_join(t1, NULL);\r\n\tpthread_join(t2, NULL);\r\n\r\n\tfprintf(stderr,\r\n\t\t\"unshare_race: survived %d iterations without kernel panic\\n\",\r\n\t\tITERATIONS);\r\n\treturn 0;\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "avasummer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T09:05:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 343,
+          "diff_hunk": "@@ -345,7 +343,15 @@ impl Path {\n \n         self.mount.sync()?;\n \n-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();",
+          "body": "Running the regression test([Add regression test for concurrent umount race](https://github.com/asterinas/asterinas/pull/3402/commits/831bfa8113d75d41fdcbaa2917d5469a35c86ed6)) with the lock commit can cause this panic.\r\n```\r\n[    22.444] ERROR : Uncaught panic:\r\n        called `Option::unwrap()` on a `None` value\r\n        at /root/asterinas/kernel/src/fs/vfs/path/mod.rs:354\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T09:26:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 251,
+          "diff_hunk": "@@ -246,14 +247,10 @@ impl Path {\n                 return false;\n             };\n \n-            owned = Path::new(\n-                parent_mount,\n-                current\n-                    .mount\n-                    .mountpoint()\n-                    .expect(\"Mounts with parents must have a mount point\")\n-                    .clone(),\n-            );",
+          "body": "So this panic is serving its purpose: it has exposed another area where the current implementation is still incomplete — `find_corresponding_mount` also needs a stable view, so a global read lock should be held during this period. After this fix, I think the `unwrap` here will not panic in a legitimate case?\r\n\r\nIn fact, once the global lock is in place, one of the existing `FIXME`s related to `find_corresponding_mount` can be addressed here:\r\n```rust\r\n    // FIXME: This cannot fail if we clone mount namespaces and update resolvers in an atomic way.\r\n    // We currently leak this error to userspace, which is not a correct behavior.\r\n    pub fn switch_to_mnt_ns(&mut self, mnt_ns: &Arc<MountNamespace>) -> Result<()> {\r\n```\r\n\r\nHowever, I don’t think this change necessarily needs to be completed in the current PR since it involves more modifications.\r\n\r\n---\r\nEDIT: At the same time, the issue you mentioned also seems valid: we probably need to clear the `parent` pointer when calling `Mount::clear_mountpoint`.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T10:43:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 343,
+          "diff_hunk": "@@ -345,7 +343,15 @@ impl Path {\n \n         self.mount.sync()?;\n \n-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();",
+          "body": "Similarly, I guess the panic here is likely caused by the fact that we do not check whether there are still child mounts during `umount`, and we have not correctly implemented the `MNT_DETACH` flag. So the proper fix should be to revise the `umount` logic."
+        }
+      ]
+    },
+    {
+      "reviewer": "avasummer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-22T11:20:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 343,
+          "diff_hunk": "@@ -345,7 +343,15 @@ impl Path {\n \n         self.mount.sync()?;\n \n-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();",
+          "body": "I guess you mean that we should keep `expect`/`unwrap`, and consider fix `umount` in a follow-up PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-23T02:07:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 343,
+          "diff_hunk": "@@ -345,7 +343,15 @@ impl Path {\n \n         self.mount.sync()?;\n \n-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();",
+          "body": "> I guess you mean that we should keep expect/unwrap, and consider fix umount in a follow-up PR.\r\n\r\nYeah, fixing it in another PR also makes sense, since this change is relatively independent. However, the added tests may need some adjustment."
+        }
+      ]
+    },
+    {
+      "reviewer": "avasummer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-23T07:38:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 251,
+          "diff_hunk": "@@ -246,14 +247,10 @@ impl Path {\n                 return false;\n             };\n \n-            owned = Path::new(\n-                parent_mount,\n-                current\n-                    .mount\n-                    .mountpoint()\n-                    .expect(\"Mounts with parents must have a mount point\")\n-                    .clone(),\n-            );",
+          "body": "> EDIT: At the same time, the issue you mentioned also seems valid: we probably need to clear the parent pointer when calling Mount::clear_mountpoint.\r\n\r\nI would like to fix this issue first to prevent panic, and we can implement `umount` more properly later. What do you think?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-23T07:50:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mod.rs",
+          "line": 251,
+          "diff_hunk": "@@ -246,14 +247,10 @@ impl Path {\n                 return false;\n             };\n \n-            owned = Path::new(\n-                parent_mount,\n-                current\n-                    .mount\n-                    .mountpoint()\n-                    .expect(\"Mounts with parents must have a mount point\")\n-                    .clone(),\n-            );",
+          "body": "I think it is ok."
+        }
+      ]
+    },
+    {
+      "reviewer": "avasummer",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-23T11:39:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 218,
+          "diff_hunk": "@@ -208,6 +208,9 @@ impl Drop for MountNamespace {\n             // and thus the subsequent cleanup logic can be skipped.\n             return;\n         };\n+\n+        let _tree_guard = MOUNT_TREE_LOCK.write();\n+",
+          "body": "This approach is much better. I still have a question about that: should the lock be acquired inside the function as it is, or should we pass the lock guard as parameter. If it's the latter, does it make sense to change the related function signatures in this PR?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-23T12:26:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount_namespace.rs",
+          "line": 218,
+          "diff_hunk": "@@ -208,6 +208,9 @@ impl Drop for MountNamespace {\n             // and thus the subsequent cleanup logic can be skipped.\n             return;\n         };\n+\n+        let _tree_guard = MOUNT_TREE_LOCK.write();\n+",
+          "body": "I think we can pass this lock's guard as a parameter to the corresponding function, so the hidden meaning is that this operation needs to be performed while holding the global lock.\r\n\r\nWe can do something like:\r\n```rust\r\npub(super) fn find_corresponding_mount(\r\n    &self,\r\n    mnt_ns: &Arc<MountNamespace>,\r\n    _guard: &MountTopology,\r\n) -> Option<Arc<Self>> {\r\n    ....\r\n}\r\n\r\npub(super) fn do_mount(\r\n    self: &Arc<Self>,\r\n    ...\r\n    _guard: &mut MountTopology,\r\n) -> Result<Arc<Self>> {\r\n}\r\n```\r\n\r\nBut I haven't tried it, so I'm not sure if I'd run into any problems."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-30T09:54:40Z",
+      "body": "Thanks for the changes! Most of them look good to me; I only have a few minor comments.\n\nAlso, we generally require every PR to pass CI. So I think any newly added tests that are currently failing can be moved to a follow-up PR, and this PR can keep only the tests that pass. If it’s difficult to write a race test that passes reliably, I think it would also be fine to defer all of those tests to a later PR.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 565,
+          "diff_hunk": "",
+          "body": "We can remove these code now."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/mount.rs",
+          "line": 491,
+          "diff_hunk": "@@ -440,8 +481,17 @@ impl Mount {\n         }\n     }\n \n+    /// Detaches the mount node from its namespace-visible topology.\n+    ///\n+    /// The parent pointer and mountpoint describe the same topology edge, so\n+    /// they must be cleared together while holding the mount topology lock.\n+    pub(super) fn detach_from_namespace(&self, _topology: &mut MountTopology) {\n+        self.set_parent(None);\n+        self.clear_mountpoint();\n+    }",
+          "body": "We can use `detach_from_namespace` in `detach_from_parent`:\n```rust\nif let Some(child) = child {\n    child.detach_from_namespace(topology);\n}\n```\n\nBesides, this two methods have similar names, I suggest we can rename `detach_from_namespace` to `clear_topology_link` or some better names. Emphasize that it only mutates its own state, to avoid users confusing the two functions."
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,236 @@
+{
+  "number": 701,
+  "title": "Fix irq guard in `preempt` ",
+  "url": "https://github.com/asterinas/asterinas/pull/701",
+  "author": "fgh1999",
+  "state": "MERGED",
+  "created_at": "2024-03-20T22:22:41Z",
+  "merged_at": "2024-04-02T01:03:59Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-21T00:42:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/irq.rs",
+          "line": 141,
+          "diff_hunk": "@@ -118,41 +118,62 @@ pub fn disable_local() -> DisabledLocalIrqGuard {\n \n /// A guard for disabled local IRQs.\n pub struct DisabledLocalIrqGuard {\n-    was_enabled: bool,\n+    /// Whether the local IRQs need to be re-enabled when this gaurd is dropped.\n+    /// Usually depends on whether the local IRQs were enabled at the moment the guard was created.\n+    need_reenable: bool,\n     preempt_guard: DisablePreemptGuard,\n }\n \n impl !Send for DisabledLocalIrqGuard {}\n \n+/// Disable local IRQs if they are enabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn disable_irq_if_enabled() -> bool {\n+    let was_enabled = irq::is_local_enabled();\n+    if was_enabled {\n+        irq::disable_local();\n+    }\n+    was_enabled\n+}\n+\n+/// Enable local IRQs if they are disabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn enable_irq_if_disabled() -> bool {",
+          "body": "When do we need this function? It seems that the return value of this function will never be used, at least in this PR. Is this function just added for consistency with `disable_irq_if_enabled`?"
+        },
+        {
+          "path": "framework/aster-frame/src/trap/irq.rs",
+          "line": 175,
+          "diff_hunk": "@@ -118,41 +118,62 @@ pub fn disable_local() -> DisabledLocalIrqGuard {\n \n /// A guard for disabled local IRQs.\n pub struct DisabledLocalIrqGuard {\n-    was_enabled: bool,\n+    /// Whether the local IRQs need to be re-enabled when this gaurd is dropped.\n+    /// Usually depends on whether the local IRQs were enabled at the moment the guard was created.\n+    need_reenable: bool,\n     preempt_guard: DisablePreemptGuard,\n }\n \n impl !Send for DisabledLocalIrqGuard {}\n \n+/// Disable local IRQs if they are enabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn disable_irq_if_enabled() -> bool {\n+    let was_enabled = irq::is_local_enabled();\n+    if was_enabled {\n+        irq::disable_local();\n+    }\n+    was_enabled\n+}\n+\n+/// Enable local IRQs if they are disabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn enable_irq_if_disabled() -> bool {\n+    let was_enabled = irq::is_local_enabled();\n+    if !was_enabled {\n+        irq::enable_local();\n+    }\n+    was_enabled\n+}\n+\n impl DisabledLocalIrqGuard {\n     fn new() -> Self {\n-        let was_enabled = irq::is_local_enabled();\n-        if was_enabled {\n-            irq::disable_local();\n-        }\n-        let preempt_guard = disable_preempt();\n         Self {\n-            was_enabled,\n-            preempt_guard,\n+            need_reenable: disable_irq_if_enabled(),\n+            preempt_guard: disable_preempt(),\n         }\n     }\n \n     /// Transfer the saved IRQ status of this guard to a new guard.\n     /// The saved IRQ status of this guard is cleared.\n+    /// A gaurd after this function call will not re-enable IRQs when dropped.\n     pub fn transfer_to(&mut self) -> Self {\n-        let was_enabled = self.was_enabled;\n-        self.was_enabled = false;\n+        let need_reenable = self.need_reenable;\n+        self.need_reenable = false; // avoid enabling IRQs in `drop`\n         Self {\n-            was_enabled,\n+            // The right to re-enable irqs on `drop` is yielded to the caller\n+            need_reenable,\n             preempt_guard: disable_preempt(),\n         }\n     }\n }\n \n impl Drop for DisabledLocalIrqGuard {\n     fn drop(&mut self) {\n-        if self.was_enabled {\n-            irq::enable_local();\n+        if self.need_reenable {\n+            // Irqs will not be re-enabled if irqs were disabled\n+            // when the gaurd is created.",
+          "body": "```suggestion\r\n            // IRQs will not be re-enabled if IRQs were disabled\r\n            // when the gaurd is created.\r\n```\r\nI suggest keeping the words in comments consistent and in plain English."
+        },
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 70,
+          "diff_hunk": "@@ -63,7 +67,7 @@ pub fn schedule() {\n \n pub fn preempt() {\n     // disable interrupts to avoid nested preemption.\n-    let disable_irq = disable_local();\n+    disable_irq_if_enabled();",
+          "body": "If the function returns early, the IRQs are disabled forever, which is not correct.\r\n\r\nFor example, if the function exits here:\r\n```rust\r\n    if !scheduler.should_preempt(&curr_task) {\r\n        return;\r\n    }\r\n```\r\n\r\nI also wonder what made you drop your original solution of moving the preempt check from the beginning of `switch_to_task()` to the beginning of `preempt()` and `schedule()`? That solution sounds a bit more correct than the one proposed in this PR. Does it have any problems I'm not aware of?"
+        },
+        {
+          "path": "kernel/aster-nix/src/thread/task.rs",
+          "line": 35,
+          "diff_hunk": "@@ -31,6 +32,7 @@ pub fn create_new_user_task(user_space: Arc<UserSpace>, thread_ref: Weak<Thread>\n             user_mode.context().syscall_ret()\n         );\n         loop {\n+            enable_irq_if_disabled();",
+          "body": "We should never leave the kernel in a random state where the state of the IRQs is not even known. So this change is also a red flag that implies something wrong happens in the kernel."
+        },
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 159,
+          "diff_hunk": "@@ -141,19 +144,19 @@ impl PreemptInfo {\n     }\n \n     fn incease_num_locks(&self) {\n-        self.num_locks.fetch_add(1, Relaxed);\n+        self.num_locks.fetch_add(1, AcqRel);\n     }\n \n     fn decrease_num_locks(&self) {\n-        self.num_locks.fetch_sub(1, Relaxed);\n+        self.num_locks.fetch_sub(1, AcqRel);\n     }\n \n     fn is_preemptive(&self) -> bool {\n-        self.num_locks.load(Relaxed) == 0\n+        self.num_locks.load(Acquire) == 0\n     }\n \n     fn num_locks(&self) -> usize {\n-        self.num_locks.load(Relaxed)\n+        self.num_locks.load(Acquire)",
+          "body": "Isn't the preempt count a CPU-local variable where the concurrency access will never occur? I'm not sure why we can't get a mutable reference to CPU-local variables so we can exclusively modify them:\r\n```rust\r\n    fn decrease_num_locks(&mut self) {\r\n        self.num_locks -= 1;\r\n    }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-21T01:24:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 70,
+          "diff_hunk": "@@ -63,7 +67,7 @@ pub fn schedule() {\n \n pub fn preempt() {\n     // disable interrupts to avoid nested preemption.\n-    let disable_irq = disable_local();\n+    disable_irq_if_enabled();",
+          "body": "> I also wonder what made you drop your original solution of moving the preempt check from the beginning of switch_to_task() to the beginning of preempt() and schedule()? That solution sounds a bit more correct than the one proposed in this PR. Does it have any problems I'm not aware of?\r\n\r\nOK, I think I know why. We should not really have a non-zero preempt count when we call `switch_task`, otherwise the preempt count (as a CPU-local variable) will remain non-zero even after the switch has finished, which is obviously not correct.\r\n\r\nSo now we have two guards, the preempt guard and the preempt&IRQ guard. The question is whether we need the third guard, the IRQ guard, and if so, we can manually make the preempt&IRQ guard from the preempt guard and the IRQ guard."
+        },
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 159,
+          "diff_hunk": "@@ -141,19 +144,19 @@ impl PreemptInfo {\n     }\n \n     fn incease_num_locks(&self) {\n-        self.num_locks.fetch_add(1, Relaxed);\n+        self.num_locks.fetch_add(1, AcqRel);\n     }\n \n     fn decrease_num_locks(&self) {\n-        self.num_locks.fetch_sub(1, Relaxed);\n+        self.num_locks.fetch_sub(1, AcqRel);\n     }\n \n     fn is_preemptive(&self) -> bool {\n-        self.num_locks.load(Relaxed) == 0\n+        self.num_locks.load(Acquire) == 0\n     }\n \n     fn num_locks(&self) -> usize {\n-        self.num_locks.load(Relaxed)\n+        self.num_locks.load(Acquire)",
+          "body": "Thinking deeper. It seems that before having exclusive access to CPU-local variables, we should first disable preempt (otherwise the current task can be preempted and scheduled on another CPU by accident). So it looks like a chicken and egg situation, and solving it seems to be beyond the scope of this PR.\r\n\r\nHowever, I still don't think the fixes in this PR can make a difference. The precise memory order of accessing the preempt count is exactly `Relaxed`, since the preempt count is always accessed by a single CPU, and never by other CPUs."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-21T03:26:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/irq.rs",
+          "line": 131,
+          "diff_hunk": "@@ -118,41 +118,62 @@ pub fn disable_local() -> DisabledLocalIrqGuard {\n \n /// A guard for disabled local IRQs.\n pub struct DisabledLocalIrqGuard {\n-    was_enabled: bool,\n+    /// Whether the local IRQs need to be re-enabled when this gaurd is dropped.\n+    /// Usually depends on whether the local IRQs were enabled at the moment the guard was created.\n+    need_reenable: bool,\n     preempt_guard: DisablePreemptGuard,\n }\n \n impl !Send for DisabledLocalIrqGuard {}\n \n+/// Disable local IRQs if they are enabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn disable_irq_if_enabled() -> bool {",
+          "body": "I have two suggestions.\r\n\r\nFirst, the pair of `disable_irq_if_enabled` and `enable_irq_if_disabled` are easy to misuse compared to `disable_local`. Please keep them as private functions unless there is a strong evidence that the users of the Framework need them.\r\n\r\nSecond, `disable_irq_if_enabled` is not a particular good name. Technically, the `disable_local` function also disables IRQs only when the IRQs are not disabled already. So the function name `disable_irq_if_enabled` fails to do a good job on distinguishing it from `disable_local`. If the function shall be kept as a public function, I suggest calling it `disable_local_noguard`. If the function is made private, I suggest calling it `do_disable_local`, whose name emphasizes that the function should only be used internally, with caution."
+        },
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 66,
+          "diff_hunk": "@@ -63,7 +70,7 @@ pub fn schedule() {\n \n pub fn preempt() {\n     // disable interrupts to avoid nested preemption.\n-    let disable_irq = disable_local();",
+          "body": "The simplest approach to fix the bug is to remove this line of code, isn't it? The original intention of this line is to make the `preempt` function robust even when our kernel threads can be preempted. But kernel preemption, as opposite to user preemption, is harder to implement. I think for the short term, we should focus on the easier goal of supporting user preemption."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-22T03:08:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/irq.rs",
+          "line": 131,
+          "diff_hunk": "@@ -118,41 +118,62 @@ pub fn disable_local() -> DisabledLocalIrqGuard {\n \n /// A guard for disabled local IRQs.\n pub struct DisabledLocalIrqGuard {\n-    was_enabled: bool,\n+    /// Whether the local IRQs need to be re-enabled when this gaurd is dropped.\n+    /// Usually depends on whether the local IRQs were enabled at the moment the guard was created.\n+    need_reenable: bool,\n     preempt_guard: DisablePreemptGuard,\n }\n \n impl !Send for DisabledLocalIrqGuard {}\n \n+/// Disable local IRQs if they are enabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn disable_irq_if_enabled() -> bool {",
+          "body": "AFAIK, this function is not `disable_local_noguard`. Currently `disable_local` actually does two things, disabling preemption _and_ disabling local IRQs. This function wants to disable IRQs without disabling preemption.\r\n\r\nIn reality, if local IRQs were disabled, there would be no preemption at all. However, I believe the preemption is still disabled because we want to cause further `schedule()` calls to panic, as it is usually not correct to do task switching when preemption or IRQs are disabled.\r\n\r\n`preempt()` is special in the way that it disables IRQs, but it _does_ want to do task switching. Since disabling preemption cause panics in `switch_task()`, this PR introduces a function that disables IRQs without disabling preemption.\r\n\r\nThis is really confusing and it is hard to learn the difference from the function name. So perhaps we need some better API designs here."
+        }
+      ]
+    },
+    {
+      "reviewer": "fgh1999",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-24T19:51:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 159,
+          "diff_hunk": "@@ -141,19 +144,19 @@ impl PreemptInfo {\n     }\n \n     fn incease_num_locks(&self) {\n-        self.num_locks.fetch_add(1, Relaxed);\n+        self.num_locks.fetch_add(1, AcqRel);\n     }\n \n     fn decrease_num_locks(&self) {\n-        self.num_locks.fetch_sub(1, Relaxed);\n+        self.num_locks.fetch_sub(1, AcqRel);\n     }\n \n     fn is_preemptive(&self) -> bool {\n-        self.num_locks.load(Relaxed) == 0\n+        self.num_locks.load(Acquire) == 0\n     }\n \n     fn num_locks(&self) -> usize {\n-        self.num_locks.load(Relaxed)\n+        self.num_locks.load(Acquire)",
+          "body": "To have an exclusive access to CPU-local variables, `CpuLocal::borrow_with` may help by the preempt&IRQ guard at the beginnig.\r\n\r\nNot closely related to this PR, as for `num_locks`, will there be risks to replace the `AtomicUsize` with `Cell<usize>` along with `borrow_with`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-25T07:59:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 159,
+          "diff_hunk": "@@ -141,19 +144,19 @@ impl PreemptInfo {\n     }\n \n     fn incease_num_locks(&self) {\n-        self.num_locks.fetch_add(1, Relaxed);\n+        self.num_locks.fetch_add(1, AcqRel);\n     }\n \n     fn decrease_num_locks(&self) {\n-        self.num_locks.fetch_sub(1, Relaxed);\n+        self.num_locks.fetch_sub(1, AcqRel);\n     }\n \n     fn is_preemptive(&self) -> bool {\n-        self.num_locks.load(Relaxed) == 0\n+        self.num_locks.load(Acquire) == 0\n     }\n \n     fn num_locks(&self) -> usize {\n-        self.num_locks.load(Relaxed)\n+        self.num_locks.load(Acquire)",
+          "body": "> To have an exclusive access to CPU-local variables, CpuLocal::borrow_with may help by the preempt&IRQ guard at the beginnig.\r\n\r\nThe implementation of `CpuLocal` looks like only a placeholder. It needs to be implemented when supporting multiple processors.\r\n\r\n> Not closely related to this PR, as for num_locks, will there be risks to replace the AtomicUsize with Cell<usize> along with borrow_with?\r\n\r\nI'm not sure about the motivation. Is there any benefit?\r\n\r\n`Cell` is [!Sync](https://doc.rust-lang.org/std/cell/struct.Cell.html#impl-Sync-for-Cell%3CT%3E), which means references cannot be shared across threads. This limitation leads to more powerful APIs, so we can get a mutable reference to the inner data.\r\n\r\nIn contrast, `AtomicUsize`  is [Sync](https://doc.rust-lang.org/std/cell/struct.Cell.html#impl-Sync-for-Cell%3CT%3E). Its references can be shared across threads, resulting in limited APIs. We can never get a mutable reference to the inner data.\r\n\r\nAs for CPU-local variables, they should not be accessed across threads, so using `Cell` seems to be fine. But I still think both `AtomicUsize` and `Cell` are somehow unnecessary, instead, we should have exclusive access thus a mutable reference `&mut usize` fits better.\r\n\r\nMore unfortunately, since `borrow_with` disables preemption at the beginning, it causes an infinite recursion if `borrow_with` is used while trying to disable preemption. So it's a chicken and egg situation."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-25T08:54:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/irq.rs",
+          "line": 131,
+          "diff_hunk": "@@ -118,41 +118,62 @@ pub fn disable_local() -> DisabledLocalIrqGuard {\n \n /// A guard for disabled local IRQs.\n pub struct DisabledLocalIrqGuard {\n-    was_enabled: bool,\n+    /// Whether the local IRQs need to be re-enabled when this gaurd is dropped.\n+    /// Usually depends on whether the local IRQs were enabled at the moment the guard was created.\n+    need_reenable: bool,\n     preempt_guard: DisablePreemptGuard,\n }\n \n impl !Send for DisabledLocalIrqGuard {}\n \n+/// Disable local IRQs if they are enabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn disable_irq_if_enabled() -> bool {",
+          "body": "> AFAIK, this function is not `disable_local_noguard`. Currently `disable_local` actually does two things, disabling preemption _and_ disabling local IRQs. This function wants to disable IRQs without disabling preemption.\r\n\r\nYes, you are right. But that doesn't change the fact the function's name is confusing and should be kept private.\r\n\r\n> preempt() is special in the way that it disables IRQs, but it does want to do task switching. Since disabling preemption cause panics in switch_task(), this PR introduces a function that disables IRQs without disabling preemption.\r\n\r\nMy fundamental concern with this PR is that to prevent the panic caused by the preemption guard in `switch_to_task`, the simplest fix to me is to remove the call to `disable_local` in `preempt`. The kernel preemption (as opposite to user preemption) is not the top of our TODO list for improving the scheduling subsystem."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-25T08:54:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 66,
+          "diff_hunk": "@@ -63,7 +70,7 @@ pub fn schedule() {\n \n pub fn preempt() {\n     // disable interrupts to avoid nested preemption.\n-    let disable_irq = disable_local();",
+          "body": "@fgh1999 Any opinion?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-25T09:44:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/irq.rs",
+          "line": 131,
+          "diff_hunk": "@@ -118,41 +118,62 @@ pub fn disable_local() -> DisabledLocalIrqGuard {\n \n /// A guard for disabled local IRQs.\n pub struct DisabledLocalIrqGuard {\n-    was_enabled: bool,\n+    /// Whether the local IRQs need to be re-enabled when this gaurd is dropped.\n+    /// Usually depends on whether the local IRQs were enabled at the moment the guard was created.\n+    need_reenable: bool,\n     preempt_guard: DisablePreemptGuard,\n }\n \n impl !Send for DisabledLocalIrqGuard {}\n \n+/// Disable local IRQs if they are enabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn disable_irq_if_enabled() -> bool {",
+          "body": "> My fundamental concern with this PR is that to prevent the panic caused by the preemption guard in switch_to_task, the simplest fix to me is to remove the call to disable_local in preempt. The kernel preemption (as opposite to user preemption) is not the top of our TODO list for improving the scheduling subsystem.\r\n\r\nJust removing the `disable_local` call and leaving a TODO here is also fine for me. But this PR and the related issue makes me think about the API design around `disable_local()` and `disable_preempt()`. Perhaps making `disable_local()` also disable preemption is not a good idea. In contrast, we can always do the following:\r\n - Make `disable_local()` _not_ disable preemption.\r\n - Add a `might_sleep()` function that checks that both IRQs and preemption are _not_ disabled.\r\n   - Otherwise, we'll panic.\r\n - Remove the `panic!()` check in `switch_to_task()`.\r\n   - Instead, call `might_sleep()` in the beginning of `preempt()` and `schedule()`.\r\n\r\nCompared to the alternatives, i.e., adding the third guard that only disables IRQs without disabling preemption, I think the above proposal achieves a clearer API design.\r\n\r\n`might_sleep()` can be useful as it can be called in many other places such as `Mutex::lock()`, to ensure performing the context switching is always safe whenever `Mutex::lock()` is called.\r\n\r\nIndeed, I've proposed a similar idea in the original issue last year ([this comment](https://github.com/asterinas/asterinas/issues/478#issuecomment-1807197636)). But it's somehow outside the scope of this PR anyway."
+        }
+      ]
+    },
+    {
+      "reviewer": "fgh1999",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-25T11:08:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/irq.rs",
+          "line": 131,
+          "diff_hunk": "@@ -118,41 +118,62 @@ pub fn disable_local() -> DisabledLocalIrqGuard {\n \n /// A guard for disabled local IRQs.\n pub struct DisabledLocalIrqGuard {\n-    was_enabled: bool,\n+    /// Whether the local IRQs need to be re-enabled when this gaurd is dropped.\n+    /// Usually depends on whether the local IRQs were enabled at the moment the guard was created.\n+    need_reenable: bool,\n     preempt_guard: DisablePreemptGuard,\n }\n \n impl !Send for DisabledLocalIrqGuard {}\n \n+/// Disable local IRQs if they are enabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn disable_irq_if_enabled() -> bool {",
+          "body": "Disabling preemption in `disable_local()` seems to be added as a part of runtime check(#308) for preventing threads that hold spinlocks from being switched. After that, `disable_local()` implies a preemption disabling, which is not explicit enough and eventually results in the misuse in `preempt()` (#478). I should have addressed the `might_sleep` in #478, the attention I paid to the comment is not enough.\r\n\r\nI vote for: \"Make disable_local() not disable preemption.\", and leave the context switch runtime check to the Atomic mode and `might_break`(like a stricter `might_sleep`) in another PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-03-29T08:21:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 66,
+          "diff_hunk": "@@ -62,8 +62,8 @@ pub fn schedule() {\n }\n \n pub fn preempt() {\n-    // disable interrupts to avoid nested preemption.\n-    let disable_irq = disable_local();\n+    // TODO: Refactor `preempt` and `schedule`\n+    // after the Atomic mode and `might_break` is enabled.",
+          "body": "We should make comments self-contained. It is not clear what is \"Atomic mode\" and \"might_break\" just by reading this comment.\r\n\r\nMy suggestion, but for references only:\r\n```suggestion\r\n    // TODO: Once kernel preemption is supported, we need to find out a proper way to avoid nested\r\n    // preemption in `schedule()` and `preempt()`. We cannot simply disable preemption here. If we\r\n    // do, the preemption counter will break after a task switch.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-02T01:00:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/trap/irq.rs",
+          "line": 131,
+          "diff_hunk": "@@ -118,41 +118,62 @@ pub fn disable_local() -> DisabledLocalIrqGuard {\n \n /// A guard for disabled local IRQs.\n pub struct DisabledLocalIrqGuard {\n-    was_enabled: bool,\n+    /// Whether the local IRQs need to be re-enabled when this gaurd is dropped.\n+    /// Usually depends on whether the local IRQs were enabled at the moment the guard was created.\n+    need_reenable: bool,\n     preempt_guard: DisablePreemptGuard,\n }\n \n impl !Send for DisabledLocalIrqGuard {}\n \n+/// Disable local IRQs if they are enabled.\n+/// Return whether the local IRQs were enabled before this function call.\n+pub fn disable_irq_if_enabled() -> bool {",
+          "body": "I am ok with introducing the atomic mode and `might_break` in another PR. But I am not convinced this thing of \"Make disable_local() not disable preemption.\" Let's discuss it further in the other PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-04-02T01:02:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/aster-frame/src/task/processor.rs",
+          "line": 66,
+          "diff_hunk": "@@ -62,8 +62,8 @@ pub fn schedule() {\n }\n \n pub fn preempt() {\n-    // disable interrupts to avoid nested preemption.\n-    let disable_irq = disable_local();\n+    // TODO: Refactor `preempt` and `schedule`\n+    // after the Atomic mode and `might_break` is enabled.",
+          "body": "@lrh2000  Good suggestion. But let's do the improvement in the atomic mode PR. I am merging this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-04-02T01:03:53Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

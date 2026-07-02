@@ -1,0 +1,86 @@
+{
+  "number": 1168,
+  "title": "Fix some behavior in UNIX sockets `listen()` and `connect()`",
+  "url": "https://github.com/asterinas/asterinas/pull/1168",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-08-15T06:06:43Z",
+  "merged_at": "2024-08-18T15:57:56Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-16T02:47:23Z",
+      "body": "Good job! I only have minor comments!",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/listener.rs",
+          "line": 22,
+          "diff_hunk": "@@ -12,57 +14,55 @@ use crate::{\n };\n \n pub(super) struct Listener {\n-    addr: UnixSocketAddrBound,\n+    backlog: Arc<Backlog>,\n }\n \n impl Listener {\n-    pub(super) fn new(addr: UnixSocketAddrBound, backlog: usize) -> Result<Self> {\n-        BACKLOG_TABLE.add_backlog(&addr, backlog)?;\n-        Ok(Self { addr })\n+    pub(super) fn new(addr: UnixSocketAddrBound, backlog: usize) -> Self {\n+        let backlog = BACKLOG_TABLE.add_backlog(addr, backlog).unwrap();",
+          "body": "if `add_backlog` returns `None`, should `Errno::ADDRINUSE` be returned here?"
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/listener.rs",
+          "line": 167,
+          "diff_hunk": "@@ -144,42 +136,58 @@ impl BacklogTable {\n }\n \n struct Backlog {\n+    addr: UnixSocketAddrBound,\n     pollee: Pollee,\n-    backlog: usize,\n-    incoming_endpoints: Mutex<VecDeque<Endpoint>>,\n+    backlog: AtomicUsize,\n+    incoming_conns: Mutex<VecDeque<Connected>>,\n }\n \n impl Backlog {\n-    fn new(backlog: usize) -> Self {\n+    fn new(addr: UnixSocketAddrBound, backlog: usize) -> Self {\n         Self {\n+            addr,\n             pollee: Pollee::new(IoEvents::empty()),\n-            backlog,\n-            incoming_endpoints: Mutex::new(VecDeque::with_capacity(backlog)),\n+            backlog: AtomicUsize::new(backlog),\n+            incoming_conns: Mutex::new(VecDeque::with_capacity(backlog)),\n         }\n     }\n \n-    fn push_incoming(&self, endpoint: Endpoint) -> Result<()> {\n-        let mut endpoints = self.incoming_endpoints.lock();\n-        if endpoints.len() >= self.backlog {\n-            return_errno_with_message!(Errno::ECONNREFUSED, \"incoming_endpoints is full\");\n+    fn addr(&self) -> &UnixSocketAddrBound {\n+        &self.addr\n+    }\n+\n+    fn push_incoming(&self, client_addr: Option<UnixSocketAddrBound>) -> Result<Connected> {\n+        let (server_conn, client_conn) = Connected::new_pair(Some(self.addr.clone()), client_addr);\n+\n+        let mut incoming_conns = self.incoming_conns.lock();\n+        if incoming_conns.len() >= self.backlog.load(Ordering::Relaxed) {\n+            return_errno_with_message!(\n+                Errno::ECONNREFUSED,\n+                \"the pending connection queue on the listening socket is full\"\n+            );\n         }",
+          "body": "The check of line 162-167 should be better put before line 160. So if the check fails, we can avoid creating `Connected`."
+        },
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/listener.rs",
+          "line": 187,
+          "diff_hunk": "@@ -144,42 +136,58 @@ impl BacklogTable {\n }\n \n struct Backlog {\n+    addr: UnixSocketAddrBound,\n     pollee: Pollee,\n-    backlog: usize,\n-    incoming_endpoints: Mutex<VecDeque<Endpoint>>,\n+    backlog: AtomicUsize,\n+    incoming_conns: Mutex<VecDeque<Connected>>,\n }\n \n impl Backlog {\n-    fn new(backlog: usize) -> Self {\n+    fn new(addr: UnixSocketAddrBound, backlog: usize) -> Self {\n         Self {\n+            addr,\n             pollee: Pollee::new(IoEvents::empty()),\n-            backlog,\n-            incoming_endpoints: Mutex::new(VecDeque::with_capacity(backlog)),\n+            backlog: AtomicUsize::new(backlog),\n+            incoming_conns: Mutex::new(VecDeque::with_capacity(backlog)),\n         }\n     }\n \n-    fn push_incoming(&self, endpoint: Endpoint) -> Result<()> {\n-        let mut endpoints = self.incoming_endpoints.lock();\n-        if endpoints.len() >= self.backlog {\n-            return_errno_with_message!(Errno::ECONNREFUSED, \"incoming_endpoints is full\");\n+    fn addr(&self) -> &UnixSocketAddrBound {\n+        &self.addr\n+    }\n+\n+    fn push_incoming(&self, client_addr: Option<UnixSocketAddrBound>) -> Result<Connected> {\n+        let (server_conn, client_conn) = Connected::new_pair(Some(self.addr.clone()), client_addr);\n+\n+        let mut incoming_conns = self.incoming_conns.lock();\n+        if incoming_conns.len() >= self.backlog.load(Ordering::Relaxed) {\n+            return_errno_with_message!(\n+                Errno::ECONNREFUSED,\n+                \"the pending connection queue on the listening socket is full\"\n+            );\n         }\n-        endpoints.push_back(endpoint);\n+        incoming_conns.push_back(server_conn);\n         self.pollee.add_events(IoEvents::IN);\n-        Ok(())\n+\n+        Ok(client_conn)\n     }\n \n-    fn pop_incoming(&self) -> Option<Endpoint> {\n-        let mut incoming_endpoints = self.incoming_endpoints.lock();\n-        let endpoint = incoming_endpoints.pop_front();\n-        if incoming_endpoints.is_empty() {\n+    fn pop_incoming(&self) -> Result<Connected> {\n+        let mut incoming_conns = self.incoming_conns.lock();\n+        let conn = incoming_conns.pop_front();\n+        if incoming_conns.is_empty() {\n             self.pollee.del_events(IoEvents::IN);\n         }\n-        endpoint\n+        conn.ok_or_else(|| Error::with_message(Errno::EAGAIN, \"no pending connection is available\"))\n+    }\n+\n+    fn set_backlog(&self, backlog: usize) {\n+        self.backlog.store(backlog, Ordering::Relaxed);",
+          "body": "If the new `backlog` is smaller than the number of incoming connections, perhaps we need to drop connections that exceed the new backlog. \r\n\r\nIt could be acceptable to delay checking the actual effects and simply add a TODO or FIXME for now since setting new backlog is rare."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-16T04:55:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/listener.rs",
+          "line": 22,
+          "diff_hunk": "@@ -12,57 +14,55 @@ use crate::{\n };\n \n pub(super) struct Listener {\n-    addr: UnixSocketAddrBound,\n+    backlog: Arc<Backlog>,\n }\n \n impl Listener {\n-    pub(super) fn new(addr: UnixSocketAddrBound, backlog: usize) -> Result<Self> {\n-        BACKLOG_TABLE.add_backlog(&addr, backlog)?;\n-        Ok(Self { addr })\n+    pub(super) fn new(addr: UnixSocketAddrBound, backlog: usize) -> Self {\n+        let backlog = BACKLOG_TABLE.add_backlog(addr, backlog).unwrap();",
+          "body": "Without race conditions, I don't think it's possible to get a `None` here.\r\n\r\nIf we bind two sockets to the same address, the second `bind()` will result in an `EADDRINUSE`.\r\n\r\nIf we do two simultaneous `listen()` calls on a bound socket, the second `listen()` will see the `Listen` state directly, so it won't try to add itself to the backlog table.\r\n\r\nSo I use `unwrap()` here. I think it's an internal error if we get `None`."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-16T04:58:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/listener.rs",
+          "line": 187,
+          "diff_hunk": "@@ -144,42 +136,58 @@ impl BacklogTable {\n }\n \n struct Backlog {\n+    addr: UnixSocketAddrBound,\n     pollee: Pollee,\n-    backlog: usize,\n-    incoming_endpoints: Mutex<VecDeque<Endpoint>>,\n+    backlog: AtomicUsize,\n+    incoming_conns: Mutex<VecDeque<Connected>>,\n }\n \n impl Backlog {\n-    fn new(backlog: usize) -> Self {\n+    fn new(addr: UnixSocketAddrBound, backlog: usize) -> Self {\n         Self {\n+            addr,\n             pollee: Pollee::new(IoEvents::empty()),\n-            backlog,\n-            incoming_endpoints: Mutex::new(VecDeque::with_capacity(backlog)),\n+            backlog: AtomicUsize::new(backlog),\n+            incoming_conns: Mutex::new(VecDeque::with_capacity(backlog)),\n         }\n     }\n \n-    fn push_incoming(&self, endpoint: Endpoint) -> Result<()> {\n-        let mut endpoints = self.incoming_endpoints.lock();\n-        if endpoints.len() >= self.backlog {\n-            return_errno_with_message!(Errno::ECONNREFUSED, \"incoming_endpoints is full\");\n+    fn addr(&self) -> &UnixSocketAddrBound {\n+        &self.addr\n+    }\n+\n+    fn push_incoming(&self, client_addr: Option<UnixSocketAddrBound>) -> Result<Connected> {\n+        let (server_conn, client_conn) = Connected::new_pair(Some(self.addr.clone()), client_addr);\n+\n+        let mut incoming_conns = self.incoming_conns.lock();\n+        if incoming_conns.len() >= self.backlog.load(Ordering::Relaxed) {\n+            return_errno_with_message!(\n+                Errno::ECONNREFUSED,\n+                \"the pending connection queue on the listening socket is full\"\n+            );\n         }\n-        endpoints.push_back(endpoint);\n+        incoming_conns.push_back(server_conn);\n         self.pollee.add_events(IoEvents::IN);\n-        Ok(())\n+\n+        Ok(client_conn)\n     }\n \n-    fn pop_incoming(&self) -> Option<Endpoint> {\n-        let mut incoming_endpoints = self.incoming_endpoints.lock();\n-        let endpoint = incoming_endpoints.pop_front();\n-        if incoming_endpoints.is_empty() {\n+    fn pop_incoming(&self) -> Result<Connected> {\n+        let mut incoming_conns = self.incoming_conns.lock();\n+        let conn = incoming_conns.pop_front();\n+        if incoming_conns.is_empty() {\n             self.pollee.del_events(IoEvents::IN);\n         }\n-        endpoint\n+        conn.ok_or_else(|| Error::with_message(Errno::EAGAIN, \"no pending connection is available\"))\n+    }\n+\n+    fn set_backlog(&self, backlog: usize) {\n+        self.backlog.store(backlog, Ordering::Relaxed);",
+          "body": "Actually it seems Linux kernel implementation [won't drop the pending connections in this case](https://elixir.bootlin.com/linux/v6.10.5/source/net/unix/af_unix.c#L734)."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-16T05:28:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/net/socket/unix/stream/listener.rs",
+          "line": 167,
+          "diff_hunk": "@@ -144,42 +136,58 @@ impl BacklogTable {\n }\n \n struct Backlog {\n+    addr: UnixSocketAddrBound,\n     pollee: Pollee,\n-    backlog: usize,\n-    incoming_endpoints: Mutex<VecDeque<Endpoint>>,\n+    backlog: AtomicUsize,\n+    incoming_conns: Mutex<VecDeque<Connected>>,\n }\n \n impl Backlog {\n-    fn new(backlog: usize) -> Self {\n+    fn new(addr: UnixSocketAddrBound, backlog: usize) -> Self {\n         Self {\n+            addr,\n             pollee: Pollee::new(IoEvents::empty()),\n-            backlog,\n-            incoming_endpoints: Mutex::new(VecDeque::with_capacity(backlog)),\n+            backlog: AtomicUsize::new(backlog),\n+            incoming_conns: Mutex::new(VecDeque::with_capacity(backlog)),\n         }\n     }\n \n-    fn push_incoming(&self, endpoint: Endpoint) -> Result<()> {\n-        let mut endpoints = self.incoming_endpoints.lock();\n-        if endpoints.len() >= self.backlog {\n-            return_errno_with_message!(Errno::ECONNREFUSED, \"incoming_endpoints is full\");\n+    fn addr(&self) -> &UnixSocketAddrBound {\n+        &self.addr\n+    }\n+\n+    fn push_incoming(&self, client_addr: Option<UnixSocketAddrBound>) -> Result<Connected> {\n+        let (server_conn, client_conn) = Connected::new_pair(Some(self.addr.clone()), client_addr);\n+\n+        let mut incoming_conns = self.incoming_conns.lock();\n+        if incoming_conns.len() >= self.backlog.load(Ordering::Relaxed) {\n+            return_errno_with_message!(\n+                Errno::ECONNREFUSED,\n+                \"the pending connection queue on the listening socket is full\"\n+            );\n         }",
+          "body": "Perhaps it's better to allocate memory before holding the lock. For example, in the Linux kernel, allocating memory while holding a spin lock implies `GFP_ATOMIC`, which is much stricter than `GFP_KERNEL`.\r\n\r\nBut in our case it probably doesn't make much sense, at least for now. After all, we already have the state lock at this point. So I changed the code to improve readability. (We can assume that a failed case is rare, so avoiding the creation of `Connected` doesn't really bring much benefit)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-16T05:50:49Z",
+      "body": "LGTM!",
+      "comments": []
+    }
+  ]
+}

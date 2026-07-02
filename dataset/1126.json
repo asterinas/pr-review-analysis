@@ -1,0 +1,98 @@
+{
+  "number": 1126,
+  "title": "Optimize all system call latencies",
+  "url": "https://github.com/asterinas/asterinas/pull/1126",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2024-08-04T06:39:35Z",
+  "merged_at": "2024-08-12T02:38:36Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-09T07:24:16Z",
+      "body": "Good job! I only have minor comments!",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/arch/x86.rs",
+          "line": 132,
+          "diff_hunk": "@@ -130,29 +130,29 @@ use crate::syscall::{\n };\n \n impl_syscall_nums_and_dispatch_fn! {",
+          "body": "Instead of adding `current` for each syscall, can we expand this macro to automatically add `current` as parameter for each syscall?  This will make code more clean."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mod.rs",
+          "line": 368,
+          "diff_hunk": "@@ -231,10 +359,22 @@ impl SyscallArgument {\n     }\n }\n \n-pub fn handle_syscall(context: &mut UserContext) {\n+/// The information of current process, posix thread, thread and task.\n+pub struct CurrentInfo<'a, 'b, 'c, 'd> {\n+    pub process: &'a Process,\n+    pub posix_thread: &'b PosixThread,\n+    pub thread: &'c Thread,\n+    pub task: &'d Task,\n+}",
+          "body": "The task may be removed. In theory, syscalls will not try to get info from `Task`."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/mod.rs",
+          "line": 363,
+          "diff_hunk": "@@ -231,10 +359,22 @@ impl SyscallArgument {\n     }\n }\n \n-pub fn handle_syscall(context: &mut UserContext) {\n+/// The information of current process, posix thread, thread and task.\n+pub struct CurrentInfo<'a, 'b, 'c, 'd> {",
+          "body": "Using a single lifetime should be enough. These fields are constructed at the same time and compiler should choose the shortest lifetime.\r\n\r\nFurther, how do you like the name `CurrentRefs`? This struct is indeed store references to some structs of current."
+        },
+        {
+          "path": "kernel/aster-nix/src/thread/task.rs",
+          "line": 69,
+          "diff_hunk": "@@ -36,15 +39,22 @@ pub fn create_new_user_task(user_space: Arc<UserSpace>, thread_ref: Weak<Thread>\n             user_mode.context().syscall_ret()\n         );\n \n-        let posix_thread = current_thread.as_posix_thread().unwrap();\n-        let has_kernel_event_fn = || posix_thread.has_pending();\n+        let has_kernel_event_fn = || current_posix_thread.has_pending();\n         loop {\n             let return_reason = user_mode.execute(has_kernel_event_fn);\n             let context = user_mode.context_mut();\n             // handle user event:\n             match return_reason {\n-                ReturnReason::UserException => handle_exception(context),\n-                ReturnReason::UserSyscall => handle_syscall(context),\n+                ReturnReason::UserException => handle_exception(&current_process, context),\n+                ReturnReason::UserSyscall => handle_syscall(\n+                    CurrentInfo {\n+                        process: current_process.as_ref(),\n+                        posix_thread: current_posix_thread,\n+                        thread: current_thread.as_ref(),\n+                        task: current_task.as_ref(),\n+                    },\n+                    context,\n+                ),",
+          "body": "How do you like passing `&CurrentInfo` instead of `CurrentInfo`, then `CurrentInfo` can be built before the loop?\r\n\r\nThe benefit is that `&CurrentInfo` is 8 bytes while `CurrentInfo` is 32bytes, the cost is that there may be another indirect access when visiting `CurrentInfo` (through reference)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-09T08:02:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/arch_prctl.rs",
+          "line": 22,
+          "diff_hunk": "@@ -15,7 +15,12 @@ pub enum ArchPrctlCode {\n     ARCH_GET_GS = 0x1004,\n }\n \n-pub fn sys_arch_prctl(code: u64, addr: u64, context: &mut UserContext) -> Result<SyscallReturn> {\n+pub fn sys_arch_prctl(\n+    code: u64,\n+    addr: u64,\n+    _current: CurrentInfo,\n+    context: &mut UserContext,",
+          "body": "The name `CurrentInfo` may be confusing to some readers. Taken at the surface value, the name means the current information, not the information about the current task. I think simply calling it `Context` would be good enough. The word context implies that it is for the _current_ executing code. So everything that is attached to a `Context`, including the thread, process, and posix threads, are current.\r\n\r\n```rust\r\npub fn sys_arch_prctl(\r\n    code: u64,\r\n    addr: u64,\r\n    _ctx: Context,\r\n    user_ctx: &mut UserContext,\r\n```\r\n\r\nThe new type name is more concise than `CurrentInfo` and leads to no ambiguity. \r\n\r\nNote that this new name does not conflict with `UserContext`. I suggest using the variable name `ctx` for `Context` and `user_ctx` for `UserContext` throughout the codebase."
+        },
+        {
+          "path": "kernel/aster-nix/src/syscall/arch/x86.rs",
+          "line": 186,
+          "diff_hunk": "@@ -180,9 +180,9 @@ impl_syscall_nums_and_dispatch_fn! {\n     SYS_SOCKETPAIR = 53        => sys_socketpair(args[..4]);\n     SYS_SETSOCKOPT = 54        => sys_setsockopt(args[..5]);\n     SYS_GETSOCKOPT = 55        => sys_getsockopt(args[..5]);\n-    SYS_CLONE = 56             => sys_clone(args[..5], &context);\n-    SYS_FORK = 57              => sys_fork(args[..0], &context);\n-    SYS_EXECVE = 59            => sys_execve(args[..3], &mut context);\n+    SYS_CLONE = 56             => sys_clone(args[..5], current, &context);\n+    SYS_FORK = 57              => sys_fork(args[..0], current, &context);\n+    SYS_EXECVE = 59            => sys_execve(args[..3], current, &mut context);\n     SYS_EXIT = 60              => sys_exit(args[..1]);",
+          "body": "Agree with @StevenJiang1110 's opinion that we should probably pass `ctx: Context` (see the other comment of mine about the name) to every system call function. I can hardly think of a system call that won't make use of `Context` if it is passed. For example, the signature of `sys_exit` is not modified. But in fact it benefits from having `ctx` so that `current_thread!` can be avoided.\r\n\r\n```rust\r\npub fn sys_exit(exit_code: i32) -> Result<SyscallReturn> {\r\n    debug!(\"exid code = {}\", exit_code);\r\n\r\n    let current_thread = current_thread!();\r\n\r\n    // .. \r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-11T09:19:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/thread/task.rs",
+          "line": 69,
+          "diff_hunk": "@@ -36,15 +39,22 @@ pub fn create_new_user_task(user_space: Arc<UserSpace>, thread_ref: Weak<Thread>\n             user_mode.context().syscall_ret()\n         );\n \n-        let posix_thread = current_thread.as_posix_thread().unwrap();\n-        let has_kernel_event_fn = || posix_thread.has_pending();\n+        let has_kernel_event_fn = || current_posix_thread.has_pending();\n         loop {\n             let return_reason = user_mode.execute(has_kernel_event_fn);\n             let context = user_mode.context_mut();\n             // handle user event:\n             match return_reason {\n-                ReturnReason::UserException => handle_exception(context),\n-                ReturnReason::UserSyscall => handle_syscall(context),\n+                ReturnReason::UserException => handle_exception(&current_process, context),\n+                ReturnReason::UserSyscall => handle_syscall(\n+                    CurrentInfo {\n+                        process: current_process.as_ref(),\n+                        posix_thread: current_posix_thread,\n+                        thread: current_thread.as_ref(),\n+                        task: current_task.as_ref(),\n+                    },\n+                    context,\n+                ),",
+          "body": "There would be no difference in release mode though."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-11T15:27:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/syscall/mod.rs",
+          "line": 368,
+          "diff_hunk": "@@ -231,10 +359,22 @@ impl SyscallArgument {\n     }\n }\n \n-pub fn handle_syscall(context: &mut UserContext) {\n+/// The information of current process, posix thread, thread and task.\n+pub struct CurrentInfo<'a, 'b, 'c, 'd> {\n+    pub process: &'a Process,\n+    pub posix_thread: &'b PosixThread,\n+    pub thread: &'c Thread,\n+    pub task: &'d Task,\n+}",
+          "body": "Now they would, since I optimized `CurrentUserSpace::get` also."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-12T02:38:29Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "number": 3235,
+  "title": "Refactor `Dentry` variants to pave the way for `O_TMPFILE`",
+  "url": "https://github.com/asterinas/asterinas/pull/3235",
+  "author": "tatetian",
+  "state": "MERGED",
+  "created_at": "2026-05-17T11:12:50Z",
+  "merged_at": "2026-05-18T09:34:43Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-17T11:16:44Z",
+      "body": "## Pull request overview\n\nThis PR refactors VFS `Dentry` taxonomy in preparation for `O_TMPFILE`, renaming the ordinary child variant and introducing an anonymous dentry shape for unnamed real filesystem inodes.\n\n**Changes:**\n- Renames `Leaf` dentry options to `Named`.\n- Adds `Anonymous` dentry support and constructor scaffolding.\n- Expands documentation describing dentry variants and inode relationships.\n\n\n\n<details>\n<summary>Comments suppressed due to low confidence (3)</summary>\n\n**kernel/src/fs/vfs/path/dentry.rs:152**\n* Representing anonymous dentries as only a parent makes the documented later promotion to a named dentry impossible without replacing the `Dentry`: `name_and_parent` is not mutable at the enum-variant level, and `NameAndParent::set` can only update an existing `Real(Some(...))`. Open file handles store the original `Arc<Dentry>`, so a later `linkat(AT_EMPTY_PATH)` cannot turn that same object into a named dentry with this layout.\n```\n    /// An anonymous child: a real parent directory, but a fixed `\"/\"` name\n    /// and never present in the parent's children cache.\n    Anonymous(Arc<Dentry>),\n```\n**kernel/src/fs/vfs/path/dentry.rs:168**\n* Using `\"/\"` as the anonymous dentry's name makes path construction treat it like a real path component. `PathResolver::make_abs_path` pushes `Path::name()` into the component list, so an anonymous file under `/tmp` would render as `/tmp//` and be reported as reachable rather than as an unnamed/unreachable file.\n```\n            NameAndParent::Anonymous(_) => String::from(\"/\"),\n```\n**kernel/src/fs/vfs/path/dentry.rs:111**\n* This is inaccurate for the current VFS implementation: unlinking removes the child from the parent's cache but does not change the existing open file's `NameAndParent::Real(Some(...))`, so an unlinked open file can still be backed by a `Named` dentry object even though path lookup can no longer reach it.\n```\n/// - **One inode, no reachable dentry.**\n///   A file unlinked while still open,\n///   or an `Anonymous` (`O_TMPFILE`) inode,\n///   lives on with no `Named` dentry, so path lookup cannot reach it.\n```\n</details>\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 103,
+          "diff_hunk": "@@ -22,6 +22,110 @@ use crate::{\n };\n \n /// A `Dentry` represents a cached filesystem node in the VFS tree.\n+///\n+/// # Dentry variants\n+///\n+/// Conceptually, there are four variants of dentries:\n+///\n+/// - **Root** — the root of a mounted filesystem;\n+///   its name derives from the mountpoint.\n+///   Lives on a real mount and has no in-tree parent.\n+/// - **Named** — an ordinary entry under a parent directory with a real,\n+///   mutable name. Only `Named` and `Root` dentries are reachable by path\n+///   lookup.\n+/// - **Anonymous** — a real filesystem inode that has no name yet:\n+///   it keeps a real parent directory and that directory's mount,\n+///   but is deliberately kept out of the parent's children cache,\n+///   so path lookup cannot reach it.\n+///   This variant is reserved for temporary files created via `O_TMPFILE`;\n+///   such a file can be promoted to a `Named` dentry by a later `linkat(2)`.\n+/// - **Pseudo** — an object with no position in any real filesystem tree\n+///   (pipes, sockets, anon-inode fds, namespace/pidfd files, memfd).\n+///   It lives on a private pseudo-mount,\n+///   has no parent,\n+///   and its name is a synthesized display string\n+///   used only for `/proc/<pid>/fd/<n>`.\n+///\n+/// To understand their connections and differences,\n+/// ask the following three questions (Q1 to Q3) in the diagram below:\n+///\n+/// ```text\n+/// +-------------------------------------------+\n+/// | Q1. Appears in any *real* filesystem?     |\n+/// +-------------------------------------------+\n+///   |\n+///   |-- no -->  +-----------------------------+\n+///   |           |           Pseudo            |\n+///   |           |  pipe, socket, anon_inode,  |\n+///   |           |  memfd, ns/pidfd            |\n+///   |           +-----------------------------+\n+///   | yes\n+///   v\n+/// +-------------------------------------------+\n+/// | Q2. Has a *parent*?                       |\n+/// +-------------------------------------------+\n+///   |\n+///   |-- no -->  +-----------------------------+\n+///   |           |            Root             |\n+///   |           |  root of a mounted fs       |\n+///   |           +-----------------------------+\n+///   | yes\n+///   v\n+/// +-------------------------------------------+\n+/// | Q3. Has a *name*?                         |\n+/// +-------------------------------------------+\n+///   |\n+///   |-- no -->  +-----------------------------+\n+///   |           |          Anonymous          |\n+///   |           |  O_TMPFILE: a real inode    |\n+///   |           |  under a real directory,    |\n+///   |           |  not yet / never named      |\n+///   |           +-----------------------------+\n+///   | yes\n+///   v\n+/// +-----------------------------+\n+/// |            Named            |\n+/// |  ordinary file or directory |\n+/// +-----------------------------+\n+/// ```\n+///\n+/// # Dentries vs inodes\n+///\n+/// An [`Inode`] *is* the filesystem object:\n+/// it owns the file's data and metadata\n+/// (type, size, mode, owner, timestamps, link count)\n+/// and is implemented per filesystem (e.g. ramfs, ext2).\n+/// An inode has no inherent name and no location in the directory tree.\n+///\n+/// A `Dentry` is the VFS-level cache node that *names* an inode\n+/// and places it in the path namespace.",
+          "body": "This description contradicts the new taxonomy: `Anonymous` dentries deliberately have no name and are not reachable through the path namespace, and `Pseudo` dentries only have synthesized display names. As written, the documentation overstates an invariant that no longer holds for every `Dentry`.\n\nThis issue also appears in the following locations of the same file:\n- line 108\n- line 150\n- line 168"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-18T01:30:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 103,
+          "diff_hunk": "@@ -22,6 +22,110 @@ use crate::{\n };\n \n /// A `Dentry` represents a cached filesystem node in the VFS tree.\n+///\n+/// # Dentry variants\n+///\n+/// Conceptually, there are four variants of dentries:\n+///\n+/// - **Root** — the root of a mounted filesystem;\n+///   its name derives from the mountpoint.\n+///   Lives on a real mount and has no in-tree parent.\n+/// - **Named** — an ordinary entry under a parent directory with a real,\n+///   mutable name. Only `Named` and `Root` dentries are reachable by path\n+///   lookup.\n+/// - **Anonymous** — a real filesystem inode that has no name yet:\n+///   it keeps a real parent directory and that directory's mount,\n+///   but is deliberately kept out of the parent's children cache,\n+///   so path lookup cannot reach it.\n+///   This variant is reserved for temporary files created via `O_TMPFILE`;\n+///   such a file can be promoted to a `Named` dentry by a later `linkat(2)`.\n+/// - **Pseudo** — an object with no position in any real filesystem tree\n+///   (pipes, sockets, anon-inode fds, namespace/pidfd files, memfd).\n+///   It lives on a private pseudo-mount,\n+///   has no parent,\n+///   and its name is a synthesized display string\n+///   used only for `/proc/<pid>/fd/<n>`.\n+///\n+/// To understand their connections and differences,\n+/// ask the following three questions (Q1 to Q3) in the diagram below:\n+///\n+/// ```text\n+/// +-------------------------------------------+\n+/// | Q1. Appears in any *real* filesystem?     |\n+/// +-------------------------------------------+\n+///   |\n+///   |-- no -->  +-----------------------------+\n+///   |           |           Pseudo            |\n+///   |           |  pipe, socket, anon_inode,  |\n+///   |           |  memfd, ns/pidfd            |\n+///   |           +-----------------------------+\n+///   | yes\n+///   v\n+/// +-------------------------------------------+\n+/// | Q2. Has a *parent*?                       |\n+/// +-------------------------------------------+\n+///   |\n+///   |-- no -->  +-----------------------------+\n+///   |           |            Root             |\n+///   |           |  root of a mounted fs       |\n+///   |           +-----------------------------+\n+///   | yes\n+///   v\n+/// +-------------------------------------------+\n+/// | Q3. Has a *name*?                         |\n+/// +-------------------------------------------+\n+///   |\n+///   |-- no -->  +-----------------------------+\n+///   |           |          Anonymous          |\n+///   |           |  O_TMPFILE: a real inode    |\n+///   |           |  under a real directory,    |\n+///   |           |  not yet / never named      |\n+///   |           +-----------------------------+\n+///   | yes\n+///   v\n+/// +-----------------------------+\n+/// |            Named            |\n+/// |  ordinary file or directory |\n+/// +-----------------------------+\n+/// ```\n+///\n+/// # Dentries vs inodes\n+///\n+/// An [`Inode`] *is* the filesystem object:\n+/// it owns the file's data and metadata\n+/// (type, size, mode, owner, timestamps, link count)\n+/// and is implemented per filesystem (e.g. ramfs, ext2).\n+/// An inode has no inherent name and no location in the directory tree.\n+///\n+/// A `Dentry` is the VFS-level cache node that *names* an inode\n+/// and places it in the path namespace.",
+          "body": "At a high level, the job of `Dentry` is to give inode names. I think it is ok to say this in the summary line."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-05-18T03:13:38Z",
+      "body": "Thanks for providing such a detailed classification and definition of `Dentry`! The new changes and definitions introduced in this PR make sense to me.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 218,
+          "diff_hunk": "@@ -92,6 +212,20 @@ impl Dentry {\n         Self::new(inode, DentryOptions::Root)\n     }\n \n+    /// Creates a new anonymous `Dentry`:\n+    /// a real inode parented to `parent`\n+    /// but kept out of `parent`'s children cache,\n+    /// so it is unreachable by path lookup.",
+          "body": "This definition of anonymous `Dentry` already appears in the documentation for `Dentry`. I think we could just reference that directly to avoid repeating the explanation."
+        },
+        {
+          "path": "kernel/src/fs/vfs/path/dentry.rs",
+          "line": 793,
+          "diff_hunk": "",
+          "body": "After introducing anonymous `Dentry`, I think the documentation for `DentryKey` should be updated accordingly: for anonymous dentries, their `DentryKey` is meaningless and should not be used. As things stand, if an anonymous dentry were to actually have a `DentryKey`, it might not be unique.\n\nWith that clarified, we could also add a `debug_assert!` in `Dentry::key()` to ensure that `key()` is never called on an anonymous `Dentry`."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2026-05-18T09:34:17Z",
+      "body": "LGTM! Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

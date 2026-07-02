@@ -1,0 +1,53 @@
+{
+  "number": 3391,
+  "title": "Make inode metadata queries fallible",
+  "url": "https://github.com/asterinas/asterinas/pull/3391",
+  "author": "li041",
+  "state": "OPEN",
+  "created_at": "2026-06-13T11:42:05Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-16T09:27:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 356,
+          "diff_hunk": "@@ -345,7 +345,15 @@ pub trait Inode: Any + FileOps + Send + Sync {\n \n     fn resize(&self, new_size: usize) -> Result<()>;\n \n-    fn metadata(&self) -> Metadata;\n+    /// Returns a snapshot of the inode metadata.\n+    ///\n+    /// Convenience metadata getters such as `size`, `ino`, `type_`, `mode`,\n+    /// `owner`, `group`, and timestamp getters return cached values.\n+    ///\n+    /// Callers must not assume that this operation is always cheap.\n+    /// For example, remote filesystems may need to perform I/O when\n+    /// getting or setting metadata, and such operations may fail.\n+    fn metadata(&self) -> Result<Metadata>;",
+          "body": "To be honest, the current comment is quite confusing and does not convey the right information.\r\n\r\nFirst, we need to distinguish between mutable and immutable metadata. As I understand it, even for virtiofs, `ino` and `type_` are immutable — if `ino` changes, we should clearly be creating a new `VirtioFsInode` rather than reusing the existing one. On the other hand, `size`, `mode`, `owner`, `group`, and `timestamps` are all mutable. Second, the notion of whether an operation is \"cheap\" or not is really about whether it involves time-consuming operations — not necessarily I/O. Acquiring a mutex can also be costly due to lock contention. So I don't think framing it in terms of whether the caller considers it cheap is particularly meaningful.\r\n\r\nWhat actually needs to be explained here is why `metadata` returns a `Result`, while some other metadata-related APIs — such as `size()` — do not. I find this a bit puzzling myself. Could you explain why virtiofs only requires `metadata` to return a `Result`, but not `size`?\r\n\r\nIf this is intended to be a temporary arrangement, you might consider the following approach:\r\n\r\n```rust\r\n/// Returns the inode metadata.\r\n///\r\n/// This operation is fallible. For remote filesystems, for example, fetching\r\n/// metadata may require synchronization with a remote source, which can fail.\r\n///\r\n/// However, some metadata getter methods on `Inode` are currently infallible,\r\n/// such as `ino`, `type_`, `size`, `ctime`, `atime`, and `mtime`. This is not\r\n/// entirely correct in principle. For mutable metadata like `size`, the corresponding\r\n/// getter methods should ideally be fallible. For immutable fields like `ino`\r\n/// and `type_`, however, we can assume a cache that remains valid for the\r\n/// lifetime of the inode, justifying an infallible getter (does this also\r\n/// apply to `ctime`?).\r\n///\r\n/// FIXME: For `size`, `atime`, `mtime`, and similar mutable fields, their getter\r\n/// methods should also be made fallible.\r\n```\r\n\r\nBut I'm not sure whether it's suitable. So I'd like to return to my earlier question to decide how to proceed: why is only `metadata` fallible? What specific problem were you trying to solve? And how do you plan to handle other methods like `size`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-16T10:24:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 356,
+          "diff_hunk": "@@ -345,7 +345,15 @@ pub trait Inode: Any + FileOps + Send + Sync {\n \n     fn resize(&self, new_size: usize) -> Result<()>;\n \n-    fn metadata(&self) -> Metadata;\n+    /// Returns a snapshot of the inode metadata.\n+    ///\n+    /// Convenience metadata getters such as `size`, `ino`, `type_`, `mode`,\n+    /// `owner`, `group`, and timestamp getters return cached values.\n+    ///\n+    /// Callers must not assume that this operation is always cheap.\n+    /// For example, remote filesystems may need to perform I/O when\n+    /// getting or setting metadata, and such operations may fail.\n+    fn metadata(&self) -> Result<Metadata>;",
+          "body": ">why is only metadata fallible?\r\n\r\nMost direct calls to individual metadata-related getters, such as `size()`, `atime()`, `mtime()`, and `ctime()`, are internal VFS/filesystem uses. For those uses, I think returning the cached inode metadata is acceptable. These getters are not intended to be the authoritative path for refreshing all remote metadata.\r\n\r\nFor virtiofs, freshness of those fields is handled at the operation level. For example, when an operation needs an up-to-date file size, it should revalidate attributes before using the cached `size()`. The revalidation should not be hidden inside `size()` itself, because many internal users(page cache) only need the current cached snapshot.\r\n\r\nBy contrast, `metadata()` is the stat-like API that returns the full user-visible metadata snapshot. Since user-visible metadata includes multiple mutable fields, virtiofs should make sure this snapshot is valid before returning it. That is why `metadata()` needs to be fallible: refreshing remote metadata can fail, and the failure should be propagated to callers such as `stat`/`statx`.\r\n\r\n> What specific problem were you trying to solve?\r\n \r\nAlso, virtiofs revalidation does not mean issuing `GETATTR` on every metadata access. The cache can first be marked expired, and the actual refresh happens when a later operation needs valid attributes. `metadata()` is one of those places where we need to refresh, because it returns the complete user-visible metadata.\r\n\r\n> how do you plan to handle other methods like size\r\n\r\nSo my current plan is:\r\n  - `ino()` and `type_()` remain infallible because they are immutable for the lifetime of the inode.\r\n  - `size()`, `atime()`, `mtime()`, and `ctime()` remain infallible cached getters for internal use,  \r\n  - And operation-specific paths that require fresh mutable metadata, such as size-sensitive operations, should explicitly revalidate before reading the cached fields, e.g. `VirtioFsInode::seek_end()`.\r\n  - `metadata()` becomes fallible because it is the full user-visible metadata query path and may need remote synchronization.\r\n  \r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-16T11:23:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 356,
+          "diff_hunk": "@@ -345,7 +345,15 @@ pub trait Inode: Any + FileOps + Send + Sync {\n \n     fn resize(&self, new_size: usize) -> Result<()>;\n \n-    fn metadata(&self) -> Metadata;\n+    /// Returns a snapshot of the inode metadata.\n+    ///\n+    /// Convenience metadata getters such as `size`, `ino`, `type_`, `mode`,\n+    /// `owner`, `group`, and timestamp getters return cached values.\n+    ///\n+    /// Callers must not assume that this operation is always cheap.\n+    /// For example, remote filesystems may need to perform I/O when\n+    /// getting or setting metadata, and such operations may fail.\n+    fn metadata(&self) -> Result<Metadata>;",
+          "body": "> Most direct calls to individual metadata-related getters, such as size(), atime(), mtime(), and ctime(), are internal VFS/filesystem uses. For those uses, I think returning the cached inode metadata is acceptable.\r\n\r\nBut this is incorrect, isn't it? If the metadata has expired, we should always refresh it on the next access rather than serving stale data. It might be worth checking Linux's behavior to see whether there are any circumstances under which expired metadata is intentionally tolerated, and if so, for what reason. If such cases exist, I think we could adopt a policy-based approach to distinguish when stale metadata is acceptable — for instance, as you suggested, allowing stale metadata for internal use while enforcing a refresh when the user explicitly requests the full metadata.\r\n\r\nI am not necessarily asking for this change to be addressed in this PR. However, it would be good to align on the future direction before moving forward. After all, this PR is already a clear improvement over the existing code."
+        }
+      ]
+    }
+  ]
+}

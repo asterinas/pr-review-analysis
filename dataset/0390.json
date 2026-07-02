@@ -1,0 +1,128 @@
+{
+  "number": 390,
+  "title": "Implement a guard page for the kernel stack.",
+  "url": "https://github.com/asterinas/asterinas/pull/390",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2023-08-25T07:39:14Z",
+  "merged_at": "2023-11-13T00:43:15Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-09-02T09:03:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/vm/page_table.rs",
+          "line": 269,
+          "diff_hunk": "@@ -260,24 +260,63 @@ pub unsafe fn table_of<'a, T: PageTableEntryTrait>(pa: Paddr) -> Option<&'a mut\n     Some(core::slice::from_raw_parts_mut(ptr, ENTRY_COUNT))\n }\n \n-/// translate a virtual address to physical address which cannot use offset to get physical address\n-pub fn vaddr_to_paddr(vaddr: Vaddr) -> Option<Paddr> {\n+/// Get the current page table instance from Cr3.\n+///\n+/// # Safety\n+///\n+/// User should only invoke the `page_walk` method of the page table without creating new PTE.\n+///\n+pub unsafe fn page_table_instance() -> PageTable<PageTableEntry> {",
+          "body": "The said safety condition is not complete. The fundamental problem with this `page_table_instance` function is that its internal unsafe block allows creating multiple owned instances of `PageTable` that is backed by the same page table data structures, thus violating Rust's ownership rule.\r\n\r\nI have discussed this issue with Yuke and asked him to add to the current VM module a kernel page table object, which is protected a spinlock to guard against concurrent mutation."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-31T04:38:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 69,
+          "diff_hunk": "@@ -50,9 +52,32 @@ impl KernelStack {\n         })\n     }\n \n+    /// Generate a kernel stack with a guard page.\n+    /// An additional page is allocated and be regarded as a guard page, which should not be accessed.  \n+    pub fn new_with_guard_page() -> Result<Self> {\n+        let kstack = Self {\n+            frame: VmFrameVec::allocate(\n+                VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE + 1).is_contiguous(true),\n+            )?,\n+        };\n+        let mut kernel_pt = KERNEL_PAGE_TABLE.get().unwrap().lock();\n+        // Safety: The protected address must be the address of guard page hence it should be safe and valid.\n+        unsafe {\n+            let _ = kernel_pt.protect(\n+                crate::vm::paddr_to_vaddr(kstack.start_paddr()),\n+                PageTableFlags::empty(),\n+            );",
+          "body": "**Bug.** The permissions of the guard page should be restored when the kernel stack is destroyed. This can be done automatically in `KernelStack::drop`."
+        },
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 79,
+          "diff_hunk": "@@ -50,9 +52,32 @@ impl KernelStack {\n         })\n     }\n \n+    /// Generate a kernel stack with a guard page.\n+    /// An additional page is allocated and be regarded as a guard page, which should not be accessed.  \n+    pub fn new_with_guard_page() -> Result<Self> {\n+        let kstack = Self {\n+            frame: VmFrameVec::allocate(\n+                VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE + 1).is_contiguous(true),\n+            )?,\n+        };\n+        let mut kernel_pt = KERNEL_PAGE_TABLE.get().unwrap().lock();\n+        // Safety: The protected address must be the address of guard page hence it should be safe and valid.\n+        unsafe {\n+            let _ = kernel_pt.protect(\n+                crate::vm::paddr_to_vaddr(kstack.start_paddr()),\n+                PageTableFlags::empty(),\n+            );\n+        }\n+        Ok(kstack)\n+    }\n+\n     pub fn end_paddr(&self) -> Paddr {\n         self.frame.get(self.frame.len() - 1).unwrap().end_paddr()\n     }\n+\n+    pub(self) fn start_paddr(&self) -> Paddr {\n+        self.frame.get(0).unwrap().start_paddr()",
+          "body": "I don't think this method should be added because it is not a good abstraction. The method looks almost the same as `end_paddr`, which is supposed to be useful to everyone, with no strings attached. But the seemingly benign method of `start_paddr` may return to an address that refers to the guard page, which is not usable. And when the stack does not have a guard page, the address becomes valid. This nuanced behavior makes it a bad method to have. Or put it another way, the logic is tightly coupled with the `new_with_guard_page` method. So it should stay with the method, not to be extracted as a separate method.\r\n\r\nIn addition, the visibility attribute should never have been `pub(self)`. It should be a private method."
+        },
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 66,
+          "diff_hunk": "@@ -50,9 +52,32 @@ impl KernelStack {\n         })\n     }\n \n+    /// Generate a kernel stack with a guard page.\n+    /// An additional page is allocated and be regarded as a guard page, which should not be accessed.  \n+    pub fn new_with_guard_page() -> Result<Self> {\n+        let kstack = Self {\n+            frame: VmFrameVec::allocate(\n+                VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE + 1).is_contiguous(true),\n+            )?,\n+        };\n+        let mut kernel_pt = KERNEL_PAGE_TABLE.get().unwrap().lock();\n+        // Safety: The protected address must be the address of guard page hence it should be safe and valid.\n+        unsafe {\n+            let _ = kernel_pt.protect(",
+          "body": "I think you should use `unwrap` or `expect` to check the return value because it should never fail. And when it does, it should fail _loudly_ so that we know there is a bug."
+        },
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 62,
+          "diff_hunk": "@@ -50,9 +52,32 @@ impl KernelStack {\n         })\n     }\n \n+    /// Generate a kernel stack with a guard page.\n+    /// An additional page is allocated and be regarded as a guard page, which should not be accessed.  \n+    pub fn new_with_guard_page() -> Result<Self> {\n+        let kstack = Self {\n+            frame: VmFrameVec::allocate(\n+                VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE + 1).is_contiguous(true),\n+            )?,\n+        };",
+          "body": "Be sure to construct the instance at the end of this method for more robust code. Because you are going to implement the `Drop` trait for this type. And the `Drop` logic should not get executed if the constructor method only succeeds partially."
+        },
+        {
+          "path": "regression/syscall_test/Makefile",
+          "line": 1,
+          "diff_hunk": "@@ -1,4 +1,4 @@\n-TESTS ?= open_test read_test statfs_test chmod_test pty_test\n+TESTS ?= open_test read_test statfs_test chmod_test",
+          "body": "Try pty_test again after fixing the bug."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-01T01:28:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 67,
+          "diff_hunk": "@@ -50,11 +52,49 @@ impl KernelStack {\n         })\n     }\n \n+    /// Generate a kernel stack with a guard page.\n+    /// An additional page is allocated and be regarded as a guard page, which should not be accessed.  \n+    pub fn new_with_guard_page() -> Result<Self> {\n+        let stack_frame = VmFrameVec::allocate(\n+            VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE + 1).is_contiguous(true),\n+        )?;\n+        let mut kernel_pt = KERNEL_PAGE_TABLE.get().unwrap().lock();\n+        // Safety: The protected address must be the address of guard page hence it should be safe and valid.\n+        unsafe {\n+            kernel_pt\n+                .protect(\n+                    crate::vm::paddr_to_vaddr(stack_frame.get(0).unwrap().start_paddr()),\n+                    PageTableFlags::empty(),",
+          "body": "**Safety node.** Reduce the code wrapped inside an unsafe block as much as possible.\r\n\r\n**Readability note**. Do not compress multiple \"actions\" into the same line. As a rule of thumb, putting each action on its own line is helpful to readability.\r\n\r\nConsider the following refactored version.\r\n\r\n```rust\r\n        let guard_page_vaddr = {\r\n            let guard_page_paddr = stack_frame.get(0).unwrap().start_paddr();\r\n            crate::vm::paddr_to_vaddr(guard_page_paddr)\r\n        };\r\n        let unpresent_flag = PageTableFlags::empty();\r\n        // Safety: The protected address must be the address of guard page hence it should be safe and valid.\r\n        unsafe {\r\n            kernel_pt.protect(guard_page_vaddr, unpresent_flag).unwrap()\r\n        }\r\n```\r\n\r\nBy giving each action its own line, we get the chance to give the result of the action a name. Each name serves as a short comment, making the intention of the code even more clear.\r\n\r\n"
+        },
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 81,
+          "diff_hunk": "@@ -50,11 +52,49 @@ impl KernelStack {\n         })\n     }\n \n+    /// Generate a kernel stack with a guard page.\n+    /// An additional page is allocated and be regarded as a guard page, which should not be accessed.  \n+    pub fn new_with_guard_page() -> Result<Self> {\n+        let stack_frame = VmFrameVec::allocate(\n+            VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE + 1).is_contiguous(true),\n+        )?;\n+        let mut kernel_pt = KERNEL_PAGE_TABLE.get().unwrap().lock();\n+        // Safety: The protected address must be the address of guard page hence it should be safe and valid.\n+        unsafe {\n+            kernel_pt\n+                .protect(\n+                    crate::vm::paddr_to_vaddr(stack_frame.get(0).unwrap().start_paddr()),\n+                    PageTableFlags::empty(),\n+                )\n+                .unwrap();\n+        }\n+        Ok(Self { frame: stack_frame })\n+    }\n+\n     pub fn end_paddr(&self) -> Paddr {\n         self.frame.get(self.frame.len() - 1).unwrap().end_paddr()\n     }\n }\n \n+impl Drop for KernelStack {\n+    fn drop(&mut self) {\n+        if self.frame.len() == KERNEL_STACK_SIZE / PAGE_SIZE + 1 {",
+          "body": "Wrap this line in a method to improve readability. In fact, this method can be made a public API. Because without this method, there is no way to know if a kernel stack has a guard page or not after creating it.\r\n\r\n```rust\r\n    fn drop(&mut self) {\r\n        if self.has_guard_page() {\r\n             // ...\r\n        }\r\n    }\r\n```"
+        },
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 91,
+          "diff_hunk": "@@ -50,11 +52,49 @@ impl KernelStack {\n         })\n     }\n \n+    /// Generate a kernel stack with a guard page.\n+    /// An additional page is allocated and be regarded as a guard page, which should not be accessed.  \n+    pub fn new_with_guard_page() -> Result<Self> {\n+        let stack_frame = VmFrameVec::allocate(\n+            VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE + 1).is_contiguous(true),\n+        )?;\n+        let mut kernel_pt = KERNEL_PAGE_TABLE.get().unwrap().lock();\n+        // Safety: The protected address must be the address of guard page hence it should be safe and valid.\n+        unsafe {\n+            kernel_pt\n+                .protect(\n+                    crate::vm::paddr_to_vaddr(stack_frame.get(0).unwrap().start_paddr()),\n+                    PageTableFlags::empty(),\n+                )\n+                .unwrap();\n+        }\n+        Ok(Self { frame: stack_frame })\n+    }\n+\n     pub fn end_paddr(&self) -> Paddr {\n         self.frame.get(self.frame.len() - 1).unwrap().end_paddr()\n     }\n }\n \n+impl Drop for KernelStack {\n+    fn drop(&mut self) {\n+        if self.frame.len() == KERNEL_STACK_SIZE / PAGE_SIZE + 1 {\n+            let mut kernel_pt = KERNEL_PAGE_TABLE.get().unwrap().lock();\n+            // Safety: The protected address must be the address of guard page hence it should be safe and valid.\n+            unsafe {\n+                kernel_pt\n+                    .protect(\n+                        crate::vm::paddr_to_vaddr(self.frame.get(0).unwrap().start_paddr()),\n+                        PageTableFlags::PRESENT\n+                            | PageTableFlags::WRITABLE\n+                            | PageTableFlags::ACCESSED\n+                            | PageTableFlags::GLOBAL,",
+          "body": "Hardcoding these flags here results in fragile code. Because there could be more default flags added for kernel pages in the future (yes, the page table-related code is subject to changes). A more future-proof approach is to extend the `protect` method so that it returns the original flag. `KernelStack` can save this original flag so that the original flag can be stored when dropping the object.\r\n\r\nThis unsafe block should be refactored in the same way as the one in the constructor method. In fact, the code at the two locations look quite alike. So they should be combined by extracting the common part as a method."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-11-01T22:45:43Z",
+      "body": "Good job. The PR is close to perfect. Just a few minor changes away.",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 44,
+          "diff_hunk": "@@ -39,6 +41,7 @@ extern \"C\" {\n \n pub struct KernelStack {\n     frame: VmFrameVec,\n+    ori_guard_page_flag: Option<PageTableFlags>,",
+          "body": "When picking variable names, prefer clarity over shortness. \"Ori\" is not a widely-accepted abbreviation for original. Consider using \"saved\" or \"old\", which is quite concise and conveys the same meaning."
+        },
+        {
+          "path": "framework/jinux-frame/src/vm/page_table.rs",
+          "line": 210,
+          "diff_hunk": "@@ -209,7 +209,7 @@ impl<T: PageTableEntryTrait> PageTable<T, KernelMode> {\n     ///\n     /// Modifying kernel mappings is considered unsafe, and incorrect operation may cause crashes.\n     /// User must take care of the consequences when using this API.\n-    pub unsafe fn protect(&mut self, vaddr: Vaddr, flags: T::F) -> Result<(), PageTableError> {\n+    pub unsafe fn protect(&mut self, vaddr: Vaddr, flags: T::F) -> Result<T::F, PageTableError> {",
+          "body": "Update the rust doc to describe the return value."
+        },
+        {
+          "path": "framework/jinux-frame/src/vm/page_table.rs",
+          "line": 337,
+          "diff_hunk": "@@ -332,15 +332,16 @@ impl<T: PageTableEntryTrait, M> PageTable<T, M> {\n     /// This function allows arbitrary modifications to the page table.\n     /// Incorrect modifications may cause the kernel to crash\n     /// (e.g., make the linear mapping visible to the user mode applications.).\n-    unsafe fn do_protect(&mut self, vaddr: Vaddr, flags: T::F) -> Result<(), PageTableError> {\n+    unsafe fn do_protect(&mut self, vaddr: Vaddr, flags: T::F) -> Result<T::F, PageTableError> {\n         let last_entry = self.page_walk(vaddr, false).unwrap();\n+        let original_flags = last_entry.flags();",
+          "body": "I suggest renaming `flags` to `new_flags` and `original_flags` to `old_flags` for improved clarity and consistency."
+        },
+        {
+          "path": "framework/jinux-frame/src/task/task.rs",
+          "line": 98,
+          "diff_hunk": "@@ -47,14 +50,50 @@ impl KernelStack {\n             frame: VmFrameVec::allocate(\n                 VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE).is_contiguous(true),\n             )?,\n+            ori_guard_page_flag: None,\n+        })\n+    }\n+\n+    /// Generate a kernel stack with a guard page.\n+    /// An additional page is allocated and be regarded as a guard page, which should not be accessed.  \n+    pub fn new_with_guard_page() -> Result<Self> {\n+        let stack_frame = VmFrameVec::allocate(\n+            VmAllocOptions::new(KERNEL_STACK_SIZE / PAGE_SIZE + 1).is_contiguous(true),\n+        )?;\n+        let unpresent_flag = PageTableFlags::empty();\n+        let ori_guard_page_flag = Self::protect_guard_page(&stack_frame, unpresent_flag);\n+        Ok(Self {\n+            frame: stack_frame,\n+            ori_guard_page_flag: Some(ori_guard_page_flag),\n         })\n     }\n \n     pub fn end_paddr(&self) -> Paddr {\n         self.frame.get(self.frame.len() - 1).unwrap().end_paddr()\n     }\n+\n+    pub fn has_guard_page(&self) -> bool {\n+        self.ori_guard_page_flag.is_some()\n+    }\n+\n+    fn protect_guard_page(stack_frame: &VmFrameVec, flags: PageTableFlags) -> PageTableFlags {\n+        let mut kernel_pt = KERNEL_PAGE_TABLE.get().unwrap().lock();\n+        let guard_page_vaddr = {\n+            let guard_page_paddr = stack_frame.get(0).unwrap().start_paddr();\n+            crate::vm::paddr_to_vaddr(guard_page_paddr)\n+        };\n+        // Safety: The protected address must be the address of guard page hence it should be safe and valid.\n+        unsafe { kernel_pt.protect(guard_page_vaddr, flags).unwrap() }\n+    }\n }\n \n+impl Drop for KernelStack {\n+    fn drop(&mut self) {\n+        if self.has_guard_page() {\n+            Self::protect_guard_page(&self.frame, self.ori_guard_page_flag.unwrap());\n+        }\n+    }\n+}\n /// A task that executes a function to the end.",
+          "body": "Insert a blank line before the beginning of a new type definition."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-11-03T01:07:36Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

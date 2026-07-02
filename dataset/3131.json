@@ -1,0 +1,1217 @@
+{
+  "number": 3131,
+  "title": "Add capability LSM module and migrate capability checks",
+  "url": "https://github.com/asterinas/asterinas/pull/3131",
+  "author": "zzj-5341",
+  "state": "MERGED",
+  "created_at": "2026-04-14T14:34:38Z",
+  "merged_at": "2026-06-15T02:13:13Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-03T11:05:52Z",
+      "body": "Thanks for your contribution at first!\r\n\r\nThis PR is quite large, so I have not reviewed it in its entirety — I have only skimmed through the main changes so far.\r\n\r\nOne major concern is that this PR encompasses too many things at once, making it difficult to review. However, it can definitely be broken down into smaller, more focused pieces. I would suggest deferring file capabilities and all related changes to a follow-up PR. This PR should focus on introducing the capability module and consolidating capability-related checks under the LSM module, which is already a substantial and self-contained change in itself.",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 43,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();\n+        let current_user_ns = current_process.user_ns().lock();\n+        if !ptr::eq(current_user_ns.as_ref(), context.user_namespace()) {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the target user namespace is outside the caller's capability scope\"\n+            );\n+        }\n+\n+        // Capability bit checks are reason-independent. The reason stays in the\n+        // shared context for modules that need operation-specific policy.\n+        let _reason = context.reason();",
+          "body": "I am wondering what the `CapabilityReason` is intended for. You have defined it, but it is not used anywhere. I took a look at Linux's `capable_of` implementation, which has an `opts` parameter that accepts a few fixed values: `CAP_OPT_NONE`, `CAP_OPT_NOAUDIT`, and `CAP_OPT_INSETID`. However, these do not seem to correspond to what you have defined in `CapabilityReason`. Could you walk through a concrete example to explain why you need this reason in the first place?"
+        },
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 32,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();",
+          "body": "Retrieving the process from a `posix_thread` requires an `Arc::upgrade`, which involves an atomic operation. However, this atomic operation can be avoided for some cases, for example, if the caller has direct access to `ctx: &Context`. Since this is a general-purpose interface that will be called throughout the codebase, performance should be taken into consideration from the design stage."
+        },
+        {
+          "path": "kernel/src/security/mod.rs",
+          "line": 38,
+          "diff_hunk": "@@ -20,3 +33,36 @@ pub(super) fn init() {\n         tsm_mr::init();\n     });\n }\n+\n+/// Runs the LSM stack for a capability check.\n+pub fn capable(",
+          "body": "I think we can let the caller construct a `CapableContext`. Furthermore, this function is merely a thin wrapper around `lsm::capable`, so in the `security` module, a simple `pub use lsm::capable` should suffice."
+        },
+        {
+          "path": "kernel/src/security/mod.rs",
+          "line": 55,
+          "diff_hunk": "@@ -20,3 +33,36 @@ pub(super) fn init() {\n         tsm_mr::init();\n     });\n }\n+\n+/// Runs the LSM stack for a capability check.\n+pub fn capable(\n+    user_namespace: &UserNamespace,\n+    capability: CapSet,\n+    posix_thread: &PosixThread,\n+    reason: CapabilityReason,\n+) -> Result<()> {\n+    lsm::capable(&lsm::CapableContext::new(\n+        user_namespace,\n+        posix_thread,\n+        capability,\n+        reason,\n+    ))\n+}\n+\n+/// Updates security state after credentials are committed for a new executable.\n+pub fn bprm_committed_creds(_path: &Path, _credentials: &Credentials<ReadWriteOp>) -> Result<()> {\n+    Ok(())\n+}",
+          "body": "Such no-op hook should not be added...."
+        },
+        {
+          "path": "kernel/src/process/namespace/user_ns.rs",
+          "line": 37,
+          "diff_hunk": "@@ -25,22 +26,15 @@ impl UserNamespace {\n         })\n     }\n \n-    /// Checks whether the thread has the required capability in this user namespace.\n-    pub fn check_cap(&self, required: CapSet, posix_thread: &PosixThread) -> Result<()> {\n-        // Since creating new user namespaces is not supported at the moment,\n-        // there is effectively only one user namespace in the entire system.\n-        // Therefore, the thread has a single set of capabilities used for permission checks.\n-        // FIXME: Once support for creating new user namespaces is added,\n-        // we should verify the thread's capabilities within the relevant user namespace.\n-        let cap_set = posix_thread.credentials().effective_capset();\n-        if cap_set.contains(required) {\n-            return Ok(());\n-        }\n-\n-        return_errno_with_message!(\n-            Errno::EPERM,\n-            \"the thread does not have the required capability\"\n-        )\n+    /// Checks whether the thread has the required capability in this user namespace\n+    /// for a specific kernel operation.\n+    pub fn check_cap_with_reason(\n+        &self,\n+        required: CapSet,\n+        posix_thread: &PosixThread,\n+        reason: CapabilityReason,\n+    ) -> Result<()> {\n+        security::capable(self, required, posix_thread, reason)",
+          "body": "I don't think we need `check_cap_with_reason` on `UserNamespace` anymore. The caller can directly use `security::capable`."
+        },
+        {
+          "path": "kernel/src/process/credentials/mod.rs",
+          "line": 34,
+          "diff_hunk": "@@ -29,5 +31,5 @@ use crate::prelude::*;\n /// - secure bits.\n pub struct Credentials<R = FullOp>(Arc<Credentials_>, R);\n \n-// TODO: Support the ambient capability set.\n+// TODO: Support the bounding and ambient capability set.",
+          "body": "Bounding capset is already supported... What't the intent of this change?"
+        },
+        {
+          "path": "kernel/src/process/credentials/file_capabilities.rs",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,143 @@\n+// SPDX-License-Identifier: MPL-2.0",
+          "body": "I think the whole file capability support should be removed from this PR. Supporting the capability module and centralizing the capability already introduce too many changes."
+        },
+        {
+          "path": "kernel/src/process/credentials/credentials_.rs",
+          "line": 631,
+          "diff_hunk": "@@ -589,6 +625,21 @@ impl Credentials_ {\n \n         self.securebits.try_store(securebits, Ordering::Relaxed)\n     }\n+\n+    fn current_has_capability(&self, capability: CapSet, reason: CapabilityReason) -> bool {\n+        let current = current_thread!();\n+        let Some(posix_thread) = current.as_posix_thread() else {",
+          "body": "You call call `unwrap` for `as_posix_thread`, unless the method will be called by kernel thread."
+        },
+        {
+          "path": "kernel/src/process/credentials/credentials_.rs",
+          "line": 629,
+          "diff_hunk": "@@ -589,6 +625,21 @@ impl Credentials_ {\n \n         self.securebits.try_store(securebits, Ordering::Relaxed)\n     }\n+\n+    fn current_has_capability(&self, capability: CapSet, reason: CapabilityReason) -> bool {",
+          "body": "I don't think having this helper method makes any sense. Just inline it."
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/impl_for_vfs/inode.rs",
+          "line": 264,
+          "diff_hunk": "@@ -255,6 +255,14 @@ impl Inode for Ext2Inode {\n         self.get_xattr(name, value_writer)\n     }\n \n+    fn get_xattr_without_permission_check(\n+        &self,\n+        name: XattrName,\n+        value_writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        self.get_xattr_without_permission_check(name, value_writer)\n+    }",
+          "body": "This method looks quite odd. If we do want to skip the permission check for `get_xattr`, the right approach would be to move the permission check from the inode layer to the VFS layer, so that `inode::get_xattr` performs no permission checking itself.\n\nThat said, this PR does not need to address this, as I think it would be best to avoid supporting file capabilities in this PR."
+        },
+        {
+          "path": "kernel/src/net/socket/unix/ctrl_msg.rs",
+          "line": 209,
+          "diff_hunk": "@@ -205,7 +206,7 @@ enum CControlType {\n #[derive(Default)]\n pub(super) struct AuxiliaryData {\n     files: Vec<Arc<dyn FileLike>>,\n-    cred: Option<SocketCred>,\n+    cred: Option<CUserCred>,",
+          "body": "Is there any special reason to change the credential type? If not, please drop it from this PR."
+        },
+        {
+          "path": "kernel/src/process/credentials/static_cap.rs",
+          "line": 326,
+          "diff_hunk": "@@ -307,41 +323,31 @@ impl<R: TRights> Credentials<R> {\n         self.0.set_inheritable_capset(inheritable_capset);\n     }\n \n-    /// Sets the capabilities that a process can potentially be granted.\n+    /// Sets the capabilities that are a process can potentially be granted.",
+          "body": "The changes seems incorrect....."
+        },
+        {
+          "path": "kernel/src/process/credentials/static_cap.rs",
+          "line": 350,
+          "diff_hunk": "@@ -307,41 +323,31 @@ impl<R: TRights> Credentials<R> {\n         self.0.set_inheritable_capset(inheritable_capset);\n     }\n \n-    /// Sets the capabilities that a process can potentially be granted.\n+    /// Sets the capabilities that are a process can potentially be granted.\n     ///\n     /// This method requires the `Write` right.\n     #[require(R > Write)]\n     pub fn set_permitted_capset(&self, permitted_capset: CapSet) {\n         self.0.set_permitted_capset(permitted_capset);\n     }\n \n-    /// Sets the capabilities that a process can actually use.\n+    /// Sets the capabilities that we can actually use.\n     ///\n     /// This method requires the `Write` right.\n     #[require(R > Write)]\n     pub fn set_effective_capset(&self, effective_capset: CapSet) {\n         self.0.set_effective_capset(effective_capset);\n     }\n \n-    /// Drops one capability from the capability bounding set.\n-    ///\n-    /// If the caller does not have the `CAP_SETPCAP` capability, this method returns an error.\n-    ///\n-    /// This method requires the `Write` right.\n-    #[require(R > Write)]\n-    pub fn drop_bounding_capability(&self, capability: CapSet) -> Result<()> {\n-        self.0.drop_bounding_capability(capability)\n-    }\n-\n-    /// Gets the keep-capabilities flag.\n+    /// Gets keep capabilities flag.\n     ///\n     /// This method requires the `Read` right.\n     #[require(R > Read)]\n     pub fn keep_capabilities(&self) -> bool {\n         self.0.keep_capabilities()\n     }\n \n-    /// Sets the keep-capabilities flag.\n+    /// Sets keep capabilities flag.",
+          "body": "The all doc comments changes in this files seem to be incorrect."
+        },
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 38,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();\n+        let current_user_ns = current_process.user_ns().lock();\n+        if !ptr::eq(current_user_ns.as_ref(), context.user_namespace()) {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the target user namespace is outside the caller's capability scope\"\n+            );",
+          "body": "Is there a particular reason why the user namespaces need to be equal here? First, we currently do not support creating new user namespaces, so there is only one global user namespace. Second, even if we add support for user namespace creation in the future, there is no requirement for the two user namespaces to be equal — a process can hold certain capabilities within its own user namespace as well as all descendant namespaces. I do not think this check is necessary at all.\n"
+        },
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 41,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();\n+        let current_user_ns = current_process.user_ns().lock();\n+        if !ptr::eq(current_user_ns.as_ref(), context.user_namespace()) {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the target user namespace is outside the caller's capability scope\"\n+            );\n+        }\n+\n+        // Capability bit checks are reason-independent. The reason stays in the\n+        // shared context for modules that need operation-specific policy.\n+        let _reason = context.reason();\n+        if context\n+            .posix_thread()\n+            .credentials()\n+            .effective_capset()\n+            .contains(context.capability())\n+        {\n+            return Ok(());\n+        }",
+          "body": "I think you should move the original comment for the above check. Otherwise, directly checking the thread's capset is incorrect.\n\n```rust\n        // Since creating new user namespaces is not supported at the moment,\n        // there is effectively only one user namespace in the entire system.\n        // Therefore, the thread has a single set of capabilities used for permission checks.\n        // FIXME: Once support for creating new user namespaces is added,\n        // we should verify the thread's capabilities within the relevant user namespace.\n```"
+        },
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 87,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();\n+        let current_user_ns = current_process.user_ns().lock();\n+        if !ptr::eq(current_user_ns.as_ref(), context.user_namespace()) {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the target user namespace is outside the caller's capability scope\"\n+            );\n+        }\n+\n+        // Capability bit checks are reason-independent. The reason stays in the\n+        // shared context for modules that need operation-specific policy.\n+        let _reason = context.reason();\n+        if context\n+            .posix_thread()\n+            .credentials()\n+            .effective_capset()\n+            .contains(context.capability())\n+        {\n+            return Ok(());\n+        }\n+\n+        return_errno_with_message!(\n+            Errno::EPERM,\n+            \"the thread does not have the required capability\"\n+        );\n+    }\n+}\n+\n+impl LsmAlienAccessHook for CapabilityLsm {\n+    fn on_alien_access(&self, context: &AlienAccessContext) -> Result<()> {\n+        let accessor_cred = context.accessor().credentials();\n+        let (caller_uid, caller_gid) = match context.mode().creds() {\n+            CredsSource::FsCreds => (accessor_cred.fsuid(), accessor_cred.fsgid()),\n+            CredsSource::RealCreds => (accessor_cred.ruid(), accessor_cred.rgid()),\n+        };\n+\n+        let target_cred = context.target().credentials();\n+        let caller_is_same = caller_uid == target_cred.euid()\n+            && caller_uid == target_cred.suid()\n+            && caller_uid == target_cred.ruid()\n+            && caller_gid == target_cred.egid()\n+            && caller_gid == target_cred.sgid()\n+            && caller_gid == target_cred.rgid();\n+        if caller_is_same || context.accessor_has_cap_sys_ptrace() {\n+            return Ok(());\n+        }\n+\n+        return_errno_with_message!(\n+            Errno::EPERM,\n+            \"the calling process does not have the required permissions\"\n+        );\n+    }\n+}\n+\n+impl LsmInodeHook for CapabilityLsm {\n+    fn on_inode_dac_override(&self, context: &InodeDacOverrideContext) -> Result<Permission> {",
+          "body": "The semantics of this function look quite odd. All other `on_xxx` functions return `Result<()>` to indicate whether the check passed or failed, so why does this one return a permission? If possible, it would be preferable to have it return `Result<()>` as well to stay consistent."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:50:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 43,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();\n+        let current_user_ns = current_process.user_ns().lock();\n+        if !ptr::eq(current_user_ns.as_ref(), context.user_namespace()) {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the target user namespace is outside the caller's capability scope\"\n+            );\n+        }\n+\n+        // Capability bit checks are reason-independent. The reason stays in the\n+        // shared context for modules that need operation-specific policy.\n+        let _reason = context.reason();",
+          "body": "I originally added CapabilityReason to leave room for operation-specific policy in future LSM modules, but this PR does not have a concrete user for it. To keep the interface aligned with the current capability hook needs and avoid adding unused concepts, I removed CapabilityReason from this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:50:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 32,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();",
+          "body": "Good point. I changed the API so callers construct CapableContext and pass the relevant user namespace directly. The capability module no longer retrieves the process from PosixThread for this check."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:51:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/mod.rs",
+          "line": 38,
+          "diff_hunk": "@@ -20,3 +33,36 @@ pub(super) fn init() {\n         tsm_mr::init();\n     });\n }\n+\n+/// Runs the LSM stack for a capability check.\n+pub fn capable(",
+          "body": "Done. security now re-exports lsm::capable, and callers construct CapableContext directly."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:51:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/mod.rs",
+          "line": 55,
+          "diff_hunk": "@@ -20,3 +33,36 @@ pub(super) fn init() {\n         tsm_mr::init();\n     });\n }\n+\n+/// Runs the LSM stack for a capability check.\n+pub fn capable(\n+    user_namespace: &UserNamespace,\n+    capability: CapSet,\n+    posix_thread: &PosixThread,\n+    reason: CapabilityReason,\n+) -> Result<()> {\n+    lsm::capable(&lsm::CapableContext::new(\n+        user_namespace,\n+        posix_thread,\n+        capability,\n+        reason,\n+    ))\n+}\n+\n+/// Updates security state after credentials are committed for a new executable.\n+pub fn bprm_committed_creds(_path: &Path, _credentials: &Credentials<ReadWriteOp>) -> Result<()> {\n+    Ok(())\n+}",
+          "body": "Removed the no-op bprm_committed_creds hook."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:51:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/namespace/user_ns.rs",
+          "line": 37,
+          "diff_hunk": "@@ -25,22 +26,15 @@ impl UserNamespace {\n         })\n     }\n \n-    /// Checks whether the thread has the required capability in this user namespace.\n-    pub fn check_cap(&self, required: CapSet, posix_thread: &PosixThread) -> Result<()> {\n-        // Since creating new user namespaces is not supported at the moment,\n-        // there is effectively only one user namespace in the entire system.\n-        // Therefore, the thread has a single set of capabilities used for permission checks.\n-        // FIXME: Once support for creating new user namespaces is added,\n-        // we should verify the thread's capabilities within the relevant user namespace.\n-        let cap_set = posix_thread.credentials().effective_capset();\n-        if cap_set.contains(required) {\n-            return Ok(());\n-        }\n-\n-        return_errno_with_message!(\n-            Errno::EPERM,\n-            \"the thread does not have the required capability\"\n-        )\n+    /// Checks whether the thread has the required capability in this user namespace\n+    /// for a specific kernel operation.\n+    pub fn check_cap_with_reason(\n+        &self,\n+        required: CapSet,\n+        posix_thread: &PosixThread,\n+        reason: CapabilityReason,\n+    ) -> Result<()> {\n+        security::capable(self, required, posix_thread, reason)",
+          "body": "Removed it. Callers now use security::capable with CapableContext directly."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:52:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/credentials/mod.rs",
+          "line": 34,
+          "diff_hunk": "@@ -29,5 +31,5 @@ use crate::prelude::*;\n /// - secure bits.\n pub struct Credentials<R = FullOp>(Arc<Credentials_>, R);\n \n-// TODO: Support the ambient capability set.\n+// TODO: Support the bounding and ambient capability set.",
+          "body": "Removed the file-capability-related changes and restored the unrelated bounding-capset changes."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:52:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/credentials/file_capabilities.rs",
+          "line": 1,
+          "diff_hunk": "@@ -0,0 +1,143 @@\n+// SPDX-License-Identifier: MPL-2.0",
+          "body": "Done. File capability support has been removed from this PR and deferred to a follow-up PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:53:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/credentials/credentials_.rs",
+          "line": 631,
+          "diff_hunk": "@@ -589,6 +625,21 @@ impl Credentials_ {\n \n         self.securebits.try_store(securebits, Ordering::Relaxed)\n     }\n+\n+    fn current_has_capability(&self, capability: CapSet, reason: CapabilityReason) -> bool {\n+        let current = current_thread!();\n+        let Some(posix_thread) = current.as_posix_thread() else {",
+          "body": "Removed this callsite together with the file-capability-related credential changes, so the unwrap concern no longer applies in this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:53:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/credentials/credentials_.rs",
+          "line": 629,
+          "diff_hunk": "@@ -589,6 +625,21 @@ impl Credentials_ {\n \n         self.securebits.try_store(securebits, Ordering::Relaxed)\n     }\n+\n+    fn current_has_capability(&self, capability: CapSet, reason: CapabilityReason) -> bool {",
+          "body": "Removed the helper and the related credential changes from this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:54:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/ext2/impl_for_vfs/inode.rs",
+          "line": 264,
+          "diff_hunk": "@@ -255,6 +255,14 @@ impl Inode for Ext2Inode {\n         self.get_xattr(name, value_writer)\n     }\n \n+    fn get_xattr_without_permission_check(\n+        &self,\n+        name: XattrName,\n+        value_writer: &mut VmWriter,\n+    ) -> Result<usize> {\n+        self.get_xattr_without_permission_check(name, value_writer)\n+    }",
+          "body": "Removed get_xattr_without_permission_check together with file capability support."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:54:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/unix/ctrl_msg.rs",
+          "line": 209,
+          "diff_hunk": "@@ -205,7 +206,7 @@ enum CControlType {\n #[derive(Default)]\n pub(super) struct AuxiliaryData {\n     files: Vec<Arc<dyn FileLike>>,\n-    cred: Option<SocketCred>,\n+    cred: Option<CUserCred>,",
+          "body": "Dropped the credential type change. This file now only routes the existing CAP_SYS_ADMIN check through security::capable."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:55:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/credentials/static_cap.rs",
+          "line": 326,
+          "diff_hunk": "@@ -307,41 +323,31 @@ impl<R: TRights> Credentials<R> {\n         self.0.set_inheritable_capset(inheritable_capset);\n     }\n \n-    /// Sets the capabilities that a process can potentially be granted.\n+    /// Sets the capabilities that are a process can potentially be granted.",
+          "body": "Reverted the unrelated static_cap changes."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:55:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/credentials/static_cap.rs",
+          "line": 350,
+          "diff_hunk": "@@ -307,41 +323,31 @@ impl<R: TRights> Credentials<R> {\n         self.0.set_inheritable_capset(inheritable_capset);\n     }\n \n-    /// Sets the capabilities that a process can potentially be granted.\n+    /// Sets the capabilities that are a process can potentially be granted.\n     ///\n     /// This method requires the `Write` right.\n     #[require(R > Write)]\n     pub fn set_permitted_capset(&self, permitted_capset: CapSet) {\n         self.0.set_permitted_capset(permitted_capset);\n     }\n \n-    /// Sets the capabilities that a process can actually use.\n+    /// Sets the capabilities that we can actually use.\n     ///\n     /// This method requires the `Write` right.\n     #[require(R > Write)]\n     pub fn set_effective_capset(&self, effective_capset: CapSet) {\n         self.0.set_effective_capset(effective_capset);\n     }\n \n-    /// Drops one capability from the capability bounding set.\n-    ///\n-    /// If the caller does not have the `CAP_SETPCAP` capability, this method returns an error.\n-    ///\n-    /// This method requires the `Write` right.\n-    #[require(R > Write)]\n-    pub fn drop_bounding_capability(&self, capability: CapSet) -> Result<()> {\n-        self.0.drop_bounding_capability(capability)\n-    }\n-\n-    /// Gets the keep-capabilities flag.\n+    /// Gets keep capabilities flag.\n     ///\n     /// This method requires the `Read` right.\n     #[require(R > Read)]\n     pub fn keep_capabilities(&self) -> bool {\n         self.0.keep_capabilities()\n     }\n \n-    /// Sets the keep-capabilities flag.\n+    /// Sets keep capabilities flag.",
+          "body": "Reverted the unrelated doc comment changes in static_cap.rs."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:56:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 38,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();\n+        let current_user_ns = current_process.user_ns().lock();\n+        if !ptr::eq(current_user_ns.as_ref(), context.user_namespace()) {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the target user namespace is outside the caller's capability scope\"\n+            );",
+          "body": "Removed the user namespace equality check. The capability module now keeps the current single-user-namespace assumption as a FIXME near the effective capset check."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:56:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 41,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();\n+        let current_user_ns = current_process.user_ns().lock();\n+        if !ptr::eq(current_user_ns.as_ref(), context.user_namespace()) {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the target user namespace is outside the caller's capability scope\"\n+            );\n+        }\n+\n+        // Capability bit checks are reason-independent. The reason stays in the\n+        // shared context for modules that need operation-specific policy.\n+        let _reason = context.reason();\n+        if context\n+            .posix_thread()\n+            .credentials()\n+            .effective_capset()\n+            .contains(context.capability())\n+        {\n+            return Ok(());\n+        }",
+          "body": "Moved the single-user-namespace comment to the direct effective capset check, so the current simplified check is documented next to the code that relies on it."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T04:56:32Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/capability.rs",
+          "line": 87,
+          "diff_hunk": "@@ -0,0 +1,122 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use core::ptr;\n+\n+use super::super::{\n+    AlienAccessContext, CapableContext, InodeDacOverrideContext, LsmFlags, LsmModule,\n+    hooks::{LsmAlienAccessHook, LsmCapabilityHook, LsmInodeHook},\n+};\n+use crate::{\n+    fs::file::Permission,\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::alien_access::CredsSource},\n+};\n+\n+pub(super) static CAPABILITY_LSM: CapabilityLsm = CapabilityLsm;\n+\n+/// Capability-based authorization checks for built-in kernel operations.\n+pub(super) struct CapabilityLsm;\n+\n+impl LsmModule for CapabilityLsm {\n+    fn name(&self) -> &'static str {\n+        \"capability\"\n+    }\n+\n+    fn flags(&self) -> LsmFlags {\n+        LsmFlags::empty()\n+    }\n+}\n+\n+impl LsmCapabilityHook for CapabilityLsm {\n+    fn on_capable(&self, context: &CapableContext) -> Result<()> {\n+        let current_process = context.posix_thread().process();\n+        let current_user_ns = current_process.user_ns().lock();\n+        if !ptr::eq(current_user_ns.as_ref(), context.user_namespace()) {\n+            return_errno_with_message!(\n+                Errno::EPERM,\n+                \"the target user namespace is outside the caller's capability scope\"\n+            );\n+        }\n+\n+        // Capability bit checks are reason-independent. The reason stays in the\n+        // shared context for modules that need operation-specific policy.\n+        let _reason = context.reason();\n+        if context\n+            .posix_thread()\n+            .credentials()\n+            .effective_capset()\n+            .contains(context.capability())\n+        {\n+            return Ok(());\n+        }\n+\n+        return_errno_with_message!(\n+            Errno::EPERM,\n+            \"the thread does not have the required capability\"\n+        );\n+    }\n+}\n+\n+impl LsmAlienAccessHook for CapabilityLsm {\n+    fn on_alien_access(&self, context: &AlienAccessContext) -> Result<()> {\n+        let accessor_cred = context.accessor().credentials();\n+        let (caller_uid, caller_gid) = match context.mode().creds() {\n+            CredsSource::FsCreds => (accessor_cred.fsuid(), accessor_cred.fsgid()),\n+            CredsSource::RealCreds => (accessor_cred.ruid(), accessor_cred.rgid()),\n+        };\n+\n+        let target_cred = context.target().credentials();\n+        let caller_is_same = caller_uid == target_cred.euid()\n+            && caller_uid == target_cred.suid()\n+            && caller_uid == target_cred.ruid()\n+            && caller_gid == target_cred.egid()\n+            && caller_gid == target_cred.sgid()\n+            && caller_gid == target_cred.rgid();\n+        if caller_is_same || context.accessor_has_cap_sys_ptrace() {\n+            return Ok(());\n+        }\n+\n+        return_errno_with_message!(\n+            Errno::EPERM,\n+            \"the calling process does not have the required permissions\"\n+        );\n+    }\n+}\n+\n+impl LsmInodeHook for CapabilityLsm {\n+    fn on_inode_dac_override(&self, context: &InodeDacOverrideContext) -> Result<Permission> {",
+          "body": "Changed inode DAC override hooks to return Result<()> and updated the VFS permission check to pass only the missing DAC permissions to the hook."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T09:51:51Z",
+      "body": "Thanks for your revision.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/cgroupfs/cgroup_ns.rs",
+          "line": 43,
+          "diff_hunk": "@@ -39,7 +40,11 @@ impl CgroupNamespace {\n         owner: Arc<UserNamespace>,\n         posix_thread: &PosixThread,\n     ) -> Result<Arc<Self>> {\n-        owner.check_cap(CapSet::SYS_ADMIN, posix_thread)?;\n+        security::capable(&security::CapableContext::new(",
+          "body": "I think `security::capable` should accept `CapableContext` by value rather than by reference (`&CapableContext`). Since `CapableContext` is a one-shot context, its ownership should be consumed upon use — passing it by reference does not properly reflect this semantics.\r\n\r\nOther `on_xxx` that needs to accept some context needs to refactored similarly."
+        },
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 586,
+          "diff_hunk": "@@ -531,65 +532,58 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n+        let current = match Task::current() {\n+            Some(task) => task,\n             None => return Ok(()),\n         };\n-\n-        // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n-            // Read/write DACs are always overridable.\n-            perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n-\n-            // Executable DACs are overridable when there is at least one exec bit set.\n-            if perm.may_exec() {\n-                let metadata = self.metadata();\n-                let mode = metadata.mode;\n-\n-                if mode.is_owner_executable()\n-                    || mode.is_group_executable()\n-                    || mode.is_other_executable()\n-                {\n-                    perm -= Permission::MAY_EXEC;\n-                } else {\n-                    return_errno_with_message!(\n-                        Errno::EACCES,\n-                        \"root execute permission denied: no execute bits set\"\n-                    );\n-                }\n-            }\n-        }\n+        let Some(posix_thread) = current.as_posix_thread() else {\n+            return Ok(());\n+        };\n+        let creds = posix_thread.credentials();\n \n         perm =\n             perm.intersection(Permission::MAY_READ | Permission::MAY_WRITE | Permission::MAY_EXEC);\n         let metadata = self.metadata();\n         let mode = metadata.mode;\n \n+        let mut missing_perm = Permission::empty();\n         if metadata.uid == creds.fsuid() {\n-            if (perm.may_read() && !mode.is_owner_readable())\n-                || (perm.may_write() && !mode.is_owner_writable())\n-                || (perm.may_exec() && !mode.is_owner_executable())\n-            {\n-                return_errno_with_message!(Errno::EACCES, \"owner permission check failed\");\n+            if perm.may_read() && !mode.is_owner_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_owner_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_owner_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n             }\n         } else if metadata.gid == creds.fsgid() {\n-            if (perm.may_read() && !mode.is_group_readable())\n-                || (perm.may_write() && !mode.is_group_writable())\n-                || (perm.may_exec() && !mode.is_group_executable())\n-            {\n-                return_errno_with_message!(Errno::EACCES, \"group permission check failed\");\n+            if perm.may_read() && !mode.is_group_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_group_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_group_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n+            }\n+        } else {\n+            if perm.may_read() && !mode.is_other_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_other_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_other_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n             }\n-        } else if (perm.may_read() && !mode.is_other_readable())\n-            || (perm.may_write() && !mode.is_other_writable())\n-            || (perm.may_exec() && !mode.is_other_executable())\n-        {\n-            return_errno_with_message!(Errno::EACCES, \"other permission check failed\");\n         }\n \n-        Ok(())\n+        if missing_perm.is_empty() {\n+            return Ok(());\n+        }\n+\n+        security::inode_dac_override(mode, missing_perm, posix_thread)",
+          "body": "In #3078, the usage pattern we established was `lsm_hooks::on_alien_access` — that is, other modules invoke LSM-related functions directly through the `lsm_hooks` module. However, this PR appears to introduce a new pattern where functions are called via `security::xxx` from the `security` module.\n\nI think we should consolidate these into a single consistent pattern. Personally, I prefer standardizing on `lsm_hooks::on_xxx` for the following reasons:\n\n1. `lsm_hooks` is a more specific and descriptive name than `security` — it immediately signals to the reader that this is a hook point in the LSM framework.\n2. It eliminates the need to re-export items from the `lsm_hooks` module through `security`, reducing the amount of boilerplate `pub use` declarations.\n\nThat said, if you think `security::xxx` is the better choice, we can discuss it.\n\nPlease note that this change should be applied consistently across all existing call sites using `security::xxx`, not just the specific location I commented on."
+        },
+        {
+          "path": "kernel/src/syscall/setgroups.rs",
+          "line": 19,
+          "diff_hunk": "@@ -5,13 +5,20 @@ use ostd::mm::VmIo;\n use super::SyscallReturn;\n use crate::{\n     prelude::*,\n-    process::{Gid, posix_thread::ContextPthreadAdminApi},\n+    process::{\n+        Gid, UserNamespace, credentials::capabilities::CapSet, posix_thread::ContextPthreadAdminApi,\n+    },\n+    security,\n };\n \n pub fn sys_setgroups(size: usize, group_list_addr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {\n     debug!(\"size = {}, group_list_addr = 0x{:x}\", size, group_list_addr);\n \n-    // TODO: check perm: the calling process should have the CAP_SETGID capability\n+    security::capable(&security::CapableContext::new(\n+        UserNamespace::get_init_singleton().as_ref(),\n+        ctx.posix_thread,\n+        CapSet::SETGID,\n+    ))?;",
+          "body": "A common pattern in this PR is that capability checks, which previously only checked whether the current thread's credentials contain a certain capability, are now being updated to check whether that capability is held relative to a specific user namespace. This is semantically more correct — credentials should always be evaluated in the context of a user namespace.\n\nHowever, we must be very careful to distinguish which user namespace is being used: the init user namespace, or the user namespace the current process belongs to. In this particular case, setgroups should check for the SETGID capability relative to the user namespace of the current process, not relative to the init user namespace. Therefore, `ctx.process.user_namespace()` should be used here.\n\nSince we currently have only a single global user namespace, both the init user namespace and `ctx.process.user_namespace()` happen to point to the same object, so no bug would manifest in practice. Nevertheless, the two have different semantics, and we must ensure the semantics are correct regardless.\n\nPlease review all similar changes in this PR and double-check which user namespace each capability check is intended to be relative to."
+        },
+        {
+          "path": "kernel/src/syscall/setxattr.rs",
+          "line": 211,
+          "diff_hunk": "@@ -186,18 +187,20 @@ pub(super) fn parse_xattr_name(name_str: &str) -> Result<XattrName<'_>> {\n }\n \n pub(super) fn check_xattr_namespace(namespace: XattrNamespace, ctx: &Context) -> Result<()> {\n-    let credentials = ctx.posix_thread.credentials();\n-    let permitted_capset = credentials.permitted_capset();\n-    let effective_capset = credentials.effective_capset();\n-\n-    if namespace == XattrNamespace::Trusted\n-        && (!permitted_capset.contains(CapSet::SYS_ADMIN)\n-            || !effective_capset.contains(CapSet::SYS_ADMIN))\n-    {\n+    if namespace == XattrNamespace::Trusted && !current_can_access_trusted_xattr(ctx) {\n         return_errno_with_message!(\n             Errno::EPERM,\n             \"try to access trusted xattr without CAP_SYS_ADMIN\"\n         );\n     }\n     Ok(())\n }\n+\n+pub(super) fn current_can_access_trusted_xattr(ctx: &Context) -> bool {\n+    security::capable(&security::CapableContext::new(\n+        UserNamespace::get_init_singleton().as_ref(),\n+        ctx.posix_thread,\n+        CapSet::SYS_ADMIN,\n+    ))\n+    .is_ok()\n+}",
+          "body": "I don't think introducing this helper makes any sense. Just inline it.\n\n```rust\nif namespace == XattrNamespace::Trusted {\n    security::capable(&security::CapableContext::new(\n        UserNamespace::get_init_singleton().as_ref(),\n        ctx.posix_thread,\n        CapSet::SYS_ADMIN,\n    ))?\n}\n``` "
+        },
+        {
+          "path": "test/initramfs/src/regression/security/capability/kill.c",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,81 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <linux/capability.h>\n+#include <signal.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+static void read_cap_data(struct __user_cap_data_struct cap_data[2])\n+{\n+\tstruct __user_cap_header_struct cap_header = {\n+\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t.pid = 0,\n+\t};\n+\n+\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\n+}\n+\n+static void drop_cap_kill(void)\n+{\n+\tstruct __user_cap_data_struct cap_data[2] = {};\n+\n+\tread_cap_data(cap_data);\n+\tcap_data[0].effective &= ~(1U << CAP_KILL);\n+\tcap_data[0].permitted &= ~(1U << CAP_KILL);\n+\tcap_data[0].inheritable &= ~(1U << CAP_KILL);\n+\tCHECK(syscall(SYS_capset,\n+\t\t      &(struct __user_cap_header_struct){\n+\t\t\t      .version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t\t      .pid = 0,\n+\t\t      },\n+\t\t      cap_data));\n+}\n+\n+FN_TEST(kill_requires_cap_kill_for_other_uid)\n+{\n+\tint ready_pipe[2];\n+\tint release_pipe[2];\n+\tpid_t pid;\n+\tchar ready_byte;\n+\tint status;\n+\n+\tCHECK(pipe(ready_pipe));",
+          "body": "Use `TEST_SUCC` instead of `CHECK` in `FN_TEST` if possible."
+        },
+        {
+          "path": "test/initramfs/src/regression/security/capability/reboot.c",
+          "line": 49,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <linux/capability.h>\n+#include <linux/reboot.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+static void read_cap_data(struct __user_cap_data_struct cap_data[2])\n+{\n+\tstruct __user_cap_header_struct cap_header = {\n+\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t.pid = 0,\n+\t};\n+\n+\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\n+}\n+\n+static void drop_cap_sys_boot(void)\n+{\n+\tstruct __user_cap_data_struct cap_data[2] = {};\n+\n+\tread_cap_data(cap_data);\n+\tcap_data[0].effective &= ~(1U << CAP_SYS_BOOT);\n+\tcap_data[0].permitted &= ~(1U << CAP_SYS_BOOT);\n+\tcap_data[0].inheritable &= ~(1U << CAP_SYS_BOOT);\n+\tCHECK(syscall(SYS_capset,\n+\t\t      &(struct __user_cap_header_struct){\n+\t\t\t      .version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t\t      .pid = 0,\n+\t\t      },\n+\t\t      cap_data));\n+}\n+\n+FN_TEST(reboot_requires_cap_sys_boot)\n+{\n+\tpid_t pid;\n+\tint status;\n+\n+\tTEST_ERRNO(syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,\n+\t\t\t   0xdeadbeefU, 0),\n+\t\t   EINVAL);\n+\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\terrno = 0;",
+          "body": "You don't need to manually reset `errno`. The below `syscall` will set it anyway."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/alien_access.rs",
+          "line": 38,
+          "diff_hunk": "@@ -25,42 +28,21 @@ impl PosixThread {\n             return Ok(());\n         }\n \n-        let cred = accessor.credentials();\n-        let (caller_uid, caller_gid) = if mode.creds() == CredsSource::FsCreds {\n-            (cred.fsuid(), cred.fsgid())\n-        } else {\n-            (cred.ruid(), cred.rgid())\n-        };\n-\n-        let self_cred = self.credentials();\n-        let caller_is_same = caller_uid == self_cred.euid()\n-            && caller_uid == self_cred.suid()\n-            && caller_uid == self_cred.ruid()\n-            && caller_gid == self_cred.egid()\n-            && caller_gid == self_cred.sgid()\n-            && caller_gid == self_cred.rgid();\n-        let caller_has_cap = self\n-            .process()\n-            .user_ns()\n-            .lock()\n-            .check_cap(CapSet::SYS_PTRACE, accessor)\n-            .is_ok();\n-\n-        if !caller_is_same && !caller_has_cap {\n-            return_errno_with_message!(\n-                Errno::EPERM,\n-                \"the calling process does not have the required permissions\"\n-            );\n-        }\n+        let target_process = self.process();\n+        let target_user_ns = target_process.user_ns().lock();\n+        let accessor_has_cap_sys_ptrace = security::capable(&security::CapableContext::new(\n+            target_user_ns.as_ref(),\n+            accessor,\n+            CapSet::SYS_PTRACE,\n+        ))\n+        .is_ok();",
+          "body": "Do we really need to call this here? Should `lsm_hooks::on_alien_access` instead delegate to `capability::on_alien_access` to perform the capability check?\r\n\r\nI'm not entirely sure about this. However, performing a capability check outside of the LSM module does feel a bit out of place."
+        },
+        {
+          "path": "kernel/src/security/lsm/hooks/capability.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::super::modules;\n+use crate::{\n+    prelude::*,\n+    process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread},\n+};\n+\n+/// Runs capability hooks in module order.\n+pub fn on_capable(context: &CapableContext) -> Result<()> {\n+    for module in modules::active_modules() {\n+        module.on_capable(context)?;\n+    }\n+\n+    Ok(())\n+}\n+\n+/// The inputs for checking whether a thread has a capability.\n+pub struct CapableContext<'a> {\n+    user_namespace: &'a UserNamespace,",
+          "body": "Rename it to `target_user_ns` to make it explicit that this is the user namespace against which the capability check is being performed."
+        },
+        {
+          "path": "kernel/src/security/lsm/hooks/capability.rs",
+          "line": 22,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::super::modules;\n+use crate::{\n+    prelude::*,\n+    process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread},\n+};\n+\n+/// Runs capability hooks in module order.\n+pub fn on_capable(context: &CapableContext) -> Result<()> {\n+    for module in modules::active_modules() {\n+        module.on_capable(context)?;\n+    }\n+\n+    Ok(())\n+}\n+\n+/// The inputs for checking whether a thread has a capability.\n+pub struct CapableContext<'a> {\n+    user_namespace: &'a UserNamespace,\n+    posix_thread: &'a PosixThread,\n+    capability: CapSet,",
+          "body": "Renamed it to `required_cap`."
+        },
+        {
+          "path": "kernel/src/security/lsm/modules/mod.rs",
+          "line": 154,
+          "diff_hunk": "@@ -140,6 +147,12 @@ impl ModuleSelection {\n         self.selected_modules.into_boxed_slice()\n     }\n \n+    fn push_mandatory_modules(&mut self) {\n+        for module in MANDATORY_MODULES {\n+            self.push(module);\n+        }\n+    }",
+          "body": "This helper doesn't make much sense. Inline it."
+        },
+        {
+          "path": "kernel/src/syscall/listxattr.rs",
+          "line": 96,
+          "diff_hunk": "@@ -94,12 +93,7 @@ fn listxattr(\n }\n \n fn get_current_xattr_namespace(ctx: &Context) -> XattrNamespace {\n-    let credentials = ctx.posix_thread.credentials();\n-    let permitted_capset = credentials.permitted_capset();\n-    let effective_capset = credentials.effective_capset();\n-\n-    if permitted_capset.contains(CapSet::SYS_ADMIN) && effective_capset.contains(CapSet::SYS_ADMIN)\n-    {\n+    if current_can_access_trusted_xattr(ctx) {",
+          "body": "The new logic differs from the previous behavior: the original implementation checked both the permitted capability set and the effective capability set, whereas the updated one only checks the effective capability set. Is this an intentional change?"
+        },
+        {
+          "path": "test/initramfs/src/regression/security/capability/run_test.sh",
+          "line": 28,
+          "diff_hunk": "@@ -0,0 +1,28 @@\n+#!/bin/sh\n+\n+# SPDX-License-Identifier: MPL-2.0\n+\n+set -e\n+\n+cd \"$(dirname \"$0\")\"\n+\n+echo \"[capability] running capabilities\"\n+./capabilities\n+\n+echo \"[capability] running capset\"\n+./capset\n+\n+echo \"[capability] running setgroups\"\n+./setgroups\n+\n+echo \"[capability] running trusted_xattr\"\n+./trusted_xattr\n+\n+echo \"[capability] running kill\"\n+./kill\n+\n+echo \"[capability] running reboot\"\n+./reboot\n+\n+echo \"[capability] running execve\"\n+./execve",
+          "body": "I don't think you need to add a new `run_test.sh`. You can just include these test in `security/run_test.sh`.\n\nBut obviously, the test is outdated. For example. `execve` is missing...."
+        },
+        {
+          "path": "test/initramfs/src/regression/security/lsm/module_selection.c",
+          "line": 107,
+          "diff_hunk": "@@ -0,0 +1,126 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <ctype.h>\n+#include <fcntl.h>\n+#include <stdbool.h>\n+#include <stddef.h>\n+#include <stdio.h>\n+#include <string.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#define CMDLINE_BUFFER_SIZE 4096\n+\n+static const char *CMDLINE_PATH = \"/proc/cmdline\";\n+static const char *CAP_LAST_CAP_PATH = \"/proc/sys/kernel/cap_last_cap\";\n+static const char *YAMA_DIR_PATH = \"/proc/sys/kernel/yama\";\n+static const char *YAMA_PTRACE_SCOPE_PATH =\n+\t\"/proc/sys/kernel/yama/ptrace_scope\";\n+\n+static void read_cmdline(char cmdline[CMDLINE_BUFFER_SIZE])\n+{\n+\tint fd = CHECK(open(CMDLINE_PATH, O_RDONLY));\n+\tssize_t len = CHECK(read(fd, cmdline, CMDLINE_BUFFER_SIZE - 1));\n+\n+\tcmdline[len] = '\\0';\n+\tCHECK(close(fd));\n+}\n+\n+static char *trim(char *string)\n+{\n+\tchar *end;\n+\n+\twhile (isspace((unsigned char)*string)) {\n+\t\tstring++;\n+\t}\n+\n+\tend = string + strlen(string);\n+\twhile (end > string && isspace((unsigned char)*(end - 1))) {\n+\t\tend--;\n+\t}\n+\t*end = '\\0';\n+\n+\treturn string;\n+}\n+\n+static bool find_last_lsm_param(char value[CMDLINE_BUFFER_SIZE])\n+{\n+\tchar cmdline[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\tbool found = false;\n+\n+\tread_cmdline(cmdline);\n+\tfor (char *token = strtok_r(cmdline, \" \\n\", &saveptr); token;\n+\t     token = strtok_r(NULL, \" \\n\", &saveptr)) {\n+\t\tif (strncmp(token, \"lsm=\", strlen(\"lsm=\")) != 0) {\n+\t\t\tcontinue;\n+\t\t}\n+\n+\t\tCHECK_WITH(snprintf(value, CMDLINE_BUFFER_SIZE, \"%s\",\n+\t\t\t\t    token + strlen(\"lsm=\")),\n+\t\t\t   _ret >= 0 && _ret < CMDLINE_BUFFER_SIZE);\n+\t\tfound = true;\n+\t}\n+\n+\treturn found;\n+}\n+\n+static bool module_list_contains(const char *list, const char *module_name)\n+{\n+\tchar list_copy[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\n+\tCHECK_WITH(snprintf(list_copy, sizeof(list_copy), \"%s\", list),\n+\t\t   _ret >= 0 && _ret < (int)sizeof(list_copy));\n+\tfor (char *module = strtok_r(list_copy, \",\", &saveptr); module;\n+\t     module = strtok_r(NULL, \",\", &saveptr)) {\n+\t\tif (strcmp(trim(module), module_name) == 0) {\n+\t\t\treturn true;\n+\t\t}\n+\t}\n+\n+\treturn false;\n+}\n+\n+static bool expect_yama_enabled(void)\n+{\n+\tchar lsm_param[CMDLINE_BUFFER_SIZE] = \"\";\n+\n+\tif (!find_last_lsm_param(lsm_param)) {\n+\t\treturn true;\n+\t}\n+\n+\treturn module_list_contains(lsm_param, \"yama\");\n+}\n+\n+FN_TEST(capability_static_procfs_entry_is_visible)\n+{\n+\tint fd = TEST_SUCC(open(CAP_LAST_CAP_PATH, O_RDONLY));\n+\n+\tif (fd >= 0) {\n+\t\tTEST_SUCC(close(fd));\n+\t}\n+}\n+END_TEST()",
+          "body": "This test has anything with module selection?"
+        },
+        {
+          "path": "test/initramfs/src/regression/security/lsm/module_selection.c",
+          "line": 103,
+          "diff_hunk": "@@ -0,0 +1,126 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <ctype.h>\n+#include <fcntl.h>\n+#include <stdbool.h>\n+#include <stddef.h>\n+#include <stdio.h>\n+#include <string.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#define CMDLINE_BUFFER_SIZE 4096\n+\n+static const char *CMDLINE_PATH = \"/proc/cmdline\";\n+static const char *CAP_LAST_CAP_PATH = \"/proc/sys/kernel/cap_last_cap\";\n+static const char *YAMA_DIR_PATH = \"/proc/sys/kernel/yama\";\n+static const char *YAMA_PTRACE_SCOPE_PATH =\n+\t\"/proc/sys/kernel/yama/ptrace_scope\";\n+\n+static void read_cmdline(char cmdline[CMDLINE_BUFFER_SIZE])\n+{\n+\tint fd = CHECK(open(CMDLINE_PATH, O_RDONLY));\n+\tssize_t len = CHECK(read(fd, cmdline, CMDLINE_BUFFER_SIZE - 1));\n+\n+\tcmdline[len] = '\\0';\n+\tCHECK(close(fd));\n+}\n+\n+static char *trim(char *string)\n+{\n+\tchar *end;\n+\n+\twhile (isspace((unsigned char)*string)) {\n+\t\tstring++;\n+\t}\n+\n+\tend = string + strlen(string);\n+\twhile (end > string && isspace((unsigned char)*(end - 1))) {\n+\t\tend--;\n+\t}\n+\t*end = '\\0';\n+\n+\treturn string;\n+}\n+\n+static bool find_last_lsm_param(char value[CMDLINE_BUFFER_SIZE])\n+{\n+\tchar cmdline[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\tbool found = false;\n+\n+\tread_cmdline(cmdline);\n+\tfor (char *token = strtok_r(cmdline, \" \\n\", &saveptr); token;\n+\t     token = strtok_r(NULL, \" \\n\", &saveptr)) {\n+\t\tif (strncmp(token, \"lsm=\", strlen(\"lsm=\")) != 0) {\n+\t\t\tcontinue;\n+\t\t}\n+\n+\t\tCHECK_WITH(snprintf(value, CMDLINE_BUFFER_SIZE, \"%s\",\n+\t\t\t\t    token + strlen(\"lsm=\")),\n+\t\t\t   _ret >= 0 && _ret < CMDLINE_BUFFER_SIZE);\n+\t\tfound = true;\n+\t}\n+\n+\treturn found;\n+}\n+\n+static bool module_list_contains(const char *list, const char *module_name)\n+{\n+\tchar list_copy[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\n+\tCHECK_WITH(snprintf(list_copy, sizeof(list_copy), \"%s\", list),\n+\t\t   _ret >= 0 && _ret < (int)sizeof(list_copy));\n+\tfor (char *module = strtok_r(list_copy, \",\", &saveptr); module;\n+\t     module = strtok_r(NULL, \",\", &saveptr)) {\n+\t\tif (strcmp(trim(module), module_name) == 0) {\n+\t\t\treturn true;\n+\t\t}\n+\t}\n+\n+\treturn false;\n+}\n+\n+static bool expect_yama_enabled(void)\n+{\n+\tchar lsm_param[CMDLINE_BUFFER_SIZE] = \"\";\n+\n+\tif (!find_last_lsm_param(lsm_param)) {\n+\t\treturn true;\n+\t}\n+\n+\treturn module_list_contains(lsm_param, \"yama\");\n+}\n+\n+FN_TEST(capability_static_procfs_entry_is_visible)\n+{\n+\tint fd = TEST_SUCC(open(CAP_LAST_CAP_PATH, O_RDONLY));\n+\n+\tif (fd >= 0) {",
+          "body": "You don't need to check `fd>=0` here. Please also check other similar cases."
+        },
+        {
+          "path": "Makefile",
+          "line": 133,
+          "diff_hunk": "@@ -123,6 +128,9 @@ CARGO_OSDK_BUILD_ARGS += --kcmd-args=\"INTEL_TDX=$(INTEL_TDX)\"\n CARGO_OSDK_BUILD_ARGS += --init-args=\"/test/run_regression_test.sh\"\n else ifeq ($(AUTO_TEST), boot)\n CARGO_OSDK_BUILD_ARGS += --init-args=\"/test/boot_hello.sh\"\n+else ifeq ($(AUTO_TEST), lsm-module-selection)\n+ENABLE_REGRESSION_TEST := true\n+CARGO_OSDK_BUILD_ARGS += --init-args=\"/test/run_lsm_module_selection_test.sh\"",
+          "body": "This does not like such a generic test that should live in the root Makefile. Please remove it."
+        },
+        {
+          "path": "test/initramfs/src/regression/scripts/run_lsm_module_selection_test.sh",
+          "line": 7,
+          "diff_hunk": "@@ -0,0 +1,9 @@\n+#!/bin/sh\n+\n+# SPDX-License-Identifier: MPL-2.0\n+\n+set -e\n+\n+/test/security/lsm/module_selection",
+          "body": "I don't quite see what makes this test special enough to warrant a dedicated script. Could it not simply be included in `security/run_test.sh` instead?"
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:02:05Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/cgroupfs/cgroup_ns.rs",
+          "line": 43,
+          "diff_hunk": "@@ -39,7 +40,11 @@ impl CgroupNamespace {\n         owner: Arc<UserNamespace>,\n         posix_thread: &PosixThread,\n     ) -> Result<Arc<Self>> {\n-        owner.check_cap(CapSet::SYS_ADMIN, posix_thread)?;\n+        security::capable(&security::CapableContext::new(",
+          "body": "Done. The public hook dispatch functions now consume CapableContext, AlienAccessContext, and InodeDacOverrideContext by value.\r\n\r\nThe module callbacks still borrow the context because the dispatcher needs to pass the same context through the active LSM modules."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:02:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 586,
+          "diff_hunk": "@@ -531,65 +532,58 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n+        let current = match Task::current() {\n+            Some(task) => task,\n             None => return Ok(()),\n         };\n-\n-        // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n-            // Read/write DACs are always overridable.\n-            perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n-\n-            // Executable DACs are overridable when there is at least one exec bit set.\n-            if perm.may_exec() {\n-                let metadata = self.metadata();\n-                let mode = metadata.mode;\n-\n-                if mode.is_owner_executable()\n-                    || mode.is_group_executable()\n-                    || mode.is_other_executable()\n-                {\n-                    perm -= Permission::MAY_EXEC;\n-                } else {\n-                    return_errno_with_message!(\n-                        Errno::EACCES,\n-                        \"root execute permission denied: no execute bits set\"\n-                    );\n-                }\n-            }\n-        }\n+        let Some(posix_thread) = current.as_posix_thread() else {\n+            return Ok(());\n+        };\n+        let creds = posix_thread.credentials();\n \n         perm =\n             perm.intersection(Permission::MAY_READ | Permission::MAY_WRITE | Permission::MAY_EXEC);\n         let metadata = self.metadata();\n         let mode = metadata.mode;\n \n+        let mut missing_perm = Permission::empty();\n         if metadata.uid == creds.fsuid() {\n-            if (perm.may_read() && !mode.is_owner_readable())\n-                || (perm.may_write() && !mode.is_owner_writable())\n-                || (perm.may_exec() && !mode.is_owner_executable())\n-            {\n-                return_errno_with_message!(Errno::EACCES, \"owner permission check failed\");\n+            if perm.may_read() && !mode.is_owner_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_owner_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_owner_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n             }\n         } else if metadata.gid == creds.fsgid() {\n-            if (perm.may_read() && !mode.is_group_readable())\n-                || (perm.may_write() && !mode.is_group_writable())\n-                || (perm.may_exec() && !mode.is_group_executable())\n-            {\n-                return_errno_with_message!(Errno::EACCES, \"group permission check failed\");\n+            if perm.may_read() && !mode.is_group_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_group_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_group_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n+            }\n+        } else {\n+            if perm.may_read() && !mode.is_other_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_other_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_other_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n             }\n-        } else if (perm.may_read() && !mode.is_other_readable())\n-            || (perm.may_write() && !mode.is_other_writable())\n-            || (perm.may_exec() && !mode.is_other_executable())\n-        {\n-            return_errno_with_message!(Errno::EACCES, \"other permission check failed\");\n         }\n \n-        Ok(())\n+        if missing_perm.is_empty() {\n+            return Ok(());\n+        }\n+\n+        security::inode_dac_override(mode, missing_perm, posix_thread)",
+          "body": "Agreed. I standardized the LSM call sites on lsm_hooks::on_xxx and removed the corresponding security facade wrappers and re-exports."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:03:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/setgroups.rs",
+          "line": 19,
+          "diff_hunk": "@@ -5,13 +5,20 @@ use ostd::mm::VmIo;\n use super::SyscallReturn;\n use crate::{\n     prelude::*,\n-    process::{Gid, posix_thread::ContextPthreadAdminApi},\n+    process::{\n+        Gid, UserNamespace, credentials::capabilities::CapSet, posix_thread::ContextPthreadAdminApi,\n+    },\n+    security,\n };\n \n pub fn sys_setgroups(size: usize, group_list_addr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {\n     debug!(\"size = {}, group_list_addr = 0x{:x}\", size, group_list_addr);\n \n-    // TODO: check perm: the calling process should have the CAP_SETGID capability\n+    security::capable(&security::CapableContext::new(\n+        UserNamespace::get_init_singleton().as_ref(),\n+        ctx.posix_thread,\n+        CapSet::SETGID,\n+    ))?;",
+          "body": "I audited the target user namespace used by all migrated capability checks.\r\n\r\nsetgroups and capset now use the current process user namespace. Checks associated with a target object or namespace use that target's owner user namespace, while genuinely global operations continue to use the init user namespace."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:04:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/setxattr.rs",
+          "line": 211,
+          "diff_hunk": "@@ -186,18 +187,20 @@ pub(super) fn parse_xattr_name(name_str: &str) -> Result<XattrName<'_>> {\n }\n \n pub(super) fn check_xattr_namespace(namespace: XattrNamespace, ctx: &Context) -> Result<()> {\n-    let credentials = ctx.posix_thread.credentials();\n-    let permitted_capset = credentials.permitted_capset();\n-    let effective_capset = credentials.effective_capset();\n-\n-    if namespace == XattrNamespace::Trusted\n-        && (!permitted_capset.contains(CapSet::SYS_ADMIN)\n-            || !effective_capset.contains(CapSet::SYS_ADMIN))\n-    {\n+    if namespace == XattrNamespace::Trusted && !current_can_access_trusted_xattr(ctx) {\n         return_errno_with_message!(\n             Errno::EPERM,\n             \"try to access trusted xattr without CAP_SYS_ADMIN\"\n         );\n     }\n     Ok(())\n }\n+\n+pub(super) fn current_can_access_trusted_xattr(ctx: &Context) -> bool {\n+    security::capable(&security::CapableContext::new(\n+        UserNamespace::get_init_singleton().as_ref(),\n+        ctx.posix_thread,\n+        CapSet::SYS_ADMIN,\n+    ))\n+    .is_ok()\n+}",
+          "body": "Done. I removed the helper and inlined the trusted-xattr capability check at the call sites."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:04:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/capability/kill.c",
+          "line": 46,
+          "diff_hunk": "@@ -0,0 +1,81 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <linux/capability.h>\n+#include <signal.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+static void read_cap_data(struct __user_cap_data_struct cap_data[2])\n+{\n+\tstruct __user_cap_header_struct cap_header = {\n+\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t.pid = 0,\n+\t};\n+\n+\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\n+}\n+\n+static void drop_cap_kill(void)\n+{\n+\tstruct __user_cap_data_struct cap_data[2] = {};\n+\n+\tread_cap_data(cap_data);\n+\tcap_data[0].effective &= ~(1U << CAP_KILL);\n+\tcap_data[0].permitted &= ~(1U << CAP_KILL);\n+\tcap_data[0].inheritable &= ~(1U << CAP_KILL);\n+\tCHECK(syscall(SYS_capset,\n+\t\t      &(struct __user_cap_header_struct){\n+\t\t\t      .version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t\t      .pid = 0,\n+\t\t      },\n+\t\t      cap_data));\n+}\n+\n+FN_TEST(kill_requires_cap_kill_for_other_uid)\n+{\n+\tint ready_pipe[2];\n+\tint release_pipe[2];\n+\tpid_t pid;\n+\tchar ready_byte;\n+\tint status;\n+\n+\tCHECK(pipe(ready_pipe));",
+          "body": "Done. I replaced the applicable CHECK calls inside FN_TEST with TEST_SUCC."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:04:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/capability/reboot.c",
+          "line": 49,
+          "diff_hunk": "@@ -0,0 +1,61 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <linux/capability.h>\n+#include <linux/reboot.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+static void read_cap_data(struct __user_cap_data_struct cap_data[2])\n+{\n+\tstruct __user_cap_header_struct cap_header = {\n+\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t.pid = 0,\n+\t};\n+\n+\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\n+}\n+\n+static void drop_cap_sys_boot(void)\n+{\n+\tstruct __user_cap_data_struct cap_data[2] = {};\n+\n+\tread_cap_data(cap_data);\n+\tcap_data[0].effective &= ~(1U << CAP_SYS_BOOT);\n+\tcap_data[0].permitted &= ~(1U << CAP_SYS_BOOT);\n+\tcap_data[0].inheritable &= ~(1U << CAP_SYS_BOOT);\n+\tCHECK(syscall(SYS_capset,\n+\t\t      &(struct __user_cap_header_struct){\n+\t\t\t      .version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t\t      .pid = 0,\n+\t\t      },\n+\t\t      cap_data));\n+}\n+\n+FN_TEST(reboot_requires_cap_sys_boot)\n+{\n+\tpid_t pid;\n+\tint status;\n+\n+\tTEST_ERRNO(syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,\n+\t\t\t   0xdeadbeefU, 0),\n+\t\t   EINVAL);\n+\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\terrno = 0;",
+          "body": "Done. I removed the unnecessary errno reset."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:04:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/alien_access.rs",
+          "line": 38,
+          "diff_hunk": "@@ -25,42 +28,21 @@ impl PosixThread {\n             return Ok(());\n         }\n \n-        let cred = accessor.credentials();\n-        let (caller_uid, caller_gid) = if mode.creds() == CredsSource::FsCreds {\n-            (cred.fsuid(), cred.fsgid())\n-        } else {\n-            (cred.ruid(), cred.rgid())\n-        };\n-\n-        let self_cred = self.credentials();\n-        let caller_is_same = caller_uid == self_cred.euid()\n-            && caller_uid == self_cred.suid()\n-            && caller_uid == self_cred.ruid()\n-            && caller_gid == self_cred.egid()\n-            && caller_gid == self_cred.sgid()\n-            && caller_gid == self_cred.rgid();\n-        let caller_has_cap = self\n-            .process()\n-            .user_ns()\n-            .lock()\n-            .check_cap(CapSet::SYS_PTRACE, accessor)\n-            .is_ok();\n-\n-        if !caller_is_same && !caller_has_cap {\n-            return_errno_with_message!(\n-                Errno::EPERM,\n-                \"the calling process does not have the required permissions\"\n-            );\n-        }\n+        let target_process = self.process();\n+        let target_user_ns = target_process.user_ns().lock();\n+        let accessor_has_cap_sys_ptrace = security::capable(&security::CapableContext::new(\n+            target_user_ns.as_ref(),\n+            accessor,\n+            CapSet::SYS_PTRACE,\n+        ))\n+        .is_ok();",
+          "body": "Agreed. AlienAccessContext now carries the target user namespace instead of a precomputed capability result.\r\n\r\nThe capability LSM performs the CAP_SYS_PTRACE check, and Yama performs its capability-based override through the capable hook."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:04:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/hooks/capability.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::super::modules;\n+use crate::{\n+    prelude::*,\n+    process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread},\n+};\n+\n+/// Runs capability hooks in module order.\n+pub fn on_capable(context: &CapableContext) -> Result<()> {\n+    for module in modules::active_modules() {\n+        module.on_capable(context)?;\n+    }\n+\n+    Ok(())\n+}\n+\n+/// The inputs for checking whether a thread has a capability.\n+pub struct CapableContext<'a> {\n+    user_namespace: &'a UserNamespace,",
+          "body": "Done. I renamed the field to target_user_ns to make its semantics explicit."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:04:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/hooks/capability.rs",
+          "line": 22,
+          "diff_hunk": "@@ -0,0 +1,57 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::super::modules;\n+use crate::{\n+    prelude::*,\n+    process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread},\n+};\n+\n+/// Runs capability hooks in module order.\n+pub fn on_capable(context: &CapableContext) -> Result<()> {\n+    for module in modules::active_modules() {\n+        module.on_capable(context)?;\n+    }\n+\n+    Ok(())\n+}\n+\n+/// The inputs for checking whether a thread has a capability.\n+pub struct CapableContext<'a> {\n+    user_namespace: &'a UserNamespace,\n+    posix_thread: &'a PosixThread,\n+    capability: CapSet,",
+          "body": "Done. I renamed the field to required_cap."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:04:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/mod.rs",
+          "line": 154,
+          "diff_hunk": "@@ -140,6 +147,12 @@ impl ModuleSelection {\n         self.selected_modules.into_boxed_slice()\n     }\n \n+    fn push_mandatory_modules(&mut self) {\n+        for module in MANDATORY_MODULES {\n+            self.push(module);\n+        }\n+    }",
+          "body": "Done. I removed push_mandatory_modules and inlined the mandatory-module insertion logic."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:05:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/listxattr.rs",
+          "line": 96,
+          "diff_hunk": "@@ -94,12 +93,7 @@ fn listxattr(\n }\n \n fn get_current_xattr_namespace(ctx: &Context) -> XattrNamespace {\n-    let credentials = ctx.posix_thread.credentials();\n-    let permitted_capset = credentials.permitted_capset();\n-    let effective_capset = credentials.effective_capset();\n-\n-    if permitted_capset.contains(CapSet::SYS_ADMIN) && effective_capset.contains(CapSet::SYS_ADMIN)\n-    {\n+    if current_can_access_trusted_xattr(ctx) {",
+          "body": "Good catch. I restored the original trusted-xattr visibility semantics: CAP_SYS_ADMIN must still be present in both the permitted and effective capability sets.\r\n\r\nThe effective capability check is now routed through the capability LSM hook."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:05:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/capability/run_test.sh",
+          "line": 28,
+          "diff_hunk": "@@ -0,0 +1,28 @@\n+#!/bin/sh\n+\n+# SPDX-License-Identifier: MPL-2.0\n+\n+set -e\n+\n+cd \"$(dirname \"$0\")\"\n+\n+echo \"[capability] running capabilities\"\n+./capabilities\n+\n+echo \"[capability] running capset\"\n+./capset\n+\n+echo \"[capability] running setgroups\"\n+./setgroups\n+\n+echo \"[capability] running trusted_xattr\"\n+./trusted_xattr\n+\n+echo \"[capability] running kill\"\n+./kill\n+\n+echo \"[capability] running reboot\"\n+./reboot\n+\n+echo \"[capability] running execve\"\n+./execve",
+          "body": "Done. I removed the dedicated capability/run_test.sh and added the capability tests directly to security/run_test.sh, including execve."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:05:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/lsm/module_selection.c",
+          "line": 107,
+          "diff_hunk": "@@ -0,0 +1,126 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <ctype.h>\n+#include <fcntl.h>\n+#include <stdbool.h>\n+#include <stddef.h>\n+#include <stdio.h>\n+#include <string.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#define CMDLINE_BUFFER_SIZE 4096\n+\n+static const char *CMDLINE_PATH = \"/proc/cmdline\";\n+static const char *CAP_LAST_CAP_PATH = \"/proc/sys/kernel/cap_last_cap\";\n+static const char *YAMA_DIR_PATH = \"/proc/sys/kernel/yama\";\n+static const char *YAMA_PTRACE_SCOPE_PATH =\n+\t\"/proc/sys/kernel/yama/ptrace_scope\";\n+\n+static void read_cmdline(char cmdline[CMDLINE_BUFFER_SIZE])\n+{\n+\tint fd = CHECK(open(CMDLINE_PATH, O_RDONLY));\n+\tssize_t len = CHECK(read(fd, cmdline, CMDLINE_BUFFER_SIZE - 1));\n+\n+\tcmdline[len] = '\\0';\n+\tCHECK(close(fd));\n+}\n+\n+static char *trim(char *string)\n+{\n+\tchar *end;\n+\n+\twhile (isspace((unsigned char)*string)) {\n+\t\tstring++;\n+\t}\n+\n+\tend = string + strlen(string);\n+\twhile (end > string && isspace((unsigned char)*(end - 1))) {\n+\t\tend--;\n+\t}\n+\t*end = '\\0';\n+\n+\treturn string;\n+}\n+\n+static bool find_last_lsm_param(char value[CMDLINE_BUFFER_SIZE])\n+{\n+\tchar cmdline[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\tbool found = false;\n+\n+\tread_cmdline(cmdline);\n+\tfor (char *token = strtok_r(cmdline, \" \\n\", &saveptr); token;\n+\t     token = strtok_r(NULL, \" \\n\", &saveptr)) {\n+\t\tif (strncmp(token, \"lsm=\", strlen(\"lsm=\")) != 0) {\n+\t\t\tcontinue;\n+\t\t}\n+\n+\t\tCHECK_WITH(snprintf(value, CMDLINE_BUFFER_SIZE, \"%s\",\n+\t\t\t\t    token + strlen(\"lsm=\")),\n+\t\t\t   _ret >= 0 && _ret < CMDLINE_BUFFER_SIZE);\n+\t\tfound = true;\n+\t}\n+\n+\treturn found;\n+}\n+\n+static bool module_list_contains(const char *list, const char *module_name)\n+{\n+\tchar list_copy[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\n+\tCHECK_WITH(snprintf(list_copy, sizeof(list_copy), \"%s\", list),\n+\t\t   _ret >= 0 && _ret < (int)sizeof(list_copy));\n+\tfor (char *module = strtok_r(list_copy, \",\", &saveptr); module;\n+\t     module = strtok_r(NULL, \",\", &saveptr)) {\n+\t\tif (strcmp(trim(module), module_name) == 0) {\n+\t\t\treturn true;\n+\t\t}\n+\t}\n+\n+\treturn false;\n+}\n+\n+static bool expect_yama_enabled(void)\n+{\n+\tchar lsm_param[CMDLINE_BUFFER_SIZE] = \"\";\n+\n+\tif (!find_last_lsm_param(lsm_param)) {\n+\t\treturn true;\n+\t}\n+\n+\treturn module_list_contains(lsm_param, \"yama\");\n+}\n+\n+FN_TEST(capability_static_procfs_entry_is_visible)\n+{\n+\tint fd = TEST_SUCC(open(CAP_LAST_CAP_PATH, O_RDONLY));\n+\n+\tif (fd >= 0) {\n+\t\tTEST_SUCC(close(fd));\n+\t}\n+}\n+END_TEST()",
+          "body": "Agreed. I removed the unrelated cap_last_cap check from the module-selection test."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:05:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/lsm/module_selection.c",
+          "line": 103,
+          "diff_hunk": "@@ -0,0 +1,126 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <ctype.h>\n+#include <fcntl.h>\n+#include <stdbool.h>\n+#include <stddef.h>\n+#include <stdio.h>\n+#include <string.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#define CMDLINE_BUFFER_SIZE 4096\n+\n+static const char *CMDLINE_PATH = \"/proc/cmdline\";\n+static const char *CAP_LAST_CAP_PATH = \"/proc/sys/kernel/cap_last_cap\";\n+static const char *YAMA_DIR_PATH = \"/proc/sys/kernel/yama\";\n+static const char *YAMA_PTRACE_SCOPE_PATH =\n+\t\"/proc/sys/kernel/yama/ptrace_scope\";\n+\n+static void read_cmdline(char cmdline[CMDLINE_BUFFER_SIZE])\n+{\n+\tint fd = CHECK(open(CMDLINE_PATH, O_RDONLY));\n+\tssize_t len = CHECK(read(fd, cmdline, CMDLINE_BUFFER_SIZE - 1));\n+\n+\tcmdline[len] = '\\0';\n+\tCHECK(close(fd));\n+}\n+\n+static char *trim(char *string)\n+{\n+\tchar *end;\n+\n+\twhile (isspace((unsigned char)*string)) {\n+\t\tstring++;\n+\t}\n+\n+\tend = string + strlen(string);\n+\twhile (end > string && isspace((unsigned char)*(end - 1))) {\n+\t\tend--;\n+\t}\n+\t*end = '\\0';\n+\n+\treturn string;\n+}\n+\n+static bool find_last_lsm_param(char value[CMDLINE_BUFFER_SIZE])\n+{\n+\tchar cmdline[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\tbool found = false;\n+\n+\tread_cmdline(cmdline);\n+\tfor (char *token = strtok_r(cmdline, \" \\n\", &saveptr); token;\n+\t     token = strtok_r(NULL, \" \\n\", &saveptr)) {\n+\t\tif (strncmp(token, \"lsm=\", strlen(\"lsm=\")) != 0) {\n+\t\t\tcontinue;\n+\t\t}\n+\n+\t\tCHECK_WITH(snprintf(value, CMDLINE_BUFFER_SIZE, \"%s\",\n+\t\t\t\t    token + strlen(\"lsm=\")),\n+\t\t\t   _ret >= 0 && _ret < CMDLINE_BUFFER_SIZE);\n+\t\tfound = true;\n+\t}\n+\n+\treturn found;\n+}\n+\n+static bool module_list_contains(const char *list, const char *module_name)\n+{\n+\tchar list_copy[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\n+\tCHECK_WITH(snprintf(list_copy, sizeof(list_copy), \"%s\", list),\n+\t\t   _ret >= 0 && _ret < (int)sizeof(list_copy));\n+\tfor (char *module = strtok_r(list_copy, \",\", &saveptr); module;\n+\t     module = strtok_r(NULL, \",\", &saveptr)) {\n+\t\tif (strcmp(trim(module), module_name) == 0) {\n+\t\t\treturn true;\n+\t\t}\n+\t}\n+\n+\treturn false;\n+}\n+\n+static bool expect_yama_enabled(void)\n+{\n+\tchar lsm_param[CMDLINE_BUFFER_SIZE] = \"\";\n+\n+\tif (!find_last_lsm_param(lsm_param)) {\n+\t\treturn true;\n+\t}\n+\n+\treturn module_list_contains(lsm_param, \"yama\");\n+}\n+\n+FN_TEST(capability_static_procfs_entry_is_visible)\n+{\n+\tint fd = TEST_SUCC(open(CAP_LAST_CAP_PATH, O_RDONLY));\n+\n+\tif (fd >= 0) {",
+          "body": "Done. I removed the redundant fd >= 0 check and reviewed the other affected test code for similar cases."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:05:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "Makefile",
+          "line": 133,
+          "diff_hunk": "@@ -123,6 +128,9 @@ CARGO_OSDK_BUILD_ARGS += --kcmd-args=\"INTEL_TDX=$(INTEL_TDX)\"\n CARGO_OSDK_BUILD_ARGS += --init-args=\"/test/run_regression_test.sh\"\n else ifeq ($(AUTO_TEST), boot)\n CARGO_OSDK_BUILD_ARGS += --init-args=\"/test/boot_hello.sh\"\n+else ifeq ($(AUTO_TEST), lsm-module-selection)\n+ENABLE_REGRESSION_TEST := true\n+CARGO_OSDK_BUILD_ARGS += --init-args=\"/test/run_lsm_module_selection_test.sh\"",
+          "body": "Done. I removed the dedicated lsm-module-selection AUTO_TEST target and its Makefile boot-argument handling."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-08T14:05:57Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/scripts/run_lsm_module_selection_test.sh",
+          "line": 7,
+          "diff_hunk": "@@ -0,0 +1,9 @@\n+#!/bin/sh\n+\n+# SPDX-License-Identifier: MPL-2.0\n+\n+set -e\n+\n+/test/security/lsm/module_selection",
+          "body": "Done. I removed the dedicated script and included the module-selection test in security/run_test.sh."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-09T09:13:01Z",
+      "body": "LGTM! Thanks for your contribution! Just a few minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/mod.rs",
+          "line": 7,
+          "diff_hunk": "@@ -2,28 +2,31 @@\n \n //! Built-in LSM module registration and boot-time selection.\n //!\n-//! Linux provides two kernel command-line parameters for choosing enabled LSM\n-//! modules: `lsm=` is the modern ordered module list, while `security=` is the\n-//! legacy selector for one major LSM.\n+//! The kernel always enables mandatory LSMs first. The capability module is\n+//! mandatory because ordinary capability enforcement must not depend on boot\n+//! parameters.",
+          "body": "Are all modules other than the `capability` module optional? Please add a comment here to make that explicit."
+        },
+        {
+          "path": "kernel/src/security/lsm/modules/mod.rs",
+          "line": 50,
+          "diff_hunk": "@@ -37,10 +40,13 @@ static LEGACY_SECURITY_PARAM: Once<String> = Once::new();\n aster_cmdline::define_kv_param!(\"lsm\", LSM_PARAM);\n aster_cmdline::define_kv_param!(\"security\", LEGACY_SECURITY_PARAM);\n \n+/// LSM modules that are always enabled before boot-selected modules.\n+static MANDATORY_MODULES: [&'static dyn LsmModule; 1] = [&capability::CAPABILITY_LSM];\n+\n /// All LSM modules compiled into the kernel.\n-static ALL_MODULES: [&'static dyn LsmModule; 1] = [&yama::YAMA_LSM];\n+static ALL_MODULES: [&'static dyn LsmModule; 2] = [&capability::CAPABILITY_LSM, &yama::YAMA_LSM];\n \n-/// The fallback LSM stack used when no boot-time selector is specified.\n+/// The fallback optional LSM stack used when no boot-time selector is specified.\n pub(super) static DEFAULT_MODULES: [&'static dyn LsmModule; 1] = [&yama::YAMA_LSM];",
+          "body": "Rename the variable to `DEFAULT_OPTIOANAL_MODULES` to emphasize it does not include mandatory modules."
+        },
+        {
+          "path": "kernel/src/syscall/capset.rs",
+          "line": 72,
+          "diff_hunk": "@@ -61,10 +63,17 @@ pub fn sys_capset(\n     }\n     if !(credentials.inheritable_capset() | credentials.permitted_capset())\n         .contains(inheritable_capset)\n-        && !credentials.effective_capset().contains(CapSet::SETPCAP)\n+        && lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+            current_user_ns.as_ref(),\n+            ctx.posix_thread,\n+            CapSet::SETPCAP,\n+        ))\n+        .is_err()\n     {\n         return_errno_with_message!(Errno::EPERM, \"inheritable capabilities are not permitted\");\n     }",
+          "body": "Why not use the following form? It's more natural.\n\n```rust\nf !(credentials.inheritable_capset() | credentials.permitted_capset())\n        .contains(inheritable_capset)\n        && !credentials.effective_capset().contains(CapSet::SETPCAP) {\n    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n            current_user_ns.as_ref(),\n            ctx.posix_thread,\n            CapSet::SETPCAP,\n        ))?;\n} \n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/security/lsm/module_selection.c",
+          "line": 91,
+          "diff_hunk": "@@ -0,0 +1,113 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <ctype.h>\n+#include <fcntl.h>\n+#include <stdbool.h>\n+#include <stddef.h>\n+#include <stdio.h>\n+#include <string.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#define CMDLINE_BUFFER_SIZE 4096\n+\n+static const char *CMDLINE_PATH = \"/proc/cmdline\";\n+static const char *YAMA_DIR_PATH = \"/proc/sys/kernel/yama\";\n+static const char *YAMA_PTRACE_SCOPE_PATH =\n+\t\"/proc/sys/kernel/yama/ptrace_scope\";\n+\n+static void read_cmdline(char cmdline[CMDLINE_BUFFER_SIZE])\n+{\n+\tint fd = CHECK(open(CMDLINE_PATH, O_RDONLY));\n+\tssize_t len = CHECK(read(fd, cmdline, CMDLINE_BUFFER_SIZE - 1));\n+\n+\tcmdline[len] = '\\0';\n+\tCHECK(close(fd));\n+}\n+\n+static char *trim(char *string)\n+{\n+\tchar *end;\n+\n+\twhile (isspace((unsigned char)*string)) {\n+\t\tstring++;\n+\t}\n+\n+\tend = string + strlen(string);\n+\twhile (end > string && isspace((unsigned char)*(end - 1))) {\n+\t\tend--;\n+\t}\n+\t*end = '\\0';\n+\n+\treturn string;\n+}\n+\n+static bool find_last_lsm_param(char value[CMDLINE_BUFFER_SIZE])\n+{\n+\tchar cmdline[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\tbool found = false;\n+\n+\tread_cmdline(cmdline);\n+\tfor (char *token = strtok_r(cmdline, \" \\n\", &saveptr); token;\n+\t     token = strtok_r(NULL, \" \\n\", &saveptr)) {\n+\t\tif (strncmp(token, \"lsm=\", strlen(\"lsm=\")) != 0) {\n+\t\t\tcontinue;\n+\t\t}\n+\n+\t\tCHECK_WITH(snprintf(value, CMDLINE_BUFFER_SIZE, \"%s\",\n+\t\t\t\t    token + strlen(\"lsm=\")),\n+\t\t\t   _ret >= 0 && _ret < CMDLINE_BUFFER_SIZE);\n+\t\tfound = true;\n+\t}\n+\n+\treturn found;\n+}\n+\n+static bool module_list_contains(const char *list, const char *module_name)\n+{\n+\tchar list_copy[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\n+\tCHECK_WITH(snprintf(list_copy, sizeof(list_copy), \"%s\", list),\n+\t\t   _ret >= 0 && _ret < (int)sizeof(list_copy));\n+\tfor (char *module = strtok_r(list_copy, \",\", &saveptr); module;\n+\t     module = strtok_r(NULL, \",\", &saveptr)) {\n+\t\tif (strcmp(trim(module), module_name) == 0) {\n+\t\t\treturn true;\n+\t\t}\n+\t}\n+\n+\treturn false;\n+}\n+\n+static bool expect_yama_enabled(void)\n+{\n+\tchar lsm_param[CMDLINE_BUFFER_SIZE] = \"\";\n+\n+\tif (!find_last_lsm_param(lsm_param)) {",
+          "body": "Why is `lsm=yama` always the last module? Given that `find_last_lsm_param` only retrieves the value of the last `lsm=` parameter, would this assumption still hold if more modules are added in the future?"
+        },
+        {
+          "path": "test/initramfs/src/regression/security/run_test.sh",
+          "line": 11,
+          "diff_hunk": "@@ -4,10 +4,17 @@\n \n set -e\n \n+cd \"$(dirname \"$0\")\"\n+\n ./capability/capabilities\n ./capability/capset\n+./capability/setgroups\n+./capability/trusted_xattr\n+./capability/kill\n+./capability/reboot",
+          "body": "Keep the list ordered."
+        },
+        {
+          "path": "kernel/src/process/posix_thread/alien_access.rs",
+          "line": 25,
+          "diff_hunk": "@@ -25,42 +21,14 @@ impl PosixThread {\n             return Ok(());\n         }\n \n-        let cred = accessor.credentials();\n-        let (caller_uid, caller_gid) = if mode.creds() == CredsSource::FsCreds {\n-            (cred.fsuid(), cred.fsgid())\n-        } else {\n-            (cred.ruid(), cred.rgid())\n-        };\n-\n-        let self_cred = self.credentials();\n-        let caller_is_same = caller_uid == self_cred.euid()\n-            && caller_uid == self_cred.suid()\n-            && caller_uid == self_cred.ruid()\n-            && caller_gid == self_cred.egid()\n-            && caller_gid == self_cred.sgid()\n-            && caller_gid == self_cred.rgid();\n-        let caller_has_cap = self\n-            .process()\n-            .user_ns()\n-            .lock()\n-            .check_cap(CapSet::SYS_PTRACE, accessor)\n-            .is_ok();\n-\n-        if !caller_is_same && !caller_has_cap {\n-            return_errno_with_message!(\n-                Errno::EPERM,\n-                \"the calling process does not have the required permissions\"\n-            );\n-        }\n-\n-        lsm_hooks::on_alien_access(&lsm_hooks::AlienAccessContext::new(\n+        let target_process = self.process();\n+        let target_user_ns = target_process.user_ns().lock();",
+          "body": "It looks like you don't need to retrieve `target_user_ns` here. Since `AlienAccessContext` already contains `self`, the user namespace can be obtained from `self` at the point where it is actually needed. There is no need to store `target_user_ns` as a field in `AlienAccessContext`."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T12:42:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/mod.rs",
+          "line": 7,
+          "diff_hunk": "@@ -2,28 +2,31 @@\n \n //! Built-in LSM module registration and boot-time selection.\n //!\n-//! Linux provides two kernel command-line parameters for choosing enabled LSM\n-//! modules: `lsm=` is the modern ordered module list, while `security=` is the\n-//! legacy selector for one major LSM.\n+//! The kernel always enables mandatory LSMs first. The capability module is\n+//! mandatory because ordinary capability enforcement must not depend on boot\n+//! parameters.",
+          "body": "Done. I clarified that capability is the only mandatory built-in LSM and that all other built-in LSM modules are optional and selected according to boot parameters."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T12:42:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/security/lsm/modules/mod.rs",
+          "line": 50,
+          "diff_hunk": "@@ -37,10 +40,13 @@ static LEGACY_SECURITY_PARAM: Once<String> = Once::new();\n aster_cmdline::define_kv_param!(\"lsm\", LSM_PARAM);\n aster_cmdline::define_kv_param!(\"security\", LEGACY_SECURITY_PARAM);\n \n+/// LSM modules that are always enabled before boot-selected modules.\n+static MANDATORY_MODULES: [&'static dyn LsmModule; 1] = [&capability::CAPABILITY_LSM];\n+\n /// All LSM modules compiled into the kernel.\n-static ALL_MODULES: [&'static dyn LsmModule; 1] = [&yama::YAMA_LSM];\n+static ALL_MODULES: [&'static dyn LsmModule; 2] = [&capability::CAPABILITY_LSM, &yama::YAMA_LSM];\n \n-/// The fallback LSM stack used when no boot-time selector is specified.\n+/// The fallback optional LSM stack used when no boot-time selector is specified.\n pub(super) static DEFAULT_MODULES: [&'static dyn LsmModule; 1] = [&yama::YAMA_LSM];",
+          "body": "Done. I renamed it to DEFAULT_OPTIONAL_MODULES to make it explicit that mandatory modules are not included."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T12:43:22Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/capset.rs",
+          "line": 72,
+          "diff_hunk": "@@ -61,10 +63,17 @@ pub fn sys_capset(\n     }\n     if !(credentials.inheritable_capset() | credentials.permitted_capset())\n         .contains(inheritable_capset)\n-        && !credentials.effective_capset().contains(CapSet::SETPCAP)\n+        && lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+            current_user_ns.as_ref(),\n+            ctx.posix_thread,\n+            CapSet::SETPCAP,\n+        ))\n+        .is_err()\n     {\n         return_errno_with_message!(Errno::EPERM, \"inheritable capabilities are not permitted\");\n     }",
+          "body": "Done. I simplified the control flow and now propagate the on_capable result directly with `?`.\r\n\r\nI did not keep a separate effective-capset fast path because the mandatory capability LSM performs that check, while routing the request through the hook allows every active LSM to participate."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T12:43:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/lsm/module_selection.c",
+          "line": 91,
+          "diff_hunk": "@@ -0,0 +1,113 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <ctype.h>\n+#include <fcntl.h>\n+#include <stdbool.h>\n+#include <stddef.h>\n+#include <stdio.h>\n+#include <string.h>\n+#include <sys/stat.h>\n+#include <unistd.h>\n+\n+#define CMDLINE_BUFFER_SIZE 4096\n+\n+static const char *CMDLINE_PATH = \"/proc/cmdline\";\n+static const char *YAMA_DIR_PATH = \"/proc/sys/kernel/yama\";\n+static const char *YAMA_PTRACE_SCOPE_PATH =\n+\t\"/proc/sys/kernel/yama/ptrace_scope\";\n+\n+static void read_cmdline(char cmdline[CMDLINE_BUFFER_SIZE])\n+{\n+\tint fd = CHECK(open(CMDLINE_PATH, O_RDONLY));\n+\tssize_t len = CHECK(read(fd, cmdline, CMDLINE_BUFFER_SIZE - 1));\n+\n+\tcmdline[len] = '\\0';\n+\tCHECK(close(fd));\n+}\n+\n+static char *trim(char *string)\n+{\n+\tchar *end;\n+\n+\twhile (isspace((unsigned char)*string)) {\n+\t\tstring++;\n+\t}\n+\n+\tend = string + strlen(string);\n+\twhile (end > string && isspace((unsigned char)*(end - 1))) {\n+\t\tend--;\n+\t}\n+\t*end = '\\0';\n+\n+\treturn string;\n+}\n+\n+static bool find_last_lsm_param(char value[CMDLINE_BUFFER_SIZE])\n+{\n+\tchar cmdline[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\tbool found = false;\n+\n+\tread_cmdline(cmdline);\n+\tfor (char *token = strtok_r(cmdline, \" \\n\", &saveptr); token;\n+\t     token = strtok_r(NULL, \" \\n\", &saveptr)) {\n+\t\tif (strncmp(token, \"lsm=\", strlen(\"lsm=\")) != 0) {\n+\t\t\tcontinue;\n+\t\t}\n+\n+\t\tCHECK_WITH(snprintf(value, CMDLINE_BUFFER_SIZE, \"%s\",\n+\t\t\t\t    token + strlen(\"lsm=\")),\n+\t\t\t   _ret >= 0 && _ret < CMDLINE_BUFFER_SIZE);\n+\t\tfound = true;\n+\t}\n+\n+\treturn found;\n+}\n+\n+static bool module_list_contains(const char *list, const char *module_name)\n+{\n+\tchar list_copy[CMDLINE_BUFFER_SIZE];\n+\tchar *saveptr = NULL;\n+\n+\tCHECK_WITH(snprintf(list_copy, sizeof(list_copy), \"%s\", list),\n+\t\t   _ret >= 0 && _ret < (int)sizeof(list_copy));\n+\tfor (char *module = strtok_r(list_copy, \",\", &saveptr); module;\n+\t     module = strtok_r(NULL, \",\", &saveptr)) {\n+\t\tif (strcmp(trim(module), module_name) == 0) {\n+\t\t\treturn true;\n+\t\t}\n+\t}\n+\n+\treturn false;\n+}\n+\n+static bool expect_yama_enabled(void)\n+{\n+\tchar lsm_param[CMDLINE_BUFFER_SIZE] = \"\";\n+\n+\tif (!find_last_lsm_param(lsm_param)) {",
+          "body": "There is no assumption that yama is the last module in the comma-separated module list. The helper retrieves the complete value of the effective `lsm=` parameter and then searches that list for yama.\r\n\r\nI renamed it to `find_effective_lsm_param` and added a comment explaining the last-wins semantics of non-repeatable kernel parameters."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T12:43:58Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/run_test.sh",
+          "line": 11,
+          "diff_hunk": "@@ -4,10 +4,17 @@\n \n set -e\n \n+cd \"$(dirname \"$0\")\"\n+\n ./capability/capabilities\n ./capability/capset\n+./capability/setgroups\n+./capability/trusted_xattr\n+./capability/kill\n+./capability/reboot",
+          "body": "Done. I reordered the capability regression test list alphabetically."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-09T12:44:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/alien_access.rs",
+          "line": 25,
+          "diff_hunk": "@@ -25,42 +21,14 @@ impl PosixThread {\n             return Ok(());\n         }\n \n-        let cred = accessor.credentials();\n-        let (caller_uid, caller_gid) = if mode.creds() == CredsSource::FsCreds {\n-            (cred.fsuid(), cred.fsgid())\n-        } else {\n-            (cred.ruid(), cred.rgid())\n-        };\n-\n-        let self_cred = self.credentials();\n-        let caller_is_same = caller_uid == self_cred.euid()\n-            && caller_uid == self_cred.suid()\n-            && caller_uid == self_cred.ruid()\n-            && caller_gid == self_cred.egid()\n-            && caller_gid == self_cred.sgid()\n-            && caller_gid == self_cred.rgid();\n-        let caller_has_cap = self\n-            .process()\n-            .user_ns()\n-            .lock()\n-            .check_cap(CapSet::SYS_PTRACE, accessor)\n-            .is_ok();\n-\n-        if !caller_is_same && !caller_has_cap {\n-            return_errno_with_message!(\n-                Errno::EPERM,\n-                \"the calling process does not have the required permissions\"\n-            );\n-        }\n-\n-        lsm_hooks::on_alien_access(&lsm_hooks::AlienAccessContext::new(\n+        let target_process = self.process();\n+        let target_user_ns = target_process.user_ns().lock();",
+          "body": "Done. I removed `target_user_ns` from `AlienAccessContext`. The capability and Yama modules now retrieve the target user namespace from `context.target()` at the point where it is needed."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T03:57:15Z",
+      "body": "Thanks for the work!\n\nThere are several changes that will prolong the existing `user_ns().lock()` guard lifetime. Is this intentional? If not, please try to revert them (see the suggestions below).\n\nIn addition, when accessing the current thread's user namespace, please use `thread_local.borrow_user_ns()` instead `process.user_ns.lock()`. They're equivalent, but the latter is faster since it does not need to take a lock. See the suggestions below.\n\nThere are also some suggestions about the regression tests. See below.\n\nCould you please also tidy up the commit history? We prefer atomic commits, so the commit addressing previous reviewer comments can be squashed back to the commit for the original functionality.",
+      "comments": [
+        {
+          "path": "kernel/src/process/kill.rs",
+          "line": 180,
+          "diff_hunk": "@@ -174,11 +175,13 @@ fn check_signal_perm(target: &PosixThread, ctx: &Context, signum: Option<SigNum>\n         return Ok(());\n     }\n \n-    if target_process\n-        .user_ns()\n-        .lock()\n-        .check_cap(CapSet::KILL, ctx.posix_thread)\n-        .is_ok()\n+    let target_user_ns = target_process.user_ns().lock();\n+    if lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        target_user_ns.as_ref(),",
+          "body": "```suggestion\n    if lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n        target_process.user_ns().lock().as_ref(),\n```"
+        },
+        {
+          "path": "kernel/src/syscall/prlimit64.rs",
+          "line": 100,
+          "diff_hunk": "@@ -94,11 +95,13 @@ fn do_prlimit64(\n /// the resource limits of the target process.\n // Reference: <https://man7.org/linux/man-pages/man2/prlimit.2.html>\n fn check_rlimit_perm(target_process: &Process, ctx: &Context) -> Result<()> {\n-    if target_process\n-        .user_ns()\n-        .lock()\n-        .check_cap(CapSet::SYS_RESOURCE, ctx.posix_thread)\n-        .is_ok()\n+    let target_user_ns = target_process.user_ns().lock();\n+    if lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        target_user_ns.as_ref(),",
+          "body": "```suggestion\n    if lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n        target_process.user_ns().lock().as_ref(),\n```"
+        },
+        {
+          "path": "kernel/src/syscall/setns.rs",
+          "line": 243,
+          "diff_hunk": "@@ -232,13 +233,17 @@ fn set_uts_ns(\n fn check_set_ns_perms<T: NsCommonOps>(target_ns: &Arc<T>, ctx: &Context) -> Result<()> {\n     // Verify the thread has SYS_ADMIN capability in the target namespace's owner\n     // and the current user namespace.\n-    target_ns\n-        .owner_user_ns()\n-        .unwrap()\n-        .check_cap(CapSet::SYS_ADMIN, ctx.posix_thread)?;\n-    ctx.thread_local\n-        .borrow_user_ns()\n-        .check_cap(CapSet::SYS_ADMIN, ctx.posix_thread)?;\n+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        target_ns.owner_user_ns().unwrap().as_ref(),\n+        ctx.posix_thread,\n+        CapSet::SYS_ADMIN,\n+    ))?;\n+    let current_user_ns = ctx.thread_local.borrow_user_ns();\n+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        current_user_ns.as_ref(),",
+          "body": "```suggestion\n    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n        ctx.thread_local.borrow_user_ns().as_ref(),\n```"
+        },
+        {
+          "path": "kernel/src/syscall/setgroups.rs",
+          "line": 17,
+          "diff_hunk": "@@ -5,13 +5,20 @@ use ostd::mm::VmIo;\n use super::SyscallReturn;\n use crate::{\n     prelude::*,\n-    process::{Gid, posix_thread::ContextPthreadAdminApi},\n+    process::{Gid, credentials::capabilities::CapSet, posix_thread::ContextPthreadAdminApi},\n+    security::lsm::hooks as lsm_hooks,\n };\n \n pub fn sys_setgroups(size: usize, group_list_addr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {\n     debug!(\"size = {}, group_list_addr = 0x{:x}\", size, group_list_addr);\n \n-    // TODO: check perm: the calling process should have the CAP_SETGID capability\n+    let current_user_ns = ctx.process.user_ns().lock();\n+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        current_user_ns.as_ref(),",
+          "body": "```suggestion\n    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n        ctx.thread_local.borrow_user_ns().as_ref(),\n```\n\nNote `ctx.process` -> `ctx.thread_local`. It is faster."
+        },
+        {
+          "path": "kernel/src/syscall/capset.rs",
+          "line": 68,
+          "diff_hunk": "@@ -61,10 +63,15 @@ pub fn sys_capset(\n     }\n     if !(credentials.inheritable_capset() | credentials.permitted_capset())\n         .contains(inheritable_capset)\n-        && !credentials.effective_capset().contains(CapSet::SETPCAP)\n     {\n-        return_errno_with_message!(Errno::EPERM, \"inheritable capabilities are not permitted\");\n+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+            current_user_ns.as_ref(),",
+          "body": "```suggestion\n        let current_user_ns = ctx.thread_local.borrow_user_ns();\n        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n            current_user_ns.as_ref(),\n```"
+        },
+        {
+          "path": "test/initramfs/src/regression/security/capability/kill.c",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,81 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <linux/capability.h>\n+#include <signal.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+static void read_cap_data(struct __user_cap_data_struct cap_data[2])\n+{\n+\tstruct __user_cap_header_struct cap_header = {\n+\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t.pid = 0,\n+\t};\n+\n+\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\n+}\n+\n+static void drop_cap_kill(void)\n+{\n+\tstruct __user_cap_data_struct cap_data[2] = {};\n+\n+\tread_cap_data(cap_data);\n+\tcap_data[0].effective &= ~(1U << CAP_KILL);\n+\tcap_data[0].permitted &= ~(1U << CAP_KILL);\n+\tcap_data[0].inheritable &= ~(1U << CAP_KILL);\n+\tCHECK(syscall(SYS_capset,\n+\t\t      &(struct __user_cap_header_struct){\n+\t\t\t      .version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t\t      .pid = 0,\n+\t\t      },\n+\t\t      cap_data));\n+}\n+\n+FN_TEST(kill_requires_cap_kill_for_other_uid)\n+{\n+\tint ready_pipe[2];\n+\tint release_pipe[2];\n+\tpid_t pid;\n+\tchar ready_byte;\n+\tint status;\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tTEST_SUCC(pipe(release_pipe));\n+\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tchar byte;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(close(release_pipe[1]));\n+\t\tTEST_SUCC(setresgid(1000, 1000, 1000));\n+\t\tTEST_SUCC(setresuid(1000, 1000, 1000));\n+\t\tTEST_SUCC(write(ready_pipe[1], \"r\", 1));\n+\t\tTEST_SUCC(close(ready_pipe[1]));\n+\t\tTEST_SUCC(read(release_pipe[0], &byte, sizeof(byte)));\n+\t\tTEST_SUCC(close(release_pipe[0]));",
+          "body": "In the child process, use `CHECK()`.\n\n`TEST_SUCC` has no effects in a child process."
+        },
+        {
+          "path": "test/initramfs/src/regression/security/capability/trusted_xattr.c",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,104 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <fcntl.h>\n+#include <linux/capability.h>\n+#include <stdint.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <string.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <sys/xattr.h>\n+#include <unistd.h>\n+\n+#define TRUSTED_XATTR_NAME \"trusted.capability_lsm_test\"\n+static void read_cap_data(struct __user_cap_data_struct cap_data[2])\n+{\n+\tstruct __user_cap_header_struct cap_header = {\n+\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t.pid = 0,\n+\t};\n+\n+\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\n+}\n+\n+static void drop_capability(int capability)\n+{\n+\tstruct __user_cap_data_struct cap_data[2] = {};\n+\tunsigned int cap_index = capability / 32;\n+\tuint32_t cap_mask = 1U << (capability % 32);\n+\n+\tread_cap_data(cap_data);\n+\tcap_data[cap_index].effective &= ~cap_mask;\n+\tcap_data[cap_index].permitted &= ~cap_mask;\n+\tcap_data[cap_index].inheritable &= ~cap_mask;\n+\tCHECK(syscall(SYS_capset,\n+\t\t      &(struct __user_cap_header_struct){\n+\t\t\t      .version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t\t      .pid = 0,\n+\t\t      },\n+\t\t      cap_data));\n+}",
+          "body": "There are too many repetitions of these code. Both in this PR and in existing code:\n```\n> grep -R \"CHECK.*SYS_cap\" test/initramfs\ntest/initramfs/src/regression/fs/procfs/pid_mem.c:\tCHECK(syscall(SYS_capget, &hdr, &capdat));\ntest/initramfs/src/regression/fs/procfs/pid_mem.c:\tCHECK(syscall(SYS_capset, &hdr, &capdat));\ntest/initramfs/src/regression/process/prctl/capbset.c:\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\ntest/initramfs/src/regression/security/lsm/yama.c:\tCHECK(syscall(SYS_capget, &hdr, &capdat));\ntest/initramfs/src/regression/security/lsm/yama.c:\tCHECK(syscall(SYS_capset, &hdr, &capdat));\n```\nAnd also:\n```\n> grep -R \"static.*[^a-z]cap_.*(.*)$\" test/**/*.c\ntest/initramfs/src/regression/fs/procfs/pid_mem.c:static void drop_cap_sys_ptrace(void)\ntest/initramfs/src/regression/process/prctl/capbset.c:static void read_cap_data(struct __user_cap_data_struct cap_data[2])\ntest/initramfs/src/regression/process/prctl/capbset.c:static int __write_cap_data(const struct __user_cap_data_struct cap_data[2])\ntest/initramfs/src/regression/process/prctl/capbset.c:static void write_cap_data(const struct __user_cap_data_struct cap_data[2])\ntest/initramfs/src/regression/security/lsm/yama.c:static void drop_cap_sys_ptrace(void)\n```\n\nCould you consider extract them to a common place, e.g., `test/initramfs/src/regression/common/capability.h`, so we don't need to repeat?\n\ne.g.,\n```c\n// See below for a reference implementation.\nstatic int __read_cap_data(struct __user_cap_data_struct cap_data[2]);\nstatic void read_cap_data(struct __user_cap_data_struct cap_data[2]);\n\nstatic int __write_cap_data(const struct __user_cap_data_struct cap_data[2])\n{\n\tstruct __user_cap_header_struct cap_header = {\n\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n\t\t.pid = 0,\n\t};\n\n\treturn syscall(SYS_capset, &cap_header, cap_data);\n}\n\nstatic void write_cap_data(const struct __user_cap_data_struct cap_data[2])\n{\n\tCHECK(__write_cap_data(cap_data));\n}\n\nstatic void drop_capability(int capability)\n{\n\t// Implement this via read_cap_data and write_cap_data\n}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T05:25:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/kill.rs",
+          "line": 180,
+          "diff_hunk": "@@ -174,11 +175,13 @@ fn check_signal_perm(target: &PosixThread, ctx: &Context, signum: Option<SigNum>\n         return Ok(());\n     }\n \n-    if target_process\n-        .user_ns()\n-        .lock()\n-        .check_cap(CapSet::KILL, ctx.posix_thread)\n-        .is_ok()\n+    let target_user_ns = target_process.user_ns().lock();\n+    if lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        target_user_ns.as_ref(),",
+          "body": "Done. I inlined the target user namespace guard into the capability-hook call so it is dropped immediately after the check."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T05:25:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/prlimit64.rs",
+          "line": 100,
+          "diff_hunk": "@@ -94,11 +95,13 @@ fn do_prlimit64(\n /// the resource limits of the target process.\n // Reference: <https://man7.org/linux/man-pages/man2/prlimit.2.html>\n fn check_rlimit_perm(target_process: &Process, ctx: &Context) -> Result<()> {\n-    if target_process\n-        .user_ns()\n-        .lock()\n-        .check_cap(CapSet::SYS_RESOURCE, ctx.posix_thread)\n-        .is_ok()\n+    let target_user_ns = target_process.user_ns().lock();\n+    if lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        target_user_ns.as_ref(),",
+          "body": "Done. I inlined the target user namespace guard into the capability-hook call so it is dropped immediately after the check."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T05:26:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/setns.rs",
+          "line": 243,
+          "diff_hunk": "@@ -232,13 +233,17 @@ fn set_uts_ns(\n fn check_set_ns_perms<T: NsCommonOps>(target_ns: &Arc<T>, ctx: &Context) -> Result<()> {\n     // Verify the thread has SYS_ADMIN capability in the target namespace's owner\n     // and the current user namespace.\n-    target_ns\n-        .owner_user_ns()\n-        .unwrap()\n-        .check_cap(CapSet::SYS_ADMIN, ctx.posix_thread)?;\n-    ctx.thread_local\n-        .borrow_user_ns()\n-        .check_cap(CapSet::SYS_ADMIN, ctx.posix_thread)?;\n+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        target_ns.owner_user_ns().unwrap().as_ref(),\n+        ctx.posix_thread,\n+        CapSet::SYS_ADMIN,\n+    ))?;\n+    let current_user_ns = ctx.thread_local.borrow_user_ns();\n+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        current_user_ns.as_ref(),",
+          "body": "Done. The current user namespace is now borrowed directly from ctx.thread_local for the capability check."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T05:26:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/setgroups.rs",
+          "line": 17,
+          "diff_hunk": "@@ -5,13 +5,20 @@ use ostd::mm::VmIo;\n use super::SyscallReturn;\n use crate::{\n     prelude::*,\n-    process::{Gid, posix_thread::ContextPthreadAdminApi},\n+    process::{Gid, credentials::capabilities::CapSet, posix_thread::ContextPthreadAdminApi},\n+    security::lsm::hooks as lsm_hooks,\n };\n \n pub fn sys_setgroups(size: usize, group_list_addr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {\n     debug!(\"size = {}, group_list_addr = 0x{:x}\", size, group_list_addr);\n \n-    // TODO: check perm: the calling process should have the CAP_SETGID capability\n+    let current_user_ns = ctx.process.user_ns().lock();\n+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+        current_user_ns.as_ref(),",
+          "body": "Done. I switched the current user namespace lookup from ctx.process.user_ns().lock() to ctx.thread_local.borrow_user_ns()."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T05:26:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/capset.rs",
+          "line": 68,
+          "diff_hunk": "@@ -61,10 +63,15 @@ pub fn sys_capset(\n     }\n     if !(credentials.inheritable_capset() | credentials.permitted_capset())\n         .contains(inheritable_capset)\n-        && !credentials.effective_capset().contains(CapSet::SETPCAP)\n     {\n-        return_errno_with_message!(Errno::EPERM, \"inheritable capabilities are not permitted\");\n+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+            current_user_ns.as_ref(),",
+          "body": "Done. capset now borrows the current user namespace from ctx.thread_local only in the branch that requires the SETPCAP check."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T05:26:50Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/capability/kill.c",
+          "line": 60,
+          "diff_hunk": "@@ -0,0 +1,81 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <linux/capability.h>\n+#include <signal.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <unistd.h>\n+\n+static void read_cap_data(struct __user_cap_data_struct cap_data[2])\n+{\n+\tstruct __user_cap_header_struct cap_header = {\n+\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t.pid = 0,\n+\t};\n+\n+\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\n+}\n+\n+static void drop_cap_kill(void)\n+{\n+\tstruct __user_cap_data_struct cap_data[2] = {};\n+\n+\tread_cap_data(cap_data);\n+\tcap_data[0].effective &= ~(1U << CAP_KILL);\n+\tcap_data[0].permitted &= ~(1U << CAP_KILL);\n+\tcap_data[0].inheritable &= ~(1U << CAP_KILL);\n+\tCHECK(syscall(SYS_capset,\n+\t\t      &(struct __user_cap_header_struct){\n+\t\t\t      .version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t\t      .pid = 0,\n+\t\t      },\n+\t\t      cap_data));\n+}\n+\n+FN_TEST(kill_requires_cap_kill_for_other_uid)\n+{\n+\tint ready_pipe[2];\n+\tint release_pipe[2];\n+\tpid_t pid;\n+\tchar ready_byte;\n+\tint status;\n+\n+\tTEST_SUCC(pipe(ready_pipe));\n+\tTEST_SUCC(pipe(release_pipe));\n+\n+\tpid = TEST_SUCC(fork());\n+\tif (pid == 0) {\n+\t\tchar byte;\n+\n+\t\tTEST_SUCC(close(ready_pipe[0]));\n+\t\tTEST_SUCC(close(release_pipe[1]));\n+\t\tTEST_SUCC(setresgid(1000, 1000, 1000));\n+\t\tTEST_SUCC(setresuid(1000, 1000, 1000));\n+\t\tTEST_SUCC(write(ready_pipe[1], \"r\", 1));\n+\t\tTEST_SUCC(close(ready_pipe[1]));\n+\t\tTEST_SUCC(read(release_pipe[0], &byte, sizeof(byte)));\n+\t\tTEST_SUCC(close(release_pipe[0]));",
+          "body": "Done. I replaced TEST_SUCC with CHECK in the child process because child-side test accounting is not reported to the parent."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T05:27:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/capability/trusted_xattr.c",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,104 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include \"../../common/test.h\"\n+#include <fcntl.h>\n+#include <linux/capability.h>\n+#include <stdint.h>\n+#include <stdio.h>\n+#include <stdlib.h>\n+#include <string.h>\n+#include <sys/syscall.h>\n+#include <sys/wait.h>\n+#include <sys/xattr.h>\n+#include <unistd.h>\n+\n+#define TRUSTED_XATTR_NAME \"trusted.capability_lsm_test\"\n+static void read_cap_data(struct __user_cap_data_struct cap_data[2])\n+{\n+\tstruct __user_cap_header_struct cap_header = {\n+\t\t.version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t.pid = 0,\n+\t};\n+\n+\tCHECK(syscall(SYS_capget, &cap_header, cap_data));\n+}\n+\n+static void drop_capability(int capability)\n+{\n+\tstruct __user_cap_data_struct cap_data[2] = {};\n+\tunsigned int cap_index = capability / 32;\n+\tuint32_t cap_mask = 1U << (capability % 32);\n+\n+\tread_cap_data(cap_data);\n+\tcap_data[cap_index].effective &= ~cap_mask;\n+\tcap_data[cap_index].permitted &= ~cap_mask;\n+\tcap_data[cap_index].inheritable &= ~cap_mask;\n+\tCHECK(syscall(SYS_capset,\n+\t\t      &(struct __user_cap_header_struct){\n+\t\t\t      .version = _LINUX_CAPABILITY_VERSION_3,\n+\t\t\t      .pid = 0,\n+\t\t      },\n+\t\t      cap_data));\n+}",
+          "body": "Done. I added common/capability.h with shared capget, capset, and drop_capability helpers.\r\n\r\nI migrated the repeated helpers in the new capability tests and the existing pid_mem, capbset, and Yama tests. Tests that directly validate capget/capset behavior continue to invoke those syscalls explicitly."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T11:53:03Z",
+      "body": "Thanks for the revision. I only notice three minor problems. Otherwise look good!",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/run_test.sh",
+          "line": 8,
+          "diff_hunk": "@@ -4,10 +4,17 @@\n \n set -e\n \n+cd \"$(dirname \"$0\")\"\n+",
+          "body": "I think adding this is helpful, but if you want to add this, please add it to all other `run_test.sh` files for consistency purposes.\n\n(Of course, you can also just remove this from this PR...)"
+        },
+        {
+          "path": "kernel/src/syscall/capset.rs",
+          "line": 73,
+          "diff_hunk": "@@ -61,10 +62,15 @@ pub fn sys_capset(\n     }\n     if !(credentials.inheritable_capset() | credentials.permitted_capset())\n         .contains(inheritable_capset)\n-        && !credentials.effective_capset().contains(CapSet::SETPCAP)\n     {\n-        return_errno_with_message!(Errno::EPERM, \"inheritable capabilities are not permitted\");\n+        let current_user_ns = ctx.thread_local.borrow_user_ns();\n+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+            current_user_ns.as_ref(),\n+            ctx.posix_thread,\n+            CapSet::SETPCAP,\n+        ))?;\n     }\n+",
+          "body": "Is this blank line added intentionally? If not, please remove it."
+        },
+        {
+          "path": "kernel/src/net/socket/util/options.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "This is not updated:\nhttps://github.com/asterinas/asterinas/blob/d01367944019248aaf958cd9155f4fe152e603c8/kernel/src/net/socket/util/port_privilege.rs#L18-L31\n\nShould we also update this?\nhttps://github.com/asterinas/asterinas/blob/d01367944019248aaf958cd9155f4fe152e603c8/kernel/src/fs/fs_impls/ext2/fs.rs#L564-L574"
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T13:01:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/run_test.sh",
+          "line": 8,
+          "diff_hunk": "@@ -4,10 +4,17 @@\n \n set -e\n \n+cd \"$(dirname \"$0\")\"\n+",
+          "body": "Removed the unnecessary blank line."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T13:01:21Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/capset.rs",
+          "line": 73,
+          "diff_hunk": "@@ -61,10 +62,15 @@ pub fn sys_capset(\n     }\n     if !(credentials.inheritable_capset() | credentials.permitted_capset())\n         .contains(inheritable_capset)\n-        && !credentials.effective_capset().contains(CapSet::SETPCAP)\n     {\n-        return_errno_with_message!(Errno::EPERM, \"inheritable capabilities are not permitted\");\n+        let current_user_ns = ctx.thread_local.borrow_user_ns();\n+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(\n+            current_user_ns.as_ref(),\n+            ctx.posix_thread,\n+            CapSet::SETPCAP,\n+        ))?;\n     }\n+",
+          "body": "Removed the unnecessary blank line."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T13:01:42Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/net/socket/util/options.rs",
+          "line": 1,
+          "diff_hunk": "",
+          "body": "Yes. I updated both remaining external capability checks to go through\r\n`lsm_hooks::on_capable`: `CAP_NET_BIND_SERVICE` for privileged-port binding\r\nand `CAP_SYS_RESOURCE` for ext2 reserved-block allocation.\r\n\r\nThe privileged-port path still preserves the existing `EACCES` behavior on\r\ndenial. I also checked that no external direct `effective_capset()` capability\r\nchecks remain outside credential internals and the capability LSM module."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-10T15:49:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 586,
+          "diff_hunk": "@@ -531,65 +532,62 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n+        let current = match Task::current() {\n+            Some(task) => task,\n             None => return Ok(()),\n         };\n-\n-        // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n-            // Read/write DACs are always overridable.\n-            perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n-\n-            // Executable DACs are overridable when there is at least one exec bit set.\n-            if perm.may_exec() {\n-                let metadata = self.metadata();\n-                let mode = metadata.mode;\n-\n-                if mode.is_owner_executable()\n-                    || mode.is_group_executable()\n-                    || mode.is_other_executable()\n-                {\n-                    perm -= Permission::MAY_EXEC;\n-                } else {\n-                    return_errno_with_message!(\n-                        Errno::EACCES,\n-                        \"root execute permission denied: no execute bits set\"\n-                    );\n-                }\n-            }\n-        }\n+        let Some(posix_thread) = current.as_posix_thread() else {\n+            return Ok(());\n+        };\n+        let creds = posix_thread.credentials();\n \n         perm =\n             perm.intersection(Permission::MAY_READ | Permission::MAY_WRITE | Permission::MAY_EXEC);\n         let metadata = self.metadata();\n         let mode = metadata.mode;\n \n+        let mut missing_perm = Permission::empty();\n         if metadata.uid == creds.fsuid() {\n-            if (perm.may_read() && !mode.is_owner_readable())\n-                || (perm.may_write() && !mode.is_owner_writable())\n-                || (perm.may_exec() && !mode.is_owner_executable())\n-            {\n-                return_errno_with_message!(Errno::EACCES, \"owner permission check failed\");\n+            if perm.may_read() && !mode.is_owner_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_owner_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_owner_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n             }\n         } else if metadata.gid == creds.fsgid() {\n-            if (perm.may_read() && !mode.is_group_readable())\n-                || (perm.may_write() && !mode.is_group_writable())\n-                || (perm.may_exec() && !mode.is_group_executable())\n-            {\n-                return_errno_with_message!(Errno::EACCES, \"group permission check failed\");\n+            if perm.may_read() && !mode.is_group_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_group_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_group_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n+            }\n+        } else {\n+            if perm.may_read() && !mode.is_other_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_other_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_other_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n             }\n-        } else if (perm.may_read() && !mode.is_other_readable())\n-            || (perm.may_write() && !mode.is_other_writable())\n-            || (perm.may_exec() && !mode.is_other_executable())\n-        {\n-            return_errno_with_message!(Errno::EACCES, \"other permission check failed\");\n         }\n \n-        Ok(())\n+        if missing_perm.is_empty() {\n+            return Ok(());\n+        }\n+\n+        lsm_hooks::on_inode_dac_override(lsm_hooks::InodeDacOverrideContext::new(",
+          "body": "https://elixir.bootlin.com/linux/v7.1-rc7/source/fs/namei.c#L534-L537\n```c\n\t\tif (capable_wrt_inode_uidgid(idmap, inode,\n\t\t\t\t\t     CAP_DAC_OVERRIDE))\n\t\t\treturn 0;\n\t\treturn -EACCES;\n```\n\nIt does not appear that the Linux source code has an LSM hook in the DAC override path, except for the `ns_capable` hook (called in `capable_wrt_inode_uidgid`), which checks the capability itself and is not specific to the DAC override.\n\nSo... Is there some justification why we need `on_inode_dac_override` and `InodeDacOverrideContext`, as well as the changes in `Inode::check_permission`?\n\nMaybe I'm missing some context for it? Not sure..."
+        },
+        {
+          "path": "test/initramfs/src/regression/security/run_test.sh",
+          "line": 8,
+          "diff_hunk": "@@ -4,10 +4,17 @@\n \n set -e\n \n+cd \"$(dirname \"$0\")\"\n+",
+          "body": "> Removed the unnecessary blank line.\r\n\r\nEmmm? I mean `cd \"$(dirname \"$0\")\"`. Not the blank line.\r\n\r\nThe blank line between `./capability/trusted_xattr` and `./lsm/module_selection` should be added back."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T00:25:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 586,
+          "diff_hunk": "@@ -531,65 +532,62 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n+        let current = match Task::current() {\n+            Some(task) => task,\n             None => return Ok(()),\n         };\n-\n-        // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n-            // Read/write DACs are always overridable.\n-            perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n-\n-            // Executable DACs are overridable when there is at least one exec bit set.\n-            if perm.may_exec() {\n-                let metadata = self.metadata();\n-                let mode = metadata.mode;\n-\n-                if mode.is_owner_executable()\n-                    || mode.is_group_executable()\n-                    || mode.is_other_executable()\n-                {\n-                    perm -= Permission::MAY_EXEC;\n-                } else {\n-                    return_errno_with_message!(\n-                        Errno::EACCES,\n-                        \"root execute permission denied: no execute bits set\"\n-                    );\n-                }\n-            }\n-        }\n+        let Some(posix_thread) = current.as_posix_thread() else {\n+            return Ok(());\n+        };\n+        let creds = posix_thread.credentials();\n \n         perm =\n             perm.intersection(Permission::MAY_READ | Permission::MAY_WRITE | Permission::MAY_EXEC);\n         let metadata = self.metadata();\n         let mode = metadata.mode;\n \n+        let mut missing_perm = Permission::empty();\n         if metadata.uid == creds.fsuid() {\n-            if (perm.may_read() && !mode.is_owner_readable())\n-                || (perm.may_write() && !mode.is_owner_writable())\n-                || (perm.may_exec() && !mode.is_owner_executable())\n-            {\n-                return_errno_with_message!(Errno::EACCES, \"owner permission check failed\");\n+            if perm.may_read() && !mode.is_owner_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_owner_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_owner_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n             }\n         } else if metadata.gid == creds.fsgid() {\n-            if (perm.may_read() && !mode.is_group_readable())\n-                || (perm.may_write() && !mode.is_group_writable())\n-                || (perm.may_exec() && !mode.is_group_executable())\n-            {\n-                return_errno_with_message!(Errno::EACCES, \"group permission check failed\");\n+            if perm.may_read() && !mode.is_group_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_group_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_group_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n+            }\n+        } else {\n+            if perm.may_read() && !mode.is_other_readable() {\n+                missing_perm |= Permission::MAY_READ;\n+            }\n+            if perm.may_write() && !mode.is_other_writable() {\n+                missing_perm |= Permission::MAY_WRITE;\n+            }\n+            if perm.may_exec() && !mode.is_other_executable() {\n+                missing_perm |= Permission::MAY_EXEC;\n             }\n-        } else if (perm.may_read() && !mode.is_other_readable())\n-            || (perm.may_write() && !mode.is_other_writable())\n-            || (perm.may_exec() && !mode.is_other_executable())\n-        {\n-            return_errno_with_message!(Errno::EACCES, \"other permission check failed\");\n         }\n \n-        Ok(())\n+        if missing_perm.is_empty() {\n+            return Ok(());\n+        }\n+\n+        lsm_hooks::on_inode_dac_override(lsm_hooks::InodeDacOverrideContext::new(",
+          "body": "Good point. I removed the dedicated `on_inode_dac_override` / `InodeDacOverrideContext` hook and switched the DAC override path back to a direct `on_capable(..., CAP_DAC_OVERRIDE)` check in `Inode::check_permission`, while keeping the execute-bit restriction there.\r\n\r\nThis should be closer to Linux's `capable_wrt_inode_uidgid(..., CAP_DAC_OVERRIDE)` usage."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T00:25:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/security/run_test.sh",
+          "line": 8,
+          "diff_hunk": "@@ -4,10 +4,17 @@\n \n set -e\n \n+cd \"$(dirname \"$0\")\"\n+",
+          "body": "Fixed. I removed `cd \"$(dirname \"$0\")\"` and kept the blank line between the capability and LSM test groups."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T04:46:19Z",
+      "body": "Thanks for updates!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 544,
+          "diff_hunk": "@@ -531,24 +536,21 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n+        let current = match Task::current() {\n+            Some(task) => task,\n             None => return Ok(()),\n         };\n+        let Some(posix_thread) = current.as_posix_thread() else {\n+            return Ok(());\n+        };",
+          "body": "Use `if let Some(task) = Task::current() else {` to keep the format consistent:\r\n```rust\r\n        let Some(task) = Task::current() else {\r\n            return Ok(());\r\n        };\r\n        let Some(posix_thread) = current.as_posix_thread() else {\r\n            return Ok(());\r\n        };\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 547,
+          "diff_hunk": "@@ -531,24 +536,21 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n+        let current = match Task::current() {\n+            Some(task) => task,\n             None => return Ok(()),\n         };\n+        let Some(posix_thread) = current.as_posix_thread() else {\n+            return Ok(());\n+        };\n \n-        // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n+        if has_dac_override_capability(posix_thread) {",
+          "body": "Keep the original comment:\r\n```rust\r\n        // With DAC_OVERRIDE capability, the user can bypass some permission checks.\r\n        if has_dac_override_capability(posix_thread) {\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 573,
+          "diff_hunk": "",
+          "body": "The intersection seems redundant:\r\n```rust\r\n        perm =\r\n            perm.intersection(Permission::MAY_READ | Permission::MAY_WRITE | Permission::MAY_EXEC);\r\n```\r\nGiven that we only check `may_read()`/`may_write()`/`may_exec()` below anyway. \r\n\r\nSo if the redundant intersection can be removed, we can define these variables together, which look better:\r\n```rust\r\n        let creds = posix_thread.credentials();\r\n        let metadata = self.metadata();\r\n        let mode = metadata.mode;\r\n```"
+        },
+        {
+          "path": ".github/workflows/test_x86.yml",
+          "line": 36,
+          "diff_hunk": "@@ -33,7 +33,6 @@ jobs:\n         uses: ./.github/actions/test\n         with:\n           auto_test: 'general'\n-          runs_on: 'ubuntu-latest'",
+          "body": "I don't believe changes under `.github/` are relevant given that the workflow passes in the main branch.\nhttps://github.com/asterinas/asterinas/commit/e61a873f634e37d8a519ad63045914931f0fcd63"
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T05:42:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 544,
+          "diff_hunk": "@@ -531,24 +536,21 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n+        let current = match Task::current() {\n+            Some(task) => task,\n             None => return Ok(()),\n         };\n+        let Some(posix_thread) = current.as_posix_thread() else {\n+            return Ok(());\n+        };",
+          "body": "Good point. I changed this to the `let Some(task) = Task::current() else { ... }` form and used `task` consistently in the following lookup. This is included in the latest update."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T05:45:38Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 547,
+          "diff_hunk": "@@ -531,24 +536,21 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n+        let current = match Task::current() {\n+            Some(task) => task,\n             None => return Ok(()),\n         };\n+        let Some(posix_thread) = current.as_posix_thread() else {\n+            return Ok(());\n+        };\n \n-        // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n+        if has_dac_override_capability(posix_thread) {",
+          "body": "Good point. I restored the original summary comment for this DAC override block in the latest update."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T05:46:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 573,
+          "diff_hunk": "",
+          "body": "I removed the redundant `perm.intersection(...)` and grouped `creds`, `metadata`, and `mode` together in the latest update."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T05:49:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": ".github/workflows/test_x86.yml",
+          "line": 36,
+          "diff_hunk": "@@ -33,7 +33,6 @@ jobs:\n         uses: ./.github/actions/test\n         with:\n           auto_test: 'general'\n-          runs_on: 'ubuntu-latest'",
+          "body": "Good point. I removed the unrelated `.github/workflows` changes from this PR in the latest force-push"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T07:20:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 547,
+          "diff_hunk": "@@ -531,24 +536,22 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n-            None => return Ok(()),\n+        let Some(task) = Task::current() else {\n+            return Ok(());\n+        };\n+        let Some(posix_thread) = task.as_posix_thread() else {\n+            return Ok(());\n         };\n \n+        let creds = posix_thread.credentials();\n+        let metadata = self.metadata();\n+        let mode = metadata.mode;\n+\n         // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n-            // Read/write DACs are always overridable.\n+        if has_dac_override_capability(&task, posix_thread) {\n             perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n \n-            // Executable DACs are overridable when there is at least one exec bit set.",
+          "body": ">            // Read/write DACs are always overridable.\n>             // Executable DACs are overridable when there is at least one exec bit set.\nThen you remove two different comments. Please add them back...\n\n```rust\n            // Read/write DACs are always overridable.\n            perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n\n            // Executable DACs are overridable when there is at least one exec bit set.\n            if perm.may_exec() {\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T16:13:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 547,
+          "diff_hunk": "@@ -531,24 +536,22 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n-            None => return Ok(()),\n+        let Some(task) = Task::current() else {\n+            return Ok(());\n+        };\n+        let Some(posix_thread) = task.as_posix_thread() else {\n+            return Ok(());\n         };\n \n+        let creds = posix_thread.credentials();\n+        let metadata = self.metadata();\n+        let mode = metadata.mode;\n+\n         // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n-            // Read/write DACs are always overridable.\n+        if has_dac_override_capability(&task, posix_thread) {\n             perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n \n-            // Executable DACs are overridable when there is at least one exec bit set.",
+          "body": "I had restored the summary comment but missed these two inline comments in the DAC override block, so I added them back in the latest update."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-12T04:53:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 547,
+          "diff_hunk": "@@ -531,24 +536,22 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n-            None => return Ok(()),\n+        let Some(task) = Task::current() else {\n+            return Ok(());\n+        };\n+        let Some(posix_thread) = task.as_posix_thread() else {\n+            return Ok(());\n         };\n \n+        let creds = posix_thread.credentials();\n+        let metadata = self.metadata();\n+        let mode = metadata.mode;\n+\n         // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n-            // Read/write DACs are always overridable.\n+        if has_dac_override_capability(&task, posix_thread) {\n             perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n \n-            // Executable DACs are overridable when there is at least one exec bit set.",
+          "body": "This should be done in the first commit instead of the second, right?\r\n\r\nThese are minor issues and perhaps not important enough to prevent merging. However, it's quite obvious if you review the diffs of the two commits..."
+        }
+      ]
+    },
+    {
+      "reviewer": "zzj-5341",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-12T05:44:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/vfs/fs_apis/inode.rs",
+          "line": 547,
+          "diff_hunk": "@@ -531,24 +536,22 @@ pub trait Inode: Any + FileOps + Send + Sync {\n     /// Similar to Linux, using \"fsuid\" here allows setting filesystem permissions\n     /// without changing the \"normal\" uids for other tasks.\n     fn check_permission(&self, mut perm: Permission) -> Result<()> {\n-        let creds = match Task::current() {\n-            Some(task) => match task.as_posix_thread() {\n-                Some(thread) => thread.credentials(),\n-                None => return Ok(()),\n-            },\n-            None => return Ok(()),\n+        let Some(task) = Task::current() else {\n+            return Ok(());\n+        };\n+        let Some(posix_thread) = task.as_posix_thread() else {\n+            return Ok(());\n         };\n \n+        let creds = posix_thread.credentials();\n+        let metadata = self.metadata();\n+        let mode = metadata.mode;\n+\n         // With DAC_OVERRIDE capability, the user can bypass some permission checks.\n-        if creds.effective_capset().contains(CapSet::DAC_OVERRIDE) {\n-            // Read/write DACs are always overridable.\n+        if has_dac_override_capability(&task, posix_thread) {\n             perm -= Permission::MAY_READ | Permission::MAY_WRITE;\n \n-            // Executable DACs are overridable when there is at least one exec bit set.",
+          "body": "You're right, and sorry about that. This comment-only fix belongs to the first implementation commit rather than the regression-coverage commit, so I moved it into the first commit and force-pushed the updated two-commit history."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-12T08:34:14Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-15T02:09:34Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

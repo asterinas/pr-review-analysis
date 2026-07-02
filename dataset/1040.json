@@ -1,0 +1,86 @@
+{
+  "number": 1040,
+  "title": "Add fcntl subcommand F_GETOWN/F_SETOWN",
+  "url": "https://github.com/asterinas/asterinas/pull/1040",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2024-07-08T09:37:15Z",
+  "merged_at": "2024-07-29T14:25:24Z",
+  "reviews": [
+    {
+      "reviewer": "liqinggd",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-15T03:21:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 333,
+          "diff_hunk": "@@ -274,6 +330,7 @@ impl Clone for FileTableEntry {\n             file: self.file.clone(),\n             flags: AtomicU8::new(self.flags.load(Ordering::Relaxed)),\n             subject: Subject::new(),\n+            owner: RwLock::new(None),",
+          "body": "I have a question, when cloning fd, will the owner be duplicated?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-15T08:16:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 333,
+          "diff_hunk": "@@ -274,6 +330,7 @@ impl Clone for FileTableEntry {\n             file: self.file.clone(),\n             flags: AtomicU8::new(self.flags.load(Ordering::Relaxed)),\n             subject: Subject::new(),\n+            owner: RwLock::new(None),",
+          "body": "Yes, you're right. I'll fix it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-16T14:44:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 248,
+          "diff_hunk": "@@ -232,6 +238,39 @@ pub struct FileTableEntry {\n     file: Arc<dyn FileLike>,\n     flags: AtomicU8,\n     subject: Subject<FdEvents>,\n+    owner: RwLock<Option<Owner>>,\n+}\n+\n+type Owner = (Pid, Arc<dyn Observer<IoEvents>>);\n+\n+struct OwnerObserver {\n+    file: Arc<dyn FileLike>,\n+    owner: Pid,",
+          "body": "I think it is more reliable to keep a weak reference to the owner process. The owner process may exit and its pid will be re-assigned to other processes. In this case, the signal may be sent to the wrong process.\r\n\r\n```rust\r\nimpl Observer<IoEvents> for OwnerObserver {\r\n    fn on_events(&self, events: &IoEvents) {\r\n        if self.file.status_flags().contains(StatusFlags::O_ASYNC)\r\n            && let Some(process) = process_table::get_process(self.owner)\r\n```\r\n\r\nFurthermore, I/O events may occur quite frequently. So the `on_events` method should be implemented as efficient as possible. `process_table::get_process` will have to lock the entire process table. So it is relatively costly. Instead, if the `OwnerObserver` keeps a weak reference to the owner process, then the `on_events` method only needs to do `Weak::upgrade`, which is much cheaper than `on_events`."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 302,
+          "diff_hunk": "@@ -240,13 +279,30 @@ impl FileTableEntry {\n             file,\n             flags: AtomicU8::new(flags.bits()),\n             subject: Subject::new(),\n+            owner: RwLock::new(None),\n         }\n     }\n \n     pub fn file(&self) -> &Arc<dyn FileLike> {\n         &self.file\n     }\n \n+    pub fn owner(&self) -> Option<Pid> {\n+        self.owner.read().as_ref().map(|(pid, _)| *pid)\n+    }\n+\n+    pub fn set_owner(&self, owner: Pid) -> Result<()> {\n+        if let Some((_, observer)) = self.owner.read().as_ref() {\n+            let _ = self.file.unregister_observer(&Arc::downgrade(observer));\n+        }\n+\n+        let observer = OwnerObserver::new(self.file.clone(), owner);\n+        self.file\n+            .register_observer(observer.weak_self(), IoEvents::empty())?;\n+        *self.owner.write() = Some((owner, observer));",
+          "body": "This method is not implemented in a thread-safe way as the lock-protected scope is too small. Think about what would happen if `set_owner` is called concurrently."
+        },
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 267,
+          "diff_hunk": "@@ -240,13 +279,30 @@ impl FileTableEntry {\n             file,\n             flags: AtomicU8::new(flags.bits()),\n             subject: Subject::new(),\n+            owner: RwLock::new(None),\n         }\n     }\n \n     pub fn file(&self) -> &Arc<dyn FileLike> {\n         &self.file\n     }\n \n+    pub fn owner(&self) -> Option<Pid> {\n+        self.owner.read().as_ref().map(|(pid, _)| *pid)\n+    }\n+\n+    pub fn set_owner(&self, owner: Pid) -> Result<()> {",
+          "body": "The meaning of this so-called owner desires documentation. You don't even know the meaning before you write this PR, right? Other people are no smarter than you. So please write down what you learn as comments for future readers, including a six-month-later you."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-07-25T14:01:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/fs/file_table.rs",
+          "line": 244,
+          "diff_hunk": "@@ -232,6 +238,39 @@ pub struct FileTableEntry {\n     file: Arc<dyn FileLike>,\n     flags: AtomicU8,\n     subject: Subject<FdEvents>,\n+    owner: RwLock<Option<Owner>>,\n+}\n+\n+type Owner = (Pid, Arc<dyn Observer<IoEvents>>);",
+          "body": "Move all `Owner`-related code to the bottom of the file. We want to put important things at the beginning of a module, less important things later. `Owner` is less used feature. When one reads this module, it is less likely that she will be interested in `Owner`."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-07-29T14:25:07Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

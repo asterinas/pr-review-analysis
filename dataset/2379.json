@@ -1,0 +1,109 @@
+{
+  "number": 2379,
+  "title": "Introduce the mount namespace",
+  "url": "https://github.com/asterinas/asterinas/pull/2379",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-08-26T09:58:14Z",
+  "merged_at": "2025-09-24T00:07:26Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-02T02:47:39Z",
+      "body": "## Pull Request Overview\n\nIntroduces mount namespace functionality to provide filesystem view isolation between processes. This implementation allows processes to have independent mount trees while maintaining proper lifecycle management and namespace-specific operations.\n\n- Implements `MountNamespace` struct with root mount and ownership management\n- Adds mount namespace support to `NsProxy` and system calls (clone, unshare, setns)\n- Updates mount operations to enforce namespace boundaries and require context validation\n\n### Reviewed Changes\n\nCopilot reviewed 23 out of 23 changed files in this pull request and generated 5 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/src/apps/namespace/mnt_ns.c | Test suite for mount namespace operations (unshare, clone, setns) |\r\n| kernel/src/syscall/*.rs | Updated mount-related syscalls to accept context and validate namespaces |\r\n| kernel/src/process/namespace/*.rs | Added mount namespace support to NsProxy and unshare functionality |\r\n| kernel/src/fs/path/mount_namespace.rs | Core mount namespace implementation with lifecycle management |\r\n| kernel/src/fs/path/mount.rs | Enhanced mount operations with namespace awareness and cloning |\r\n| kernel/src/fs/path/mod.rs | Updated Path operations to validate namespace ownership |\r\n| kernel/src/fs/*.rs | Updated filesystem initialization to use mount namespaces |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 173,
+          "diff_hunk": "@@ -143,16 +170,17 @@ impl Mount {\n             let old_children = old_mount.children.read();\n             for old_child_mount in old_children.values() {\n                 let mountpoint = old_child_mount.mountpoint().unwrap();\n-                if !mountpoint.is_descendant_of(old_mount.root_dentry()) {\n+                if !mountpoint.is_descendant_of(root_dentry) {",
+          "body": "This condition check appears incorrect. The `mountpoint` should be checked against `old_mount.root_dentry()` to maintain consistency with the original logic, not against the parameter `root_dentry` which represents the new root.\n```suggestion\n                if !mountpoint.is_descendant_of(old_mount.root_dentry()) {\n```"
+        },
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 183,
+          "diff_hunk": "@@ -143,16 +170,17 @@ impl Mount {\n             let old_children = old_mount.children.read();\n             for old_child_mount in old_children.values() {\n                 let mountpoint = old_child_mount.mountpoint().unwrap();\n-                if !mountpoint.is_descendant_of(old_mount.root_dentry()) {\n+                if !mountpoint.is_descendant_of(root_dentry) {\n                     continue;\n                 }\n-                let new_child_mount = old_child_mount.clone_mount(old_child_mount.root_dentry());\n+                let new_child_mount =\n+                    old_child_mount.clone_mount(old_child_mount.root_dentry(), new_ns);\n                 let key = mountpoint.key();\n                 new_parent_mount\n                     .children\n                     .write()\n                     .insert(key, new_child_mount.clone());\n-                new_child_mount.set_parent(&new_parent_mount);\n+                new_child_mount.set_parent(Some(&new_parent_mount));",
+          "body": "The `set_parent` method signature has changed to accept `Option<&Arc<Mount>>`, but this call should use `Some(new_parent_mount)` instead of `Some(&new_parent_mount)` to match the expected type.\n```suggestion\n                new_child_mount.set_parent(Some(new_parent_mount));\n```"
+        },
+        {
+          "path": "kernel/src/process/namespace/unshare.rs",
+          "line": 67,
+          "diff_hunk": "@@ -58,6 +58,15 @@ impl ContextUnshareAdminApi for Context<'_> {\n         let new_ns_proxy =\n             thread_local_ns_proxy.new_clone(&user_ns_ref, flags, self.posix_thread)?;\n \n+        if flags.contains(CloneFlags::CLONE_NEWNS) {\n+            self.thread_local\n+                .borrow_fs()\n+                .resolver()\n+                .write()\n+                .switch_to_mnt_ns(new_ns_proxy.mnt_ns())\n+                .unwrap();",
+          "body": "Using `unwrap()` here hides potential errors from the mount namespace switch operation. Consider proper error handling to provide meaningful error messages if the switch fails.\n```suggestion\n                .switch_to_mnt_ns(new_ns_proxy.mnt_ns())?;\n```"
+        },
+        {
+          "path": "kernel/src/process/namespace/nsproxy.rs",
+          "line": 177,
+          "diff_hunk": "@@ -143,6 +169,13 @@ impl ContextSetNsAdminApi for Context<'_> {\n         // TODO: When setting a specific namespace,\n         // other dependent fields of a posix thread may also need to be updated.\n \n+        self.thread_local\n+            .borrow_fs()\n+            .resolver()\n+            .write()\n+            .switch_to_mnt_ns(&ns_proxy.mnt_ns)\n+            .unwrap();",
+          "body": "Using `unwrap()` here hides potential errors from the mount namespace switch operation. Consider proper error handling to provide meaningful error messages if the switch fails."
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 306,
+          "diff_hunk": "@@ -291,6 +299,13 @@ fn clone_child_task(\n         posix_thread,\n     )?;\n \n+    if clone_flags.contains(CloneFlags::CLONE_NEWNS) {\n+        child_fs\n+            .resolver()\n+            .write()\n+            .switch_to_mnt_ns(child_ns_proxy.mnt_ns())?;",
+          "body": "This mount namespace switch operation is duplicated in both `clone_child_task` and `clone_child_process` functions. Consider extracting this logic into a helper function to reduce code duplication."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-21T05:20:02Z",
+      "body": "Good job. The PR looks in a great shape.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/sync.rs",
+          "line": 9,
+          "diff_hunk": "@@ -3,7 +3,9 @@\n use super::SyscallReturn;\n use crate::prelude::*;\n \n-pub fn sys_sync(_ctx: &Context) -> Result<SyscallReturn> {\n-    crate::fs::rootfs::root_mount().sync()?;\n+pub fn sys_sync(ctx: &Context) -> Result<SyscallReturn> {\n+    let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();\n+    let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();\n+    current_mnt_ns.root().sync()?;",
+          "body": "In theory, the `sync` system call should flush the metadata of _all_ file systems to the disk. So a correct implementation should iterate all mounts in the current mount namespace and flush all the file systems on these mounts. If you think this is out of the scope of this PR, add a TODO here."
+        },
+        {
+          "path": "kernel/src/process/namespace/nsproxy.rs",
+          "line": 71,
+          "diff_hunk": "@@ -65,6 +68,11 @@ impl NsProxy {\n             builder.uts_ns(uts_ns);\n         }\n \n+        if clone_ns_flags.contains(CloneFlags::CLONE_NEWNS) {",
+          "body": "The man page says:\r\n\r\n> It is not permitted to specify both CLONE_NEWNS and CLONE_FS in the same clone call.\r\n\r\nWe should check if both flags are present in an appropriate location."
+        },
+        {
+          "path": "kernel/src/fs/thread_info.rs",
+          "line": 18,
+          "diff_hunk": "@@ -11,6 +11,14 @@ pub struct ThreadFsInfo {\n }\n \n impl ThreadFsInfo {\n+    /// Creates a new `ThreadFsInfo` with the given [`FsResolver`].\n+    pub fn new(fs_resolver: FsResolver) -> Self {\n+        Self {\n+            resolver: RwMutex::new(fs_resolver),\n+            umask: RwLock::new(FileCreationMask::default()),",
+          "body": "Independent from this original goal of this PR, I suggest replacing `RwLock<FileCreationMask>` with `AtomicFileCreationMask` in another commit, as part of this PR. The latter is defined with `define_atomic_version_of_integer_like_type`. This improvement gets the rid of the `RwLock` around `FileCreationMask`."
+        },
+        {
+          "path": "kernel/src/fs/path/mount_namespace.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,114 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use spin::Once;\n+\n+use crate::{\n+    fs::{\n+        fs_resolver::FsResolver,\n+        path::{Mount, Path},\n+        ramfs::RamFS,\n+    },\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::PosixThread, UserNamespace},\n+};\n+\n+/// Represents a mount namespace, which encapsulates a mount tree and provides\n+/// isolation for filesystem views between different threads.\n+///\n+/// A `MountNamespace` only allows operations on [`Mount`]s that belong to that `MountNamespace`.\n+/// If the operation target includes [`Mount`]s from other `MountNamespace`s, it will be directly\n+/// rejected and return an `Err`.\n+pub struct MountNamespace {\n+    /// The root mount of this namespace.\n+    root: Arc<Mount>,",
+          "body": "Could you enlighten me as to how the `pivot_root` system call may be implemented given that the root mount of a mount namespace is immutable?\r\n\r\n> `pivot_root()` changes the root mount in the mount namespace of the calling process.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-22T02:36:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/namespace/nsproxy.rs",
+          "line": 71,
+          "diff_hunk": "@@ -65,6 +68,11 @@ impl NsProxy {\n             builder.uts_ns(uts_ns);\n         }\n \n+        if clone_ns_flags.contains(CloneFlags::CLONE_NEWNS) {",
+          "body": "I did this checking in https://github.com/asterinas/asterinas/blob/9436b06a27a125daebc5a7011d598585ab118b5b/kernel/src/process/clone.rs#L113-L124\r\n\r\nI did not perform this checking in `NsProxy::new_clone` since `NsProxy::new_clone` will be invoked in `clone` and `unshare` and we only need this checking in `clone`. In `unshare` it has an opposite rule specified in the man page:\r\n\r\n> CLONE_NEWNS\r\n... Specifying this flag automatically implies CLONE_FS as well. "
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-22T02:53:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/mount_namespace.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,114 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use spin::Once;\n+\n+use crate::{\n+    fs::{\n+        fs_resolver::FsResolver,\n+        path::{Mount, Path},\n+        ramfs::RamFS,\n+    },\n+    prelude::*,\n+    process::{credentials::capabilities::CapSet, posix_thread::PosixThread, UserNamespace},\n+};\n+\n+/// Represents a mount namespace, which encapsulates a mount tree and provides\n+/// isolation for filesystem views between different threads.\n+///\n+/// A `MountNamespace` only allows operations on [`Mount`]s that belong to that `MountNamespace`.\n+/// If the operation target includes [`Mount`]s from other `MountNamespace`s, it will be directly\n+/// rejected and return an `Err`.\n+pub struct MountNamespace {\n+    /// The root mount of this namespace.\n+    root: Arc<Mount>,",
+          "body": "I provide a draft implementation for `pivot_root` syscall in #2445 .\r\n\r\n> pivot_root() changes the root mount in the mount namespace of the calling process.\r\n\r\nI think this sentence in the man page is not accurate enough. Here, I believe a more reasonable interpretation of \"root mount\" should be \"valid root mount,\" rather than referring to the absolute root of the mount namespace, because the man page also mentions that the initial ramfs cannot be pivot_root'ed. \r\n\r\n> \"The rootfs (initial ramfs) cannot be pivot_root()ed. The recommended method of changing the root filesystem in this case is to delete everything in rootfs, overmount rootfs with the new root, attach stdin/stdout/stderr to the new /dev/console, and exec the new init(1).\"\r\n\r\nIn practical use of `pivot_root`, it is usually necessary to mount a new filesystem as the real root on the `/` directory of the initial ramfs. At this point, accessing `/` will refer to this real root, which becomes the \"valid root mount\" of the current mount namespace. Performing the `pivot_root` operation at this stage is legal and does not require the mount namespace's root to be mutable.\r\n\r\n"
+        }
+      ]
+    }
+  ]
+}

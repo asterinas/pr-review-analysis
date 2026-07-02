@@ -1,0 +1,297 @@
+{
+  "number": 1623,
+  "title": "Runs network polling code in softirq context",
+  "url": "https://github.com/asterinas/asterinas/pull/1623",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-11-19T09:12:32Z",
+  "merged_at": "2025-04-15T06:54:52Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-18T12:12:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 170,
+          "diff_hunk": "@@ -128,6 +163,12 @@ cpu_local_cell! {\n fn process_pending() {\n     const SOFTIRQ_RUN_TIMES: u8 = 5;\n \n+    if !is_softirq_enabled() {\n+        return;\n+    }\n+\n+    let guard = disable_softirq_local();",
+          "body": "We don't allow nesting of bottom halves since https://github.com/asterinas/asterinas/pull/1668.\r\n\r\nSo should we call `disable_softirq_local` here? I think an alternative is to just add some comments to explain that bottom halves can never be nested."
+        },
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -119,6 +124,36 @@ static ENABLED_MASK: AtomicU8 = AtomicU8::new(0);\n \n cpu_local_cell! {\n     static PENDING_MASK: u8 = 0;\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+fn increase_disable_softirq_count() {\n+    DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+}\n+\n+fn decrease_disable_softirq_count() {\n+    DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+}\n+\n+#[clippy::has_significant_drop]\n+#[must_use]\n+struct DisableLocalSoftirqGuard(PhantomData<()>);\n+\n+impl Drop for DisableLocalSoftirqGuard {\n+    fn drop(&mut self) {\n+        decrease_disable_softirq_count();",
+          "body": "Process pending items immediately after softirq is re-enabled (i.e., `DISABLE_SOFTIRQ_COUNT` becomes zero)?\r\n\r\nYou may want to check if Linux does this. I think it does, because waiting for the next interrupt seems a bit late."
+        },
+        {
+          "path": "kernel/comps/network/src/lib.rs",
+          "line": 136,
+          "diff_hunk": "@@ -80,63 +81,78 @@ pub fn register_device(\n         .insert(name, NetworkDeviceIrqCallbackSet::new(device));\n }\n \n-pub fn get_device(str: &str) -> Option<Arc<SpinLock<dyn AnyNetworkDevice, LocalIrqDisabled>>> {\n+pub fn get_device(str: &str) -> Option<Arc<SpinLock<dyn AnyNetworkDevice, BottomHalfDisabled>>> {\n     let table = COMPONENT.get().unwrap().network_device_table.lock();\n     let callbacks = table.get(str)?;\n     Some(callbacks.device.clone())\n }\n \n /// Registers callback which will be called when receiving message.\n ///\n-/// Since the callback will be called in interrupt context,\n-/// the callback function should NOT sleep.\n-pub fn register_recv_callback(name: &str, callback: impl NetDeviceIrqHandler) {\n+/// Since the callback will be called in softirq context,\n+/// the callback function should _not_ sleep.\n+pub fn register_recv_callback(name: &str, callback: impl NetDevicePollCallback) {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n     let Some(callbacks) = device_table.get(name) else {\n         return;\n     };\n     callbacks.recv_callbacks.lock().push(Arc::new(callback));\n }\n \n-pub fn register_send_callback(name: &str, callback: impl NetDeviceIrqHandler) {\n+/// Registers a callback that will be invoked\n+/// when the device has completed sending a packet.\n+///\n+/// Since this callback is executed in a softirq context,\n+/// the callback function should _not_ block or sleep.\n+///\n+/// Please note that the callback may not be called every time a packet is sent.\n+/// The driver may skip certain callbacks for performance optimization.\n+pub fn register_send_callback(name: &str, callback: impl NetDevicePollCallback) {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n     let Some(callbacks) = device_table.get(name) else {\n         return;\n     };\n     callbacks.send_callbacks.lock().push(Arc::new(callback));\n }\n \n-pub fn handle_recv_irq(name: &str) {\n+fn handle_rx_softirq() {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n-    let Some(callbacks) = device_table.get(name) else {\n-        return;\n-    };\n-\n-    let callbacks = callbacks.recv_callbacks.lock();\n-    for callback in callbacks.iter() {\n-        callback();\n+    for callback_set in device_table.values() {\n+        let recv_callbacks = callback_set.recv_callbacks.lock();\n+        for callback in recv_callbacks.iter() {\n+            callback();\n+        }\n     }\n }\n \n-pub fn handle_send_irq(name: &str) {\n+fn handle_tx_softirq() {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n-    let Some(callbacks) = device_table.get(name) else {\n-        return;\n-    };\n+    for callback_set in device_table.values() {",
+          "body": "We may not want to handle network events for _all_ devices in a single softirq.\r\n\r\nI think it's fine to leave this as future work, but maybe add a TODO somewhere?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-19T02:48:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -119,6 +124,36 @@ static ENABLED_MASK: AtomicU8 = AtomicU8::new(0);\n \n cpu_local_cell! {\n     static PENDING_MASK: u8 = 0;\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+fn increase_disable_softirq_count() {\n+    DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+}\n+\n+fn decrease_disable_softirq_count() {\n+    DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+}\n+\n+#[clippy::has_significant_drop]\n+#[must_use]\n+struct DisableLocalSoftirqGuard(PhantomData<()>);\n+\n+impl Drop for DisableLocalSoftirqGuard {\n+    fn drop(&mut self) {\n+        decrease_disable_softirq_count();",
+          "body": "Good point! Linux does have a similar machnism, from the [LWN article](https://lwn.net/Articles/520076/):\r\n\r\n```markdown\r\nThere are two places where software interrupts can \"fire\" \r\nand preempt the current thread.\r\n\r\nOne of them is at the end of the processing for a hardware interrupt.......\r\n \r\nThe other possibility is anytime that \r\nkernel code re-enables softirq processing \r\n(via a call to functions like local_bh_enable() \r\nor spin_unlock_bh()). \r\n\r\nThe end result is that the accumulated softirq work \r\n(which can be substantial) is executed in the context \r\nof whichever process happens to be running at the wrong time; \r\nthat is the \"randomly chosen victim\" aspect \r\nthat Thomas was talking about.\r\n```\r\n\r\nSo it seems we should call another `process_pending` every time we enable softirq."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-02-21T02:59:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -128,6 +173,22 @@ cpu_local_cell! {\n fn process_pending() {\n     const SOFTIRQ_RUN_TIMES: u8 = 5;\n \n+    if !is_softirq_enabled() {\n+        return;\n+    }\n+\n+    let in_interrupt_context = in_interrupt_context();\n+\n+    // If we are in an interrupt context here,\n+    // note that the OSTD has already disabled nested interrupts,\n+    // so we don't need to disable softirq in this case.\n+    if !in_interrupt_context {\n+        // We cannot call `disable_softirq_local` here,\n+        // because dropping the returned `DisableLocalSoftirqGuard`\n+        // will call `process_pending` again, causing endless recursion.\n+        increase_disable_softirq_count();\n+    }\n+\n     for _i in 0..SOFTIRQ_RUN_TIMES {\n         let mut action_mask = {",
+          "body": "Hmm... Not really topics in this PR, but...\r\n\r\nI found that the current implementation suffers from race conditions when operating `PENDING_MASK`, as well as race conditions when running `process_pending` after re-enabling softirq.\r\n\r\nWe should do something like this:\r\n\r\n```rust\r\nfn process_pending(guard: LocalIrqDisableGuard) -> LocalIrqDisableGuard {\r\n    for _i in 0..SOFTIRQ_RUN_TIMES {\r\n        // We need to do this with local IRQ disabled to avoid race conditions.\r\n        let mut action_mask = get_and_clear_pending_mask();\r\n        drop(guard);\r\n\r\n        process_pending_softirqs(action_mask);\r\n\r\n        guard = local_irq_disable();\r\n    }\r\n\r\n    // This can be a TODO since we don't have softirqd yet.\r\n    // We need to do this with local IRQ disabled to avoid race conditions.\r\n    if !is_pending_mask_empty() {\r\n        wake_up_softirqd();\r\n    }\r\n\r\n    guard\r\n}\r\n```\r\n\r\nMeanwhile, `process_pending` must be called _before_ softirq is re-enabled and preemption is re-enabled. The current implementation calls `process_pending` after re-enabling softirq and preemption, which is wrong.\r\n\r\n```rust\r\nimpl Drop for DisableLocalBottomHalfGuard {\r\n    fn drop(&mut self) {\r\n        // We're going to re-enable softirq. Process any pending softirqs, if there are any.\r\n        let irq_guard = if disable_softirq_count() == 1 {\r\n            // Preemption and softirq are not really enabled at the moment, so we can guarantee\r\n            // that we'll process any pending softirqs for the current CPU.\r\n            process_pending(disable_local_irq())\r\n        };\r\n\r\n        // To avoid race conditions, we should drop the softirq guard first, then the IRQ guard.\r\n        // How can we do this elegantly? Not sure yet.\r\n        todo!();\r\n    }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-01T03:50:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -128,6 +173,22 @@ cpu_local_cell! {\n fn process_pending() {\n     const SOFTIRQ_RUN_TIMES: u8 = 5;\n \n+    if !is_softirq_enabled() {\n+        return;\n+    }\n+\n+    let in_interrupt_context = in_interrupt_context();\n+\n+    // If we are in an interrupt context here,\n+    // note that the OSTD has already disabled nested interrupts,\n+    // so we don't need to disable softirq in this case.\n+    if !in_interrupt_context {\n+        // We cannot call `disable_softirq_local` here,\n+        // because dropping the returned `DisableLocalSoftirqGuard`\n+        // will call `process_pending` again, causing endless recursion.\n+        increase_disable_softirq_count();\n+    }\n+\n     for _i in 0..SOFTIRQ_RUN_TIMES {\n         let mut action_mask = {",
+          "body": "> Meanwhile, process_pending must be called before softirq is re-enabled and preemption is re-enabled. The current implementation calls process_pending after re-enabling softirq and preemption, which is wrong.\r\n\r\nThis problem should have been fixed.\r\n\r\n> I found that the current implementation suffers from race conditions when operating PENDING_MASK, as well as race conditions when running process_pending after re-enabling softirq.\r\n\r\nI'm not clear why the whole `process_pending` needs to accept a `LocalIrqDisableGuard`. It seems we only need to access PENDING_MASK with irq disabled.\r\n\r\nSo I only introduce the following method without changing the signature of `process_pending`.\r\n```rust\r\nfn get_and_clear_pending() -> u8 {\r\n    // The PENDING_MASK should be accessed with local interrupts disabled to avoid race conditions,\r\n    // as the mask is also accessed in the interrupt handler for raising softirqs.\r\n    let guard = disable_local();\r\n    let pending_mask = PENDING_MASK.load();\r\n    PENDING_MASK.store(0);\r\n    drop(guard);\r\n    pending_mask\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-01T11:19:53Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -128,6 +173,22 @@ cpu_local_cell! {\n fn process_pending() {\n     const SOFTIRQ_RUN_TIMES: u8 = 5;\n \n+    if !is_softirq_enabled() {\n+        return;\n+    }\n+\n+    let in_interrupt_context = in_interrupt_context();\n+\n+    // If we are in an interrupt context here,\n+    // note that the OSTD has already disabled nested interrupts,\n+    // so we don't need to disable softirq in this case.\n+    if !in_interrupt_context {\n+        // We cannot call `disable_softirq_local` here,\n+        // because dropping the returned `DisableLocalSoftirqGuard`\n+        // will call `process_pending` again, causing endless recursion.\n+        increase_disable_softirq_count();\n+    }\n+\n     for _i in 0..SOFTIRQ_RUN_TIMES {\n         let mut action_mask = {",
+          "body": "> I'm not clear why the whole `process_pending` needs to accept a `LocalIrqDisableGuard`. It seems we only need to access PENDING_MASK with irq disabled.\r\n\r\nI wrote the original code snippet because there is a corner-case race. If interrupts are triggered when you return from `process_pending`, the softirq is sliently lost and can't be processed until the next interrupt.\r\n\r\nThe originally proposed form forces the interrupts to be disabled on return (since the return value is a `LocalIrqDisableGuard`)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-02T02:33:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -128,6 +173,22 @@ cpu_local_cell! {\n fn process_pending() {\n     const SOFTIRQ_RUN_TIMES: u8 = 5;\n \n+    if !is_softirq_enabled() {\n+        return;\n+    }\n+\n+    let in_interrupt_context = in_interrupt_context();\n+\n+    // If we are in an interrupt context here,\n+    // note that the OSTD has already disabled nested interrupts,\n+    // so we don't need to disable softirq in this case.\n+    if !in_interrupt_context {\n+        // We cannot call `disable_softirq_local` here,\n+        // because dropping the returned `DisableLocalSoftirqGuard`\n+        // will call `process_pending` again, causing endless recursion.\n+        increase_disable_softirq_count();\n+    }\n+\n     for _i in 0..SOFTIRQ_RUN_TIMES {\n         let mut action_mask = {",
+          "body": "Sorry, I still can't get your point.\r\n\r\nDo you mean the following case:\r\n\r\n```rust\r\nfn process_bottom_half() {\r\n  //......\r\n  let preempt_guard = disable_preempt();\r\n  crate::arch::irq::enable_local();\r\n\r\n  handler();\r\n\r\n  // If a new interrupt comes here, \r\n  // and the new interrupt handler raises some softirq, \r\n  // the softirq won't be handled when the new interrupt returns \r\n  // due to softirq reentrant is disabled.\r\n\r\n  crate::arch::irq::disable_local();\r\n  drop(preempt_guard);\r\n}\r\n```\r\n\r\nThen we have to write something like.\r\n```rust\r\nfn process_bottom_half() {\r\n  //......\r\n  let preempt_guard = disable_preempt();\r\n  crate::arch::irq::enable_local();\r\n\r\n  let irq_guard = disable_local();\r\n  let irq_guard = handler(irq_guard); \r\n\r\n  // Forget the guard ensure irq won't be enabled\r\n  mem::forget(irq_guard);\r\n\r\n  drop(preempt_guard);\r\n}\r\n```\r\n\r\nI'm not even very sure whether this is a true problem since delaying executing softirq seems acceptable as ksoftirqd is also running at [normal priority instead of top priority](https://lwn.net/Articles/520076/). "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-08T15:58:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lock.rs",
+          "line": 130,
+          "diff_hunk": "@@ -0,0 +1,147 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::{\n+    sync::{GuardTransfer, SpinGuardian},\n+    task::{\n+        atomic_mode::{AsAtomicModeGuard, InAtomicMode},\n+        disable_preempt, DisabledPreemptGuard,\n+    },\n+};\n+\n+use crate::{disable_softirq_local, DisableLocalSoftirqGuard};\n+\n+/// A guardian that disables bottom half while holding a lock.\n+pub enum BottomHalfDisabled {}\n+\n+pub struct DisableLocalBottomHalfGuard {\n+    _preempt: DisabledPreemptGuard,\n+    _softirq: DisableLocalSoftirqGuard,\n+}\n+\n+impl AsAtomicModeGuard for DisableLocalBottomHalfGuard {\n+    fn as_atomic_mode_guard(&self) -> &dyn InAtomicMode {\n+        &self._preempt\n+    }\n+}\n+\n+#[must_use]\n+fn disable_local_bottom_half() -> DisableLocalBottomHalfGuard {\n+    // When disabling softirq, we must also disable preemption\n+    // to avoid the task to be scheduled to other CPUs.\n+    let _preempt = disable_preempt();\n+    let _softirq = disable_softirq_local();\n+    DisableLocalBottomHalfGuard { _preempt, _softirq }\n+}\n+\n+impl GuardTransfer for DisableLocalBottomHalfGuard {\n+    fn transfer_to(&mut self) -> Self {\n+        Self {\n+            _preempt: disable_preempt(),\n+            _softirq: disable_softirq_local(),\n+        }\n+    }\n+}\n+\n+impl SpinGuardian for BottomHalfDisabled {\n+    type Guard = DisableLocalBottomHalfGuard;\n+    type ReadGuard = DisableLocalBottomHalfGuard;\n+\n+    fn read_guard() -> Self::ReadGuard {\n+        disable_local_bottom_half()\n+    }\n+\n+    fn guard() -> Self::Guard {\n+        disable_local_bottom_half()\n+    }\n+}\n+\n+#[cfg(ktest)]\n+mod test {\n+    use ostd::{\n+        prelude::*,\n+        sync::{RwLock, SpinLock},\n+    };\n+\n+    use super::*;\n+    use crate::is_softirq_enabled;\n+\n+    #[ktest]\n+    fn test_spinlock() {\n+        let lock = SpinLock::<(), BottomHalfDisabled>::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();\n+\n+        let guard = lock.lock();\n+        assert!(!is_softirq_enabled());\n+\n+        drop(guard);\n+        assert_eq!(is_softirq_enabled(), softirq_enabled);\n+    }\n+\n+    #[ktest]\n+    fn test_nested_spin_lock() {\n+        let lock1 = SpinLock::<(), BottomHalfDisabled>::new(());\n+        let lock2 = SpinLock::<(), BottomHalfDisabled>::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();\n+\n+        let guard1 = lock1.lock();\n+        let guard2 = lock2.lock();\n+        assert!(!is_softirq_enabled());\n+\n+        drop(guard1);\n+        assert!(!is_softirq_enabled());\n+\n+        drop(guard2);\n+        assert_eq!(is_softirq_enabled(), softirq_enabled);\n+    }\n+\n+    #[ktest]\n+    fn test_rwlock() {\n+        let rwlock: RwLock<(), BottomHalfDisabled> = RwLock::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();\n+\n+        let write_guard = rwlock.write();\n+        assert!(!is_softirq_enabled());\n+\n+        drop(write_guard);\n+        assert_eq!(is_softirq_enabled(), softirq_enabled);\n+    }\n+\n+    #[ktest]\n+    fn test_nested_rwlock() {\n+        let rwlock: RwLock<(), BottomHalfDisabled> = RwLock::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();\n+\n+        let read_guard1 = rwlock.read();\n+        let read_guard2 = rwlock.read();\n+        assert!(!is_softirq_enabled());\n+\n+        drop(read_guard1);\n+        assert!(!is_softirq_enabled());\n+\n+        drop(read_guard2);\n+        assert_eq!(is_softirq_enabled(), softirq_enabled);\n+    }\n+\n+    #[test]\n+    fn test_rwlock_upgrade() {",
+          "body": "Drop `test_*` prefixes."
+        },
+        {
+          "path": "kernel/comps/softirq/src/lock.rs",
+          "line": 133,
+          "diff_hunk": "@@ -0,0 +1,147 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::{\n+    sync::{GuardTransfer, SpinGuardian},\n+    task::{\n+        atomic_mode::{AsAtomicModeGuard, InAtomicMode},\n+        disable_preempt, DisabledPreemptGuard,\n+    },\n+};\n+\n+use crate::{disable_softirq_local, DisableLocalSoftirqGuard};\n+\n+/// A guardian that disables bottom half while holding a lock.\n+pub enum BottomHalfDisabled {}\n+\n+pub struct DisableLocalBottomHalfGuard {\n+    _preempt: DisabledPreemptGuard,\n+    _softirq: DisableLocalSoftirqGuard,\n+}\n+\n+impl AsAtomicModeGuard for DisableLocalBottomHalfGuard {\n+    fn as_atomic_mode_guard(&self) -> &dyn InAtomicMode {\n+        &self._preempt\n+    }\n+}\n+\n+#[must_use]\n+fn disable_local_bottom_half() -> DisableLocalBottomHalfGuard {\n+    // When disabling softirq, we must also disable preemption\n+    // to avoid the task to be scheduled to other CPUs.\n+    let _preempt = disable_preempt();\n+    let _softirq = disable_softirq_local();\n+    DisableLocalBottomHalfGuard { _preempt, _softirq }\n+}\n+\n+impl GuardTransfer for DisableLocalBottomHalfGuard {\n+    fn transfer_to(&mut self) -> Self {\n+        Self {\n+            _preempt: disable_preempt(),\n+            _softirq: disable_softirq_local(),\n+        }\n+    }\n+}\n+\n+impl SpinGuardian for BottomHalfDisabled {\n+    type Guard = DisableLocalBottomHalfGuard;\n+    type ReadGuard = DisableLocalBottomHalfGuard;\n+\n+    fn read_guard() -> Self::ReadGuard {\n+        disable_local_bottom_half()\n+    }\n+\n+    fn guard() -> Self::Guard {\n+        disable_local_bottom_half()\n+    }\n+}\n+\n+#[cfg(ktest)]\n+mod test {\n+    use ostd::{\n+        prelude::*,\n+        sync::{RwLock, SpinLock},\n+    };\n+\n+    use super::*;\n+    use crate::is_softirq_enabled;\n+\n+    #[ktest]\n+    fn test_spinlock() {\n+        let lock = SpinLock::<(), BottomHalfDisabled>::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();\n+\n+        let guard = lock.lock();\n+        assert!(!is_softirq_enabled());\n+\n+        drop(guard);\n+        assert_eq!(is_softirq_enabled(), softirq_enabled);\n+    }\n+\n+    #[ktest]\n+    fn test_nested_spin_lock() {\n+        let lock1 = SpinLock::<(), BottomHalfDisabled>::new(());\n+        let lock2 = SpinLock::<(), BottomHalfDisabled>::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();\n+\n+        let guard1 = lock1.lock();\n+        let guard2 = lock2.lock();\n+        assert!(!is_softirq_enabled());\n+\n+        drop(guard1);\n+        assert!(!is_softirq_enabled());\n+\n+        drop(guard2);\n+        assert_eq!(is_softirq_enabled(), softirq_enabled);\n+    }\n+\n+    #[ktest]\n+    fn test_rwlock() {\n+        let rwlock: RwLock<(), BottomHalfDisabled> = RwLock::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();\n+\n+        let write_guard = rwlock.write();\n+        assert!(!is_softirq_enabled());\n+\n+        drop(write_guard);\n+        assert_eq!(is_softirq_enabled(), softirq_enabled);\n+    }\n+\n+    #[ktest]\n+    fn test_nested_rwlock() {\n+        let rwlock: RwLock<(), BottomHalfDisabled> = RwLock::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();\n+\n+        let read_guard1 = rwlock.read();\n+        let read_guard2 = rwlock.read();\n+        assert!(!is_softirq_enabled());\n+\n+        drop(read_guard1);\n+        assert!(!is_softirq_enabled());\n+\n+        drop(read_guard2);\n+        assert_eq!(is_softirq_enabled(), softirq_enabled);\n+    }\n+\n+    #[test]\n+    fn test_rwlock_upgrade() {\n+        let rwlock: RwLock<(), BottomHalfDisabled> = RwLock::new(());\n+\n+        let softirq_enabled = is_softirq_enabled();",
+          "body": "Unit tests should (?) be run in the task context, why not just `assert!(is_softirq_enabled())`?"
+        },
+        {
+          "path": "kernel/comps/softirq/src/lock.rs",
+          "line": 28,
+          "diff_hunk": "@@ -0,0 +1,147 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::{\n+    sync::{GuardTransfer, SpinGuardian},\n+    task::{\n+        atomic_mode::{AsAtomicModeGuard, InAtomicMode},\n+        disable_preempt, DisabledPreemptGuard,\n+    },\n+};\n+\n+use crate::{disable_softirq_local, DisableLocalSoftirqGuard};\n+\n+/// A guardian that disables bottom half while holding a lock.\n+pub enum BottomHalfDisabled {}\n+\n+pub struct DisableLocalBottomHalfGuard {",
+          "body": "Public items should be documented?"
+        },
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -119,25 +127,87 @@ static ENABLED_MASK: AtomicU8 = AtomicU8::new(0);\n \n cpu_local_cell! {\n     static PENDING_MASK: u8 = 0;\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+fn increase_disable_softirq_count() {\n+    DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+}\n+\n+fn decrease_disable_softirq_count() {\n+    DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+}\n+\n+fn disable_softirq_count() -> u8 {\n+    DISABLE_SOFTIRQ_COUNT.load()\n+}\n+\n+#[clippy::has_significant_drop]\n+#[must_use]\n+struct DisableLocalSoftirqGuard(PhantomData<()>);",
+          "body": "I'm a bit confused as to what the benefit is of having both `DisableLocalSoftirqGuard` and `DisableBottomHalfGuard`.\r\n\r\nAlthough I see that `DisableLocalSoftirqGuard` is an internal helper guard that never gets exposed, but its semantics are hard to make sense of without first disabling preemption.\r\n\r\nI wander why not just call `{increase,decrease}_disable_softirq_count` directly in `DisableBottomHalfGuard`?"
+        },
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 133,
+          "diff_hunk": "@@ -119,25 +127,87 @@ static ENABLED_MASK: AtomicU8 = AtomicU8::new(0);\n \n cpu_local_cell! {\n     static PENDING_MASK: u8 = 0;\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+fn increase_disable_softirq_count() {",
+          "body": "I think it's better to:\r\n - move `DISABLE_SOFTIRQ_COUNT` to a standalone module (e.g., `lock` module?), and\r\n - remove all the single-line wrappers (they give the reader a sense that you're trying to build some abstractions, but there's no abstraction really being built; for example, the caller still has to make sure that preemption is disabled itself)."
+        },
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 182,
+          "diff_hunk": "@@ -119,25 +127,87 @@ static ENABLED_MASK: AtomicU8 = AtomicU8::new(0);\n \n cpu_local_cell! {\n     static PENDING_MASK: u8 = 0;\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+fn increase_disable_softirq_count() {\n+    DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+}\n+\n+fn decrease_disable_softirq_count() {\n+    DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+}\n+\n+fn disable_softirq_count() -> u8 {\n+    DISABLE_SOFTIRQ_COUNT.load()\n+}\n+\n+#[clippy::has_significant_drop]\n+#[must_use]\n+struct DisableLocalSoftirqGuard(PhantomData<()>);\n+\n+impl Drop for DisableLocalSoftirqGuard {\n+    fn drop(&mut self) {\n+        // Once the guard is dropped, we will process pending items within\n+        // the current thread's context if softirq is going to be enabled.\n+        // This behavior is similar to how Linux handles pending softirqs.\n+        if disable_softirq_count() == 1 && !in_interrupt_context() {\n+            // Preemption and softirq are not really enabled at the moment,\n+            // so we can guarantee that we'll process any pending softirqs for the current CPU.\n+            process_all_pending();\n+        }\n+\n+        decrease_disable_softirq_count();\n+    }\n+}\n+\n+/// Disables softirq on current processor.\n+fn disable_softirq_local() -> DisableLocalSoftirqGuard {\n+    increase_disable_softirq_count();\n+    DisableLocalSoftirqGuard(PhantomData)\n+}\n+\n+/// Checks whether the softirq is enabled on current processor\n+fn is_softirq_enabled() -> bool {\n+    DISABLE_SOFTIRQ_COUNT.load() == 0\n+}\n+\n+fn get_and_clear_pending() -> u8 {\n+    // The PENDING_MASK should be accessed with local interrupts disabled to avoid race conditions,\n+    // as the mask is also accessed in the interrupt handler for raising softirqs.\n+    let guard = disable_local();\n+    let pending_mask = PENDING_MASK.load();\n+    PENDING_MASK.store(0);\n+    drop(guard);\n+    pending_mask",
+          "body": "`drop(guard)` seems redundant.\r\n\r\nWhy not:\r\n```suggestion\r\n    let _guard = disable_local();\r\n\r\n    let pending_mask = PENDING_MASK.load();\r\n    PENDING_MASK.store(0);\r\n\r\n    pending_mask\r\n```\r\n "
+        },
+        {
+          "path": "kernel/comps/softirq/src/lock.rs",
+          "line": 23,
+          "diff_hunk": "@@ -0,0 +1,147 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::{\n+    sync::{GuardTransfer, SpinGuardian},\n+    task::{\n+        atomic_mode::{AsAtomicModeGuard, InAtomicMode},\n+        disable_preempt, DisabledPreemptGuard,\n+    },\n+};\n+\n+use crate::{disable_softirq_local, DisableLocalSoftirqGuard};\n+\n+/// A guardian that disables bottom half while holding a lock.\n+pub enum BottomHalfDisabled {}\n+\n+pub struct DisableLocalBottomHalfGuard {\n+    _preempt: DisabledPreemptGuard,\n+    _softirq: DisableLocalSoftirqGuard,\n+}\n+\n+impl AsAtomicModeGuard for DisableLocalBottomHalfGuard {\n+    fn as_atomic_mode_guard(&self) -> &dyn InAtomicMode {\n+        &self._preempt",
+          "body": "`_preempt` -> `preempt`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-08T16:43:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -128,6 +173,22 @@ cpu_local_cell! {\n fn process_pending() {\n     const SOFTIRQ_RUN_TIMES: u8 = 5;\n \n+    if !is_softirq_enabled() {\n+        return;\n+    }\n+\n+    let in_interrupt_context = in_interrupt_context();\n+\n+    // If we are in an interrupt context here,\n+    // note that the OSTD has already disabled nested interrupts,\n+    // so we don't need to disable softirq in this case.\n+    if !in_interrupt_context {\n+        // We cannot call `disable_softirq_local` here,\n+        // because dropping the returned `DisableLocalSoftirqGuard`\n+        // will call `process_pending` again, causing endless recursion.\n+        increase_disable_softirq_count();\n+    }\n+\n     for _i in 0..SOFTIRQ_RUN_TIMES {\n         let mut action_mask = {",
+          "body": "I'm really sorry for the delayed response.\r\n\r\n> Do you mean the following case:\r\n\r\nYes.\r\n\r\n> I'm not even very sure whether this is a true problem since delaying executing softirq seems acceptable as ksoftirqd is also running at [normal priority instead of top priority](https://lwn.net/Articles/520076/).\r\n\r\nYes, it's generally fine to delay a softirq process. But I think it is strange to delay it due to race conditions, which sounds like randomly picking a few incoming network packets and delaying their processing for a few milliseconds. Although in most cases no one will notice, the softirq event is conceptually still missed (it is not delayed for some good reason, e.g. there are too many softirqs, so we have to process them later).\r\n\r\nSo from my perspective, changing the code as such seems to make the code better. Do you have a different opinion, or do you think the code isn't that reasonable?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-09T02:28:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -128,6 +173,22 @@ cpu_local_cell! {\n fn process_pending() {\n     const SOFTIRQ_RUN_TIMES: u8 = 5;\n \n+    if !is_softirq_enabled() {\n+        return;\n+    }\n+\n+    let in_interrupt_context = in_interrupt_context();\n+\n+    // If we are in an interrupt context here,\n+    // note that the OSTD has already disabled nested interrupts,\n+    // so we don't need to disable softirq in this case.\n+    if !in_interrupt_context {\n+        // We cannot call `disable_softirq_local` here,\n+        // because dropping the returned `DisableLocalSoftirqGuard`\n+        // will call `process_pending` again, causing endless recursion.\n+        increase_disable_softirq_count();\n+    }\n+\n     for _i in 0..SOFTIRQ_RUN_TIMES {\n         let mut action_mask = {",
+          "body": "I think the code itself is reasonable. I have checked [the Linux implementation](https://elixir.bootlin.com/linux/v6.13/source/kernel/softirq.c#L518), and it appears to have similar semantics to the above code. The IRQ remains disabled when entering `handle_softirq`. Therefore, we pass an IRQ guard to `process_pending` to follow the same pattern.\r\n\r\nMy concern is that once we try to resolve issue #1120, we may need to track the nested level of interrupt-disabling (maybe in a cpu-local variable) with the IRQ guard, instead of just the current interrupt-disabled state. As a result, forgetting an IRQ guard could become problematic(It won't update the nested level variable). Do you have any suggestions?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-09T03:13:02Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 147,
+          "diff_hunk": "@@ -128,6 +173,22 @@ cpu_local_cell! {\n fn process_pending() {\n     const SOFTIRQ_RUN_TIMES: u8 = 5;\n \n+    if !is_softirq_enabled() {\n+        return;\n+    }\n+\n+    let in_interrupt_context = in_interrupt_context();\n+\n+    // If we are in an interrupt context here,\n+    // note that the OSTD has already disabled nested interrupts,\n+    // so we don't need to disable softirq in this case.\n+    if !in_interrupt_context {\n+        // We cannot call `disable_softirq_local` here,\n+        // because dropping the returned `DisableLocalSoftirqGuard`\n+        // will call `process_pending` again, causing endless recursion.\n+        increase_disable_softirq_count();\n+    }\n+\n     for _i in 0..SOFTIRQ_RUN_TIMES {\n         let mut action_mask = {",
+          "body": "> My concern is that once we try to resolve issue #1120, we may need to track the nested level of interrupt-disabling (maybe in a cpu-local variable) with the IRQ guard, instead of just the current interrupt-disabled state. As a result, forgetting an IRQ guard could become problematic(It won't update the nested level variable). Do you have any suggestions?\r\n\r\nI guess it's a general issue. The problem is how to deal with IRQ disabled counter and interrupt entry/return where:\r\n - On interrupt entry, IRQs are automatically disabled without updating the counter;\r\n - On interrupt return, IRQs are automatically enabled without updating the counter.\r\n\r\n```rust\r\nextern fn trap_entry() {\r\n    // IRQs have been disabled on the entry by the CPU automatically,\r\n    // we need to create a guard to balance the counter.\r\n    let irq_guard = make_irq_guard_without_actually_disabling_irq();\r\n\r\n    // `handle_trap` may choose to `drop(irq_guard)` in the middle.\r\n    //\r\n    // If so, the interrupts will be re-enabled if and only if\r\n    // the trap is triggered in an interrupt-enabled environment.\r\n    //\r\n    // CPU expectations can trigger traps in an IRQ-disabled environment,\r\n    // `drop(irq_guard)` will have no effect.\r\n    let irq_guard = handle_trap(irq_guard);\r\n\r\n    // Let the CPU re-enable the IRQs at the trap exit.\r\n    drop_irq_guard_without_actually_enabling_irq(irq_guard);\r\n}\r\n```\r\n\r\nProblems will still occur if someone calls `forget(irq_guard)` inside the IRQ handler (which may even be outside the OSTD, so the OSTD itself cannot control the code). This seems to break the counter, but it looks more like a correctness issue since it doesn't cause any soundness problems (as far as I can think of)."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-13T06:26:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lock.rs",
+          "line": 74,
+          "diff_hunk": "@@ -0,0 +1,178 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::{\n+    cpu_local_cell,\n+    sync::{GuardTransfer, SpinGuardian},\n+    task::{\n+        atomic_mode::{AsAtomicModeGuard, InAtomicMode},\n+        disable_preempt, DisabledPreemptGuard,\n+    },\n+    trap::{disable_local, in_interrupt_context},\n+};\n+\n+use crate::process_all_pending;\n+\n+cpu_local_cell! {\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+/// Returns whether softirq is enabled on local CPU.\n+pub fn is_softirq_enabled() -> bool {\n+    DISABLE_SOFTIRQ_COUNT.load() == 0\n+}\n+\n+/// A guardian that disables bottom half while holding a lock.\n+pub enum BottomHalfDisabled {}\n+\n+/// A guard for disabled local softirqs.\n+pub struct DisableLocalBottomHalfGuard {\n+    preempt: DisabledPreemptGuard,\n+}\n+\n+impl AsAtomicModeGuard for DisableLocalBottomHalfGuard {\n+    fn as_atomic_mode_guard(&self) -> &dyn InAtomicMode {\n+        &self.preempt\n+    }\n+}\n+\n+impl Drop for DisableLocalBottomHalfGuard {\n+    fn drop(&mut self) {\n+        // Once the guard is dropped, we will process pending items within\n+        // the current thread's context if softirq is going to be enabled.\n+        // This behavior is similar to how Linux handles pending softirqs.\n+        if DISABLE_SOFTIRQ_COUNT.load() == 1 && !in_interrupt_context() {\n+            // Preemption and softirq are not really enabled at the moment,\n+            // so we can guarantee that we'll process any pending softirqs for the current CPU.\n+            let irq_guard = disable_local();\n+            let irq_guard = process_all_pending(irq_guard);\n+\n+            // To avoid race conditions, we should decrease the softirq count first,\n+            // then drop the IRQ guard.\n+            DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+            drop(irq_guard);\n+            return;\n+        }\n+\n+        DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+    }\n+}\n+\n+#[must_use]\n+fn disable_local_bottom_half() -> DisableLocalBottomHalfGuard {\n+    // When disabling softirq, we must also disable preemption\n+    // to avoid the task to be scheduled to other CPUs.\n+    let preempt = disable_preempt();\n+    DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+    DisableLocalBottomHalfGuard { preempt }\n+}\n+\n+impl GuardTransfer for DisableLocalBottomHalfGuard {\n+    fn transfer_to(&mut self) -> Self {\n+        Self {\n+            preempt: disable_preempt(),\n+        }",
+          "body": "This should be `disable_local_bottom_half()`?"
+        },
+        {
+          "path": "kernel/comps/softirq/src/lock.rs",
+          "line": 20,
+          "diff_hunk": "@@ -0,0 +1,178 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::{\n+    cpu_local_cell,\n+    sync::{GuardTransfer, SpinGuardian},\n+    task::{\n+        atomic_mode::{AsAtomicModeGuard, InAtomicMode},\n+        disable_preempt, DisabledPreemptGuard,\n+    },\n+    trap::{disable_local, in_interrupt_context},\n+};\n+\n+use crate::process_all_pending;\n+\n+cpu_local_cell! {\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+/// Returns whether softirq is enabled on local CPU.\n+pub fn is_softirq_enabled() -> bool {",
+          "body": "`pub(super)` should be enough?"
+        },
+        {
+          "path": "kernel/comps/softirq/src/lib.rs",
+          "line": 167,
+          "diff_hunk": "@@ -138,10 +153,17 @@ fn process_pending() {\n         if action_mask == 0 {\n             break;\n         }\n+\n+        drop(irq_guard);\n+\n         while action_mask > 0 {\n             let action_id = u8::trailing_zeros(action_mask) as u8;\n             SoftIrqLine::get(action_id).callback.get().unwrap()();\n             action_mask &= action_mask - 1;\n         }\n+\n+        irq_guard = disable_local();\n     }\n+",
+          "body": "Add this TODO?\r\n```rust\r\n// TODO: Wake up softirqd if some softirqs are still pending.\r\n```"
+        },
+        {
+          "path": "kernel/comps/network/src/lib.rs",
+          "line": 144,
+          "diff_hunk": "@@ -80,63 +81,84 @@ pub fn register_device(\n         .insert(name, NetworkDeviceIrqCallbackSet::new(device));\n }\n \n-pub fn get_device(str: &str) -> Option<Arc<SpinLock<dyn AnyNetworkDevice, LocalIrqDisabled>>> {\n+pub fn get_device(str: &str) -> Option<Arc<SpinLock<dyn AnyNetworkDevice, BottomHalfDisabled>>> {\n     let table = COMPONENT.get().unwrap().network_device_table.lock();\n     let callbacks = table.get(str)?;\n     Some(callbacks.device.clone())\n }\n \n /// Registers callback which will be called when receiving message.\n ///\n-/// Since the callback will be called in interrupt context,\n-/// the callback function should NOT sleep.\n-pub fn register_recv_callback(name: &str, callback: impl NetDeviceIrqHandler) {\n+/// Since the callback will be called in softirq context,\n+/// the callback function should _not_ sleep.\n+pub fn register_recv_callback(name: &str, callback: impl NetDevicePollCallback) {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n     let Some(callbacks) = device_table.get(name) else {\n         return;\n     };\n     callbacks.recv_callbacks.lock().push(Arc::new(callback));\n }\n \n-pub fn register_send_callback(name: &str, callback: impl NetDeviceIrqHandler) {\n+/// Registers a callback that will be invoked\n+/// when the device has completed sending a packet.\n+///\n+/// Since this callback is executed in a softirq context,\n+/// the callback function should _not_ block or sleep.\n+///\n+/// Please note that the callback may not be called every time a packet is sent.\n+/// The driver may skip certain callbacks for performance optimization.\n+pub fn register_send_callback(name: &str, callback: impl NetDevicePollCallback) {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n     let Some(callbacks) = device_table.get(name) else {\n         return;\n     };\n     callbacks.send_callbacks.lock().push(Arc::new(callback));\n }\n \n-pub fn handle_recv_irq(name: &str) {\n+fn handle_rx_softirq() {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n-    let Some(callbacks) = device_table.get(name) else {\n-        return;\n-    };\n-\n-    let callbacks = callbacks.recv_callbacks.lock();\n-    for callback in callbacks.iter() {\n-        callback();\n+    // TODO: We should handle network events for just one device per softirq,\n+    // rather than processing events for all devices.\n+    // This issue should be addressed once new network devices are added.\n+    for callback_set in device_table.values() {\n+        let recv_callbacks = callback_set.recv_callbacks.lock();\n+        for callback in recv_callbacks.iter() {\n+            callback();\n+        }\n     }\n }\n \n-pub fn handle_send_irq(name: &str) {\n+fn handle_tx_softirq() {\n     let device_table = COMPONENT.get().unwrap().network_device_table.lock();\n-    let Some(callbacks) = device_table.get(name) else {\n-        return;\n-    };\n+    // TODO: We should handle network events for just one device per softirq,\n+    // rather than processing events for all devices.\n+    // This issue should be addressed once new network devices are added.\n+    for callback_set in device_table.values() {\n+        let can_send = {\n+            let mut device = callback_set.device.lock();\n+            device.free_processed_tx_buffers();\n+            device.can_send()\n+        };\n+\n+        if !can_send {\n+            return;",
+          "body": "This should be `continue`."
+        },
+        {
+          "path": "kernel/comps/network/src/lib.rs",
+          "line": 185,
+          "diff_hunk": "@@ -148,33 +170,32 @@ pub fn all_devices() -> Vec<(String, NetworkDeviceRef)> {\n }\n \n static COMPONENT: Once<Component> = Once::new();\n-pub(crate) static NETWORK_IRQ_HANDLERS: Once<\n-    SpinLock<Vec<Arc<dyn NetDeviceIrqHandler>>, LocalIrqDisabled>,\n-> = Once::new();\n \n #[init_component]\n fn init() -> Result<(), ComponentInitError> {\n     let a = Component::init()?;\n     COMPONENT.call_once(|| a);\n-    NETWORK_IRQ_HANDLERS.call_once(|| SpinLock::new(Vec::new()));\n+    SoftIrqLine::get(NETWORK_TX_SOFTIRQ_ID).enable(handle_tx_softirq);\n+    SoftIrqLine::get(NETWORK_RX_SOFTIRQ_ID).enable(handle_rx_softirq);\n     buffer::init();\n     Ok(())\n }\n \n-type NetDeviceIrqHandlerListRef =\n-    Arc<SpinLock<Vec<Arc<dyn NetDeviceIrqHandler>>, LocalIrqDisabled>>;\n-type NetworkDeviceRef = Arc<SpinLock<dyn AnyNetworkDevice, LocalIrqDisabled>>;\n+type NetDevicePollCallbackListRef =\n+    Arc<SpinLock<Vec<Arc<dyn NetDevicePollCallback>>, BottomHalfDisabled>>;",
+          "body": "`comps/network` does not seem to know about `Poll`, so how about removing the `Poll` keyword from the name?"
+        },
+        {
+          "path": "kernel/src/net/socket/vsock/common.rs",
+          "line": 30,
+          "diff_hunk": "@@ -27,7 +27,7 @@ pub struct VsockSpace {\n     // (key, value) = (local_addr, listen)\n     listen_sockets: SpinLock<BTreeMap<VsockSocketAddr, Arc<Listen>>>,\n     // (key, value) = (id(local_addr,peer_addr), connected)\n-    connected_sockets: RwLock<BTreeMap<ConnectionID, Arc<Connected>>, LocalIrqDisabled>,\n+    connected_sockets: RwLock<BTreeMap<ConnectionID, Arc<Connected>>, BottomHalfDisabled>,",
+          "body": "Is this change expected? Does this PR have anything to do with VSOCK?"
+        },
+        {
+          "path": "kernel/comps/network/src/lib.rs",
+          "line": 185,
+          "diff_hunk": "@@ -148,33 +170,32 @@ pub fn all_devices() -> Vec<(String, NetworkDeviceRef)> {\n }\n \n static COMPONENT: Once<Component> = Once::new();\n-pub(crate) static NETWORK_IRQ_HANDLERS: Once<\n-    SpinLock<Vec<Arc<dyn NetDeviceIrqHandler>>, LocalIrqDisabled>,\n-> = Once::new();\n \n #[init_component]\n fn init() -> Result<(), ComponentInitError> {\n     let a = Component::init()?;\n     COMPONENT.call_once(|| a);\n-    NETWORK_IRQ_HANDLERS.call_once(|| SpinLock::new(Vec::new()));\n+    SoftIrqLine::get(NETWORK_TX_SOFTIRQ_ID).enable(handle_tx_softirq);\n+    SoftIrqLine::get(NETWORK_RX_SOFTIRQ_ID).enable(handle_rx_softirq);\n     buffer::init();\n     Ok(())\n }\n \n-type NetDeviceIrqHandlerListRef =\n-    Arc<SpinLock<Vec<Arc<dyn NetDeviceIrqHandler>>, LocalIrqDisabled>>;\n-type NetworkDeviceRef = Arc<SpinLock<dyn AnyNetworkDevice, LocalIrqDisabled>>;\n+type NetDevicePollCallbackListRef =\n+    Arc<SpinLock<Vec<Arc<dyn NetDevicePollCallback>>, BottomHalfDisabled>>;",
+          "body": "Actually, I think it's a bit more desirable to retire the callback list altogether and let the kernel specify the softirq handler directly. The current implementation of `handle_{rx,tx}_softirq` in `comps/network` just invokes all devices' callbacks which is odd and useless.\r\n - The receive path is equivalent, as currently `comps/network` does nothing but execute the callback.\r\n - The send path needs some minor changes to perform `free_processed_tx_buffers` when the polling logic queries the device send status via `can_send`.\r\n\r\nThis can be a separate piece of work and done in a future PR if it's not appropriate to do it in this PR. But regardless, I'd like to know what you think about this? Do you think it is feasible?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-14T02:51:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/network/src/lib.rs",
+          "line": 185,
+          "diff_hunk": "@@ -148,33 +170,32 @@ pub fn all_devices() -> Vec<(String, NetworkDeviceRef)> {\n }\n \n static COMPONENT: Once<Component> = Once::new();\n-pub(crate) static NETWORK_IRQ_HANDLERS: Once<\n-    SpinLock<Vec<Arc<dyn NetDeviceIrqHandler>>, LocalIrqDisabled>,\n-> = Once::new();\n \n #[init_component]\n fn init() -> Result<(), ComponentInitError> {\n     let a = Component::init()?;\n     COMPONENT.call_once(|| a);\n-    NETWORK_IRQ_HANDLERS.call_once(|| SpinLock::new(Vec::new()));\n+    SoftIrqLine::get(NETWORK_TX_SOFTIRQ_ID).enable(handle_tx_softirq);\n+    SoftIrqLine::get(NETWORK_RX_SOFTIRQ_ID).enable(handle_rx_softirq);\n     buffer::init();\n     Ok(())\n }\n \n-type NetDeviceIrqHandlerListRef =\n-    Arc<SpinLock<Vec<Arc<dyn NetDeviceIrqHandler>>, LocalIrqDisabled>>;\n-type NetworkDeviceRef = Arc<SpinLock<dyn AnyNetworkDevice, LocalIrqDisabled>>;\n+type NetDevicePollCallbackListRef =\n+    Arc<SpinLock<Vec<Arc<dyn NetDevicePollCallback>>, BottomHalfDisabled>>;",
+          "body": "Certainly, I think it's reasonable.\r\n\r\nThe callback list is also redundant because it doesn't perform any tasks beyond polling the device. Similarly, Linux only polls the device in the softirq handler. It's enough for each device to register a poll function. Therefore, there's no need for us to maintain this list, as the issue can be addressed collectively."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-14T07:57:58Z",
+      "body": "Thanks for your work! The current changes LGTM.",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/softirq_id.rs",
+          "line": 19,
+          "diff_hunk": "@@ -11,3 +11,9 @@ pub const TIMER_SOFTIRQ_ID: u8 = 1;\n \n /// The corresponding softirq line is used to schedule general taskless jobs.\n pub const TASKLESS_SOFTIRQ_ID: u8 = 2;\n+\n+/// The corresponding softirq line is used to handle transmission network events.\n+pub const NETWORK_TX_SOFTIRQ_ID: u8 = 3;\n+\n+/// The corresponding softirq line is used to handle reception network events.\n+pub const NETWORK_RX_SOFTIRQ_ID: u8 = 4;",
+          "body": "Move these changes to the second commit."
+        },
+        {
+          "path": "kernel/comps/softirq/src/lock.rs",
+          "line": 74,
+          "diff_hunk": "@@ -0,0 +1,179 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::{\n+    cpu_local_cell,\n+    sync::{GuardTransfer, SpinGuardian},\n+    task::{\n+        atomic_mode::{AsAtomicModeGuard, InAtomicMode},\n+        disable_preempt, DisabledPreemptGuard,\n+    },\n+    trap::{disable_local, in_interrupt_context},\n+};\n+\n+use crate::process_all_pending;\n+\n+cpu_local_cell! {\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+/// Returns whether softirq is enabled on local CPU.\n+pub(super) fn is_softirq_enabled() -> bool {\n+    DISABLE_SOFTIRQ_COUNT.load() == 0\n+}\n+\n+/// A guardian that disables bottom half while holding a lock.\n+pub enum BottomHalfDisabled {}\n+\n+/// A guard for disabled local softirqs.\n+pub struct DisableLocalBottomHalfGuard {\n+    preempt: DisabledPreemptGuard,\n+}\n+\n+impl AsAtomicModeGuard for DisableLocalBottomHalfGuard {\n+    fn as_atomic_mode_guard(&self) -> &dyn InAtomicMode {\n+        &self.preempt\n+    }\n+}\n+\n+impl Drop for DisableLocalBottomHalfGuard {\n+    fn drop(&mut self) {\n+        // Once the guard is dropped, we will process pending items within\n+        // the current thread's context if softirq is going to be enabled.\n+        // This behavior is similar to how Linux handles pending softirqs.\n+        if DISABLE_SOFTIRQ_COUNT.load() == 1 && !in_interrupt_context() {\n+            // Preemption and softirq are not really enabled at the moment,\n+            // so we can guarantee that we'll process any pending softirqs for the current CPU.\n+            let irq_guard = disable_local();\n+            let irq_guard = process_all_pending(irq_guard);\n+\n+            // To avoid race conditions, we should decrease the softirq count first,\n+            // then drop the IRQ guard.\n+            DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+            drop(irq_guard);\n+            return;\n+        }\n+\n+        DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+    }\n+}\n+\n+#[must_use]\n+fn disable_local_bottom_half() -> DisableLocalBottomHalfGuard {\n+    // When disabling softirq, we must also disable preemption\n+    // to avoid the task to be scheduled to other CPUs.\n+    let preempt = disable_preempt();\n+    DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+    DisableLocalBottomHalfGuard { preempt }\n+}\n+\n+impl GuardTransfer for DisableLocalBottomHalfGuard {\n+    fn transfer_to(&mut self) -> Self {\n+        DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+        Self {\n+            preempt: disable_preempt(),\n+        }",
+          "body": "https://github.com/asterinas/asterinas/pull/1623#discussion_r2040936879\r\n\r\nThe current version is correct, but I'd like to know why you don't call `disable_local_bottom_half` directly?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-14T08:14:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/softirq/src/lock.rs",
+          "line": 74,
+          "diff_hunk": "@@ -0,0 +1,179 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use ostd::{\n+    cpu_local_cell,\n+    sync::{GuardTransfer, SpinGuardian},\n+    task::{\n+        atomic_mode::{AsAtomicModeGuard, InAtomicMode},\n+        disable_preempt, DisabledPreemptGuard,\n+    },\n+    trap::{disable_local, in_interrupt_context},\n+};\n+\n+use crate::process_all_pending;\n+\n+cpu_local_cell! {\n+    static DISABLE_SOFTIRQ_COUNT: u8 = 0;\n+}\n+\n+/// Returns whether softirq is enabled on local CPU.\n+pub(super) fn is_softirq_enabled() -> bool {\n+    DISABLE_SOFTIRQ_COUNT.load() == 0\n+}\n+\n+/// A guardian that disables bottom half while holding a lock.\n+pub enum BottomHalfDisabled {}\n+\n+/// A guard for disabled local softirqs.\n+pub struct DisableLocalBottomHalfGuard {\n+    preempt: DisabledPreemptGuard,\n+}\n+\n+impl AsAtomicModeGuard for DisableLocalBottomHalfGuard {\n+    fn as_atomic_mode_guard(&self) -> &dyn InAtomicMode {\n+        &self.preempt\n+    }\n+}\n+\n+impl Drop for DisableLocalBottomHalfGuard {\n+    fn drop(&mut self) {\n+        // Once the guard is dropped, we will process pending items within\n+        // the current thread's context if softirq is going to be enabled.\n+        // This behavior is similar to how Linux handles pending softirqs.\n+        if DISABLE_SOFTIRQ_COUNT.load() == 1 && !in_interrupt_context() {\n+            // Preemption and softirq are not really enabled at the moment,\n+            // so we can guarantee that we'll process any pending softirqs for the current CPU.\n+            let irq_guard = disable_local();\n+            let irq_guard = process_all_pending(irq_guard);\n+\n+            // To avoid race conditions, we should decrease the softirq count first,\n+            // then drop the IRQ guard.\n+            DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+            drop(irq_guard);\n+            return;\n+        }\n+\n+        DISABLE_SOFTIRQ_COUNT.sub_assign(1);\n+    }\n+}\n+\n+#[must_use]\n+fn disable_local_bottom_half() -> DisableLocalBottomHalfGuard {\n+    // When disabling softirq, we must also disable preemption\n+    // to avoid the task to be scheduled to other CPUs.\n+    let preempt = disable_preempt();\n+    DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+    DisableLocalBottomHalfGuard { preempt }\n+}\n+\n+impl GuardTransfer for DisableLocalBottomHalfGuard {\n+    fn transfer_to(&mut self) -> Self {\n+        DISABLE_SOFTIRQ_COUNT.add_assign(1);\n+        Self {\n+            preempt: disable_preempt(),\n+        }",
+          "body": "I didn't initially realize that you were referring to using the disable_local_bottom_half API directly. As a result, I only addressed the original issue of the softirq count not increasing.\r\n\r\nNow, I use the suggested API."
+        }
+      ]
+    }
+  ]
+}

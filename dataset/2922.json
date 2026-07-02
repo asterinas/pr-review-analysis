@@ -1,0 +1,161 @@
+{
+  "number": 2922,
+  "title": "Align `PidFile` semantics with `POSIX` standards",
+  "url": "https://github.com/asterinas/asterinas/pull/2922",
+  "author": "li041",
+  "state": "MERGED",
+  "created_at": "2026-01-23T08:52:37Z",
+  "merged_at": "2026-01-28T03:20:50Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-23T09:04:13Z",
+      "body": "## Pull request overview\n\nThis PR updates pidfd and anon-inode pseudo-filesystem behavior to better match Linux/POSIX semantics, and adjusts initramfs tests accordingly.\n\n**Changes:**\n- Introduces a dedicated `PidfdFs`/`PidfdInode` to enforce pidfd-specific mode/chmod behavior and distinct mount identity.\n- Extends `AnonInodeFs::new_path` to accept an inode mode and updates anon-inode users (epoll/eventfd/timerfd/signalfd/inotify) to pass expected modes.\n- Updates pseudofs/pidfd testcases for mount/inode expectations, poll/epoll semantics, and `pread`/`pwrite` errno results.\n\n### Reviewed changes\n\nCopilot reviewed 10 out of 10 changed files in this pull request and generated 3 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/initramfs/src/apps/pseudofs/pseudo_mount.c | Adjusts mount-id grouping to separate pidfd from anon_inode fds. |\r\n| test/initramfs/src/apps/pseudofs/pseudo_inode.c | Adds pidfd mode/chmod assertions; updates anon_inode expected modes. |\r\n| test/initramfs/src/apps/process/pidfd.c | Updates pidfd read/write errno expectations, mode, and poll/wait behavior. |\r\n| kernel/src/time/timerfd.rs | Passes explicit anon-inode mode when creating timerfd pseudo path; updates fdinfo inode printing. |\r\n| kernel/src/syscall/signalfd.rs | Passes explicit anon-inode mode for signalfd pseudo path; updates fdinfo inode printing. |\r\n| kernel/src/syscall/eventfd.rs | Passes explicit anon-inode mode for eventfd pseudo path; updates fdinfo inode printing. |\r\n| kernel/src/fs/notify/inotify.rs | Passes explicit anon-inode mode for inotify pseudo path; updates fdinfo inode printing. |\r\n| kernel/src/fs/epoll/file.rs | Sets epoll anon-inode mode to read-only; updates fdinfo inode printing. |\r\n| kernel/src/process/pid_file.rs | Switches pidfd paths to `PidfdFs`, adds `read_at`/`write_at` EINVAL behavior, and adjusts poll results post-reap. |\r\n| kernel/src/fs/pseudofs.rs | Adds `PidfdFs`/`PidfdInode`, adds mode parameter to `AnonInodeFs::new_path`/`shared_inode`, and defines PIDFD fs magic. |\n</details>\n\n\n\n<details>\n<summary>Comments suppressed due to low confidence (1)</summary>\n\n**kernel/src/process/pid_file.rs:156**\n* `poll()` upgrades `self.process` to decide whether the process is reaped, but then `poll_with` calls `self.check_io_events()`, which upgrades the same `Weak<Process>` again. If the process is dropped between these two upgrades, `check_io_events()` currently returns `IoEvents::IN` (not `HUP`), so the hangup event can be missed/racy. Consider avoiding the second upgrade (e.g., pass `&Process`/status into the closure) or make `check_io_events()` return the same reaped semantics (`HUP`, per the man page) when the upgrade fails.\n```\n    fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n        let Some(process) = self.process.upgrade() else {\n            // The process has been reaped.\n            return mask & (IoEvents::IN | IoEvents::HUP);\n        };\n        process\n            .pidfile_pollee\n            .poll_with(mask, poller, || self.check_io_events())\n    }\n```\n</details>\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main/.github/instructions?filename=*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 211,
+          "diff_hunk": "@@ -201,13 +247,13 @@ impl AnonInodeFs {\n     // independent inodes within anon_inodefs for them in the future.\n     //\n     // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/anon_inodes.c#L153-L164>\n-    pub fn shared_inode() -> &'static Arc<dyn Inode> {\n+    pub fn shared_inode(mode: Option<InodeMode>) -> &'static Arc<dyn Inode> {\n         static SHARED_INODE: Once<Arc<dyn Inode>> = Once::new();\n \n         SHARED_INODE.call_once(|| {\n             let shared_inode = Self::singleton().alloc_inode(\n                 InodeType::Unknown,\n-                mkmod!(u+rw),\n+                mode.unwrap_or_else(|| mkmod!(u+rw)),\n                 Uid::new_root(),",
+          "body": "`AnonInodeFs::shared_inode(mode)` uses a `static Once`, so the `mode` argument only affects the very first call; later calls with a different mode are silently ignored. This makes the initial mode of the shared anon inode depend on whichever anon-inode fd happens to be created first in the whole system/test run, and it does not actually support “shared inode but different modes”. Consider either (a) removing the `mode` parameter and using a single fixed mode, or (b) returning different cached inodes keyed by mode/type (or allocating per-file inodes) so mode is deterministic and matches Linux expectations."
+        },
+        {
+          "path": "test/initramfs/src/apps/pseudofs/pseudo_mount.c",
+          "line": 52,
+          "diff_hunk": "@@ -49,7 +46,7 @@ FN_TEST(pseudo_mount)\n \t\tgroups[i].mnt_id = base;\n \t}\n \n-\tfor (int i = 0; i < 4; i++) {\n+\tfor (int i = 0; i < 5; i++) {\n \t\tfor (int j = i + 1; j < 4; j++) {\n \t\t\tTEST_RES(0, groups[i].mnt_id != groups[j].mnt_id);\n \t\t}",
+          "body": "The uniqueness check between mount IDs still iterates `j < 4` even though `groups` now has 5 entries. This skips comparisons involving the last group (`pid_fd`), so the test can pass even if `pid_fd` ends up on the same pseudo mount as another group. Update the inner loop bound to include all groups (and ideally derive both loop bounds from `ARRAY_SIZE(groups)`)."
+        },
+        {
+          "path": "test/initramfs/src/apps/pseudofs/pseudo_inode.c",
+          "line": 82,
+          "diff_hunk": "@@ -58,13 +68,18 @@ FN_TEST(anon_inodefs_share_inode)\n \t};\n \n \tstruct fd_mode fds[] = {\n-\t\t{ epoll_fd, { 0600, 0000 } },\t{ event_fd, { 0000, 0111 } },\n+\t\t{ epoll_fd, { 0444, 0000 } },\t{ event_fd, { 0000, 0111 } },\n \t\t{ timer_fd, { 0111, 0222 } },\t{ signal_fd, { 0222, 0333 } },\n-\t\t{ inotify_fd, { 0333, 0444 } }, { pid_fd, { 0444, 0600 } },\n+\t\t{ inotify_fd, { 0333, 0444 } },\n \t};\n \n \tfor (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {\n-\t\tTEST_RES(get_mode(fds[i].fd), _ret == fds[i].modes[0]);\n+\t\t// TEST_RES(get_mode(fds[i].fd), _ret == fds[i].modes[0]);\n+\t\tint ret = get_mode(fds[i].fd);\n+\t\tif (ret != fds[i].modes[0]) {\n+\t\t\tprintf(\"%s: `get_mode(%d)` failed [got %o, but expected %o]\\n\",\n+\t\t\t       __func__, fds[i].fd, ret, fds[i].modes[0]);\n+\t\t}",
+          "body": "The initial mode assertion in `anon_inodefs_share_inode` has been commented out and replaced with a `printf`, which means the test no longer fails when the mode is wrong. Tests should fail on mismatches; either restore the `TEST_RES(get_mode(...))` check (with a deterministic expected value) or explicitly make the test set/normalize the starting mode before asserting so it remains reliable across test ordering.\n```suggestion\n\t\tTEST_RES(get_mode(fds[i].fd), _ret == fds[i].modes[0]);\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-26T08:28:31Z",
+      "body": "Thanks for improving the pidfd-related behavior. \n\n> Align `PidFile` semantics with `POSIX` standards \n\nIn fact, I don't believe POSIX standards have anything to do here. We just align to the Linux behavior.",
+      "comments": [
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 157,
+          "diff_hunk": "@@ -140,7 +148,7 @@ impl Pollable for PidFile {\n     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {\n         let Some(process) = self.process.upgrade() else {\n             // The process has been reaped.\n-            return mask & IoEvents::IN;\n+            return mask & (IoEvents::IN | IoEvents::HUP);",
+          "body": "This means that we need to call `pollee.notify(IoEvents::HUP)` when the strong reference disappears. Otherwise, we cannot wake up programs waiting for HUP events.\r\n\r\nThe only correct place to do this is in a `Drop` impl. Other locations, such as in `wait`, will likely incur race conditions."
+        },
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 101,
+          "diff_hunk": "@@ -86,6 +86,14 @@ impl FileLike for PidFile {\n         return_errno_with_message!(Errno::EINVAL, \"PID file cannot be written\");\n     }\n \n+    fn read_at(&self, _offset: usize, _writer: &mut VmWriter) -> Result<usize> {\n+        return_errno_with_message!(Errno::EINVAL, \"read_at is not supported\");\n+    }\n+\n+    fn write_at(&self, _offset: usize, _reader: &mut VmReader) -> Result<usize> {\n+        return_errno_with_message!(Errno::EINVAL, \"write_at is not supported\");\n+    }",
+          "body": "Use the format near it:\n```rust\n        return_errno_with_message!(Errno::EINVAL, \"PID file cannot be read at a specific offset\");\n```"
+        },
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 445,
+          "diff_hunk": "@@ -380,6 +441,10 @@ impl Inode for PseudoInode {\n     }\n \n     fn set_mode(&self, mode: InodeMode) -> Result<()> {\n+        if self.is_anon {\n+            return_errno_with_message!(Errno::EOPNOTSUPP, \"anon inode's mode can not be changed\");",
+          "body": "```suggestion\n            return_errno_with_message!(Errno::EOPNOTSUPP, \"the mode of anonymous inodes cannot be changed\");\n```"
+        },
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 138,
+          "diff_hunk": "@@ -125,6 +135,50 @@ impl PipeFs {\n     }\n }\n \n+pub struct PidfdFs {",
+          "body": "Move this below `AnonInodeFs`. This file system is more similar to an `AnonInodeFs` than to a `SockFs` or `PipeFs`."
+        },
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 149,
+          "diff_hunk": "@@ -125,6 +135,50 @@ impl PipeFs {\n     }\n }\n \n+pub struct PidfdFs {\n+    _private: (),\n+}\n+\n+impl PidfdFs {\n+    /// Returns the singleton instance of the anonymous pidfd file system.\n+    pub fn singleton() -> &'static Arc<PseudoFs> {\n+        static PIDFDFS: Once<Arc<PseudoFs>> = Once::new();\n+\n+        PseudoFs::singleton(&PIDFDFS, \"pidfdfs\", PIDFDFS_MAGIC)\n+    }\n+    /// Creates a pseudo `Path` for an anonymous pidfd.",
+          "body": " - Insert a blank line between these two methods.\n - \"the anonymous pidfd file system\" -> \"the pidfd file system\"\n - \"an anonymous pidfd\" -> \"a pidfd\"\n\nI don't think there is a non-anonymous (named?) pidfd... The comment seems to be copied from `PipeFs`, but we do have named pipes there."
+        },
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 165,
+          "diff_hunk": "@@ -125,6 +135,50 @@ impl PipeFs {\n     }\n }\n \n+pub struct PidfdFs {\n+    _private: (),\n+}\n+\n+impl PidfdFs {\n+    /// Returns the singleton instance of the anonymous pidfd file system.\n+    pub fn singleton() -> &'static Arc<PseudoFs> {\n+        static PIDFDFS: Once<Arc<PseudoFs>> = Once::new();\n+\n+        PseudoFs::singleton(&PIDFDFS, \"pidfdfs\", PIDFDFS_MAGIC)\n+    }\n+    /// Creates a pseudo `Path` for an anonymous pidfd.\n+    pub fn new_path(name_fn: fn(&dyn Inode) -> String) -> Path {\n+        Path::new_pseudo(\n+            Self::mount_node().clone(),\n+            Self::shared_inode().clone(),\n+            name_fn,\n+        )\n+    }\n+\n+    /// Returns the pseudo mount node of the pidfd file system.\n+    pub fn mount_node() -> &'static Arc<Mount> {\n+        static PIDFDFS_MOUNT: Once<Arc<Mount>> = Once::new();\n+\n+        PIDFDFS_MOUNT.call_once(|| Mount::new_pseudo(Self::singleton().clone()))\n+    }\n+\n+    pub fn shared_inode() -> &'static Arc<dyn Inode> {",
+          "body": "```rust\n    /// Returns the pseudo mount node of the pidfd file system.\n```\n"
+        },
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 201,
+          "diff_hunk": "@@ -144,6 +198,7 @@ impl SockFs {\n             mkmod!(a+rwx),\n             Uid::new_root(),\n             Gid::new_root(),\n+            false,",
+          "body": "I found this argument is completely determined by `InodeType`. So now I think we do want to have `PseudoInodeType`, but in this way:\n```rust\n#[derive(Clone, Copy, Debug, PartialEq, Eq)\nenum PseudoInodeType {\n    Pipe,\n    Socket,\n    Anon,\n}\n\nimpl From<PseudoInodeType> for InodeType { /* ... */ }\n\nimpl PeudoInode {\n    fn new(type_: PseudoInodeType) -> Self {\n        let metadata = Metadata {\n            type_: type_.into(),\n        };\n        Self {\n            is_anon: type_ == PseudoInodeType::Anon,\n        }\n    }\n}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "li041",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-26T09:57:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 201,
+          "diff_hunk": "@@ -144,6 +198,7 @@ impl SockFs {\n             mkmod!(a+rwx),\n             Uid::new_root(),\n             Gid::new_root(),\n+            false,",
+          "body": "Maybe the root inode of `PseudoFs` is an exception. It is `InodeType::Dir`. Is it okk to add `Dir` to PseudoInodeType?\r\n```\r\n    /// Returns a reference to the singleton pseudo file system.\r\n    fn singleton(\r\n        ...\r\n    ) -> &'static Arc<Self> {\r\n        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/libfs.c#L659-L689>\r\n        fs.call_once(|| {\r\n            Arc::new_cyclic(|weak_fs: &Weak<Self>| Self {\r\n                ...\r\n                InodeType::Dir,\r\n                ...\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-26T10:17:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 201,
+          "diff_hunk": "@@ -144,6 +198,7 @@ impl SockFs {\n             mkmod!(a+rwx),\n             Uid::new_root(),\n             Gid::new_root(),\n+            false,",
+          "body": "> Is it okk to add `Dir` to PseudoInodeType?\r\n\r\nI think it makes sense to add a `Root` variant to it."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-01-27T01:54:42Z",
+      "body": "Thanks for the updates.",
+      "comments": [
+        {
+          "path": "kernel/src/process/pid_file.rs",
+          "line": 161,
+          "diff_hunk": "",
+          "body": "`check_io_events` needs to be updated as well for `IoEvents::HUP`."
+        },
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 338,
+          "diff_hunk": "@@ -282,24 +327,50 @@ const PIPEFS_MAGIC: u64 = 0x50495045;\n const SOCKFS_MAGIC: u64 = 0x534F434B;\n // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/include/uapi/linux/magic.h#L93>\n const ANON_INODEFS_MAGIC: u64 = 0x09041934;\n+// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/include/uapi/linux/magic.h#L105>\n+const PIDFDFS_MAGIC: u64 = 0x50494446;\n+\n+#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n+pub enum PseudoInodeType {\n+    Root,\n+    Pipe,\n+    Socket,\n+    Pidfd,\n+    AnonInode,",
+          "body": "```rust\n    AnonInode,\n    Pidfd,\n```\n\nReorder to match the FS definition and the FS magic definition."
+        },
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 348,
+          "diff_hunk": "@@ -282,24 +327,50 @@ const PIPEFS_MAGIC: u64 = 0x50495045;\n const SOCKFS_MAGIC: u64 = 0x534F434B;\n // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/include/uapi/linux/magic.h#L93>\n const ANON_INODEFS_MAGIC: u64 = 0x09041934;\n+// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/include/uapi/linux/magic.h#L105>\n+const PIDFDFS_MAGIC: u64 = 0x50494446;\n+\n+#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n+pub enum PseudoInodeType {\n+    Root,\n+    Pipe,\n+    Socket,\n+    Pidfd,\n+    AnonInode,\n+}\n+\n+impl From<PseudoInodeType> for InodeType {\n+    fn from(pseudo_type: PseudoInodeType) -> Self {\n+        match pseudo_type {\n+            PseudoInodeType::Root => InodeType::Dir,\n+            PseudoInodeType::Pipe => InodeType::NamedPipe,\n+            PseudoInodeType::Socket => InodeType::Socket,\n+            PseudoInodeType::Pidfd => InodeType::Unknown,\n+            PseudoInodeType::AnonInode => InodeType::Unknown,",
+          "body": "Same."
+        },
+        {
+          "path": "kernel/src/fs/pseudofs.rs",
+          "line": 459,
+          "diff_hunk": "@@ -380,6 +453,13 @@ impl Inode for PseudoInode {\n     }\n \n     fn set_mode(&self, mode: InodeMode) -> Result<()> {\n+        if self.is_anon {\n+            return_errno_with_message!(\n+                Errno::EOPNOTSUPP,\n+                \"the mode of anonymous inode cannot be changed\"",
+          "body": "```suggestion\n                \"the mode of anonymous inodes cannot be changed\"\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-27T04:11:30Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2026-01-28T03:08:58Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

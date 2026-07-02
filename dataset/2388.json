@@ -1,0 +1,91 @@
+{
+  "number": 2388,
+  "title": "Support `MS_PRIVATE` flag for `mount`",
+  "url": "https://github.com/asterinas/asterinas/pull/2388",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-08-29T08:42:09Z",
+  "merged_at": "2025-10-13T05:30:06Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-29T08:43:04Z",
+      "body": "## Pull Request Overview\n\nThis PR adds support for the `MS_PRIVATE` mount flag to enable mount propagation functionality required by Podman. The implementation introduces a basic framework for mount propagation types while maintaining backward compatibility since `MS_PRIVATE` is the default behavior.\n\n- Introduces `MountPropType` enum to define mount propagation types\n- Adds propagation type tracking to `Mount` struct with `Private` as default\n- Implements `do_change_type` function to handle propagation flag changes with validation\n\n### Reviewed Changes\n\nCopilot reviewed 3 out of 3 changed files in this pull request and generated 2 comments.\n\n| File | Description |\n| ---- | ----------- |\n| kernel/src/syscall/mount.rs | Implements mount propagation flag handling and validation logic |\n| kernel/src/fs/path/mount.rs | Adds `MountPropType` enum and propagation tracking to `Mount` struct |\n| kernel/src/fs/path/mod.rs | Exposes `MountPropType` and adds `set_propagation` method to `Path` |\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 122,
+          "diff_hunk": "@@ -106,8 +102,40 @@ fn do_bind_mount(src_name: CString, dst_path: Path, recursive: bool, ctx: &Conte\n     Ok(())\n }\n \n-fn do_change_type() -> Result<()> {\n-    return_errno_with_message!(Errno::EINVAL, \"do_change_type is not supported\");\n+// All valid propagation flags.\n+const MS_PROPAGATION: MountFlags = MountFlags::MS_SHARED\n+    .union(MountFlags::MS_PRIVATE)\n+    .union(MountFlags::MS_SLAVE)\n+    .union(MountFlags::MS_UNBINDABLE);\n+\n+fn do_change_type(target_path: Path, flags: MountFlags) -> Result<()> {\n+    // All flags that are allowed during a propagation change.\n+    const ALLOWED_FLAGS: MountFlags = MS_PROPAGATION\n+        .union(MountFlags::MS_REC)\n+        .union(MountFlags::MS_SILENT);\n+\n+    if !(flags & !ALLOWED_FLAGS).is_empty() {\n+        return_errno_with_message!(Errno::EINVAL, \"unsupported flags for propagation change\");\n+    }\n+\n+    let propagation_flags = flags & MS_PROPAGATION;\n+    if !propagation_flags.bits().is_power_of_two() {",
+          "body": "This check will fail when no propagation flags are set (bits() == 0). Since 0 is not a power of two, this would incorrectly reject valid cases where no propagation flags are specified. Consider checking if exactly one flag is set using `propagation_flags.bits().count_ones() != 1` instead.\n```suggestion\n    if propagation_flags.bits().count_ones() > 1 {\n```"
+        },
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 216,
+          "diff_hunk": "@@ -162,6 +184,25 @@ impl Mount {\n         new_root_mount\n     }\n \n+    /// Sets the propagation type of this mount.\n+    pub(super) fn set_propagation(&self, prop: MountPropType, recursive: bool) {",
+          "body": "The visibility is `pub(super)` but this method is called from `Path::set_propagation` which is in the parent module. This suggests the visibility should be `pub(crate)` or `pub` to allow proper access from the parent module.\n```suggestion\n    pub(crate) fn set_propagation(&self, prop: MountPropType, recursive: bool) {\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-09T03:07:17Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/mod.rs",
+          "line": 245,
+          "diff_hunk": "@@ -241,6 +241,11 @@ impl Path {\n         self.mount.graft_mount_tree(dst_path)\n     }\n \n+    /// Sets the propagation type of the mount of this `Path`.\n+    pub fn set_propagation(&self, prop: mount::MountPropType, recursive: bool) {",
+          "body": "This should fail if `is_mount_root` returns false, just like other `mount`-related methods.\r\n\r\nTo make the naming of the `mount`-related methods consistent and explicit, how about renaming this to `set_mount_propagation`? (We've already had `move_mount_to`/`bind_mount_to`/`unmount`/`mount`)."
+        },
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 202,
+          "diff_hunk": "@@ -162,6 +184,25 @@ impl Mount {\n         new_root_mount\n     }\n \n+    /// Sets the propagation type of this mount.\n+    pub(super) fn set_propagation(&self, prop: MountPropType, recursive: bool) {\n+        *self.propagation.write() = prop;\n+        if !recursive {\n+            return;\n+        }\n+\n+        let mut worklist: VecDeque<Arc<Mount>> = self.children.read().values().cloned().collect();\n+\n+        while let Some(mount) = worklist.pop_front() {\n+            *mount.propagation.write() = prop;\n+\n+            let children = mount.children.read();\n+            for child in children.values() {\n+                worklist.push_back(child.clone());\n+            }",
+          "body": "So this is: `children.extend(mount.children.read().values().cloned())` (which should be more efficient)? Maybe also remove blank line 198/195 if this is short enough."
+        },
+        {
+          "path": "kernel/src/syscall/mount.rs",
+          "line": 134,
+          "diff_hunk": "@@ -106,8 +102,40 @@ fn do_bind_mount(src_name: CString, dst_path: Path, recursive: bool, ctx: &Conte\n     Ok(())\n }\n \n-fn do_change_type() -> Result<()> {\n-    return_errno_with_message!(Errno::EINVAL, \"do_change_type is not supported\");\n+// All valid propagation flags.\n+const MS_PROPAGATION: MountFlags = MountFlags::MS_SHARED\n+    .union(MountFlags::MS_PRIVATE)\n+    .union(MountFlags::MS_SLAVE)\n+    .union(MountFlags::MS_UNBINDABLE);\n+\n+fn do_change_type(target_path: Path, flags: MountFlags) -> Result<()> {\n+    // All flags that are allowed during a propagation change.\n+    const ALLOWED_FLAGS: MountFlags = MS_PROPAGATION\n+        .union(MountFlags::MS_REC)\n+        .union(MountFlags::MS_SILENT);\n+\n+    if !(flags & !ALLOWED_FLAGS).is_empty() {\n+        return_errno_with_message!(Errno::EINVAL, \"unsupported flags for propagation change\");\n+    }\n+\n+    let propagation_flags = flags & MS_PROPAGATION;\n+    if propagation_flags.bits().count_ones() > 1 {\n+        return_errno_with_message!(\n+            Errno::EINVAL,\n+            \"mount flags includes more than one of MS_SHARED, MS_PRIVATE, MS_SLAVE, or MS_UNBINDABLE\"\n+        );\n+    }\n+\n+    if flags.contains(MountFlags::MS_PRIVATE) {\n+        let recursive = flags.contains(MountFlags::MS_REC);\n+        target_path.set_propagation(MountPropType::Private, recursive);\n+        Ok(())\n+    } else {\n+        Err(Error::with_message(",
+          "body": "Use `return_errno_with_message`.\r\n\r\nI think the error message of line 118 and line 134 can be:\r\n```rust\r\n        return_errno_with_message!(Errno::EINVAL, \"the mount propagation flags are unsupported\");\r\n\r\n        return_errno_with_message!(Errno::EINVAL, \"the mount propagation type is unsupported\");\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-10T04:13:44Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/mod.rs",
+          "line": 334,
+          "diff_hunk": "@@ -321,6 +321,17 @@ impl Path {\n         self.mount.graft_mount_tree(dst_path)\n     }\n \n+    /// Sets the propagation type of the mount of this `Path`.\n+    pub fn set_mount_propagation(&self, prop: mount::MountPropType, recursive: bool) -> Result<()> {\n+        if !self.is_mount_root() {\n+            return_errno_with_message!(Errno::EINVAL, \"the path is not a mount root\");\n+        };\n+",
+          "body": "I guess you still miss these checks:\r\n```rust\r\n        let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();\r\n        let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();\r\n        if !current_mnt_ns.owns(&self.mount) {\r\n            return_errno_with_message!(\r\n                Errno::EINVAL,\r\n                \"the source path is not in this mount namespace\"\r\n            );\r\n        }\r\n        if !current_mnt_ns.owns(&dst_path.mount) {\r\n            return_errno_with_message!(\r\n                Errno::EINVAL,\r\n                \"the destination path is not in this mount namespace\"\r\n            );\r\n        }\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/path/mod.rs",
+          "line": 325,
+          "diff_hunk": "@@ -321,6 +321,17 @@ impl Path {\n         self.mount.graft_mount_tree(dst_path)\n     }\n \n+    /// Sets the propagation type of the mount of this `Path`.\n+    pub fn set_mount_propagation(&self, prop: mount::MountPropType, recursive: bool) -> Result<()> {",
+          "body": "`mount::MountPropType` is not necessary as we've already imported `MountPropType`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-10T10:03:51Z",
+      "body": "Thanks! Looks good (to the best of my mount-related knowledge).",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-13T05:29:51Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

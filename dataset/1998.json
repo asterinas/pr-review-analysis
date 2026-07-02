@@ -1,0 +1,81 @@
+{
+  "number": 1998,
+  "title": "Drop `ostd/src/mm/offset.rs`",
+  "url": "https://github.com/asterinas/asterinas/pull/1998",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-04-07T09:48:30Z",
+  "merged_at": "2025-04-15T01:15:22Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-09T11:21:34Z",
+      "body": "LGTM! Thanks for your contribution!\r\n\r\nWhile reviewing this PR, I considered whether the `ptr_null_of` macro could be moved outside of OSTD, given that the unsafe code is entirely unreachable. It seemed like this might bypass the `#[deny(unsafe_code)]` lint check. However, after some testing, I found that macros can easily bypass the `#[deny(unsafe_code)]` lint check, even when the code is reachable. I have opened issue #2006 for this problem. Of course, this issue is beyond the scope of this PR.",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-13T09:42:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/util/macros.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,39 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+/// Asserts that a boolean expression is `true` at compile-time.\n+///\n+/// Rust provides [`const` blocks], which can be used flexibly within methods, but cannot be used\n+/// directly at the top level. This macro serves as a helper to perform compile-time assertions\n+/// outside of methods.\n+///\n+/// [`const` blocks]: https://doc.rust-lang.org/reference/expressions/block-expr.html#const-blocks\n+//\n+// TODO: Introduce `const_assert_eq!()` once `assert_eq!()` can be used in the `const` context.\n+#[macro_export]\n+macro_rules! const_assert {\n+    ($cond:expr $(,)?) => { const _: () = assert!($cond); };\n+    ($cond:expr, $($arg:tt)+) => { const _: () = assert!($cond, $($arg)*); };\n+}\n+\n+/// Creates a pointer whose type matches the expression, but whose value is always NULL.\n+///\n+/// This is a helper macro, typically used in another macro to help with type inference.\n+///\n+/// The expression is guaranteed never to be executed, so it can contain arbitrarily unsafe code\n+/// without causing any soundness problems.\n+#[macro_export]\n+macro_rules! ptr_null_of {\n+    ($expr:expr $(,)?) => {\n+        if true {\n+            core::ptr::null()\n+        } else {\n+            unreachable!();\n+\n+            // SAFETY: This is dead code and will never be executed.\n+            #[expect(unreachable_code)]\n+            unsafe {\n+                $expr",
+          "body": "The `ptr_null_of` macro is quite a brilliant idea: using a unreachable code to let the compiler infer the type.\r\n\r\nBut the fact that this macro allows the caller to put an _arbitrary_ expression `$expr` into an unsafe block makes me very uncomfortable. Indeed, the given expression will not be executed, but it does get compiled. Even compilation may have unwanted consequences.\r\n\r\nFor example, the following code would compile just fine, but it has a dire consequence.\r\n\r\n```rust\r\nptr_null_of!({\r\n    // This macro allows one to define an invalid reference to the global frame allocator, which is a UB\r\n    #[no_mangle]\r\n    static __GLOBAL_FRAME_ALLOCATOR_REF: &'static dyn ostd::mm::frame::GlobalFrameAllocator =\r\n        core::mem::transmute([0_u64; 2]);\r\n\r\n    core::ptr::null::<u8>()\r\n});\r\n```\r\n\r\nIs it possible to somehow limit the form of the macro input `expr`?  Maybe we should write a proc macro instead, which has access to Rust AST. We can do a much better job on checking the input.\r\n\r\nWith that said, the new macro is an improvement to the current one as the current one may cause UBs even for \"normal\" usage. So I am ok with accepting this new macro. But at least, a TODO should be added to acknowledge the fact that it is uncool for the new macro to take arbitrary (unsafe) input expression."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-13T10:18:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/util/macros.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,39 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+/// Asserts that a boolean expression is `true` at compile-time.\n+///\n+/// Rust provides [`const` blocks], which can be used flexibly within methods, but cannot be used\n+/// directly at the top level. This macro serves as a helper to perform compile-time assertions\n+/// outside of methods.\n+///\n+/// [`const` blocks]: https://doc.rust-lang.org/reference/expressions/block-expr.html#const-blocks\n+//\n+// TODO: Introduce `const_assert_eq!()` once `assert_eq!()` can be used in the `const` context.\n+#[macro_export]\n+macro_rules! const_assert {\n+    ($cond:expr $(,)?) => { const _: () = assert!($cond); };\n+    ($cond:expr, $($arg:tt)+) => { const _: () = assert!($cond, $($arg)*); };\n+}\n+\n+/// Creates a pointer whose type matches the expression, but whose value is always NULL.\n+///\n+/// This is a helper macro, typically used in another macro to help with type inference.\n+///\n+/// The expression is guaranteed never to be executed, so it can contain arbitrarily unsafe code\n+/// without causing any soundness problems.\n+#[macro_export]\n+macro_rules! ptr_null_of {\n+    ($expr:expr $(,)?) => {\n+        if true {\n+            core::ptr::null()\n+        } else {\n+            unreachable!();\n+\n+            // SAFETY: This is dead code and will never be executed.\n+            #[expect(unreachable_code)]\n+            unsafe {\n+                $expr",
+          "body": "This is a good catch, but your code will trigger several compiler errors, and I don't think we can really get it to compile:\r\n\r\n#### `static ... = expr` always requires another layer of unsafe blocks if `expr` contains unsafe code.\r\n\r\n```\r\nerror[E0133]: call to unsafe function `std::intrinsics::transmute` is unsafe and requires unsafe block\r\n --> src/main.rs:8:34\r\n  |\r\n6 |     unsafe {\r\n  |     ------ items do not inherit unsafety from separate enclosing items\r\n7 |         #[no_mangle]\r\n8 |         static A: &'static u32 = core::mem::transmute(0usize);\r\n  |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function\r\n  |\r\n  = note: consult the function's documentation for information on how to avoid undefined behavior\r\n```\r\n\r\n#### `static ... = expr` won't compile if `expr` contains UB.\r\n\r\n```\r\nerror[E0080]: it is undefined behavior to use this value\r\n --> src/main.rs:8:9\r\n  |\r\n8 |         static A: &'static u32 = core::mem::transmute(0usize);\r\n  |         ^^^^^^^^^^^^^^^^^^^^^^ constructing invalid value: encountered a null reference\r\n  |\r\n  = note: The rules on what exactly is undefined behavior aren't clear, so this check might be overzealous. Please open an issue on the rustc repository if you believe it should not be considered undefined behavior.\r\n  = note: the raw bytes of the constant (size: 8, align: 8) {\r\n              00 00 00 00 00 00 00 00                         │ ........\r\n          }\r\n```\r\n\r\n#### As of Rust 2024, `#[no_mangle]` also requires `unsafe`.\r\n\r\n```\r\nerror: unsafe attribute used without unsafe\r\n --> src/main.rs:7:11\r\n  |\r\n7 |         #[no_mangle]\r\n  |           ^^^^^^^^^ usage of unsafe attribute\r\n  |\r\nhelp: wrap the attribute in `unsafe(...)`\r\n  |\r\n7 |         #[unsafe(no_mangle)]\r\n  |           +++++++         +\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-14T13:02:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/util/macros.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,39 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+/// Asserts that a boolean expression is `true` at compile-time.\n+///\n+/// Rust provides [`const` blocks], which can be used flexibly within methods, but cannot be used\n+/// directly at the top level. This macro serves as a helper to perform compile-time assertions\n+/// outside of methods.\n+///\n+/// [`const` blocks]: https://doc.rust-lang.org/reference/expressions/block-expr.html#const-blocks\n+//\n+// TODO: Introduce `const_assert_eq!()` once `assert_eq!()` can be used in the `const` context.\n+#[macro_export]\n+macro_rules! const_assert {\n+    ($cond:expr $(,)?) => { const _: () = assert!($cond); };\n+    ($cond:expr, $($arg:tt)+) => { const _: () = assert!($cond, $($arg)*); };\n+}\n+\n+/// Creates a pointer whose type matches the expression, but whose value is always NULL.\n+///\n+/// This is a helper macro, typically used in another macro to help with type inference.\n+///\n+/// The expression is guaranteed never to be executed, so it can contain arbitrarily unsafe code\n+/// without causing any soundness problems.\n+#[macro_export]\n+macro_rules! ptr_null_of {\n+    ($expr:expr $(,)?) => {\n+        if true {\n+            core::ptr::null()\n+        } else {\n+            unreachable!();\n+\n+            // SAFETY: This is dead code and will never be executed.\n+            #[expect(unreachable_code)]\n+            unsafe {\n+                $expr",
+          "body": "> constructing invalid value: encountered a null reference\r\n\r\nI tried transmuting a zeroed tuple of two `u64`s  into a static trait object in Rust playground. [It actually worked](https://play.rust-lang.org/?version=stable&mode=debug&edition=2024&gist=7922ab64f6014edc05bf07fcde6360f0). I don't know why you reported such an error.\r\n\r\n> `#[unsafe(no_mangle)]`\r\n\r\nThis one is interesting! I didn't even know that attributes can be `unsafe`.\r\n\r\n> items do not inherit unsafety from separate enclosing items\r\n\r\nThis is an subtle but important rule! This will shut down the doors for a range of possibilities of abusing the macro. In light of this (unwritten) rule, I am inclined to believe that the macro is sound (although I don't think we can _prove_ that the macro is sound).\r\n\r\nI suggest strengthening the safety argument as follows.\r\n\r\n```rust\r\n            // SAFETY: This is dead code and will never be executed.\r\n            //\r\n            // One may wonder: is it possible for the dead code to\r\n            // trigger UBs by simply being compiled, rather than being executed?\r\n            // More specifically, what if the caller attempts to \r\n            // trick the macro into defining unsafe language items,\r\n            // like static variables, functions, implementation blocks, or attributes,\r\n            // those that are not executed.\r\n            // Lucky for us, in such cases, the Rust compiler would complain that\r\n            // \"items do not inherit unsafety from separate enclosing items\".\r\n```\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-04-14T15:52:59Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/util/macros.rs",
+          "line": 44,
+          "diff_hunk": "@@ -0,0 +1,39 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+/// Asserts that a boolean expression is `true` at compile-time.\n+///\n+/// Rust provides [`const` blocks], which can be used flexibly within methods, but cannot be used\n+/// directly at the top level. This macro serves as a helper to perform compile-time assertions\n+/// outside of methods.\n+///\n+/// [`const` blocks]: https://doc.rust-lang.org/reference/expressions/block-expr.html#const-blocks\n+//\n+// TODO: Introduce `const_assert_eq!()` once `assert_eq!()` can be used in the `const` context.\n+#[macro_export]\n+macro_rules! const_assert {\n+    ($cond:expr $(,)?) => { const _: () = assert!($cond); };\n+    ($cond:expr, $($arg:tt)+) => { const _: () = assert!($cond, $($arg)*); };\n+}\n+\n+/// Creates a pointer whose type matches the expression, but whose value is always NULL.\n+///\n+/// This is a helper macro, typically used in another macro to help with type inference.\n+///\n+/// The expression is guaranteed never to be executed, so it can contain arbitrarily unsafe code\n+/// without causing any soundness problems.\n+#[macro_export]\n+macro_rules! ptr_null_of {\n+    ($expr:expr $(,)?) => {\n+        if true {\n+            core::ptr::null()\n+        } else {\n+            unreachable!();\n+\n+            // SAFETY: This is dead code and will never be executed.\n+            #[expect(unreachable_code)]\n+            unsafe {\n+                $expr",
+          "body": "Yes. Adding such comments is definitely helpful."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-04-15T01:15:14Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

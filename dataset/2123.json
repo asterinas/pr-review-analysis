@@ -1,0 +1,78 @@
+{
+  "number": 2123,
+  "title": "Add the `epoll_pwait2` system call",
+  "url": "https://github.com/asterinas/asterinas/pull/2123",
+  "author": "Cautreoxit",
+  "state": "MERGED",
+  "created_at": "2025-06-05T13:28:55Z",
+  "merged_at": "2025-06-09T12:20:40Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-06T03:08:49Z",
+      "body": "Thanks for adding the new variant of the epoll wait system call!",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 253,
+          "diff_hunk": "@@ -225,6 +226,43 @@ pub fn sys_epoll_pwait(\n     Ok(SyscallReturn::Return(ready_events.len() as _))\n }\n \n+pub fn sys_epoll_pwait2(\n+    epfd: FileDesc,\n+    events_addr: Vaddr,\n+    max_events: i32,\n+    timeout_ts: Vaddr,\n+    sigmask: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    debug!(\n+        \"epfd = {}, events_addr = 0x{:x}, max_events = {}, timeout_ts = 0x{:x}, sigmask = 0x{:x}\",\n+        epfd, events_addr, max_events, timeout_ts, sigmask,\n+    );\n+\n+    let timeout_ms: i32 = if timeout_ts == 0 {\n+        -1\n+    } else {\n+        let ts: timespec_t = ctx.user_space().read_val(timeout_ts)?;\n+        if ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1_000_000_000 {\n+            return Err(Error::new(Errno::EINVAL));\n+        }\n+        let sec_ms = ts\n+            .sec\n+            .checked_mul(1_000)\n+            .ok_or_else(|| Error::with_message(Errno::EINVAL, \"Invalid second\"))?;\n+        let nsec_ms = (ts.nsec + 999_999) / 1_000_000;",
+          "body": ">    epoll_pwait2()\r\n       The epoll_pwait2() system call is equivalent to epoll_pwait()\r\n       except for the timeout argument.  It takes an argument of type\r\n       timespec to be able to specify nanosecond resolution timeout.\r\n\r\nThe whole point of Linux's introducing `epoll_pwait2` is the nanosecond resolution. So converting `timespec_t` back to milliseconds is counter-productive.\r\n\r\nFundamentally, our `EpollFile::wait` takes `Duration`, which has nanosecond resolution. `EpollFile::wait` is used by the internal `do_epoll_wait` function, which takes a timeout value of millisecond resolution. This is where we should fix: the function should be changed to take a `Duration`.\r\n\r\nIn fact, an new internal helper function called `do_epoll_pwait` should be added to replace the old `do_epoll_wait`.\r\n\r\n```rust\r\nfn do_epoll_pwait(\r\n    epfd: FileDesc,\r\n    events_addr: Vaddr,\r\n    max_events: i32,\r\n    timeout: Duration,\r\n    sigmask: Vaddr,\r\n    sigset_size: usize,\r\n    ctx: &Context,\r\n) -> Result<()> {\r\n    ...\r\n}\r\n```\r\n\r\nThis new function implements the common part of all three variants of the epoll wait system call. It is different from the old `do_epoll_wait` in several points:\r\n1. It takes `timeout: Option<Duration>` rather than `timeout: i32`.\r\n2. It accepts a `sigmask: Vaddr`.\r\n3. It returns `Result<()>` instead of `Result<Vec<EpollEvent>>`. This means that the event write back logic that is duplicated in all three system calls is moved into `do_epoll_wait`.\r\n"
+        },
+        {
+          "path": "docs/src/kernel/linux-compatibility.md",
+          "line": 346,
+          "diff_hunk": "@@ -343,6 +343,7 @@ provided by Linux on x86-64 architecture.\n | 332     | statx            | ✅              |\n | 435\t  | clone3           | ✅              |\n | 439     | faccessat2       | ✅              |\n+| 441     | epoll_pwait2     | ✅              |",
+          "body": "Does RISC-V have `epoll_pwait`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "Cautreoxit",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-08T09:01:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "docs/src/kernel/linux-compatibility.md",
+          "line": 346,
+          "diff_hunk": "@@ -343,6 +343,7 @@ provided by Linux on x86-64 architecture.\n | 332     | statx            | ✅              |\n | 435\t  | clone3           | ✅              |\n | 439     | faccessat2       | ✅              |\n+| 441     | epoll_pwait2     | ✅              |",
+          "body": "Yes, I think so. I find evidence in Linux kernel 6.4.3."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-06-09T02:56:44Z",
+      "body": "Looks great! Just a few minor issues left.",
+      "comments": [
+        {
+          "path": "docs/src/kernel/linux-compatibility.md",
+          "line": 346,
+          "diff_hunk": "@@ -343,6 +343,7 @@ provided by Linux on x86-64 architecture.\n | 332     | statx            | ✅              |\n | 435\t  | clone3           | ✅              |\n | 439     | faccessat2       | ✅              |\n+| 441     | epoll_pwait2     | ✅              |",
+          "body": "Then the system call should also be added to the system call table for RISC-V."
+        },
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 263,
+          "diff_hunk": "@@ -195,34 +223,52 @@ pub fn sys_epoll_pwait(\n         epfd, events_addr, max_events, timeout, sigmask, sigset_size\n     );\n \n-    if sigmask != 0 && sigset_size != 8 {\n-        return_errno_with_message!(Errno::EINVAL, \"sigset size is not equal to 8\");\n-    }\n+    let timeout = if timeout >= 0 {\n+        Some(Duration::from_millis(timeout as _))\n+    } else {\n+        None\n+    };\n \n-    let old_sig_mask_value = set_signal_mask(sigmask, ctx)?;\n+    let events_len = do_epoll_pwait2(\n+        epfd,\n+        events_addr,\n+        max_events,\n+        timeout,\n+        sigmask,\n+        sigset_size,\n+        ctx,\n+    )?;\n+\n+    Ok(SyscallReturn::Return(events_len as _))\n+}\n \n-    let ready_events = match do_epoll_wait(epfd, max_events, timeout, ctx) {\n-        Ok(events) => {\n-            restore_signal_mask(old_sig_mask_value, ctx);\n-            events\n-        }\n-        Err(e) => {\n-            // Restore the signal mask even if an error occurs\n-            restore_signal_mask(old_sig_mask_value, ctx);\n-            return Err(e);\n+pub fn sys_epoll_pwait2(\n+    epfd: FileDesc,\n+    events_addr: Vaddr,\n+    max_events: i32,\n+    timeout_addr: Vaddr,\n+    sigmask: Vaddr,\n+    ctx: &Context,\n+) -> Result<SyscallReturn> {\n+    debug!(\n+        \"epfd = {}, events_addr = 0x{:x}, max_events = {}, timeout_ts = 0x{:x}, sigmask = 0x{:x}\",\n+        epfd, events_addr, max_events, timeout_addr, sigmask,\n+    );\n+\n+    let timeout: Option<Duration> = if timeout_addr == 0 {\n+        None\n+    } else {\n+        let ts: timespec_t = ctx.user_space().read_val(timeout_addr)?;\n+        if ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1_000_000_000 {\n+            return Err(Error::new(Errno::EINVAL));",
+          "body": "Do not write the sanity check manually. Simply invoke `Duration::try_from(ts)`."
+        },
+        {
+          "path": "kernel/src/syscall/epoll.rs",
+          "line": 141,
+          "diff_hunk": "@@ -126,9 +140,26 @@ fn do_epoll_wait(\n         .as_ref()\n         .is_err_and(|err| err.error() == Errno::ETIME)",
+          "body": "Combine this logic into the subsequent match. Unpacking `result` twice is not a good idea."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-06-09T12:20:33Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

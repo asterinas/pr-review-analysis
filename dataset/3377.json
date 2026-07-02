@@ -1,0 +1,194 @@
+{
+  "number": 3377,
+  "title": "Refactor sigset size validation",
+  "url": "https://github.com/asterinas/asterinas/pull/3377",
+  "author": "Marsman1996",
+  "state": "OPEN",
+  "created_at": "2026-06-11T09:24:15Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T09:25:19Z",
+      "body": "## Pull request overview\n\n> [!NOTE]\n> Copilot was unable to run its full agentic suite in this review.\n\nAdds a regression test for `rt_sigpending` and updates the kernel syscall implementation to reject only oversized `sigset_size` while supporting truncated writes for smaller sizes.\n\n**Changes:**\n- Added a new regression test binary for `rt_sigpending` covering `sigset_size` > 8, == 8, and < 8.\n- Registered the new test in the process regression `run_test.sh` runner.\n- Updated `sys_rt_sigpending` to allow `sigset_size <= 8` and write only `sigset_size` bytes back to userspace.\n\n### Reviewed changes\n\nCopilot reviewed 3 out of 3 changed files in this pull request and generated 3 comments.\n\n| File | Description |\n| ---- | ----------- |\n| test/initramfs/src/regression/process/signal/rt_sigpending.c | New regression test exercising `rt_sigpending` size handling and pending-signal reporting |\n| test/initramfs/src/regression/process/run_test.sh | Adds the new `./signal/rt_sigpending` test to the runner |\n| kernel/src/syscall/rt_sigpending.rs | Changes syscall validation and writes truncated sigset bytes based on `sigset_size` |\n\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/rt_sigpending.c",
+          "line": 52,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <signal.h>\n+#include <string.h>\n+#include <unistd.h>\n+#include <sys/syscall.h>\n+\n+#include \"../../common/test.h\"\n+\n+static long rt_sigpending(void *set, size_t sigsetsize)\n+{\n+\treturn syscall(SYS_rt_sigpending, set, sigsetsize);\n+}\n+\n+sigset_t blocked;\n+\n+FN_SETUP(block_sigusr1)\n+{\n+\tsigemptyset(&blocked);\n+\tsigaddset(&blocked, SIGUSR1);\n+\tCHECK(sigprocmask(SIG_BLOCK, &blocked, NULL));\n+\tCHECK(raise(SIGUSR1));\n+}\n+END_SETUP()\n+\n+FN_TEST(sigsetsize_larger_than_eight_rejected)\n+{\n+\tunsigned char buf[16];\n+\tTEST_ERRNO(rt_sigpending(buf, 9), EINVAL);\n+\tTEST_ERRNO(rt_sigpending(buf, 16), EINVAL);\n+}\n+END_TEST()\n+\n+FN_TEST(sigsetsize_equal_to_eight)\n+{\n+\tunsigned long val = 0;\n+\tTEST_SUCC(rt_sigpending(&val, 8));\n+\tTEST_RES(rt_sigpending(&val, 8), val & (1UL << (SIGUSR1 - 1)));\n+}\n+END_TEST()\n+\n+FN_TEST(sigsetsize_smaller_than_eight)\n+{\n+\tunsigned char buf[8];\n+\n+\tmemset(buf, 0, sizeof(buf));\n+\tTEST_SUCC(rt_sigpending(buf, 4));\n+\n+\tunsigned int partial = *(unsigned int *)buf;\n+\tTEST_RES(rt_sigpending(buf, 4), partial & (1U << (SIGUSR1 - 1)));",
+          "body": "`partial` is read from `buf` *before* the `rt_sigpending(buf, 4)` call inside `TEST_RES`, so the assertion is checking stale data while also performing an extra syscall. Additionally, `*(unsigned int *)buf` can be undefined behavior on architectures that require alignment (and can violate strict-aliasing rules). Prefer: call `rt_sigpending(buf, 4)` once, then extract `partial` via `memcpy` from `buf` and assert on that value."
+        },
+        {
+          "path": "kernel/src/syscall/rt_sigpending.rs",
+          "line": 19,
+          "diff_hunk": "@@ -14,21 +14,22 @@ pub fn sys_rt_sigpending(\n         \"u_set_ptr = 0x{:x},  sigset_size = {}\",\n         u_set_ptr, sigset_size\n     );\n-    if sigset_size != 8 {\n-        return_errno_with_message!(Errno::EINVAL, \"sigset size is not equal to 8\")\n+    if sigset_size > 8 {\n+        return_errno_with_message!(Errno::EINVAL, \"sigset size is larger than 8\")\n     }",
+          "body": "The value `8` is a magic number here and is coupled to the later slicing logic. Introduce a named constant (e.g., `SIGSET_BYTES`) derived from the actual representation being written (e.g., `core::mem::size_of::<u64>()` or a sigset type) and reuse it for both validation and slicing to prevent drift if the representation changes."
+        },
+        {
+          "path": "kernel/src/syscall/rt_sigpending.rs",
+          "line": 33,
+          "diff_hunk": "@@ -14,21 +14,22 @@ pub fn sys_rt_sigpending(\n         \"u_set_ptr = 0x{:x},  sigset_size = {}\",\n         u_set_ptr, sigset_size\n     );\n-    if sigset_size != 8 {\n-        return_errno_with_message!(Errno::EINVAL, \"sigset size is not equal to 8\")\n+    if sigset_size > 8 {\n+        return_errno_with_message!(Errno::EINVAL, \"sigset size is larger than 8\")\n     }\n-    do_rt_sigpending(u_set_ptr, ctx)?;\n+    do_rt_sigpending(u_set_ptr, sigset_size, ctx)?;\n     Ok(SyscallReturn::Return(0))\n }\n \n-fn do_rt_sigpending(set_ptr: Vaddr, ctx: &Context) -> Result<()> {\n+fn do_rt_sigpending(set_ptr: Vaddr, sigset_size: usize, ctx: &Context) -> Result<()> {\n     let combined_signals = {\n         let sig_mask_value = ctx.posix_thread.sig_mask();\n         let sig_pending_value = ctx.pending_signals();\n         sig_mask_value & sig_pending_value\n     };\n \n+    let sigset_bytes = u64::from(combined_signals).to_ne_bytes();\n     ctx.user_space()\n-        .write_val(set_ptr, &u64::from(combined_signals))?;\n+        .write_bytes(set_ptr, &sigset_bytes[..sigset_size])?;",
+          "body": "Truncating `to_ne_bytes()` can produce architecture-dependent results for `sigset_size < 8` (e.g., on big-endian targets the first N bytes are the *most significant* bytes, which will likely omit low-numbered signals). If the intended ABI is ‘lowest-order bytes’ semantics for partial sizes, consider writing `to_le_bytes()` (or otherwise explicitly defining/encoding the layout). If architecture-dependent behavior is intended, it should be documented because user programs/tests relying on `sigset_size < 8` will be non-portable."
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T09:30:01Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/rt_sigpending.rs",
+          "line": 33,
+          "diff_hunk": "@@ -14,21 +14,22 @@ pub fn sys_rt_sigpending(\n         \"u_set_ptr = 0x{:x},  sigset_size = {}\",\n         u_set_ptr, sigset_size\n     );\n-    if sigset_size != 8 {\n-        return_errno_with_message!(Errno::EINVAL, \"sigset size is not equal to 8\")\n+    if sigset_size > 8 {\n+        return_errno_with_message!(Errno::EINVAL, \"sigset size is larger than 8\")\n     }\n-    do_rt_sigpending(u_set_ptr, ctx)?;\n+    do_rt_sigpending(u_set_ptr, sigset_size, ctx)?;\n     Ok(SyscallReturn::Return(0))\n }\n \n-fn do_rt_sigpending(set_ptr: Vaddr, ctx: &Context) -> Result<()> {\n+fn do_rt_sigpending(set_ptr: Vaddr, sigset_size: usize, ctx: &Context) -> Result<()> {\n     let combined_signals = {\n         let sig_mask_value = ctx.posix_thread.sig_mask();\n         let sig_pending_value = ctx.pending_signals();\n         sig_mask_value & sig_pending_value\n     };\n \n+    let sigset_bytes = u64::from(combined_signals).to_ne_bytes();\n     ctx.user_space()\n-        .write_val(set_ptr, &u64::from(combined_signals))?;\n+        .write_bytes(set_ptr, &sigset_bytes[..sigset_size])?;",
+          "body": "Linux copy it by `copy_to_user(uset, &set, sigsetsize)`"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T09:38:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/rt_sigpending.c",
+          "line": 52,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <signal.h>\n+#include <string.h>\n+#include <unistd.h>\n+#include <sys/syscall.h>\n+\n+#include \"../../common/test.h\"\n+\n+static long rt_sigpending(void *set, size_t sigsetsize)\n+{\n+\treturn syscall(SYS_rt_sigpending, set, sigsetsize);\n+}\n+\n+sigset_t blocked;\n+\n+FN_SETUP(block_sigusr1)\n+{\n+\tsigemptyset(&blocked);\n+\tsigaddset(&blocked, SIGUSR1);\n+\tCHECK(sigprocmask(SIG_BLOCK, &blocked, NULL));\n+\tCHECK(raise(SIGUSR1));\n+}\n+END_SETUP()\n+\n+FN_TEST(sigsetsize_larger_than_eight_rejected)\n+{\n+\tunsigned char buf[16];\n+\tTEST_ERRNO(rt_sigpending(buf, 9), EINVAL);\n+\tTEST_ERRNO(rt_sigpending(buf, 16), EINVAL);\n+}\n+END_TEST()\n+\n+FN_TEST(sigsetsize_equal_to_eight)\n+{\n+\tunsigned long val = 0;\n+\tTEST_SUCC(rt_sigpending(&val, 8));\n+\tTEST_RES(rt_sigpending(&val, 8), val & (1UL << (SIGUSR1 - 1)));\n+}\n+END_TEST()\n+\n+FN_TEST(sigsetsize_smaller_than_eight)\n+{\n+\tunsigned char buf[8];\n+\n+\tmemset(buf, 0, sizeof(buf));\n+\tTEST_SUCC(rt_sigpending(buf, 4));\n+\n+\tunsigned int partial = *(unsigned int *)buf;\n+\tTEST_RES(rt_sigpending(buf, 4), partial & (1U << (SIGUSR1 - 1)));",
+          "body": "🤔"
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-11T09:43:57Z",
+      "body": "## Pull request overview\n\nCopilot reviewed 3 out of 3 changed files in this pull request and generated 3 comments.\n\n\n\n\n",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/process/signal/rt_sigpending.c",
+          "line": 17,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <signal.h>\n+#include <string.h>\n+#include <unistd.h>\n+#include <sys/syscall.h>\n+\n+#include \"../../common/test.h\"\n+\n+static long rt_sigpending(void *set, size_t sigsetsize)\n+{\n+\treturn syscall(SYS_rt_sigpending, set, sigsetsize);\n+}\n+\n+sigset_t blocked;",
+          "body": "This is a file-scope global that appears to be used only within this test file. Make it `static` to avoid exporting a global symbol (and potential name collisions) across the test suite."
+        },
+        {
+          "path": "test/initramfs/src/regression/process/signal/rt_sigpending.c",
+          "line": 53,
+          "diff_hunk": "@@ -0,0 +1,64 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+#define _GNU_SOURCE\n+\n+#include <signal.h>\n+#include <string.h>\n+#include <unistd.h>\n+#include <sys/syscall.h>\n+\n+#include \"../../common/test.h\"\n+\n+static long rt_sigpending(void *set, size_t sigsetsize)\n+{\n+\treturn syscall(SYS_rt_sigpending, set, sigsetsize);\n+}\n+\n+sigset_t blocked;\n+\n+FN_SETUP(block_sigusr1)\n+{\n+\tsigemptyset(&blocked);\n+\tsigaddset(&blocked, SIGUSR1);\n+\tCHECK(sigprocmask(SIG_BLOCK, &blocked, NULL));\n+\tCHECK(raise(SIGUSR1));\n+}\n+END_SETUP()\n+\n+FN_TEST(sigsetsize_larger_than_eight_rejected)\n+{\n+\tunsigned char buf[16];\n+\tTEST_ERRNO(rt_sigpending(buf, 9), EINVAL);\n+\tTEST_ERRNO(rt_sigpending(buf, 16), EINVAL);\n+}\n+END_TEST()\n+\n+FN_TEST(sigsetsize_equal_to_eight)\n+{\n+\tunsigned long val = 0;\n+\tTEST_SUCC(rt_sigpending(&val, 8));\n+\tTEST_RES(rt_sigpending(&val, 8), val & (1UL << (SIGUSR1 - 1)));\n+}\n+END_TEST()\n+\n+FN_TEST(sigsetsize_smaller_than_eight)\n+{\n+\tunsigned char buf[8];\n+\n+\tmemset(buf, 0, sizeof(buf));\n+\tTEST_SUCC(rt_sigpending(buf, 4));\n+\n+\tunsigned int partial = 0;\n+\tmemcpy(&partial, buf, sizeof(partial));\n+\tTEST_RES((int)(partial & (1U << (SIGUSR1 - 1))), _ret != 0);",
+          "body": "This assertion is inconsistent with the surrounding tests: `_ret` at this point is the syscall return value from the prior `TEST_SUCC(rt_sigpending(buf, 4))`, which should be `0` on success, making `_ret != 0` false. The check should assert that the pending-bit is set in `partial` (similar to how the 8-byte test checks `val & (1UL << ...)`), rather than comparing against `_ret != 0`."
+        },
+        {
+          "path": "kernel/src/syscall/rt_sigpending.rs",
+          "line": 19,
+          "diff_hunk": "@@ -14,21 +14,22 @@ pub fn sys_rt_sigpending(\n         \"u_set_ptr = 0x{:x},  sigset_size = {}\",\n         u_set_ptr, sigset_size\n     );\n-    if sigset_size != 8 {\n-        return_errno_with_message!(Errno::EINVAL, \"sigset size is not equal to 8\")\n+    if sigset_size > 8 {\n+        return_errno_with_message!(Errno::EINVAL, \"sigset size is larger than 8\")\n     }",
+          "body": "The hard-coded `8` is a magic number that duplicates the sigset byte-width assumption in multiple places (including tests). Consider defining a single constant (e.g., `const SIGSET_BYTES: usize = core::mem::size_of::<u64>();`) and using it both for the check and for slicing, which reduces the chance of future inconsistencies if the internal representation changes."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T04:00:25Z",
+      "body": "Thanks for the quick implementation!",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 205,
+          "diff_hunk": "@@ -156,8 +157,88 @@ impl SigSet {\n         let other = other.into();\n         self.bits & other.bits != 0\n     }\n+\n+    /// Checks whether the user-provided size matches the full size of [`SigSet`].\n+    ///\n+    /// This is used for syscalls whose Linux ABI requires the size to be exactly\n+    /// `size_of::<SigSet>()`.\n+    pub fn check_full_size(size: usize) -> Result<SigSetFullSize> {\n+        if size != size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");\n+        }\n+        Ok(SigSetFullSize { _private: () })\n+    }\n+\n+    /// Checks whether the user-provided size is not larger than [`SigSet`].\n+    ///\n+    /// This is used for syscalls such as `rt_sigpending`, whose Linux ABI\n+    /// rejects only sizes greater than `size_of::<SigSet>()` and copies at most\n+    /// the requested number of bytes.\n+    pub fn check_trunc_size(size: usize) -> Result<SigSetTruncSize> {\n+        if size > size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"sigset size is too large\");\n+        }\n+        Ok(SigSetTruncSize { size })\n+    }\n+}\n+\n+/// A checked user-space size for a full [`SigSet`].\n+///\n+/// See [`SigSet::check_full_size`].\n+#[derive(Clone, Copy, Debug)]\n+pub struct SigSetFullSize {\n+    _private: (),\n+}\n+\n+impl SigSetFullSize {\n+    /// Reads a full [`SigSet`] from user space.\n+    pub(crate) fn read_val(self, user_space: &CurrentUserSpace<'_>, addr: Vaddr) -> Result<SigSet> {",
+          "body": "No `pub(crate)` in the kernel crate. https://github.com/asterinas/asterinas/pull/3362#issuecomment-4668509490"
+        },
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 198,
+          "diff_hunk": "@@ -156,8 +157,88 @@ impl SigSet {\n         let other = other.into();\n         self.bits & other.bits != 0\n     }\n+\n+    /// Checks whether the user-provided size matches the full size of [`SigSet`].\n+    ///\n+    /// This is used for syscalls whose Linux ABI requires the size to be exactly\n+    /// `size_of::<SigSet>()`.\n+    pub fn check_full_size(size: usize) -> Result<SigSetFullSize> {\n+        if size != size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");\n+        }\n+        Ok(SigSetFullSize { _private: () })\n+    }\n+\n+    /// Checks whether the user-provided size is not larger than [`SigSet`].\n+    ///\n+    /// This is used for syscalls such as `rt_sigpending`, whose Linux ABI\n+    /// rejects only sizes greater than `size_of::<SigSet>()` and copies at most\n+    /// the requested number of bytes.\n+    pub fn check_trunc_size(size: usize) -> Result<SigSetTruncSize> {\n+        if size > size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"sigset size is too large\");\n+        }\n+        Ok(SigSetTruncSize { size })\n+    }\n+}\n+\n+/// A checked user-space size for a full [`SigSet`].\n+///\n+/// See [`SigSet::check_full_size`].\n+#[derive(Clone, Copy, Debug)]\n+pub struct SigSetFullSize {\n+    _private: (),\n+}\n+\n+impl SigSetFullSize {\n+    /// Reads a full [`SigSet`] from user space.\n+    pub(crate) fn read_val(self, user_space: &CurrentUserSpace<'_>, addr: Vaddr) -> Result<SigSet> {\n+        let mut bytes = [0u8; size_of::<SigSet>()];\n+        user_space.read_bytes(addr, &mut bytes)?;\n+        Ok(SigSet::from(u64::from_ne_bytes(bytes)))",
+          "body": "No need to do so. Use `read_val::<u64>` instead."
+        },
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 209,
+          "diff_hunk": "@@ -156,8 +157,88 @@ impl SigSet {\n         let other = other.into();\n         self.bits & other.bits != 0\n     }\n+\n+    /// Checks whether the user-provided size matches the full size of [`SigSet`].\n+    ///\n+    /// This is used for syscalls whose Linux ABI requires the size to be exactly\n+    /// `size_of::<SigSet>()`.\n+    pub fn check_full_size(size: usize) -> Result<SigSetFullSize> {\n+        if size != size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");\n+        }\n+        Ok(SigSetFullSize { _private: () })\n+    }\n+\n+    /// Checks whether the user-provided size is not larger than [`SigSet`].\n+    ///\n+    /// This is used for syscalls such as `rt_sigpending`, whose Linux ABI\n+    /// rejects only sizes greater than `size_of::<SigSet>()` and copies at most\n+    /// the requested number of bytes.\n+    pub fn check_trunc_size(size: usize) -> Result<SigSetTruncSize> {\n+        if size > size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"sigset size is too large\");\n+        }\n+        Ok(SigSetTruncSize { size })\n+    }\n+}\n+\n+/// A checked user-space size for a full [`SigSet`].\n+///\n+/// See [`SigSet::check_full_size`].\n+#[derive(Clone, Copy, Debug)]\n+pub struct SigSetFullSize {\n+    _private: (),\n+}\n+\n+impl SigSetFullSize {\n+    /// Reads a full [`SigSet`] from user space.\n+    pub(crate) fn read_val(self, user_space: &CurrentUserSpace<'_>, addr: Vaddr) -> Result<SigSet> {\n+        let mut bytes = [0u8; size_of::<SigSet>()];\n+        user_space.read_bytes(addr, &mut bytes)?;\n+        Ok(SigSet::from(u64::from_ne_bytes(bytes)))\n+    }\n+\n+    /// Writes a full [`SigSet`] to user space.\n+    pub(crate) fn write_val(\n+        self,\n+        user_space: &CurrentUserSpace<'_>,\n+        addr: Vaddr,\n+        sigset: &SigSet,\n+    ) -> Result<()> {\n+        let bytes = u64::from(*sigset).to_ne_bytes();\n+        user_space.write_bytes(addr, &bytes)?;",
+          "body": "Same here."
+        },
+        {
+          "path": "kernel/src/syscall/rt_sigaction.rs",
+          "line": 37,
+          "diff_hunk": "@@ -34,9 +34,7 @@ pub fn sys_rt_sigaction(\n         sigset_size\n     );\n \n-    if sigset_size != 8 {\n-        return_errno_with_message!(Errno::EINVAL, \"sigset size is not equal to 8\");\n-    }\n+    SigMask::check_full_size(sigset_size as usize)?;",
+          "body": "https://elixir.bootlin.com/linux/v7.1/source/kernel/signal.c#L4631-L4634\n\nThe system call argument should use `usize` instead.\n\n---\n\nAlso we can add a comment since it is the only case where we ignore the `check_*` results.\n```rust\n    // This is a check for the signal mask contained in `SigAction`.\n    let _ = SigMask::check_full_size(sigset_size)?;\n```"
+        },
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 237,
+          "diff_hunk": "@@ -156,8 +157,88 @@ impl SigSet {\n         let other = other.into();\n         self.bits & other.bits != 0\n     }\n+\n+    /// Checks whether the user-provided size matches the full size of [`SigSet`].\n+    ///\n+    /// This is used for syscalls whose Linux ABI requires the size to be exactly\n+    /// `size_of::<SigSet>()`.\n+    pub fn check_full_size(size: usize) -> Result<SigSetFullSize> {\n+        if size != size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");\n+        }\n+        Ok(SigSetFullSize { _private: () })\n+    }\n+\n+    /// Checks whether the user-provided size is not larger than [`SigSet`].\n+    ///\n+    /// This is used for syscalls such as `rt_sigpending`, whose Linux ABI\n+    /// rejects only sizes greater than `size_of::<SigSet>()` and copies at most\n+    /// the requested number of bytes.\n+    pub fn check_trunc_size(size: usize) -> Result<SigSetTruncSize> {\n+        if size > size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"sigset size is too large\");\n+        }\n+        Ok(SigSetTruncSize { size })\n+    }\n+}\n+\n+/// A checked user-space size for a full [`SigSet`].\n+///\n+/// See [`SigSet::check_full_size`].\n+#[derive(Clone, Copy, Debug)]\n+pub struct SigSetFullSize {\n+    _private: (),\n+}\n+\n+impl SigSetFullSize {\n+    /// Reads a full [`SigSet`] from user space.\n+    pub(crate) fn read_val(self, user_space: &CurrentUserSpace<'_>, addr: Vaddr) -> Result<SigSet> {\n+        let mut bytes = [0u8; size_of::<SigSet>()];\n+        user_space.read_bytes(addr, &mut bytes)?;\n+        Ok(SigSet::from(u64::from_ne_bytes(bytes)))\n+    }\n+\n+    /// Writes a full [`SigSet`] to user space.\n+    pub(crate) fn write_val(\n+        self,\n+        user_space: &CurrentUserSpace<'_>,\n+        addr: Vaddr,\n+        sigset: &SigSet,\n+    ) -> Result<()> {\n+        let bytes = u64::from(*sigset).to_ne_bytes();\n+        user_space.write_bytes(addr, &bytes)?;\n+        Ok(())\n+    }\n+}\n+\n+/// A checked user-space size for a possibly truncated [`SigSet`].\n+///\n+/// See [`SigSet::check_trunc_size`].\n+#[derive(Clone, Copy, Debug)]\n+pub struct SigSetTruncSize {\n+    size: usize,\n }\n \n+impl SigSetTruncSize {\n+    /// Writes a possibly truncated [`SigSet`] to user space.\n+    pub(crate) fn write_val(\n+        self,\n+        user_space: &CurrentUserSpace<'_>,\n+        addr: Vaddr,\n+        sigset: &SigSet,\n+    ) -> Result<()> {\n+        let bytes = u64::from(*sigset).to_ne_bytes();\n+        user_space.write_bytes(addr, &bytes[..self.size])?;\n+        Ok(())\n+    }\n+}\n+\n+/// A checked user-space size for a full [`SigMask`].\n+pub type SigMaskFullSize = SigSetFullSize;",
+          "body": "According to other type aliases defined in this module. This should be defined just above the corresponding aliased type, i.e., \n```rust\n/// A checked user-space size for a full [`SigMask`].\npub type SigMaskFullSize = SigSetFullSize;\n\n#[derive(Clone, Copy, Debug)]\npub struct SigSetFullSize {\n```"
+        },
+        {
+          "path": "kernel/src/syscall/rt_sigtimedwait.rs",
+          "line": 33,
+          "diff_hunk": "@@ -29,14 +29,11 @@ pub fn sys_rt_sigtimedwait(\n         set_ptr, info_ptr, timeout_ptr, sigset_size\n     );\n \n-    // Validate sigset size\n-    if sigset_size != size_of::<SigMask>() {\n-        return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");\n-    }\n+    let checked_size = SigMask::check_full_size(sigset_size)?;",
+          "body": "There is a comment before this PR. Keep it or:\r\n```suggestion\r\n    // Validate the size of the signal set\r\n    let checked_size = SigMask::check_full_size(sigset_size)?;\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/signalfd.rs",
+          "line": 64,
+          "diff_hunk": "@@ -60,11 +59,8 @@ pub fn sys_signalfd4(\n         raw_fd, mask_ptr, sizemask, flags\n     );\n \n-    if sizemask != size_of::<SigMask>() {\n-        return Err(Error::with_message(Errno::EINVAL, \"invalid mask size\"));\n-    }\n-\n-    let mut mask = ctx.user_space().read_val::<SigMask>(mask_ptr)?;\n+    let checked_size = SigMask::check_full_size(sizemask)?;\n+    let mut mask = checked_size.read_val(&ctx.user_space(), mask_ptr)?;",
+          "body": "Keep the original blank line. You seem to preserve it for most other cases, so I don't know why it is removed here."
+        },
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 167,
+          "diff_hunk": "@@ -156,8 +157,88 @@ impl SigSet {\n         let other = other.into();\n         self.bits & other.bits != 0\n     }\n+\n+    /// Checks whether the user-provided size matches the full size of [`SigSet`].\n+    ///\n+    /// This is used for syscalls whose Linux ABI requires the size to be exactly\n+    /// `size_of::<SigSet>()`.\n+    pub fn check_full_size(size: usize) -> Result<SigSetFullSize> {\n+        if size != size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");",
+          "body": "```suggestion\n            return_errno_with_message!(Errno::EINVAL, \"the sigset size is invalid\");"
+        },
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 179,
+          "diff_hunk": "@@ -156,8 +157,88 @@ impl SigSet {\n         let other = other.into();\n         self.bits & other.bits != 0\n     }\n+\n+    /// Checks whether the user-provided size matches the full size of [`SigSet`].\n+    ///\n+    /// This is used for syscalls whose Linux ABI requires the size to be exactly\n+    /// `size_of::<SigSet>()`.\n+    pub fn check_full_size(size: usize) -> Result<SigSetFullSize> {\n+        if size != size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");\n+        }\n+        Ok(SigSetFullSize { _private: () })\n+    }\n+\n+    /// Checks whether the user-provided size is not larger than [`SigSet`].\n+    ///\n+    /// This is used for syscalls such as `rt_sigpending`, whose Linux ABI\n+    /// rejects only sizes greater than `size_of::<SigSet>()` and copies at most\n+    /// the requested number of bytes.\n+    pub fn check_trunc_size(size: usize) -> Result<SigSetTruncSize> {\n+        if size > size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"sigset size is too large\");",
+          "body": "```suggestion\n            return_errno_with_message!(Errno::EINVAL, \"the sigset size is too large\");\n```"
+        },
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 247,
+          "diff_hunk": "",
+          "body": "Move all the `*Size` definitions below this trait impl.\n\nMaybe even better, this `impl` seems to be in an odd location. We can move it near other trait impls:\n```rust\nimpl ops::Not for SigSet {\n    type Output = Self;\n\n    fn not(self) -> Self {\n        SigSet { bits: !self.bits }\n    }\n}\n\n// This is to allow hexadecimally formatting a `SigSet` when debug printing it.\nimpl LowerHex for SigSet {\n    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n        LowerHex::fmt(&self.bits, f) // delegate to u64's implementation\n    }\n}\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "Marsman1996",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T04:23:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 205,
+          "diff_hunk": "@@ -156,8 +157,88 @@ impl SigSet {\n         let other = other.into();\n         self.bits & other.bits != 0\n     }\n+\n+    /// Checks whether the user-provided size matches the full size of [`SigSet`].\n+    ///\n+    /// This is used for syscalls whose Linux ABI requires the size to be exactly\n+    /// `size_of::<SigSet>()`.\n+    pub fn check_full_size(size: usize) -> Result<SigSetFullSize> {\n+        if size != size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");\n+        }\n+        Ok(SigSetFullSize { _private: () })\n+    }\n+\n+    /// Checks whether the user-provided size is not larger than [`SigSet`].\n+    ///\n+    /// This is used for syscalls such as `rt_sigpending`, whose Linux ABI\n+    /// rejects only sizes greater than `size_of::<SigSet>()` and copies at most\n+    /// the requested number of bytes.\n+    pub fn check_trunc_size(size: usize) -> Result<SigSetTruncSize> {\n+        if size > size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"sigset size is too large\");\n+        }\n+        Ok(SigSetTruncSize { size })\n+    }\n+}\n+\n+/// A checked user-space size for a full [`SigSet`].\n+///\n+/// See [`SigSet::check_full_size`].\n+#[derive(Clone, Copy, Debug)]\n+pub struct SigSetFullSize {\n+    _private: (),\n+}\n+\n+impl SigSetFullSize {\n+    /// Reads a full [`SigSet`] from user space.\n+    pub(crate) fn read_val(self, user_space: &CurrentUserSpace<'_>, addr: Vaddr) -> Result<SigSet> {",
+          "body": "Without `(crate)` there will be a warning\r\n```\r\nwarning: type `context::CurrentUserSpace<'_>` is more private than the item `SigSetFullSize::read_val`\r\n   --> /root/asterinas/kernel/src/process/signal/sig_mask.rs:195:5\r\n    |\r\n195 |     pub fn read_val(self, user_space: &CurrentUserSpace<'_>, addr: Vaddr) -> Result<SigSet> {\r\n    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ method `SigSetFullSize::read_val` is reachable at visibility `pub`\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-06-17T04:39:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/signal/sig_mask.rs",
+          "line": 205,
+          "diff_hunk": "@@ -156,8 +157,88 @@ impl SigSet {\n         let other = other.into();\n         self.bits & other.bits != 0\n     }\n+\n+    /// Checks whether the user-provided size matches the full size of [`SigSet`].\n+    ///\n+    /// This is used for syscalls whose Linux ABI requires the size to be exactly\n+    /// `size_of::<SigSet>()`.\n+    pub fn check_full_size(size: usize) -> Result<SigSetFullSize> {\n+        if size != size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"invalid sigset size\");\n+        }\n+        Ok(SigSetFullSize { _private: () })\n+    }\n+\n+    /// Checks whether the user-provided size is not larger than [`SigSet`].\n+    ///\n+    /// This is used for syscalls such as `rt_sigpending`, whose Linux ABI\n+    /// rejects only sizes greater than `size_of::<SigSet>()` and copies at most\n+    /// the requested number of bytes.\n+    pub fn check_trunc_size(size: usize) -> Result<SigSetTruncSize> {\n+        if size > size_of::<Self>() {\n+            return_errno_with_message!(Errno::EINVAL, \"sigset size is too large\");\n+        }\n+        Ok(SigSetTruncSize { size })\n+    }\n+}\n+\n+/// A checked user-space size for a full [`SigSet`].\n+///\n+/// See [`SigSet::check_full_size`].\n+#[derive(Clone, Copy, Debug)]\n+pub struct SigSetFullSize {\n+    _private: (),\n+}\n+\n+impl SigSetFullSize {\n+    /// Reads a full [`SigSet`] from user space.\n+    pub(crate) fn read_val(self, user_space: &CurrentUserSpace<'_>, addr: Vaddr) -> Result<SigSet> {",
+          "body": "Oh really. Then ignore this. `CurrentUserSpace` has to be `pub(crate)` due to some compiler bugs.... Thanks for reminding me that fact..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-06-17T10:30:55Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

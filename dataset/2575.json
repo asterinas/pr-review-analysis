@@ -1,0 +1,79 @@
+{
+  "number": 2575,
+  "title": "Fix error behavior in various `sched_*` syscalls",
+  "url": "https://github.com/asterinas/asterinas/pull/2575",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-11-12T03:13:42Z",
+  "merged_at": "2025-11-14T06:20:30Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-12T06:56:46Z",
+      "body": "Thanks for your contribution! Just two small nits.",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/sched_getattr.rs",
+          "line": 179,
+          "diff_hunk": "@@ -139,29 +140,48 @@ pub(super) fn read_linux_sched_attr_from_user(\n     addr: Vaddr,\n     ctx: &Context,\n ) -> Result<LinuxSchedAttr> {\n-    let type_size = size_of::<LinuxSchedAttr>();\n-\n-    let space = ctx.user_space();\n-\n-    let mut attr = LinuxSchedAttr::default();\n-\n-    space.read_bytes(\n-        addr,\n-        &mut VmWriter::from(&mut attr.as_bytes_mut()[..size_of::<u32>()]),\n-    )?;\n-\n-    let size = type_size.min(attr.size as usize);\n-    space.read_bytes(addr, &mut VmWriter::from(&mut attr.as_bytes_mut()[..size]))?;\n-\n-    if let Some(additional_size) = attr.size.checked_sub(type_size as u32) {\n-        let mut buf = vec![0; additional_size as usize];\n-        space.read_bytes(addr + type_size, &mut VmWriter::from(&mut *buf))?;\n+    // The code below is written according to the Linux implementation.\n+    // Reference: <https://elixir.bootlin.com/linux/v6.17.7/source/kernel/sched/syscalls.c#L889>\n+\n+    let user_space = ctx.user_space();\n+\n+    let raw_size = user_space.read_val::<u32>(addr)?;\n+    let size = if raw_size == 0 {\n+        SCHED_ATTR_SIZE_VER0\n+    } else {\n+        raw_size\n+    };\n+    if size < SCHED_ATTR_SIZE_VER0 || size > PAGE_SIZE as u32 {\n+        let _ = user_space.write_val(addr, &(size_of::<LinuxSchedAttr>() as u32));\n+        return_errno_with_message!(Errno::E2BIG, \"invalid scheduling attribute size\");\n+    }\n \n-        if buf.iter().any(|&b| b != 0) {\n-            return Err(Error::with_message(Errno::E2BIG, \"too big sched_attr\"));\n+    let mut attr = LinuxSchedAttr {\n+        size,\n+        ..Default::default()\n+    };\n+\n+    let mut reader = user_space.reader(addr, size as usize)?;\n+    reader.skip(size_of::<u32>());\n+    reader.read_fallible(&mut VmWriter::from(\n+        &mut attr.as_bytes_mut()[size_of::<u32>()..],\n+    ))?;\n+\n+    while reader.remain() > size_of::<u64>() {\n+        if reader.read_val::<u64>()? != 0 {\n+            let _ = user_space.write_val(addr, &(size_of::<LinuxSchedAttr>() as u32));\n+            return_errno_with_message!(Errno::E2BIG, \"incompatible scheduling attributes\");\n+        }\n+    }\n+    while reader.has_remain() {\n+        if reader.read_val::<u8>()? != 0 {\n+            let _ = user_space.write_val(addr, &(size_of::<LinuxSchedAttr>() as u32));\n+            return_errno_with_message!(Errno::E2BIG, \"incompatible scheduling attributes\");",
+          "body": "It seems these two while loop performs the check documented `copy_struct_from_user` to ensure all remaining bytes are zero. I guess such a behavior will also be used in other code. So I suggest moving such code to `kernel/util/copy_compat.rs`.\r\n\r\n```rust\r\npub trait ReadCompat {\r\n    fn read_val_compat<T: Pod>(&mut self, dst: &mut T) -> Result<()>;\r\n}\r\n\r\nimpl ReadCompat for VmReader {\r\n    // TODO\r\n}\r\n\r\n// The write version if required..\r\n```"
+        },
+        {
+          "path": "kernel/src/syscall/sched_getparam.rs",
+          "line": 18,
+          "diff_hunk": "@@ -4,16 +4,18 @@ use super::{sched_getattr::access_sched_attr_with, SyscallReturn};\n use crate::{prelude::*, sched::SchedPolicy, thread::Tid};\n \n pub fn sys_sched_getparam(tid: Tid, addr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {\n+    if addr == 0 {\n+        return_errno_with_message!(Errno::EINVAL, \"invalid user space address\");\n+    }\n+\n     let policy = access_sched_attr_with(tid, ctx, |attr| Ok(attr.policy()))?;\n     let rt_prio = match policy {\n         SchedPolicy::RealTime { rt_prio, .. } => rt_prio.get().into(),\n         _ => 0,\n     };\n \n-    let space = ctx.user_space();\n-    space\n-        .write_val(addr, &rt_prio)\n-        .map_err(|_| Error::new(Errno::EINVAL))?;\n+    let user_space = ctx.user_space();\n+    user_space.write_val(addr, &rt_prio)?;",
+          "body": "Simplified as `ctx.user_space().write_val(addr, &rt_prio)?` since user_space is not used anywhere else?"
+        },
+        {
+          "path": "kernel/src/syscall/sched_getattr.rs",
+          "line": 57,
+          "diff_hunk": "@@ -47,6 +49,14 @@ pub(super) struct LinuxSchedAttr {\n     pub(super) sched_util_max: u32,\n }\n \n+// Reference: <https://elixir.bootlin.com/linux/v6.17.7/source/include/uapi/linux/sched/types.h#L7>\n+const SCHED_ATTR_SIZE_VER0: u32 = 48;\n+// Reference: <https://elixir.bootlin.com/linux/v6.17.7/source/include/uapi/linux/sched/types.h#L8>\n+#[cfg_attr(target_arch = \"x86_64\", expect(dead_code))]\n+const SCHED_ATTR_SIZE_VER1: u32 = 56;",
+          "body": "Why is `SCHED_ATTR_SIZE_VER1` dead code only on x86_64? It looks like other architectures don’t reference it either."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-12T08:39:28Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/sched_getattr.rs",
+          "line": 57,
+          "diff_hunk": "@@ -47,6 +49,14 @@ pub(super) struct LinuxSchedAttr {\n     pub(super) sched_util_max: u32,\n }\n \n+// Reference: <https://elixir.bootlin.com/linux/v6.17.7/source/include/uapi/linux/sched/types.h#L7>\n+const SCHED_ATTR_SIZE_VER0: u32 = 48;\n+// Reference: <https://elixir.bootlin.com/linux/v6.17.7/source/include/uapi/linux/sched/types.h#L8>\n+#[cfg_attr(target_arch = \"x86_64\", expect(dead_code))]\n+const SCHED_ATTR_SIZE_VER1: u32 = 56;",
+          "body": "I have the same question. But I guess it's because:\r\nhttps://github.com/asterinas/asterinas/blob/121da78aa2576da02294662ee1ca279aa1316c0f/kernel/src/syscall/mod.rs#L5-L8"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-13T02:12:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/syscall/sched_getattr.rs",
+          "line": 57,
+          "diff_hunk": "@@ -47,6 +49,14 @@ pub(super) struct LinuxSchedAttr {\n     pub(super) sched_util_max: u32,\n }\n \n+// Reference: <https://elixir.bootlin.com/linux/v6.17.7/source/include/uapi/linux/sched/types.h#L7>\n+const SCHED_ATTR_SIZE_VER0: u32 = 48;\n+// Reference: <https://elixir.bootlin.com/linux/v6.17.7/source/include/uapi/linux/sched/types.h#L8>\n+#[cfg_attr(target_arch = \"x86_64\", expect(dead_code))]\n+const SCHED_ATTR_SIZE_VER1: u32 = 56;",
+          "body": "Sounds reasonable! Thanks for your investigation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-14T06:16:21Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-14T06:19:25Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

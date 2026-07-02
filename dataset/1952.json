@@ -1,0 +1,72 @@
+{
+  "number": 1952,
+  "title": "Fix the TLB coherence of `KVirtArea` (a bit)",
+  "url": "https://github.com/asterinas/asterinas/pull/1952",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2025-03-24T11:59:32Z",
+  "merged_at": "2025-03-25T09:35:54Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-25T03:04:54Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/kernel_stack.rs",
+          "line": 87,
+          "diff_hunk": "@@ -54,15 +57,31 @@ impl KernelStack {\n             cache: CachePolicy::Writeback,\n             priv_flags: PrivilegedPageFlags::empty(),\n         };\n-        new_kvirt_area.map_pages(mapped_start..mapped_end, pages, prop);\n-\n+        let new_kvirt_area = KVirtArea::<Tracked>::map_pages(\n+            KERNEL_STACK_SIZE + 4 * PAGE_SIZE,\n+            2 * PAGE_SIZE,\n+            pages.into_iter(),\n+            prop,\n+        );\n+        let mapped_start = new_kvirt_area.range().start + 2 * PAGE_SIZE;\n+        let mapped_end = mapped_start + KERNEL_STACK_SIZE;\n         Ok(Self {\n             kvirt_area: new_kvirt_area,\n+            tlb_coherent: AtomicCpuSet::new(CpuSet::new_empty()),\n             end_vaddr: mapped_end,\n             has_guard_page: true,\n         })\n     }\n \n+    /// Flushes the TLB for the current CPU if necessary.\n+    pub(super) fn flush_tlb(&self, irq_guard: &DisabledLocalIrqGuard) {\n+        let cur_cpu = irq_guard.current_cpu();\n+        if !self.tlb_coherent.contains(cur_cpu, Ordering::Relaxed) {\n+            tlb_flush_addr_range(&self.kvirt_area.range());\n+            self.tlb_coherent.add(cur_cpu, Ordering::Relaxed);",
+          "body": "This strategy for TLB shootdown is clever, although it seems to hurt performance more or less. Do you have any benchmark results to evaluate the impact?"
+        },
+        {
+          "path": "ostd/src/mm/kspace/kvirt_area.rs",
+          "line": 46,
+          "diff_hunk": "@@ -45,29 +42,30 @@ impl AllocatorSelector for Untracked {\n \n /// Kernel Virtual Area.\n ///\n-/// A tracked kernel virtual area (`KVirtArea<Tracked>`) manages a range of memory in\n-/// `TRACKED_MAPPED_PAGES_RANGE`. It can map a inner part or all of its virtual memory\n-/// to some physical tracked pages.\n+/// A tracked kernel virtual area ([`KVirtArea<Tracked>`]) manages a range of\n+/// memory in [`TRACKED_MAPPED_PAGES_RANGE`]. It can map a inner part or all of",
+          "body": "a inner part of all of --> a portion or the entirety of its virtual memory\r\n\r\nThe next paragraph should be revised similarly."
+        },
+        {
+          "path": "ostd/src/mm/kspace/kvirt_area.rs",
+          "line": 47,
+          "diff_hunk": "@@ -45,29 +42,30 @@ impl AllocatorSelector for Untracked {\n \n /// Kernel Virtual Area.\n ///\n-/// A tracked kernel virtual area (`KVirtArea<Tracked>`) manages a range of memory in\n-/// `TRACKED_MAPPED_PAGES_RANGE`. It can map a inner part or all of its virtual memory\n-/// to some physical tracked pages.\n+/// A tracked kernel virtual area ([`KVirtArea<Tracked>`]) manages a range of\n+/// memory in [`TRACKED_MAPPED_PAGES_RANGE`]. It can map a inner part or all of\n+/// its virtual memory to some physical frames tracked with metadata.",
+          "body": "\"physical frames\"? This is a confusing term. Can one have \"virtual frames\"?"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-25T07:08:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/kernel_stack.rs",
+          "line": 87,
+          "diff_hunk": "@@ -54,15 +57,31 @@ impl KernelStack {\n             cache: CachePolicy::Writeback,\n             priv_flags: PrivilegedPageFlags::empty(),\n         };\n-        new_kvirt_area.map_pages(mapped_start..mapped_end, pages, prop);\n-\n+        let new_kvirt_area = KVirtArea::<Tracked>::map_pages(\n+            KERNEL_STACK_SIZE + 4 * PAGE_SIZE,\n+            2 * PAGE_SIZE,\n+            pages.into_iter(),\n+            prop,\n+        );\n+        let mapped_start = new_kvirt_area.range().start + 2 * PAGE_SIZE;\n+        let mapped_end = mapped_start + KERNEL_STACK_SIZE;\n         Ok(Self {\n             kvirt_area: new_kvirt_area,\n+            tlb_coherent: AtomicCpuSet::new(CpuSet::new_empty()),\n             end_vaddr: mapped_end,\n             has_guard_page: true,\n         })\n     }\n \n+    /// Flushes the TLB for the current CPU if necessary.\n+    pub(super) fn flush_tlb(&self, irq_guard: &DisabledLocalIrqGuard) {\n+        let cur_cpu = irq_guard.current_cpu();\n+        if !self.tlb_coherent.contains(cur_cpu, Ordering::Relaxed) {\n+            tlb_flush_addr_range(&self.kvirt_area.range());\n+            self.tlb_coherent.add(cur_cpu, Ordering::Relaxed);",
+          "body": "End to end (sysbench/thread_lat SMP 1):\r\n - previous avg 9.23; p95 48.34\r\n - after: avg 9.36; p95 48.34\r\n \r\nManually `ldtsc` SMP 1\r\n`switch_to_task` to newly spawned kernel task:\r\n - previous 1856\r\n - after 5264\r\n`switch_to_task` to old task:\r\n - previous 180\r\n - after 182\r\n \r\nTLB flushing is slow. We moved TLB flush from task creation to the first task switch. Afterwards, the `tlb_coherent` check is cheap."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2025-03-25T07:20:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/kernel_stack.rs",
+          "line": 87,
+          "diff_hunk": "@@ -54,15 +57,31 @@ impl KernelStack {\n             cache: CachePolicy::Writeback,\n             priv_flags: PrivilegedPageFlags::empty(),\n         };\n-        new_kvirt_area.map_pages(mapped_start..mapped_end, pages, prop);\n-\n+        let new_kvirt_area = KVirtArea::<Tracked>::map_pages(\n+            KERNEL_STACK_SIZE + 4 * PAGE_SIZE,\n+            2 * PAGE_SIZE,\n+            pages.into_iter(),\n+            prop,\n+        );\n+        let mapped_start = new_kvirt_area.range().start + 2 * PAGE_SIZE;\n+        let mapped_end = mapped_start + KERNEL_STACK_SIZE;\n         Ok(Self {\n             kvirt_area: new_kvirt_area,\n+            tlb_coherent: AtomicCpuSet::new(CpuSet::new_empty()),\n             end_vaddr: mapped_end,\n             has_guard_page: true,\n         })\n     }\n \n+    /// Flushes the TLB for the current CPU if necessary.\n+    pub(super) fn flush_tlb(&self, irq_guard: &DisabledLocalIrqGuard) {\n+        let cur_cpu = irq_guard.current_cpu();\n+        if !self.tlb_coherent.contains(cur_cpu, Ordering::Relaxed) {\n+            tlb_flush_addr_range(&self.kvirt_area.range());\n+            self.tlb_coherent.add(cur_cpu, Ordering::Relaxed);",
+          "body": "> End to end (sysbench/thread_lat SMP 1):\r\n> \r\n> * previous avg 9.23; p95 48.34\r\n> * after: avg 9.36; p95 48.34\r\n\r\nThe end-to-end overhead looks acceptable.\r\n\r\nBut still, I guess it won't hurt to add a TODO somewhere as a reminder that we should consider optimizations to avoid unnecessary TLB shootdown.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-03-25T07:52:51Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

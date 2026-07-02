@@ -1,0 +1,160 @@
+{
+  "number": 3038,
+  "title": "Fallback to default init executables when `init=` is omitted",
+  "url": "https://github.com/asterinas/asterinas/pull/3038",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2026-03-16T09:23:11Z",
+  "merged_at": "2026-03-17T01:25:19Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T09:28:14Z",
+      "body": "## Pull request overview\n\nThis PR improves init process startup behavior to better match Linux semantics when `init=` is not provided on the kernel command line, and aligns the init process’ `argv` layout with common conventions.\n\n**Changes:**\n- Update init spawning to accept an optional `init=` path and fall back to probing default init locations when omitted.\n- Prepend the init executable path as `argv[0]` when launching the init process.\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated 2 comments.\n\n| File | Description |\n| ---- | ----------- |\n| `kernel/src/process/process/init_proc.rs` | Adds default init path probing and prepends init executable as `argv[0]`. |\n| `kernel/src/init.rs` | Passes optional init path from cmdline into init spawning (removes unconditional `unwrap()`). |\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.<br><br>You can also share your feedback on Copilot code review. [Take the survey](https://www.surveymonkey.com/r/XP6L3XJ).",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 37,
+          "diff_hunk": "@@ -26,14 +26,17 @@ use crate::{\n \n /// Creates and schedules the init process to run.\n pub fn spawn_init_process(\n-    executable_path: &str,\n-    argv: Vec<CString>,\n+    executable_path: Option<&str>,\n+    mut argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<Arc<Process>> {\n-    // Ensure the path for init process executable is absolute.\n-    debug_assert!(executable_path.starts_with('/'));\n+    let init_exec = resolve_init_exec(executable_path)?;\n+\n+    // Linux prepends the init executable path as `argv[0]`.\n+    // Reference: <https://elixir.bootlin.com/linux/v6.19.7/source/init/main.c#L1491>.\n+    argv.insert(0, CString::new(init_exec).unwrap());",
+          "body": "`CString::new(init_exec).unwrap()` can panic if `init_exec` contains an interior NUL byte. Even if unlikely for normal paths, panicking in kernel init is undesirable—please propagate this as an error (e.g., map it to `EINVAL` with a message) instead of unwrapping.\n"
+        },
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 75,
+          "diff_hunk": "@@ -42,6 +45,44 @@ pub fn spawn_init_process(\n     Ok(process)\n }\n \n+fn resolve_init_exec(executable_path: Option<&str>) -> Result<&str> {\n+    let Some(executable_path) = executable_path else {\n+        return find_default_init_exec();\n+    };\n+\n+    // Ensure the path for init process executable is absolute.\n+    debug_assert!(executable_path.starts_with('/'));\n+\n+    Ok(executable_path)\n+}\n+\n+fn find_default_init_exec() -> Result<&'static str> {\n+    let fs = {\n+        let fs_resolver = MountNamespace::get_init_singleton().new_path_resolver();\n+        ThreadFsInfo::new(fs_resolver)\n+    };\n+\n+    let fs_resolver = fs.resolver().read();\n+\n+    // Linux probes the fallback init executables in this order:\n+    // <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.\n+    let default_init_exec_paths = [\"/sbin/init\", \"/etc/init\", \"/bin/init\", \"/bin/sh\"];\n+\n+    for default_init_exec_path in default_init_exec_paths {\n+        let fs_path = FsPath::try_from(default_init_exec_path)?;\n+        match fs_resolver.lookup(&fs_path) {\n+            Ok(_) => return Ok(default_init_exec_path),\n+            Err(error) if error.error() == Errno::ENOENT => continue,",
+          "body": "The default init probing only checks that a path exists via `lookup()`. If `/sbin/init` exists but is a directory, non-regular, non-executable, or has an invalid format, this will be selected and `create_init_process()` will fail without trying `/etc/init`, `/bin/init`, or `/bin/sh`. To match the intent of “fallback to a working init”, probe by attempting to load/exec (or at least verify regular+executable and acceptable format) and continue to the next candidate on expected failures (e.g., `ENOENT`, `EACCES`, `ENOEXEC`, `EINVAL`).\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T10:36:25Z",
+      "body": "## Pull request overview\n\nThis PR updates init process spawning so that when the kernel command line omits `init=`, the kernel probes standard default init paths (Linux-like) instead of failing immediately, and it ensures `argv[0]` is set to the init executable path when launching init.\n\n**Changes:**\n- Make `spawn_init_process` accept an optional init path and add fallback probing of default init executables.\n- Prepend the init executable path as `argv[0]` for both explicit `init=` and fallback init execution.\n- Update the boot/init flow to pass the optional init path through from `KCmdlineArg`.\n\n### Reviewed changes\n\nCopilot reviewed 2 out of 2 changed files in this pull request and generated 2 comments.\n\n| File | Description |\n| ---- | ----------- |\n| kernel/src/process/process/init_proc.rs | Adds default init path probing and ensures `argv[0]` is prepended for init execution. |\n| kernel/src/init.rs | Passes `Option<&str>` init path into `spawn_init_process` to enable fallback behavior. |\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.<br><br>You can also share your feedback on Copilot code review. [Take the survey](https://www.surveymonkey.com/r/XP6L3XJ).",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 35,
+          "diff_hunk": "@@ -26,14 +26,22 @@ use crate::{\n \n /// Creates and schedules the init process to run.\n pub fn spawn_init_process(\n-    executable_path: &str,\n+    executable_path: Option<&str>,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<Arc<Process>> {\n-    // Ensure the path for init process executable is absolute.\n-    debug_assert!(executable_path.starts_with('/'));\n-\n-    let process = create_init_process(executable_path, argv, envp)?;\n+    let process = if let Some(executable_path) = executable_path {\n+        // Ensure the path for init process executable is absolute.\n+        debug_assert!(executable_path.starts_with('/'));",
+          "body": "`debug_assert!(executable_path.starts_with('/'))` only runs in debug builds; in release the kernel will accept a relative `init=` path and `FsPath::try_from` will treat it as CWD-relative. If init paths must be absolute, enforce this at runtime (return an error) rather than relying on `debug_assert!`.\n"
+        },
+        {
+          "path": "kernel/src/init.rs",
+          "line": 151,
+          "diff_hunk": "@@ -145,7 +145,7 @@ fn first_kthread() {\n     INIT_PROCESS.call_once(|| {\n         let karg = KCMDLINE.get().unwrap();\n         spawn_init_process(\n-            karg.get_initproc_path().unwrap(),\n+            karg.get_initproc_path(),\n             karg.get_initproc_argv().to_vec(),\n             karg.get_initproc_envp().to_vec(),\n         )",
+          "body": "With `init=` now optional, the command-line parser still panics if arguments after `--` are provided without an explicit init path. That means a cmdline like `-- sh` will still abort before the new default-init fallback can run, which conflicts with the PR goal of not panicking when `init=` is omitted."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T11:11:00Z",
+      "body": "Thank you for improving the process for the `init=` kernel command line option.",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 35,
+          "diff_hunk": "@@ -26,14 +26,22 @@ use crate::{\n \n /// Creates and schedules the init process to run.\n pub fn spawn_init_process(\n-    executable_path: &str,\n+    executable_path: Option<&str>,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<Arc<Process>> {\n-    // Ensure the path for init process executable is absolute.\n-    debug_assert!(executable_path.starts_with('/'));\n-\n-    let process = create_init_process(executable_path, argv, envp)?;\n+    let process = if let Some(executable_path) = executable_path {\n+        // Ensure the path for init process executable is absolute.\n+        debug_assert!(executable_path.starts_with('/'));",
+          "body": "I share the same concern as Copilot. What is the purpose of using `debug_assert!` here? Will Linux accept a relative path?"
+        },
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 56,
+          "diff_hunk": "@@ -42,6 +50,34 @@ pub fn spawn_init_process(\n     Ok(process)\n }\n \n+fn create_default_init_process(argv: Vec<CString>, envp: Vec<CString>) -> Result<Arc<Process>> {\n+    // Linux probes the fallback init executables in this order:\n+    // <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.\n+    let default_init_exec_paths = [\"/sbin/init\", \"/etc/init\", \"/bin/init\", \"/bin/sh\"];",
+          "body": "We can use `const` here?\n\nIf we use `const`, insert a blank line below."
+        },
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 74,
+          "diff_hunk": "@@ -42,6 +50,34 @@ pub fn spawn_init_process(\n     Ok(process)\n }\n \n+fn create_default_init_process(argv: Vec<CString>, envp: Vec<CString>) -> Result<Arc<Process>> {\n+    // Linux probes the fallback init executables in this order:\n+    // <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.\n+    let default_init_exec_paths = [\"/sbin/init\", \"/etc/init\", \"/bin/init\", \"/bin/sh\"];\n+    let mut last_error = None;\n+\n+    for default_init_exec_path in default_init_exec_paths {\n+        // FIXME: Avoid cloning `argv` and `envp` for each fallback candidate.\n+        match create_init_process(\n+            default_init_exec_path,\n+            with_init_argv0(default_init_exec_path, argv.clone()),\n+            envp.clone(),\n+        ) {\n+            Ok(process) => return Ok(process),\n+            Err(error) => last_error = Some(error),\n+        }\n+    }\n+\n+    Err(last_error.unwrap())\n+}\n+\n+fn with_init_argv0(executable_path: &str, mut argv: Vec<CString>) -> Vec<CString> {\n+    // Linux prepends the init executable path as `argv[0]`.\n+    // Reference: <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1491>.",
+          "body": "I assume doing so will break the qemu-direct boot CI. The details are discussed in https://github.com/asterinas/asterinas/issues/2982#issuecomment-3970964895.\n\nHowever, those CIs have failed already due to https://github.com/asterinas/asterinas/pull/3019..."
+        },
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 58,
+          "diff_hunk": "@@ -42,6 +50,34 @@ pub fn spawn_init_process(\n     Ok(process)\n }\n \n+fn create_default_init_process(argv: Vec<CString>, envp: Vec<CString>) -> Result<Arc<Process>> {\n+    // Linux probes the fallback init executables in this order:\n+    // <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.\n+    let default_init_exec_paths = [\"/sbin/init\", \"/etc/init\", \"/bin/init\", \"/bin/sh\"];\n+    let mut last_error = None;\n+\n+    for default_init_exec_path in default_init_exec_paths {\n+        // FIXME: Avoid cloning `argv` and `envp` for each fallback candidate.",
+          "body": "This is trivial to fix. I am not sure why we want to leave a FIXME."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T11:38:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 74,
+          "diff_hunk": "@@ -42,6 +50,34 @@ pub fn spawn_init_process(\n     Ok(process)\n }\n \n+fn create_default_init_process(argv: Vec<CString>, envp: Vec<CString>) -> Result<Arc<Process>> {\n+    // Linux probes the fallback init executables in this order:\n+    // <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.\n+    let default_init_exec_paths = [\"/sbin/init\", \"/etc/init\", \"/bin/init\", \"/bin/sh\"];\n+    let mut last_error = None;\n+\n+    for default_init_exec_path in default_init_exec_paths {\n+        // FIXME: Avoid cloning `argv` and `envp` for each fallback candidate.\n+        match create_init_process(\n+            default_init_exec_path,\n+            with_init_argv0(default_init_exec_path, argv.clone()),\n+            envp.clone(),\n+        ) {\n+            Ok(process) => return Ok(process),\n+            Err(error) => last_error = Some(error),\n+        }\n+    }\n+\n+    Err(last_error.unwrap())\n+}\n+\n+fn with_init_argv0(executable_path: &str, mut argv: Vec<CString>) -> Vec<CString> {\n+    // Linux prepends the init executable path as `argv[0]`.\n+    // Reference: <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1491>.",
+          "body": "Sorry, I don't quite follow. The comment seems to be referring to an issue with the kernel command line, but that doesn't appear to be related to the `argv[0]` of the init process. Could you elaborate a bit more?"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T11:39:04Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 35,
+          "diff_hunk": "@@ -26,14 +26,22 @@ use crate::{\n \n /// Creates and schedules the init process to run.\n pub fn spawn_init_process(\n-    executable_path: &str,\n+    executable_path: Option<&str>,\n     argv: Vec<CString>,\n     envp: Vec<CString>,\n ) -> Result<Arc<Process>> {\n-    // Ensure the path for init process executable is absolute.\n-    debug_assert!(executable_path.starts_with('/'));\n-\n-    let process = create_init_process(executable_path, argv, envp)?;\n+    let process = if let Some(executable_path) = executable_path {\n+        // Ensure the path for init process executable is absolute.\n+        debug_assert!(executable_path.starts_with('/'));",
+          "body": "This check was inherited from the old code and I haven't modified it. After looking at the Linux implementation, I found that Linux does not enforce whether the path is absolute or relative, so I'll remove this check."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T11:46:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 58,
+          "diff_hunk": "@@ -42,6 +50,34 @@ pub fn spawn_init_process(\n     Ok(process)\n }\n \n+fn create_default_init_process(argv: Vec<CString>, envp: Vec<CString>) -> Result<Arc<Process>> {\n+    // Linux probes the fallback init executables in this order:\n+    // <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.\n+    let default_init_exec_paths = [\"/sbin/init\", \"/etc/init\", \"/bin/init\", \"/bin/sh\"];\n+    let mut last_error = None;\n+\n+    for default_init_exec_path in default_init_exec_paths {\n+        // FIXME: Avoid cloning `argv` and `envp` for each fallback candidate.",
+          "body": "Since `create_new_task` and `ProgramToLoad` take ownership of the argv vector, and `ProgramToLoad` further parses the shebang's command line to append additional arguments to it, I haven't been able to come up with a clean fix for this. Cloning `envp` may indeed be unnecessary, but I don't see a good way to avoid cloning `argv`. Do you have any suggestions?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T14:06:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 58,
+          "diff_hunk": "@@ -42,6 +50,34 @@ pub fn spawn_init_process(\n     Ok(process)\n }\n \n+fn create_default_init_process(argv: Vec<CString>, envp: Vec<CString>) -> Result<Arc<Process>> {\n+    // Linux probes the fallback init executables in this order:\n+    // <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.\n+    let default_init_exec_paths = [\"/sbin/init\", \"/etc/init\", \"/bin/init\", \"/bin/sh\"];\n+    let mut last_error = None;\n+\n+    for default_init_exec_path in default_init_exec_paths {\n+        // FIXME: Avoid cloning `argv` and `envp` for each fallback candidate.",
+          "body": "> `create_new_task` and `ProgramToLoad` take ownership of the argv vector, and `ProgramToLoad` further parses the shebang's command line to append additional arguments to it\r\n\r\nOh, I see the problem. It isn't as simple as I thought when I first skimmed the code. I should have thought about it more carefully. Thanks for your explanation.\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-16T14:06:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/init_proc.rs",
+          "line": 74,
+          "diff_hunk": "@@ -42,6 +50,34 @@ pub fn spawn_init_process(\n     Ok(process)\n }\n \n+fn create_default_init_process(argv: Vec<CString>, envp: Vec<CString>) -> Result<Arc<Process>> {\n+    // Linux probes the fallback init executables in this order:\n+    // <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.\n+    let default_init_exec_paths = [\"/sbin/init\", \"/etc/init\", \"/bin/init\", \"/bin/sh\"];\n+    let mut last_error = None;\n+\n+    for default_init_exec_path in default_init_exec_paths {\n+        // FIXME: Avoid cloning `argv` and `envp` for each fallback candidate.\n+        match create_init_process(\n+            default_init_exec_path,\n+            with_init_argv0(default_init_exec_path, argv.clone()),\n+            envp.clone(),\n+        ) {\n+            Ok(process) => return Ok(process),\n+            Err(error) => last_error = Some(error),\n+        }\n+    }\n+\n+    Err(last_error.unwrap())\n+}\n+\n+fn with_init_argv0(executable_path: &str, mut argv: Vec<CString>) -> Vec<CString> {\n+    // Linux prepends the init executable path as `argv[0]`.\n+    // Reference: <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1491>.",
+          "body": "> doesn't appear to be relate\r\n\r\nMy mistake. It doesn't seem to affect anything. I'm sorry for the noise."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2026-03-17T01:25:10Z",
+      "body": "LGTM. Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

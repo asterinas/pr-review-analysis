@@ -1,0 +1,106 @@
+{
+  "number": 1375,
+  "title": "Handle exit_signal during `clone()` and `clone3()` syscalls",
+  "url": "https://github.com/asterinas/asterinas/pull/1375",
+  "author": "00xc",
+  "state": "MERGED",
+  "created_at": "2024-09-24T19:41:45Z",
+  "merged_at": "2024-09-26T12:07:43Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-25T08:39:08Z",
+      "body": "Good job! I only have minor comments.",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 94,
+          "diff_hunk": "@@ -52,45 +53,91 @@ bitflags! {\n     }\n }\n \n-#[derive(Debug, Clone, Copy)]\n+/// An internal structure to homogenize the arguments for `clone` and\n+/// `clone3`.\n+///\n+/// From the clone(2) man page:\n+///\n+/// ```\n+/// The following table shows the equivalence between the arguments\n+/// of clone() and the fields in the clone_args argument supplied to\n+/// clone3():\n+///     clone()         clone3()        Notes\n+///                     cl_args field\n+///     flags & ~0xff   flags           For most flags; details\n+///                                     below\n+///     parent_tid      pidfd           See CLONE_PIDFD\n+///     child_tid       child_tid       See CLONE_CHILD_SETTID\n+///     parent_tid      parent_tid      See CLONE_PARENT_SETTID\n+///     flags & 0xff    exit_signal\n+///     stack           stack\n+///     ---             stack_size\n+///     tls             tls             See CLONE_SETTLS\n+///     ---             set_tid         See below for details\n+///     ---             set_tid_size\n+///     ---             cgroup          See CLONE_INTO_CGROUP\n+/// ```\n+#[derive(Debug, Clone, Copy, Default)]\n pub struct CloneArgs {\n-    new_sp: u64,\n-    stack_size: usize,\n-    parent_tidptr: Vaddr,\n-    child_tidptr: Vaddr,\n-    tls: u64,\n-    clone_flags: CloneFlags,\n+    pub flags: CloneFlags,\n+    pub _pidfd: Option<u64>,\n+    pub child_tid: Vaddr,\n+    pub parent_tid: Option<Vaddr>,\n+    pub exit_signal: Option<SigNum>,\n+    pub stack: u64,\n+    pub stack_size: Option<NonZeroU64>,\n+    pub tls: u64,\n+    pub _set_tid: Option<u64>,\n+    pub _set_tid_size: Option<u64>,\n+    pub _cgroup: Option<u64>,\n }",
+          "body": "We do not recommend using public fields in Asterinas. You can use `#[derive(Getters, Setters)]`(these macros are from a third-party crate `getset`) if you think manually implementing getters and setters for all fields is not very elegant."
+        },
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 224,
+          "diff_hunk": "@@ -213,6 +216,7 @@ impl Process {\n             umask,\n             sig_dispositions,\n             parent_death_signal: AtomicSigNum::new_empty(),\n+            exit_signal: AtomicSigNum::new_empty(),",
+          "body": "The exit_signal should be SIGCHLD by default. So setting it as SIGCHLD here."
+        },
+        {
+          "path": "kernel/src/process/exit.rs",
+          "line": 67,
+          "diff_hunk": "@@ -57,13 +57,14 @@ pub fn do_exit_group(term_status: TermStatus) {\n         }\n     }\n \n-    let parent = current.parent().lock().process();\n-    if let Some(parent) = parent.upgrade() {\n-        // Notify parent\n-        let signal = KernelSignal::new(SIGCHLD);\n-        parent.enqueue_signal(signal);\n-        parent.children_wait_queue().wake_all();\n-    }\n+    if let Some(signal) = current.exit_signal().map(KernelSignal::new) {\n+        let parent = current.parent().lock().process();\n+        if let Some(parent) = parent.upgrade() {\n+            // Notify parent\n+            parent.enqueue_signal(signal);\n+            parent.children_wait_queue().wake_all();\n+        };\n+    };",
+          "body": "Even if `exit_signal` is `None`, we should wake up the waiting parent process. So the code should be refactored like\r\n```rust\r\nlet parent = current.parent().lock().process();\r\n\r\nif let Some(parent) = parent.upgrade() {\r\n     // Notify parent\r\n     if let Some(signal) = current.exit_signal().map(KernelSignal::new) {\r\n         parent.enqueue_signal(signal);\r\n     }\r\n\r\n     parent.children_wait_queue().wake_all();\r\n};\r\n```\r\n\r\nYou can add a test case to check the behavior with exit signal as 0:\r\n```C\r\nstruct clone_args args = {\r\n     .exit_signal = 0,\r\n};\r\n```"
+        },
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 97,
+          "diff_hunk": "@@ -52,45 +53,91 @@ bitflags! {\n     }\n }\n \n-#[derive(Debug, Clone, Copy)]\n+/// An internal structure to homogenize the arguments for `clone` and\n+/// `clone3`.\n+///\n+/// From the clone(2) man page:\n+///\n+/// ```\n+/// The following table shows the equivalence between the arguments\n+/// of clone() and the fields in the clone_args argument supplied to\n+/// clone3():\n+///     clone()         clone3()        Notes\n+///                     cl_args field\n+///     flags & ~0xff   flags           For most flags; details\n+///                                     below\n+///     parent_tid      pidfd           See CLONE_PIDFD\n+///     child_tid       child_tid       See CLONE_CHILD_SETTID\n+///     parent_tid      parent_tid      See CLONE_PARENT_SETTID\n+///     flags & 0xff    exit_signal\n+///     stack           stack\n+///     ---             stack_size\n+///     tls             tls             See CLONE_SETTLS\n+///     ---             set_tid         See below for details\n+///     ---             set_tid_size\n+///     ---             cgroup          See CLONE_INTO_CGROUP\n+/// ```\n+#[derive(Debug, Clone, Copy, Default)]\n pub struct CloneArgs {\n-    new_sp: u64,\n-    stack_size: usize,\n-    parent_tidptr: Vaddr,\n-    child_tidptr: Vaddr,\n-    tls: u64,\n-    clone_flags: CloneFlags,\n+    pub flags: CloneFlags,\n+    pub _pidfd: Option<u64>,\n+    pub child_tid: Vaddr,\n+    pub parent_tid: Option<Vaddr>,\n+    pub exit_signal: Option<SigNum>,\n+    pub stack: u64,\n+    pub stack_size: Option<NonZeroU64>,\n+    pub tls: u64,\n+    pub _set_tid: Option<u64>,\n+    pub _set_tid_size: Option<u64>,\n+    pub _cgroup: Option<u64>,\n }\n \n impl CloneArgs {\n-    /// Clone Args for syscall fork.\n-    /// TODO: set the correct values\n-    pub const fn for_fork() -> Self {\n-        CloneArgs {\n-            new_sp: 0,\n-            stack_size: 0,\n-            parent_tidptr: 0,\n-            child_tidptr: 0,\n-            tls: 0,\n-            clone_flags: CloneFlags::empty(),\n-        }\n-    }\n-\n-    pub const fn new(\n-        new_sp: u64,\n-        stack_size: usize,\n-        parent_tidptr: Vaddr,\n-        child_tidptr: Vaddr,\n+    /// Prepares a new [`CloneArgs`] based on the arguments for clone(2).\n+    pub fn from_clone(",
+          "body": "It's better to name it `for_clone` to keep consistent with `for_fork` "
+        }
+      ]
+    },
+    {
+      "reviewer": "00xc",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-25T14:53:13Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 94,
+          "diff_hunk": "@@ -52,45 +53,91 @@ bitflags! {\n     }\n }\n \n-#[derive(Debug, Clone, Copy)]\n+/// An internal structure to homogenize the arguments for `clone` and\n+/// `clone3`.\n+///\n+/// From the clone(2) man page:\n+///\n+/// ```\n+/// The following table shows the equivalence between the arguments\n+/// of clone() and the fields in the clone_args argument supplied to\n+/// clone3():\n+///     clone()         clone3()        Notes\n+///                     cl_args field\n+///     flags & ~0xff   flags           For most flags; details\n+///                                     below\n+///     parent_tid      pidfd           See CLONE_PIDFD\n+///     child_tid       child_tid       See CLONE_CHILD_SETTID\n+///     parent_tid      parent_tid      See CLONE_PARENT_SETTID\n+///     flags & 0xff    exit_signal\n+///     stack           stack\n+///     ---             stack_size\n+///     tls             tls             See CLONE_SETTLS\n+///     ---             set_tid         See below for details\n+///     ---             set_tid_size\n+///     ---             cgroup          See CLONE_INTO_CGROUP\n+/// ```\n+#[derive(Debug, Clone, Copy, Default)]\n pub struct CloneArgs {\n-    new_sp: u64,\n-    stack_size: usize,\n-    parent_tidptr: Vaddr,\n-    child_tidptr: Vaddr,\n-    tls: u64,\n-    clone_flags: CloneFlags,\n+    pub flags: CloneFlags,\n+    pub _pidfd: Option<u64>,\n+    pub child_tid: Vaddr,\n+    pub parent_tid: Option<Vaddr>,\n+    pub exit_signal: Option<SigNum>,\n+    pub stack: u64,\n+    pub stack_size: Option<NonZeroU64>,\n+    pub tls: u64,\n+    pub _set_tid: Option<u64>,\n+    pub _set_tid_size: Option<u64>,\n+    pub _cgroup: Option<u64>,\n }",
+          "body": "The problem with this is that it makes the construction via `From<Clone3Args>` somewhat awkward, as we would need to do something like:\r\n\r\n```rust\r\nlet mut args = CloneArgs::default();\r\nargs.set_flags(flags);\r\nargs.set_pidfd(pidfd);\r\n// ...and so son for each field\r\n```\r\n\r\nFor the record, the fields for this struct were already public, I simply expanded it."
+        }
+      ]
+    },
+    {
+      "reviewer": "00xc",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-25T14:53:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/process/mod.rs",
+          "line": 224,
+          "diff_hunk": "@@ -213,6 +216,7 @@ impl Process {\n             umask,\n             sig_dispositions,\n             parent_death_signal: AtomicSigNum::new_empty(),\n+            exit_signal: AtomicSigNum::new_empty(),",
+          "body": "According to the manual for `clone(2)`, if unspecified, no signal will be delivered to the parent, so I'd say it's more correct to leave this empty, and only set `SIGCHLD` when using `fork()` (and thus `CloneArgs::for_fork()`)."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-26T02:27:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 94,
+          "diff_hunk": "@@ -52,45 +53,91 @@ bitflags! {\n     }\n }\n \n-#[derive(Debug, Clone, Copy)]\n+/// An internal structure to homogenize the arguments for `clone` and\n+/// `clone3`.\n+///\n+/// From the clone(2) man page:\n+///\n+/// ```\n+/// The following table shows the equivalence between the arguments\n+/// of clone() and the fields in the clone_args argument supplied to\n+/// clone3():\n+///     clone()         clone3()        Notes\n+///                     cl_args field\n+///     flags & ~0xff   flags           For most flags; details\n+///                                     below\n+///     parent_tid      pidfd           See CLONE_PIDFD\n+///     child_tid       child_tid       See CLONE_CHILD_SETTID\n+///     parent_tid      parent_tid      See CLONE_PARENT_SETTID\n+///     flags & 0xff    exit_signal\n+///     stack           stack\n+///     ---             stack_size\n+///     tls             tls             See CLONE_SETTLS\n+///     ---             set_tid         See below for details\n+///     ---             set_tid_size\n+///     ---             cgroup          See CLONE_INTO_CGROUP\n+/// ```\n+#[derive(Debug, Clone, Copy, Default)]\n pub struct CloneArgs {\n-    new_sp: u64,\n-    stack_size: usize,\n-    parent_tidptr: Vaddr,\n-    child_tidptr: Vaddr,\n-    tls: u64,\n-    clone_flags: CloneFlags,\n+    pub flags: CloneFlags,\n+    pub _pidfd: Option<u64>,\n+    pub child_tid: Vaddr,\n+    pub parent_tid: Option<Vaddr>,\n+    pub exit_signal: Option<SigNum>,\n+    pub stack: u64,\n+    pub stack_size: Option<NonZeroU64>,\n+    pub tls: u64,\n+    pub _set_tid: Option<u64>,\n+    pub _set_tid_size: Option<u64>,\n+    pub _cgroup: Option<u64>,\n }",
+          "body": "Alright, I'm fine with the current change if you believe that making these fields public is a better approach, especially since this struct will only be constructed once and is unlikely to be misused.\r\n\r\n> For the record, the fields for this struct were already public, I simply expanded it.\r\n\r\nSorry, I didn't get it. The fields of `CloneArgs` were all private before this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "00xc",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-26T09:49:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/process/clone.rs",
+          "line": 94,
+          "diff_hunk": "@@ -52,45 +53,91 @@ bitflags! {\n     }\n }\n \n-#[derive(Debug, Clone, Copy)]\n+/// An internal structure to homogenize the arguments for `clone` and\n+/// `clone3`.\n+///\n+/// From the clone(2) man page:\n+///\n+/// ```\n+/// The following table shows the equivalence between the arguments\n+/// of clone() and the fields in the clone_args argument supplied to\n+/// clone3():\n+///     clone()         clone3()        Notes\n+///                     cl_args field\n+///     flags & ~0xff   flags           For most flags; details\n+///                                     below\n+///     parent_tid      pidfd           See CLONE_PIDFD\n+///     child_tid       child_tid       See CLONE_CHILD_SETTID\n+///     parent_tid      parent_tid      See CLONE_PARENT_SETTID\n+///     flags & 0xff    exit_signal\n+///     stack           stack\n+///     ---             stack_size\n+///     tls             tls             See CLONE_SETTLS\n+///     ---             set_tid         See below for details\n+///     ---             set_tid_size\n+///     ---             cgroup          See CLONE_INTO_CGROUP\n+/// ```\n+#[derive(Debug, Clone, Copy, Default)]\n pub struct CloneArgs {\n-    new_sp: u64,\n-    stack_size: usize,\n-    parent_tidptr: Vaddr,\n-    child_tidptr: Vaddr,\n-    tls: u64,\n-    clone_flags: CloneFlags,\n+    pub flags: CloneFlags,\n+    pub _pidfd: Option<u64>,\n+    pub child_tid: Vaddr,\n+    pub parent_tid: Option<Vaddr>,\n+    pub exit_signal: Option<SigNum>,\n+    pub stack: u64,\n+    pub stack_size: Option<NonZeroU64>,\n+    pub tls: u64,\n+    pub _set_tid: Option<u64>,\n+    pub _set_tid_size: Option<u64>,\n+    pub _cgroup: Option<u64>,\n }",
+          "body": "> > For the record, the fields for this struct were already public, I simply expanded it.\r\n> \r\n> Sorry, I didn't get it. The fields of `CloneArgs` were all private before this PR.\r\n\r\nAh you're right, I was thinking of something else. Anyhow, I'll mark this as resolved."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-26T11:37:28Z",
+      "body": "",
+      "comments": []
+    }
+  ]
+}

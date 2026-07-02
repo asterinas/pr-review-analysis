@@ -1,0 +1,150 @@
+{
+  "number": 379,
+  "title": "EFI boot and a skeleton of Linux x86 Boot Protocol",
+  "url": "https://github.com/asterinas/asterinas/pull/379",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2023-08-14T15:06:21Z",
+  "merged_at": "2023-10-12T19:38:37Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-11T01:10:34Z",
+      "body": "Good job on pulling this off! Adding the Linux boot protocol support is no easy task. I like how the code is structured.",
+      "comments": [
+        {
+          "path": ".github/workflows/syscall_test.yml",
+          "line": 25,
+          "diff_hunk": "@@ -16,6 +16,12 @@ jobs:\n \n       - uses: actions/checkout@v3\n \n-      - name: Syscall Test\n-        id: syscall_test\n-        run: RUSTFLAGS=\"-C opt-level=1\" make run AUTO_SYSCALL_TEST=1 ENABLE_KVM=0\n+      - name: Syscall Test (Multiboot2)\n+        id: syscall_test_mb2\n+        run: RUSTFLAGS=\"-C opt-level=1\" make run AUTO_SYSCALL_TEST=1 ENABLE_KVM=0 SKIP_GRUB_MENU=1 BOOT_METHOD=grub-multiboot2\n+\n+      - name: Syscall Test (Linux Boot Protocol)\n+        id: syscall_test_lbp\n+        run: RUSTFLAGS=\"-C opt-level=1\" make run AUTO_SYSCALL_TEST=1 ENABLE_KVM=0 SKIP_GRUB_MENU=1 BOOT_METHOD=grub-linux",
+          "body": "I got the impression (from the PR comments) that the LBP is not ready yet. So the CI job is destined to fail?"
+        },
+        {
+          "path": "Makefile",
+          "line": 9,
+          "diff_hunk": "@@ -1,10 +1,13 @@\n # Make arguments and their defaults\n AUTO_SYSCALL_TEST ?= 0\n+BOOT_METHOD ?= grub-multiboot2\n BUILD_SYSCALL_TEST ?= 0\n EMULATE_IOMMU ?= 0\n-RUN_MICROVM ?= 0\n ENABLE_KVM ?= 1\n+GDB_CLIENT ?= 0\n+GDB_SERVER ?= 0",
+          "body": "I suggest adding some documentation (in the root README or adding a README for runner) as to how to use GDB to debug Jinux when the options are turned on."
+        },
+        {
+          "path": "Makefile",
+          "line": 59,
+          "diff_hunk": "@@ -16,30 +19,48 @@ CARGO_KBUILD_ARGS :=\n \n CARGO_KRUN_ARGS := -- '$(KERNEL_CMDLINE)'\n \n-ifeq ($(INTEL_TDX), 1)\n-CARGO_KBUILD_ARGS += --features intel_tdx\n-CARGO_KRUN_ARGS += --features intel_tdx\n+ifeq ($(AUTO_SYSCALL_TEST), 1)\n+BUILD_SYSCALL_TEST := 1\n+endif\n+\n+CARGO_KRUN_ARGS += --boot-method=\"$(BOOT_METHOD)\"\n+\n+ifeq ($(EMULATE_IOMMU), 1)\n+CARGO_KRUN_ARGS += --emulate-iommu\n endif\n \n ifeq ($(ENABLE_KVM), 1)\n CARGO_KRUN_ARGS += --enable-kvm\n endif\n \n-ifeq ($(EMULATE_IOMMU), 1)\n-CARGO_KRUN_ARGS += --emulate-iommu\n+ifeq ($(GDB_SERVER), 1)\n+ENABLE_KVM := 0\n+CARGO_KRUN_ARGS += --halt-for-gdb\n endif\n \n-ifeq ($(RUN_MICROVM), 1)\n-CARGO_KRUN_ARGS += --run-microvm\n+ifeq ($(GDB_CLIENT), 1)\n+CARGO_KRUN_ARGS += --run-gdb-client\n endif\n \n-ifeq ($(AUTO_SYSCALL_TEST), 1)\n-BUILD_SYSCALL_TEST := 1\n+ifeq ($(INTEL_TDX), 1)\n+CARGO_KBUILD_ARGS += --features intel_tdx\n+CARGO_KRUN_ARGS += --features intel_tdx\n+endif\n+\n+ifeq ($(SKIP_GRUB_MENU), 1)\n+CARGO_KRUN_ARGS += --skip-grub-menu\n endif\n \n # Pass make variables to all subdirectory makes\n export\n \n+export JINUX_BOOT_PROTOCOL=$(BOOT_PROTOCOL)\n+\n+# GNU toolchain variables",
+          "body": "It would be good to document who uses these variables (I suppose that the user is the runner). This way, when the user is to be removed in the future, these variable settings can also be removed with it."
+        },
+        {
+          "path": "framework/jinux-frame/build.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+use std::{error::Error, io::Write, path::PathBuf};\n+\n+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {\n+    build_linux_setup_header()?;\n+    Ok(())\n+}\n+\n+fn get_source_dir() -> PathBuf {\n+    let manifest_dir = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n+    PathBuf::from(manifest_dir)\n+}\n+\n+fn get_header_out_dir() -> PathBuf {\n+    PathBuf::from(std::env::var(\"OUT_DIR\").unwrap())\n+}\n+\n+fn build_linux_setup_header() -> Result<(), Box<dyn Error + Send + Sync>> {\n+    // Compile the header to raw binary.\n+    let linux_boot_header_asm_path = get_source_dir()\n+        .join(\"src\")\n+        .join(\"arch\")\n+        .join(\"x86\")\n+        .join(\"boot\")\n+        .join(\"linux_boot\")\n+        .join(\"header.S\");\n+    println!(\n+        \"cargo:rerun-if-changed={}\",\n+        linux_boot_header_asm_path.to_str().unwrap()\n+    );\n+    let linux_boot_header_elf_path = get_header_out_dir().join(\"linux_header.o\");\n+    let gas = std::env::var(\"AS\").unwrap();",
+          "body": "The variable name `gas` looks strange. How about `as_path` or `assembler_path`?"
+        },
+        {
+          "path": "build/src/main.rs",
+          "line": 1,
+          "diff_hunk": "@@ -1,9 +1,12 @@\n-//! jinux-build is the Jinux runner script to ease the pain of running\n-//! and testing Jinux inside a QEMU VM, which should be called as the\n+//! jinux-runner is the Jinux runner script to ease the pain of running",
+          "body": "Now is the good time to rename this directory to `runner`, don't you think?"
+        },
+        {
+          "path": "build/src/main.rs",
+          "line": 92,
+          "diff_hunk": "@@ -59,57 +78,114 @@ pub const COMMON_ARGS: &[&str] = &[\n     \"none\",\n     \"-device\",\n     \"isa-debug-exit,iobase=0xf4,iosize=0x04\",\n-    \"-netdev\",\n-    \"user,id=net01,hostfwd=tcp::30133-:22,hostfwd=tcp::31088-:8080\",\n     \"-object\",\n     \"filter-dump,id=filter0,netdev=net01,file=virtio-net.pcap\",\n ];\n \n+pub fn random_hostfwd_netdev_arg() -> String {\n+    let start = 32768u16;\n+    let end = 61000u16;\n+    let port1 = rand::random::<u16>() % (end - 1 - start) + start;\n+    let port2 = rand::random::<u16>() % (end - port1) + port1;\n+    format!(\n+        \"user,id=net01,hostfwd=tcp::{}-:22,hostfwd=tcp::{}-:8080\",\n+        port1, port2",
+          "body": "Do you think it is easy for Jinux developers to be aware of the fact that a Jinux VM's port 22 and 8080 is mapped and to find the numbers of the two ports? How about outputting the information about port mappings explicitly?"
+        },
+        {
+          "path": "VERSION",
+          "line": 1,
+          "diff_hunk": "@@ -1 +1 @@\n-0.1.1\n+0.1.2",
+          "body": "Let's bump the version to 0.2.0. There is some good progress since the latest version bump. We should give ourselves some credit by increasing the version number in a bigger step and have a chance to celebrate our work.\r\n\r\nBy the way, I am considering add a CHANGELOG file to track the major features introduced by each version. "
+        },
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/linux_boot/setup/src/header.S",
+          "line": 7,
+          "diff_hunk": "@@ -2,11 +2,9 @@\n // See https://www.kernel.org/doc/html/v5.6/x86/boot.html for\n // more information on the Linux x86 Boot Protocol.\n \n-.intel_syntax noprefix\n-\n // The section name is used by the build script to strip and make\n // the binary file.\n-.section \".boot_compatibility_bin\", \"awx\"\n+.section \".boot_real_mode\", \"awx\"",
+          "body": "Why does this section need to be writable? Will any data in this section be updated after the setup code is running?"
+        },
+        {
+          "path": "tools/docker/Dockerfile.ubuntu22.04",
+          "line": 45,
+          "diff_hunk": "@@ -31,22 +31,32 @@ FROM ubuntu-22.04-with-bazel\n \n # Install all Jinux dependent packages\n RUN apt update && apt-get install -y --no-install-recommends \\\n+    bison \\\n+    build-essential \\\n     cpio \\\n     cpuid \\\n     file \\\n-    g++ \\\n+    flex \\\n     gdb \\\n-    grub-common \\\n-    grub-pc \\\n-    grub-pc-dbg \\\n+    grub-efi-amd64-bin \\\n+    iasl `# OVMF build dependency` \\\n+    libgcrypt-dev `# QEMU optional dependency` \\\n+    libglib2.0-dev `# QEMU build dependency` \\\n+    libpixman-1-dev `# QEMU dependency` \\",
+          "body": "You are very thoughtful to add these notes. But I think this is not ideal: the Dockerfile now looks quite complex and bloated, with QEMU/OVMF/GRUB setup code entangled with the direct dependencies of Jinux, to the extent that you have to attach notes to the extra dependencies for QEMU/OVMF/GRUB. A better approach is to write QEMU/OVMF/GRUB as one of the [Docker build stages](https://docs.docker.com/build/building/multi-stage/), just like how the Bazel dependencies is built.\r\n\r\n```Dockerfile\r\nFROM ubuntu-22.04-with-bazel as ubuntu-22.04-with-bazel-and-custom-qemu\r\n\r\nRUN apt update && apt-get install -y --no-install-recommends \\\r\n    iasl             `# for OVMF` \\\r\n    libgcrypt-dev    `# for QEMU` \\\r\n    libglib2.0-dev   `# for QEMU` \\\r\n    libpixman-1-dev  `# for QEMU` \\\r\n    ...\r\n\r\nBuild commands...\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-11T01:12:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": ".github/workflows/syscall_test.yml",
+          "line": 25,
+          "diff_hunk": "@@ -16,6 +16,12 @@ jobs:\n \n       - uses: actions/checkout@v3\n \n-      - name: Syscall Test\n-        id: syscall_test\n-        run: RUSTFLAGS=\"-C opt-level=1\" make run AUTO_SYSCALL_TEST=1 ENABLE_KVM=0\n+      - name: Syscall Test (Multiboot2)\n+        id: syscall_test_mb2\n+        run: RUSTFLAGS=\"-C opt-level=1\" make run AUTO_SYSCALL_TEST=1 ENABLE_KVM=0 SKIP_GRUB_MENU=1 BOOT_METHOD=grub-multiboot2\n+\n+      - name: Syscall Test (Linux Boot Protocol)\n+        id: syscall_test_lbp\n+        run: RUSTFLAGS=\"-C opt-level=1\" make run AUTO_SYSCALL_TEST=1 ENABLE_KVM=0 SKIP_GRUB_MENU=1 BOOT_METHOD=grub-linux",
+          "body": "It's commented out in later commits. Sorry for the non-atomic commits."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-11T01:14:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "Makefile",
+          "line": 59,
+          "diff_hunk": "@@ -16,30 +19,48 @@ CARGO_KBUILD_ARGS :=\n \n CARGO_KRUN_ARGS := -- '$(KERNEL_CMDLINE)'\n \n-ifeq ($(INTEL_TDX), 1)\n-CARGO_KBUILD_ARGS += --features intel_tdx\n-CARGO_KRUN_ARGS += --features intel_tdx\n+ifeq ($(AUTO_SYSCALL_TEST), 1)\n+BUILD_SYSCALL_TEST := 1\n+endif\n+\n+CARGO_KRUN_ARGS += --boot-method=\"$(BOOT_METHOD)\"\n+\n+ifeq ($(EMULATE_IOMMU), 1)\n+CARGO_KRUN_ARGS += --emulate-iommu\n endif\n \n ifeq ($(ENABLE_KVM), 1)\n CARGO_KRUN_ARGS += --enable-kvm\n endif\n \n-ifeq ($(EMULATE_IOMMU), 1)\n-CARGO_KRUN_ARGS += --emulate-iommu\n+ifeq ($(GDB_SERVER), 1)\n+ENABLE_KVM := 0\n+CARGO_KRUN_ARGS += --halt-for-gdb\n endif\n \n-ifeq ($(RUN_MICROVM), 1)\n-CARGO_KRUN_ARGS += --run-microvm\n+ifeq ($(GDB_CLIENT), 1)\n+CARGO_KRUN_ARGS += --run-gdb-client\n endif\n \n-ifeq ($(AUTO_SYSCALL_TEST), 1)\n-BUILD_SYSCALL_TEST := 1\n+ifeq ($(INTEL_TDX), 1)\n+CARGO_KBUILD_ARGS += --features intel_tdx\n+CARGO_KRUN_ARGS += --features intel_tdx\n+endif\n+\n+ifeq ($(SKIP_GRUB_MENU), 1)\n+CARGO_KRUN_ARGS += --skip-grub-menu\n endif\n \n # Pass make variables to all subdirectory makes\n export\n \n+export JINUX_BOOT_PROTOCOL=$(BOOT_PROTOCOL)\n+\n+# GNU toolchain variables",
+          "body": "Well, it is not used anymore in this PR. Sorry to not remove it once I deleted the usage in the build script. I'll remove it."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-11T01:15:19Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/build.rs",
+          "line": 31,
+          "diff_hunk": "@@ -0,0 +1,63 @@\n+use std::{error::Error, io::Write, path::PathBuf};\n+\n+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {\n+    build_linux_setup_header()?;\n+    Ok(())\n+}\n+\n+fn get_source_dir() -> PathBuf {\n+    let manifest_dir = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n+    PathBuf::from(manifest_dir)\n+}\n+\n+fn get_header_out_dir() -> PathBuf {\n+    PathBuf::from(std::env::var(\"OUT_DIR\").unwrap())\n+}\n+\n+fn build_linux_setup_header() -> Result<(), Box<dyn Error + Send + Sync>> {\n+    // Compile the header to raw binary.\n+    let linux_boot_header_asm_path = get_source_dir()\n+        .join(\"src\")\n+        .join(\"arch\")\n+        .join(\"x86\")\n+        .join(\"boot\")\n+        .join(\"linux_boot\")\n+        .join(\"header.S\");\n+    println!(\n+        \"cargo:rerun-if-changed={}\",\n+        linux_boot_header_asm_path.to_str().unwrap()\n+    );\n+    let linux_boot_header_elf_path = get_header_out_dir().join(\"linux_header.o\");\n+    let gas = std::env::var(\"AS\").unwrap();",
+          "body": "This is no longer used in later commits."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-11T01:17:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "build/src/main.rs",
+          "line": 1,
+          "diff_hunk": "@@ -1,9 +1,12 @@\n-//! jinux-build is the Jinux runner script to ease the pain of running\n-//! and testing Jinux inside a QEMU VM, which should be called as the\n+//! jinux-runner is the Jinux runner script to ease the pain of running",
+          "body": "Now I added a lot of functions for the runner that builds the kernel or the image. I start doubting its name because it does both build system's job and runner's job."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2023-10-11T02:04:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "framework/jinux-frame/src/arch/x86/boot/linux_boot/setup/src/header.S",
+          "line": 7,
+          "diff_hunk": "@@ -2,11 +2,9 @@\n // See https://www.kernel.org/doc/html/v5.6/x86/boot.html for\n // more information on the Linux x86 Boot Protocol.\n \n-.intel_syntax noprefix\n-\n // The section name is used by the build script to strip and make\n // the binary file.\n-.section \".boot_compatibility_bin\", \"awx\"\n+.section \".boot_real_mode\", \"awx\"",
+          "body": "I see. The setup code won't update these fields so it shouldn't be writable. It should be \"ax\"."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2023-10-12T19:38:31Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "number": 2399,
+  "title": "Add `mountinfo` files to proc filesystem",
+  "url": "https://github.com/asterinas/asterinas/pull/2399",
+  "author": "cchanging",
+  "state": "MERGED",
+  "created_at": "2025-09-02T06:54:28Z",
+  "merged_at": "2025-10-24T03:12:17Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-09-02T06:55:43Z",
+      "body": "## Pull Request Overview\n\nThis PR implements mount namespaces in the kernel to provide filesystem isolation between processes. It adds the infrastructure for managing mount namespaces and integrates them with existing clone, unshare, and setns syscalls.\n\nKey changes include:\n- Implementation of mount namespace abstraction with isolation capabilities\n- Addition of mountinfo files to the proc filesystem for visibility into mount information\n- Integration of mount namespaces with process creation, namespace operations, and filesystem operations\n\n### Reviewed Changes\n\nCopilot reviewed 37 out of 37 changed files in this pull request and generated 3 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| test/src/apps/namespace/mnt_ns.c | Test cases for mount namespace functionality using unshare, clone, and setns |\r\n| kernel/src/fs/path/mount_namespace.rs | Core mount namespace implementation with cloning and ownership tracking |\r\n| kernel/src/fs/path/mount_info.rs | Mountinfo file content generation for /proc filesystem |\r\n| kernel/src/fs/procfs/pid/task/mountinfo.rs | Procfs mountinfo file inode implementation |\r\n| kernel/src/process/namespace/nsproxy.rs | Mount namespace integration into namespace proxy |\r\n| kernel/src/syscall/*.rs | Mount namespace support in syscalls (mount, umount, setns, unshare, sync) |\r\n| kernel/src/fs/path/mount.rs | Mount structure updates for namespace ownership and ID allocation |\r\n| kernel/src/fs/*.rs | Filesystem interface updates and mount namespace integration |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "kernel/src/fs/path/mount.rs",
+          "line": 217,
+          "diff_hunk": "@@ -143,16 +196,17 @@ impl Mount {\n             let old_children = old_mount.children.read();\n             for old_child_mount in old_children.values() {\n                 let mountpoint = old_child_mount.mountpoint().unwrap();\n-                if !mountpoint.is_descendant_of(old_mount.root_dentry()) {\n+                if !mountpoint.is_descendant_of(root_dentry) {",
+          "body": "The parameter name `root_dentry` is misleading here. Based on the function signature and the original code that checked `old_mount.root_dentry()`, this should check against `old_mount.root_dentry()` not the passed `root_dentry` parameter which represents the new root.\n```suggestion\n                if !mountpoint.is_descendant_of(old_mount.root_dentry()) {\n```"
+        },
+        {
+          "path": "kernel/src/process/posix_thread/thread_local.rs",
+          "line": 155,
+          "diff_hunk": "@@ -151,6 +151,10 @@ impl ThreadLocal {\n         self.fs.borrow_mut()\n     }\n \n+    pub fn is_fs_shared(&self) -> bool {\n+        Arc::strong_count(&self.fs.borrow()) > 2",
+          "body": "The magic number 2 for determining if filesystem is shared is fragile and may not accurately reflect sharing state. Consider using a more explicit sharing mechanism or documenting why 2 is the correct threshold.\n```suggestion\n    /// Threshold for determining if the filesystem is shared.\n    /// The value 2 is used because one reference is held by the current thread,\n    /// and another by the global owner. If more than 2 references exist, the\n    /// filesystem is considered shared.\n    const FS_SHARED_THRESHOLD: usize = 2;\n\n    pub fn is_fs_shared(&self) -> bool {\n        Arc::strong_count(&self.fs.borrow()) > Self::FS_SHARED_THRESHOLD\n```"
+        },
+        {
+          "path": "kernel/src/fs/path/mount_info.rs",
+          "line": 85,
+          "diff_hunk": "@@ -0,0 +1,111 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+use super::{mount::Mount, Path};\n+use crate::prelude::*;\n+\n+/// A single entry in the mountinfo file.\n+struct MountInfoEntry {\n+    /// A unique ID for the mount (but not guaranteed to be unique across reboots).\n+    mount_id: usize,\n+    /// The ID of the parent mount (or self if it has no parent).\n+    parent_id: usize,\n+    /// The major device ID of the filesystem.\n+    major: u32,\n+    /// The minor device ID of the filesystem.\n+    minor: u32,\n+    /// The root of the mount within the filesystem.\n+    root: String,\n+    /// The mount point relative to the process's root directory.\n+    mount_point: String,\n+    /// Per-mount options.\n+    mount_options: String,\n+    /// The type of the filesystem in the form \"type[.subtype]\".\n+    fs_type: String,\n+    /// Filesystem-specific information or \"none\".\n+    source: String,\n+    /// Per-superblock options.\n+    super_options: String,\n+}\n+\n+impl core::fmt::Display for MountInfoEntry {\n+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n+        write!(\n+            f,\n+            \"{} {} {}:{} {} {} {} - {} {} {}\",\n+            self.mount_id,\n+            self.parent_id,\n+            self.major,\n+            self.minor,\n+            &self.root,\n+            &self.mount_point,\n+            &self.mount_options,\n+            &self.fs_type,\n+            &self.source,\n+            &self.super_options\n+        )\n+    }\n+}\n+\n+/// An abstraction for generating the content of /proc/self/mountinfo.\n+pub struct MountInfo {\n+    entries: Vec<MountInfoEntry>,\n+}\n+\n+impl MountInfo {\n+    /// Creates a new `MountInfo` for the mount subtree of the given root.\n+    pub fn new(root_mount: &Arc<Mount>) -> Self {\n+        let mut entries = Vec::new();\n+\n+        root_mount.traverse_with(|mount| {\n+            let mount_id = mount.id();\n+            let parent = mount.parent().and_then(|parent| parent.upgrade());\n+            let parent_id = parent.as_ref().map_or(mount_id, |p| p.id());\n+\n+            let root = Path::new_fs_root(mount.clone()).abs_path();\n+\n+            let mount_point = if let Some(parent) = parent {\n+                if let Some(mount_point_dentry) = mount.mountpoint() {\n+                    Path::new(parent, mount_point_dentry).abs_path()\n+                } else {\n+                    \"\".to_string()\n+                }\n+            } else {\n+                // No parent means it's the root of the namespace.\n+                \"/\".to_string()\n+            };\n+\n+            let fs_type = mount.fs().name().to_string();\n+\n+            // The following fields are dummy for now.\n+            let major = 0;\n+            let minor = 0;\n+            let mount_options = \"rw,relatime\".to_string();\n+            let source = \"none\".to_string();\n+            let super_options = \"rw\".to_string();\n+",
+          "body": "These hardcoded dummy values should be replaced with actual device major/minor numbers and real mount options from the filesystem. Consider implementing proper device number tracking and mount option storage.\n```suggestion\n            // Get actual device major/minor numbers if available.\n            let (major, minor) = mount.fs().device_numbers().unwrap_or((0, 0));\n\n            // Get actual mount options if available.\n            let mount_options = mount.options().unwrap_or_else(|| \"rw,relatime\".to_string());\n\n            // Get actual source if available.\n            let source = mount.source().unwrap_or_else(|| \"none\".to_string());\n\n            // Get actual superblock options if available.\n            let super_options = mount.fs().super_options().unwrap_or_else(|| \"rw\".to_string());\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-10-23T08:36:27Z",
+      "body": "Looks good to me! ",
+      "comments": [
+        {
+          "path": "kernel/src/process/posix_thread/mod.rs",
+          "line": 58,
+          "diff_hunk": "@@ -53,6 +53,9 @@ pub struct PosixThread {\n     /// Process credentials. At the kernel level, credentials are a per-thread attribute.\n     credentials: Credentials,\n \n+    /// The file system information of the thread.\n+    fs: RwMutex<Arc<ThreadFsInfo>>,\n+",
+          "body": "Since the `fs` field is added in the `PosixThread`, it should also be unshred in `unshare_fs` (See kernel/src/process/namespace/unshare.rs)"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-24T02:51:04Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-10-24T02:55:51Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

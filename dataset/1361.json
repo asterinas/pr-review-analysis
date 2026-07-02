@@ -1,0 +1,115 @@
+{
+  "number": 1361,
+  "title": "Fix deadlock and panic when running Nginx",
+  "url": "https://github.com/asterinas/asterinas/pull/1361",
+  "author": "sdww0",
+  "state": "CLOSED",
+  "created_at": "2024-09-21T05:49:07Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-23T01:43:11Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 554,
+          "diff_hunk": "@@ -527,7 +546,15 @@ impl EpollEntry {\n     /// This method must be called while holding the lock of the ready list. This is the only way\n     /// to ensure that the \"is ready\" state matches the fact that the entry is actually in the\n     /// ready list.\n-    pub fn set_ready(&self, _guard: &MutexGuard<VecDeque<Weak<EpollEntry>>>) {\n+    pub fn set_ready_mutex(&self, _guard: &MutexGuard<LinkedList<Weak<EpollEntry>>>) {\n+        self.is_ready.store(true, Ordering::Relaxed);\n+    }\n+\n+    /// See `set_ready_mutex`.\n+    pub fn set_ready_spinlock(",
+          "body": "```rust\r\n    /// This method must be called while holding the lock of the ready list. This is the only way\r\n    /// to ensure that the \"is ready\" state matches the fact that the entry is actually in the\r\n    /// ready list.\r\n```\r\n\r\nSplitting a ready list into two lists is clearly not what the above comments say, so we have to think twice about whether this is right or not.\r\n\r\nI think it is wrong. By doing this, the same `EpollEntry` can appear in both ready lists _at the same time_ (if some race conditions happen in `pop_ready` or `push_ready`), so it can be returned twice in `pop_ready`.\r\n\r\nI'm suggesting this:\r\n```rust\r\npub struct EpollFile {\r\n    // Entries that are probably ready (having events happened).\r\n    ready: SpinLock<LinkedList<Weak<EpollEntry>>, LocalIrqDisabled>,\r\n    // A lock that must be held when entries are popped from `ready`.\r\n    ready_pop: Mutex<()>,\r\n}\r\n\r\nimpl EpollFile {\r\n    fn pop_ready(&self) {\r\n        let _ready_pop = self.ready_pop.lock();\r\n\r\n        let n = self.ready.lock().len();\r\n\r\n        // Since we're holding `_ready_pop`, no one will also pop the entries from the ready list.\r\n        // So the `n` entries are guaranteed to be the entries we see above, even if we've released\r\n        // the lock on `ready`.\r\n        for _ in 0..n {\r\n            // Pop an entry from the ready list.\r\n            let entry = {\r\n                let ready = self.ready.lock();\r\n                let entry = ready.pop();\r\n                reset_ready(entry);\r\n                entry\r\n            };\r\n\r\n            // Now we can do something with entry.\r\n\r\n            // Put the entry back to the ready list if it is still ready.\r\n            if still_ready {\r\n                let ready = self.ready.lock();\r\n                if !is_ready(entry) {\r\n                    ready.push(entry);\r\n                }\r\n            }\r\n        }\r\n    }\r\n}\r\n```"
+        },
+        {
+          "path": "kernel/src/net/socket/ip/stream/listen.rs",
+          "line": 60,
+          "diff_hunk": "@@ -57,7 +57,7 @@ impl ListenStream {\n     }\n \n     pub fn try_accept(&self) -> Result<ConnectedStream> {\n-        let mut backlog_sockets = self.backlog_sockets.write();\n+        let mut backlog_sockets = self.backlog_sockets.write_irq_disabled();",
+          "body": "Well, I admit that most of the lock usage in `net/socket/ip` is just wrong when it comes to IRQs. We're currently doing too many things in the IRQ handler, so there are a few more locks needed to disable IRQs.\r\n\r\nBut if you're going to change this, it might be better to at least change other `backlog_sockets` usages in the same file? Otherwise it looks pretty wired, as it's not at all clear what we want to do with this lock."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-23T07:39:20Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 554,
+          "diff_hunk": "@@ -527,7 +546,15 @@ impl EpollEntry {\n     /// This method must be called while holding the lock of the ready list. This is the only way\n     /// to ensure that the \"is ready\" state matches the fact that the entry is actually in the\n     /// ready list.\n-    pub fn set_ready(&self, _guard: &MutexGuard<VecDeque<Weak<EpollEntry>>>) {\n+    pub fn set_ready_mutex(&self, _guard: &MutexGuard<LinkedList<Weak<EpollEntry>>>) {\n+        self.is_ready.store(true, Ordering::Relaxed);\n+    }\n+\n+    /// See `set_ready_mutex`.\n+    pub fn set_ready_spinlock(",
+          "body": "I am splitting a ready list into two lists because the `pop_ready` function may hold the ready list for too long, preventing the interrupt callbacks from executing `push_ready`. I have tested this situation and the Nginx works well, so maybe we can simply change the ready list to `SpinLock<LinkedList<Weak<EpollEntry>>, LocalIrqDisabled>`. "
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-23T15:55:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 554,
+          "diff_hunk": "@@ -527,7 +546,15 @@ impl EpollEntry {\n     /// This method must be called while holding the lock of the ready list. This is the only way\n     /// to ensure that the \"is ready\" state matches the fact that the entry is actually in the\n     /// ready list.\n-    pub fn set_ready(&self, _guard: &MutexGuard<VecDeque<Weak<EpollEntry>>>) {\n+    pub fn set_ready_mutex(&self, _guard: &MutexGuard<LinkedList<Weak<EpollEntry>>>) {\n+        self.is_ready.store(true, Ordering::Relaxed);\n+    }\n+\n+    /// See `set_ready_mutex`.\n+    pub fn set_ready_spinlock(",
+          "body": "Yes, I understand your motivation. But my point is that using two locks can easily lead to race conditions. I don't think it's right, as explained above."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-25T06:11:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 554,
+          "diff_hunk": "@@ -527,7 +546,15 @@ impl EpollEntry {\n     /// This method must be called while holding the lock of the ready list. This is the only way\n     /// to ensure that the \"is ready\" state matches the fact that the entry is actually in the\n     /// ready list.\n-    pub fn set_ready(&self, _guard: &MutexGuard<VecDeque<Weak<EpollEntry>>>) {\n+    pub fn set_ready_mutex(&self, _guard: &MutexGuard<LinkedList<Weak<EpollEntry>>>) {\n+        self.is_ready.store(true, Ordering::Relaxed);\n+    }\n+\n+    /// See `set_ready_mutex`.\n+    pub fn set_ready_spinlock(",
+          "body": "Ok, I have removed the two locks implementation and only changed the ready list to `SpinLock`, which will also fix the problem."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-26T03:01:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 554,
+          "diff_hunk": "@@ -527,7 +546,15 @@ impl EpollEntry {\n     /// This method must be called while holding the lock of the ready list. This is the only way\n     /// to ensure that the \"is ready\" state matches the fact that the entry is actually in the\n     /// ready list.\n-    pub fn set_ready(&self, _guard: &MutexGuard<VecDeque<Weak<EpollEntry>>>) {\n+    pub fn set_ready_mutex(&self, _guard: &MutexGuard<LinkedList<Weak<EpollEntry>>>) {\n+        self.is_ready.store(true, Ordering::Relaxed);\n+    }\n+\n+    /// See `set_ready_mutex`.\n+    pub fn set_ready_spinlock(",
+          "body": "Well, while using `SpinLock` can be a hack to support Nginx, using `SpinLock` but the critical section can be arbitrarily long (note that the user program can control the number of files registered in the epoll) does not seem right in general. \r\n\r\nAlso, the second problem is that the `inner` field in the `EpollEntry` is currently protected by a mutex, and the mutex is acquired while the ready lock is held. That's not correct, either."
+        }
+      ]
+    },
+    {
+      "reviewer": "sdww0",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-26T06:38:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 554,
+          "diff_hunk": "@@ -527,7 +546,15 @@ impl EpollEntry {\n     /// This method must be called while holding the lock of the ready list. This is the only way\n     /// to ensure that the \"is ready\" state matches the fact that the entry is actually in the\n     /// ready list.\n-    pub fn set_ready(&self, _guard: &MutexGuard<VecDeque<Weak<EpollEntry>>>) {\n+    pub fn set_ready_mutex(&self, _guard: &MutexGuard<LinkedList<Weak<EpollEntry>>>) {\n+        self.is_ready.store(true, Ordering::Relaxed);\n+    }\n+\n+    /// See `set_ready_mutex`.\n+    pub fn set_ready_spinlock(",
+          "body": "I am adding the Nginx benchmark based on #1331. The command `ab -n 10000 -c 1` works fine without this PR. However, the benchmark gets stuck even with this PR when the concurrency (`-c 1`) is set to a value greater than 1. \r\n\r\nAs a result, I think we can close this PR and fix the problem when we have a better solution."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-26T10:27:08Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/epoll/epoll_file.rs",
+          "line": 554,
+          "diff_hunk": "@@ -527,7 +546,15 @@ impl EpollEntry {\n     /// This method must be called while holding the lock of the ready list. This is the only way\n     /// to ensure that the \"is ready\" state matches the fact that the entry is actually in the\n     /// ready list.\n-    pub fn set_ready(&self, _guard: &MutexGuard<VecDeque<Weak<EpollEntry>>>) {\n+    pub fn set_ready_mutex(&self, _guard: &MutexGuard<LinkedList<Weak<EpollEntry>>>) {\n+        self.is_ready.store(true, Ordering::Relaxed);\n+    }\n+\n+    /// See `set_ready_mutex`.\n+    pub fn set_ready_spinlock(",
+          "body": "Of course, we can definitely leave the job as future work by closing this PR since you said it doesn't block anything."
+        }
+      ]
+    }
+  ]
+}

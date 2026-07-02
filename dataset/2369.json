@@ -1,0 +1,140 @@
+{
+  "number": 2369,
+  "title": "Some MM cleanup",
+  "url": "https://github.com/asterinas/asterinas/pull/2369",
+  "author": "junyang-zh",
+  "state": "MERGED",
+  "created_at": "2025-08-25T06:29:28Z",
+  "merged_at": "2025-09-02T09:53:55Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-25T06:30:52Z",
+      "body": "## Pull Request Overview\n\nRefactors memory management code to standardize how memory objects expose their properties through trait-based design. This cleanup simplifies API usage and improves consistency across the codebase.\n\n- Introduces new traits (`HasPaddr`, `HasSize`, `HasDaddr`, `HasPaddrRange`) in a dedicated `mem_obj` module\n- Replaces direct method calls with trait implementations for memory objects (frames, segments, DMA buffers)\n- Updates prelude to expose new traits and reorganizes type definitions\n\n### Reviewed Changes\n\nCopilot reviewed 57 out of 58 changed files in this pull request and generated 3 comments.\n\n<details>\n<summary>Show a summary per file</summary>\n\n| File | Description |\r\n| ---- | ----------- |\r\n| ostd/src/prelude.rs | Exports new memory object traits |\r\n| ostd/src/mm/mod.rs | Moves trait definitions to new module, reorganizes types |\r\n| ostd/src/mm/mem_obj.rs | Defines new memory object traits with implementations |\r\n| ostd/src/mm/frame/*.rs | Implements traits for frame types, removes old methods |\r\n| ostd/src/mm/dma/*.rs | Updates DMA types to use traits, removes DmaStreamSlice |\r\n| kernel/libs/aster-util/*.rs | Replaces SegmentSlice with generic MemObjSlice |\r\n| kernel/comps/**/*.rs | Updates usage to new trait-based API |\n</details>\n\n\n\n\n\n\n---\n\n<sub>**Tip:** Customize your code reviews with copilot-instructions.md. <a href=\"/asterinas/asterinas/new/main/.github?filename=copilot-instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Create the file</a> or <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">learn how to get started</a>.</sub>",
+      "comments": [
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 107,
+          "diff_hunk": "@@ -83,54 +77,52 @@ impl DmaCoherent {\n                     //    are contained in the linear mapping.\n                     //  - The pages belong to a `USegment`, so they're all untyped memory.\n                     unsafe {\n-                        tdx_guest::unprotect_gpa_range(start_paddr, frame_count).unwrap();\n+                        tdx_guest::unprotect_gpa_range(paddr, frame_count).unwrap();\n                     }\n                 });\n-                start_paddr as Daddr\n+                paddr as Daddr\n             }\n             DmaType::Iommu => {\n                 for i in 0..frame_count {\n-                    let paddr = start_paddr + (i * PAGE_SIZE);\n-                    // SAFETY: the `paddr` is restricted by the `start_paddr` and `frame_count` of the `segment`.\n+                    let paddr = paddr + (i * PAGE_SIZE);\n+                    // SAFETY: the `paddr` is restricted by the `paddr` and `frame_count` of the `segment`.\n                     unsafe {\n                         iommu::map(paddr as Daddr, paddr).unwrap();\n                     }\n                 }\n-                start_paddr as Daddr\n+                paddr as Daddr\n             }\n         };\n \n         Ok(Self {\n-            inner: Arc::new(DmaCoherentInner {\n-                segment,\n-                start_daddr,\n-                is_cache_coherent,\n-            }),\n+            segment,\n+            start_daddr,\n+            is_cache_coherent,\n         })\n     }\n \n     /// Returns the number of bytes in the DMA mapping.\n     pub fn nbytes(&self) -> usize {\n-        self.inner.segment.size()\n+        self.segment.size()\n     }",
+          "body": "The `nbytes()` method duplicates functionality of the `HasSize` trait's `size()` method. Consider removing this method to eliminate redundancy and encourage consistent trait usage throughout the codebase."
+        },
+        {
+          "path": "ostd/src/mm/dma/test.rs",
+          "line": 27,
+          "diff_hunk": "@@ -22,8 +23,8 @@ mod dma_coherent {\n             .alloc_segment_with(1, |_| ())\n             .unwrap();\n         let dma_coherent = DmaCoherent::map(segment.clone().into(), true).unwrap();\n-        assert_eq!(dma_coherent.paddr(), segment.start_paddr());\n-        assert_eq!(dma_coherent.nbytes(), PAGE_SIZE);\n+        assert_eq!(dma_coherent.paddr(), segment.paddr());\n+        assert_eq!(dma_coherent.size(), PAGE_SIZE);",
+          "body": "This test is using the new trait method `size()` but other tests in the same file are still using the old `nbytes()` method. Consider updating all tests to use the trait-based API consistently for better maintainability."
+        },
+        {
+          "path": "kernel/libs/aster-util/src/mem_obj_slice.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,119 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Provides [`MemObjSlice`] for quick duplication and slicing over memory\n+//! objects, such as [`UFrame`], [`USegment`], [`IoMem`], [`DmaStream`], etc.\n+//!\n+//! [`UFrame`]: ostd::mm::UFrame\n+//! [`USegment`]: ostd::mm::USegment\n+//! [`IoMem`]: ostd::io::IoMem\n+//! [`DmaStream`]: ostd::mm::dma::DmaStream\n+\n+use core::{fmt::Debug, ops::Range};\n+\n+use ostd::mm::{\n+    io_util::{HasVmReaderWriter, VmReaderWriterResult},\n+    HasDaddr, HasPaddr, HasSize, Infallible, VmReader, VmWriter,\n+};\n+\n+macro_rules! assert_in_range {\n+    ($range:expr, $size:expr) => {\n+        assert!(!$range.is_empty(), \"Range must not be empty\");\n+        assert!(\n+            $range.start < $range.end,\n+            \"Range start must be less than end\"\n+        );\n+        assert!($range.end <= $size, \"Range end must be within the size\");\n+    };\n+}",
+          "body": "The first two assertions in this macro are redundant. The condition `!$range.is_empty()` is equivalent to `$range.start < $range.end` for Range types. Consider removing the first assertion to eliminate duplicate validation."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2025-08-25T13:36:51Z",
+      "body": "Just a few nits. Don't forget to fix the CI. Otherwise LGTM.",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 538,
+          "diff_hunk": "@@ -524,3 +534,11 @@ impl Default for BlockResp {\n         }\n     }\n }\n+\n+fn sync_dma(slice: &Slice<&DmaStream>) {",
+          "body": "I failed to understand what happened in https://github.com/asterinas/asterinas/pull/2351#discussion_r2293653173, but this seems to compile?\r\n```patch\r\ndiff --git a/kernel/libs/aster-util/src/mem_obj_slice.rs b/kernel/libs/aster-util/src/mem_obj_slice.rs\r\nindex 845320b3a..ebabf6422 100644\r\n--- a/kernel/libs/aster-util/src/mem_obj_slice.rs\r\n+++ b/kernel/libs/aster-util/src/mem_obj_slice.rs\r\n@@ -10,11 +10,11 @@\r\n //! [`IoMem`]: ostd::io::IoMem\r\n //! [`DmaStream`]: ostd::mm::dma::DmaStream\r\n \r\n-use core::{fmt::Debug, ops::Range};\r\n+use core::{borrow::Borrow, fmt::Debug, ops::Range};\r\n \r\n use ostd::mm::{\r\n     io_util::{HasVmReaderWriter, VmReaderWriterResult},\r\n-    HasDaddr, HasPaddr, HasSize, Infallible, VmReader, VmWriter,\r\n+    DmaStream, HasDaddr, HasPaddr, HasSize, Infallible, VmReader, VmWriter,\r\n };\r\n \r\n macro_rules! assert_in_range {\r\n@@ -117,3 +117,12 @@ impl<MemObj: HasSize + HasVmReaderWriter<Types = VmReaderWriterResult>> HasVmRea\r\n         Ok(writer)\r\n     }\r\n }\r\n+\r\n+impl<MemObj: HasSize + Borrow<DmaStream>> Slice<MemObj> {\r\n+    /// Synchronizes the slice of streaming DMA mapping with the device.\r\n+    ///\r\n+    /// The method will call [`DmaStream::sync`] with the offset range of this slice.\r\n+    pub fn sync(&self) -> ostd::prelude::Result<()> {\r\n+        self.mem_obj().borrow().sync(self.offset().clone())\r\n+    }\r\n+}\r\n```"
+        },
+        {
+          "path": "kernel/libs/aster-util/src/mem_obj_slice.rs",
+          "line": 26,
+          "diff_hunk": "@@ -0,0 +1,119 @@\n+// SPDX-License-Identifier: MPL-2.0\n+\n+// SPDX-License-Identifier: MPL-2.0\n+\n+//! Provides [`MemObjSlice`] for quick duplication and slicing over memory\n+//! objects, such as [`UFrame`], [`USegment`], [`IoMem`], [`DmaStream`], etc.\n+//!\n+//! [`UFrame`]: ostd::mm::UFrame\n+//! [`USegment`]: ostd::mm::USegment\n+//! [`IoMem`]: ostd::io::IoMem\n+//! [`DmaStream`]: ostd::mm::dma::DmaStream\n+\n+use core::{fmt::Debug, ops::Range};\n+\n+use ostd::mm::{\n+    io_util::{HasVmReaderWriter, VmReaderWriterResult},\n+    HasDaddr, HasPaddr, HasSize, Infallible, VmReader, VmWriter,\n+};\n+\n+macro_rules! assert_in_range {\n+    ($range:expr, $size:expr) => {\n+        assert!(!$range.is_empty(), \"Range must not be empty\");\n+        assert!(\n+            $range.start < $range.end,\n+            \"Range start must be less than end\"\n+        );\n+        assert!($range.end <= $size, \"Range end must be within the size\");\n+    };\n+}",
+          "body": "This Copilot review sounds reasonable. But maybe keep `!range.is_empty()` instead.\r\n\r\nBesides, perhaps convert \"Range\" to \"The range\" in the error messages?"
+        },
+        {
+          "path": "ostd/src/mm/dma/dma_coherent.rs",
+          "line": 107,
+          "diff_hunk": "@@ -83,54 +77,52 @@ impl DmaCoherent {\n                     //    are contained in the linear mapping.\n                     //  - The pages belong to a `USegment`, so they're all untyped memory.\n                     unsafe {\n-                        tdx_guest::unprotect_gpa_range(start_paddr, frame_count).unwrap();\n+                        tdx_guest::unprotect_gpa_range(paddr, frame_count).unwrap();\n                     }\n                 });\n-                start_paddr as Daddr\n+                paddr as Daddr\n             }\n             DmaType::Iommu => {\n                 for i in 0..frame_count {\n-                    let paddr = start_paddr + (i * PAGE_SIZE);\n-                    // SAFETY: the `paddr` is restricted by the `start_paddr` and `frame_count` of the `segment`.\n+                    let paddr = paddr + (i * PAGE_SIZE);\n+                    // SAFETY: the `paddr` is restricted by the `paddr` and `frame_count` of the `segment`.\n                     unsafe {\n                         iommu::map(paddr as Daddr, paddr).unwrap();\n                     }\n                 }\n-                start_paddr as Daddr\n+                paddr as Daddr\n             }\n         };\n \n         Ok(Self {\n-            inner: Arc::new(DmaCoherentInner {\n-                segment,\n-                start_daddr,\n-                is_cache_coherent,\n-            }),\n+            segment,\n+            start_daddr,\n+            is_cache_coherent,\n         })\n     }\n \n     /// Returns the number of bytes in the DMA mapping.\n     pub fn nbytes(&self) -> usize {\n-        self.inner.segment.size()\n+        self.segment.size()\n     }",
+          "body": "This Copilot review sounds reasonable. Besides, I think we should also convert the following methods into `HasSize`:\r\n```\r\nkernel/comps/network/src/buffer.rs:    pub fn nbytes(&self) -> usize {\r\nkernel/comps/network/src/buffer.rs:    pub const fn buf_len(&self) -> usize {\r\n```\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-28T10:08:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 538,
+          "diff_hunk": "@@ -524,3 +534,11 @@ impl Default for BlockResp {\n         }\n     }\n }\n+\n+fn sync_dma(slice: &Slice<&DmaStream>) {",
+          "body": "Are you sure this compiles?\r\n\r\n```\r\nerror[E0599]: the method `sync` exists for struct `Slice<&Arc<DmaStream>>`, but its trait bounds were not satisfied\r\n   --> kernel/comps/virtio/src/device/block/device.rs:288:20\r\n    |\r\n288 |         resp_slice.sync().unwrap();\r\n    |                    ^^^^ method cannot be called on `Slice<&Arc<DmaStream>>` due to unsatisfied trait bounds\r\n    |\r\n    = note: the following trait bounds were not satisfied:\r\n            `&alloc::sync::Arc<ostd::mm::DmaStream>: core::borrow::Borrow<ostd::mm::DmaStream>`\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-28T10:38:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 538,
+          "diff_hunk": "@@ -524,3 +534,11 @@ impl Default for BlockResp {\n         }\n     }\n }\n+\n+fn sync_dma(slice: &Slice<&DmaStream>) {",
+          "body": "The suggested changes should use `Borrow<Arc<DmaStream>>` in the latest revision.\r\n\r\nWell, it is problematic because it won't be able to support `Slice<&DmaStream>` and `Slice<DmaStream>` (easily and elegantly). I can't figure out an excellent solution. Maybe just leave as future work."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-28T12:48:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 538,
+          "diff_hunk": "@@ -524,3 +534,11 @@ impl Default for BlockResp {\n         }\n     }\n }\n+\n+fn sync_dma(slice: &Slice<&DmaStream>) {",
+          "body": "> (easily and elegantly)\r\n\r\nI feel the same..."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-29T02:43:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 538,
+          "diff_hunk": "@@ -524,3 +534,11 @@ impl Default for BlockResp {\n         }\n     }\n }\n+\n+fn sync_dma(slice: &Slice<&DmaStream>) {",
+          "body": "Actually, I mean that you can add the `Arc<_>` version for now. We can leave the work for `Slice<DmaStream>`/`Slice<&DmaStream>` for the future.\r\n```rust\r\n// TODO: Implement the `sync()` method also for `Slice<DmaStream>`/`Slice<&DmaStream>`.\r\nimpl<MemObj: HasSize + Borrow<Arc<DmaStream>>> Slice<MemObj> {\r\n    /// Synchronizes the slice of streaming DMA mapping with the device.\r\n    ///\r\n    /// The method will call [`DmaStream::sync`] with the offset range of this slice.\r\n    pub fn sync(&self) -> ostd::prelude::Result<()> {\r\n        self.mem_obj().borrow().sync(self.offset().clone())\r\n    }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2025-08-29T09:11:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/block/device.rs",
+          "line": 538,
+          "diff_hunk": "@@ -524,3 +534,11 @@ impl Default for BlockResp {\n         }\n     }\n }\n+\n+fn sync_dma(slice: &Slice<&DmaStream>) {",
+          "body": "Ok. Sounds reasonable."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2025-09-02T09:53:27Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "number": 1476,
+  "title": "Use readers-writer lock for page table nodes",
+  "url": "https://github.com/asterinas/asterinas/pull/1476",
+  "author": "junyang-zh",
+  "state": "CLOSED",
+  "created_at": "2024-10-20T13:02:14Z",
+  "merged_at": null,
+  "reviews": [
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2024-10-22T09:40:54Z",
+      "body": "The changes in this PR are reasonable and can significantly optimize parallel performance!",
+      "comments": [
+        {
+          "path": "ostd/src/mm/page_table/node/entry.rs",
+          "line": 43,
+          "diff_hunk": "@@ -26,14 +26,54 @@ where\n     /// other CPUs may modify the memory location for accessed/dirty bits. Such\n     /// accesses will violate the aliasing rules of Rust and cause undefined\n     /// behaviors.\n+    pte: E,\n+    /// The node that contains the entry.\n+    node: &'a PageTableNode<false, E, C>,\n+}\n+\n+impl<'a, E: PageTableEntryTrait, C: PagingConstsTrait> Entry<'a, E, C>\n+where\n+    [(); C::NR_LEVELS as usize]:,\n+{\n+    /// Returns if the entry maps to a page table node.\n+    pub(in crate::mm) fn is_node(&self) -> bool {\n+        self.pte.is_present() && !self.pte.is_last(self.node.level())\n+    }\n+\n+    /// Gets a owned handle to the child.",
+          "body": "-> an owned"
+        },
+        {
+          "path": "ostd/src/mm/page_table/mod.rs",
+          "line": 111,
+          "diff_hunk": "@@ -100,17 +100,17 @@ impl PageTable<KernelMode> {\n     /// This should be the only way to create the user page table, that is to\n     /// duplicate the kernel page table with all the kernel mappings shared.\n     pub fn create_user_page_table(&self) -> PageTable<UserMode> {\n-        let mut root_node = self.root.clone_shallow().lock();\n+        let mut root_node = self.root.clone_shallow().lock_write();\n         let mut new_node =\n             PageTableNode::alloc(PagingConsts::NR_LEVELS, MapTrackingStatus::NotApplicable);\n \n         // Make a shallow copy of the root node in the kernel space range.\n         // The user space range is not copied.\n         const NR_PTES_PER_NODE: usize = nr_subpage_per_huge::<PagingConsts>();\n         for i in NR_PTES_PER_NODE / 2..NR_PTES_PER_NODE {\n-            let root_entry = root_node.entry(i);\n+            let root_entry = root_node.entry_mut(i);",
+          "body": "Why need `entry_mut` here?"
+        },
+        {
+          "path": "ostd/src/mm/page_table/cursor.rs",
+          "line": 226,
+          "diff_hunk": "@@ -225,7 +224,7 @@ where\n \n             match self.cur_entry().to_owned() {",
+          "body": "The internal function `cur_entry` gets an `EntryMut`, is there a scenario where `cur_entry` does not require mut ( it seems like here)? I think an additional `cur_entry_mut` could be provided, or directly offer `cur_node` and use `entry`/`entry_mut` following it."
+        },
+        {
+          "path": "ostd/src/mm/page/meta.rs",
+          "line": 236,
+          "diff_hunk": "@@ -221,15 +221,49 @@ impl<E: PageTableEntryTrait, C: PagingConstsTrait> PageTablePageMeta<E, C>\n where\n     [(); C::NR_LEVELS as usize]:,\n {\n-    pub fn new_locked(level: PagingLevel, is_tracked: MapTrackingStatus) -> Self {\n+    const WRITE_LOCK_BIT: u32 = 1 << 31;\n+\n+    pub(crate) fn new_locked(level: PagingLevel, is_tracked: MapTrackingStatus) -> Self {\n         Self {\n             nr_children: UnsafeCell::new(0),\n             level,\n             is_tracked,\n-            lock: AtomicU8::new(1),\n+            lock: AtomicU32::new(Self::WRITE_LOCK_BIT),\n             _phantom: PhantomData,\n         }\n     }\n+\n+    pub(crate) fn lock_read(&self) {",
+          "body": "Here provides additional implementation logics for `RwLock`. I was thinking that if we could add `acquire_read(write)_lock` and `release_lock` methods to `RwLock` (similar to the `SpinLock`), and make them public in the pt module. Then, the original `RwLock` implementation could be based on these APIs to reduce code duplication and we could directly store an `RwLock<()>` here.\r\n\r\nThis is not directly related to this PR and we can address it later if you think it is reasonable (to reduce TCB)."
+        },
+        {
+          "path": "ostd/src/mm/page_table/node/entry.rs",
+          "line": 50,
+          "diff_hunk": "@@ -26,14 +26,54 @@ where\n     /// other CPUs may modify the memory location for accessed/dirty bits. Such\n     /// accesses will violate the aliasing rules of Rust and cause undefined\n     /// behaviors.\n+    pte: E,\n+    /// The node that contains the entry.\n+    node: &'a PageTableNode<false, E, C>,\n+}\n+\n+impl<'a, E: PageTableEntryTrait, C: PagingConstsTrait> Entry<'a, E, C>\n+where\n+    [(); C::NR_LEVELS as usize]:,\n+{\n+    /// Returns if the entry maps to a page table node.\n+    pub(in crate::mm) fn is_node(&self) -> bool {\n+        self.pte.is_present() && !self.pte.is_last(self.node.level())\n+    }\n+\n+    /// Gets a owned handle to the child.\n+    pub(in crate::mm) fn to_owned(&self) -> Child<E, C> {\n+        // SAFETY: The entry structure represents an existent entry with the\n+        // right node information.\n+        unsafe { Child::clone_from_pte(&self.pte, self.node.level(), self.node.is_tracked()) }\n+    }\n+\n+    /// Create a new entry at the node.",
+          "body": "-> Creates"
+        }
+      ]
+    }
+  ]
+}

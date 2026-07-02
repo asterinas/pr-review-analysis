@@ -1,0 +1,72 @@
+{
+  "number": 3068,
+  "title": "Fix `readdir` whiteout handling in `overlayfs`",
+  "url": "https://github.com/asterinas/asterinas/pull/3068",
+  "author": "taosue",
+  "state": "MERGED",
+  "created_at": "2026-03-27T09:08:53Z",
+  "merged_at": "2026-04-18T10:01:26Z",
+  "reviews": [
+    {
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "state": "COMMENTED",
+      "submitted_at": "2026-03-27T09:15:54Z",
+      "body": "## Pull request overview\n\nFixes `overlayfs` directory listing correctness when resuming reads across layers by ensuring whiteout-only pre-scans don’t pollute the merged dirent view, and adjusts `readdir_at`’s return value semantics to better support offset advancement.\n\n**Changes:**\n- Skip non-`.wh.*` entries during whiteout-only pre-scan to avoid incorrectly inserting them into the merged view.\n- Change `OverlayInode::readdir_at` to return an offset increment derived from the last emitted merged offset (instead of returning the last offset directly).\n- Add a regression test to ensure repeated/resumed `readdir_at` calls don’t produce duplicate entries and respect whiteouts.\n\n\n\n\n\n---\n\n💡 <a href=\"/asterinas/asterinas/new/main?filename=.github/instructions/*.instructions.md\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Add Copilot custom instructions</a> for smarter, more guided reviews. <a href=\"https://docs.github.com/en/copilot/customizing-copilot/adding-repository-custom-instructions-for-github-copilot\" class=\"Link--inTextBlock\" target=\"_blank\" rel=\"noopener noreferrer\">Learn how to get started</a>.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/overlayfs/fs.rs",
+          "line": 344,
+          "diff_hunk": "@@ -341,7 +341,10 @@ impl OverlayInode {\n             visitor.visit(name, *ino, *type_, *offset)?;\n         }\n \n-        Ok(overlay_dir_visitor.cur_offset())\n+        // Return the number of entries visited in this call",
+          "body": "The comment says this returns “the number of entries visited”, but the implementation returns an offset *increment* that advances the caller to `last_dirent_offset + 1` (which may be much larger than the number of entries, especially when offsets encode layer bits). Please update the comment to describe the offset-advancement semantics accurately to avoid misleading future changes/tests.\n```suggestion\n        // Return the offset increment that advances the caller from the starting `offset`\n        // to one past the last visited dirent offset. Note: this is not guaranteed to be\n        // equal to the number of entries visited, since offsets may encode layer bits.\n```"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/overlayfs/fs.rs",
+          "line": 347,
+          "diff_hunk": "@@ -341,7 +341,10 @@ impl OverlayInode {\n             visitor.visit(name, *ino, *type_, *offset)?;\n         }\n \n-        Ok(overlay_dir_visitor.cur_offset())\n+        // Return the number of entries visited in this call\n+        Ok(overlay_dir_visitor\n+            .cur_offset()\n+            .map_or(0, |off| off - offset + 1))",
+          "body": "The return-value calculation `off - offset + 1` can overflow (e.g., if `off == usize::MAX`) and wrap to 0 in release builds, which would prevent the directory offset from advancing and can lead to repeated reads/infinite retry loops. Consider using checked arithmetic (`checked_sub`/`checked_add`) and returning an error (e.g., `EOVERFLOW`) or otherwise ensuring the returned increment cannot wrap.\n```suggestion\n        let visited = match overlay_dir_visitor.cur_offset() {\n            None => 0,\n            Some(off) => {\n                match off.checked_sub(offset).and_then(|v| v.checked_add(1)) {\n                    Some(increment) => increment,\n                    None => return_errno!(Errno::EOVERFLOW),\n                }\n            }\n        };\n\n        Ok(visited)\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-14T03:35:28Z",
+      "body": "Thanks for fixing the `readdir` bugs for overlayfs! The fix in this PR makes a lot of sense to me. However, there is currently no regression test for the case where `readdir` reads some entries but returns early because the user-space buffer is too small. \n\nSince `overlayfs` may undergo significant changes in the future, I think adding a corresponding regression test in this PR would help ensure correctness going forward. You can add an extra test for this case under `regression/fs/overlayfs`.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/fs_impls/overlayfs/fs.rs",
+          "line": 331,
+          "diff_hunk": "@@ -328,7 +328,7 @@ impl OverlayInode {\n             .read_at(offset, writer, status_flags)\n     }\n \n-    /// Returns the children objects in a unified view.\n+    /// Gets the children objects in a unified view.",
+          "body": "Using `Gets` here may mislead users that this method will return the children inodes. In addition, we prefer to insert a blank line between the summary sentence and the detail discription. You can also checks the other documents in this file.\n\nSuggest:\n```rust\n/// Visits the directory entries in a unified view.\n///\n/// Returns the offset increment needed to advance `offset` to the next unread\n/// entry. If no entries have been visited, returns an error.\n```\n"
+        },
+        {
+          "path": "kernel/src/fs/fs_impls/overlayfs/fs.rs",
+          "line": 1509,
+          "diff_hunk": "@@ -1467,6 +1486,72 @@ mod tests {\n         assert_eq!(xattr_value.as_slice(), \"f2_xattr_value\".as_bytes());\n     }\n \n+    #[ktest]\n+    fn resuming_readdir_should_not_produce_duplicates() {\n+        crate::time::clocks::init_for_ktest();\n+        crate::fs::vfs::init();\n+\n+        let mode = InodeMode::all();\n+        let root = Path::new_fs_root(new_dummy_mount());\n+\n+        let upper = {\n+            let dir = root.new_fs_child(\"upper\", InodeType::Dir, mode).unwrap();\n+            // whiteout for \"deleted\"\n+            dir.new_fs_child(\".wh.deleted\", InodeType::File, mode)\n+                .unwrap();\n+            // a normal file that should appear exactly once\n+            dir.new_fs_child(\"normal_file\", InodeType::File, mode)\n+                .unwrap();\n+            dir\n+        };\n+\n+        let lower = {\n+            let r = Path::new_fs_root(new_dummy_mount());",
+          "body": "Here we can use a better name for `r`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2026-04-17T02:23:35Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "test/initramfs/src/regression/fs/overlayfs/ovl_test.c",
+          "line": 405,
+          "diff_hunk": "@@ -185,5 +401,8 @@ int main()\n \tprintf(\"Cleaning up\\n\");\n \tclean_up();\n \n+\t// Run additional tests\n+\ttest_readdir_small_buffer();",
+          "body": "The changes of kernel source code looks good to me! However, this regression test is not implemented using our C test framework. That may be because the original overlayfs test itself was not written that way, but I would still prefer for tests under the `regression` directory to use a consistent testing framework. \n\nYou could use the facilities provided by [here](https://github.com/asterinas/asterinas/pull/3109#issuecomment-4229416673) to rewrite this test file, while preserving the original test intent and basing it on our test framework."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2026-04-18T10:01:19Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

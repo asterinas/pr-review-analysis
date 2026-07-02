@@ -1,0 +1,71 @@
+{
+  "number": 1087,
+  "title": "Refactor architecture-specific page fault handling",
+  "url": "https://github.com/asterinas/asterinas/pull/1087",
+  "author": "YanWQ-monad",
+  "state": "MERGED",
+  "created_at": "2024-07-23T02:26:24Z",
+  "merged_at": "2024-09-20T02:56:13Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-08-23T01:50:11Z",
+      "body": "Looks good in shape.",
+      "comments": [
+        {
+          "path": "kernel/aster-nix/src/thread/exception.rs",
+          "line": 22,
+          "diff_hunk": "@@ -5,67 +5,67 @@\n use ostd::{cpu::*, mm::VmSpace};\n \n use crate::{\n-    prelude::*, process::signal::signals::fault::FaultSignal,\n-    vm::page_fault_handler::PageFaultHandler,\n+    prelude::*,\n+    process::signal::signals::fault::FaultSignal,\n+    vm::{page_fault_handler::PageFaultHandler, perms::VmPerms},\n };\n \n+/// This trait is implemented by [`CpuExceptionInfo`] which can tell the information of a page\n+/// fault.\n+pub trait PageFaultContext {\n+    /// Whether it's a page fault\n+    fn is_page_fault(&self) -> bool;\n+\n+    /// The virtual address where a page fault occurred.\n+    fn page_fault_address(&self) -> Vaddr;\n+\n+    /// The VmPerms required by the memory operation that causes page fault.",
+          "body": "```suggestion\r\n    /// The [`VmPerms`] required by the memory operation that causes page fault.\r\n```"
+        },
+        {
+          "path": "kernel/aster-nix/src/thread/exception.rs",
+          "line": 33,
+          "diff_hunk": "@@ -5,67 +5,67 @@\n use ostd::{cpu::*, mm::VmSpace};\n \n use crate::{\n-    prelude::*, process::signal::signals::fault::FaultSignal,\n-    vm::page_fault_handler::PageFaultHandler,\n+    prelude::*,\n+    process::signal::signals::fault::FaultSignal,\n+    vm::{page_fault_handler::PageFaultHandler, perms::VmPerms},\n };\n \n+/// This trait is implemented by [`CpuExceptionInfo`] which can tell the information of a page\n+/// fault.\n+pub trait PageFaultContext {\n+    /// Whether it's a page fault\n+    fn is_page_fault(&self) -> bool;\n+\n+    /// The virtual address where a page fault occurred.\n+    fn page_fault_address(&self) -> Vaddr;\n+\n+    /// The VmPerms required by the memory operation that causes page fault.\n+    /// For example, a \"store\" operation may require `VmPerms::WRITE`.\n+    fn page_fault_required_perms(&self) -> VmPerms;\n+}\n+\n /// We can't handle most exceptions, just send self a fault signal before return to user space.\n pub fn handle_exception(ctx: &Context, context: &UserContext) {\n     let trap_info = context.trap_information();\n-    let exception = CpuException::to_cpu_exception(trap_info.id as u16).unwrap();\n-    log_trap_info(exception, trap_info);\n-    let root_vmar = ctx.process.root_vmar();\n+    log_trap_info(trap_info);\n \n-    match *exception {\n-        PAGE_FAULT => {\n-            if handle_page_fault(root_vmar.vm_space(), trap_info).is_err() {\n-                generate_fault_signal(trap_info);\n-            }\n-        }\n-        _ => {\n-            // We current do nothing about other exceptions\n-            generate_fault_signal(trap_info);\n+    if trap_info.is_page_fault() {\n+        let current = current!();",
+          "body": "Use `current = ctx.process` would be faster here. The `current!` macro is a bit slow. This optimization is introduced in #1126 ."
+        },
+        {
+          "path": "kernel/aster-nix/src/arch/x86/cpu.rs",
+          "line": 130,
+          "diff_hunk": "@@ -100,3 +101,26 @@ impl GpRegs {\n         copy_gp_regs!(src, self);\n     }\n }\n+\n+impl PageFaultContext for CpuExceptionInfo {\n+    fn is_page_fault(&self) -> bool {\n+        self.cpu_exception() == PAGE_FAULT\n+    }\n+\n+    fn page_fault_address(&self) -> Vaddr {\n+        self.page_fault_addr\n+    }\n+\n+    fn page_fault_required_perms(&self) -> VmPerms {\n+        const WRITE_ACCESS_MASK: usize = 0x1 << 1;\n+        const INSTRUCTION_FETCH_MASK: usize = 0x1 << 4;\n+\n+        if self.error_code & INSTRUCTION_FETCH_MASK != 0 {\n+            VmPerms::EXEC\n+        } else if self.error_code & WRITE_ACCESS_MASK != 0 {\n+            VmPerms::WRITE\n+        } else {\n+            VmPerms::READ\n+        }\n+    }\n+}",
+          "body": "The interface of this trait is a bit self-contradictory. If a `CpuExeptionInfo` can have `self.is_page_fault == false`, it too provides a `.page_fault_address`.\r\n\r\nMaybe we can introduce a structure `PageFaultInfo { addr, missing_perms }` and `impl TryInto<PageFaultInfo> for CpuExceptionInfo`?"
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "APPROVED",
+      "submitted_at": "2024-08-26T02:13:59Z",
+      "body": "LGTM!",
+      "comments": []
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-19T11:34:38Z",
+      "body": "Looks good in shape, but as we had forgotten this for a while some recent optimizations might be lost in this PR. @YanWQ-monad please double check if the PR misses anything.",
+      "comments": [
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 246,
+          "diff_hunk": "@@ -218,50 +219,53 @@ impl VmMapping {\n         self.inner.lock().map_size += extra_size;\n     }\n \n-    pub fn handle_page_fault(\n-        &self,\n-        page_fault_addr: Vaddr,\n-        not_present: bool,\n-        write: bool,\n-    ) -> Result<()> {\n-        let required_perm = if write { VmPerms::WRITE } else { VmPerms::READ };\n-        self.check_perms(&required_perm)?;\n+    pub fn handle_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<()> {\n+        self.check_perms(&page_fault_info.required_perms)?;\n+\n+        let address = page_fault_info.address;\n+\n+        let page_aligned_addr = address.align_down(PAGE_SIZE);\n+        let is_write = page_fault_info.required_perms.contains(VmPerms::WRITE);\n \n-        if !write && self.vmo.is_some() && self.handle_page_faults_around {\n-            self.handle_page_faults_around(page_fault_addr)?;\n+        if !is_write && self.vmo.is_some() && self.handle_page_faults_around {\n+            self.handle_page_faults_around(address)?;\n             return Ok(());\n         }\n \n-        let page_aligned_addr = page_fault_addr.align_down(PAGE_SIZE);\n-\n-        if write && !not_present {\n-            // Perform COW at page table.\n-            let root_vmar = self.parent.upgrade().unwrap();\n-            let mut cursor = root_vmar\n-                .vm_space()\n-                .cursor_mut(&(page_aligned_addr..page_aligned_addr + PAGE_SIZE))?;\n-            let VmItem::Mapped {\n+        let root_vmar = self.parent.upgrade().unwrap();\n+        let mut cursor = root_vmar\n+            .vm_space()\n+            .cursor_mut(&(page_aligned_addr..page_aligned_addr + PAGE_SIZE))?;\n+        match cursor.query()? {\n+            VmItem::Mapped {\n                 va: _,\n                 frame,\n                 mut prop,\n-            } = cursor.query().unwrap()\n-            else {\n-                return Err(Error::new(Errno::EFAULT));\n-            };\n-\n-            if self.is_shared {\n-                cursor.protect(PAGE_SIZE, |p| p.flags |= PageFlags::W);\n-            } else {\n-                let new_frame = duplicate_frame(&frame)?;\n-                prop.flags |= PageFlags::W;\n-                cursor.map(new_frame, prop);\n+            } if is_write => {\n+                if self.is_shared {\n+                    cursor.protect(PAGE_SIZE, |p| p.flags |= PageFlags::W);",
+          "body": "Here you should also mark the page flags dirty by `p.flags |= PageFlags::W | PageFlags::DIRTY`. This optimization is re-introduced in #1340 . It can save the hardware from writing it again when the page fault is handled. Though it just cuts one memory write and TLB update."
+        },
+        {
+          "path": "kernel/src/vm/vmar/vm_mapping.rs",
+          "line": 250,
+          "diff_hunk": "@@ -218,50 +219,53 @@ impl VmMapping {\n         self.inner.lock().map_size += extra_size;\n     }\n \n-    pub fn handle_page_fault(\n-        &self,\n-        page_fault_addr: Vaddr,\n-        not_present: bool,\n-        write: bool,\n-    ) -> Result<()> {\n-        let required_perm = if write { VmPerms::WRITE } else { VmPerms::READ };\n-        self.check_perms(&required_perm)?;\n+    pub fn handle_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<()> {\n+        self.check_perms(&page_fault_info.required_perms)?;\n+\n+        let address = page_fault_info.address;\n+\n+        let page_aligned_addr = address.align_down(PAGE_SIZE);\n+        let is_write = page_fault_info.required_perms.contains(VmPerms::WRITE);\n \n-        if !write && self.vmo.is_some() && self.handle_page_faults_around {\n-            self.handle_page_faults_around(page_fault_addr)?;\n+        if !is_write && self.vmo.is_some() && self.handle_page_faults_around {\n+            self.handle_page_faults_around(address)?;\n             return Ok(());\n         }\n \n-        let page_aligned_addr = page_fault_addr.align_down(PAGE_SIZE);\n-\n-        if write && !not_present {\n-            // Perform COW at page table.\n-            let root_vmar = self.parent.upgrade().unwrap();\n-            let mut cursor = root_vmar\n-                .vm_space()\n-                .cursor_mut(&(page_aligned_addr..page_aligned_addr + PAGE_SIZE))?;\n-            let VmItem::Mapped {\n+        let root_vmar = self.parent.upgrade().unwrap();\n+        let mut cursor = root_vmar\n+            .vm_space()\n+            .cursor_mut(&(page_aligned_addr..page_aligned_addr + PAGE_SIZE))?;\n+        match cursor.query()? {\n+            VmItem::Mapped {\n                 va: _,\n                 frame,\n                 mut prop,\n-            } = cursor.query().unwrap()\n-            else {\n-                return Err(Error::new(Errno::EFAULT));\n-            };\n-\n-            if self.is_shared {\n-                cursor.protect(PAGE_SIZE, |p| p.flags |= PageFlags::W);\n-            } else {\n-                let new_frame = duplicate_frame(&frame)?;\n-                prop.flags |= PageFlags::W;\n-                cursor.map(new_frame, prop);\n+            } if is_write => {\n+                if self.is_shared {\n+                    cursor.protect(PAGE_SIZE, |p| p.flags |= PageFlags::W);\n+                } else {\n+                    let new_frame = duplicate_frame(&frame)?;",
+          "body": "In this case we need to copy on write. Recently an optimization #1158 is introduced to safe the copy if the current process is the only owner (which happens if the child exit very early). You need to restore it."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-20T02:56:06Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

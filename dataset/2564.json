@@ -1,0 +1,368 @@
+{
+  "number": 2564,
+  "title": "Add `InodeIo` to simplify `FileIo` and `Inode`",
+  "url": "https://github.com/asterinas/asterinas/pull/2564",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2025-11-07T03:59:29Z",
+  "merged_at": "2025-11-19T02:33:51Z",
+  "reviews": [
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-10T06:58:35Z",
+      "body": "Thanks for your contribution! I briefly skimmed the code and will review the PR in depth after #2563 is merged. First, I'd like to discuss the `FileIo` trait.",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 31,
+          "diff_hunk": "@@ -38,7 +38,7 @@ struct InodeHandle_ {\n     /// `file_io` is Similar to `file_private` field in `file` structure in linux. If\n     /// `file_io` is Some, typical file operations including `read`, `write`, `poll`,\n     /// `ioctl` will be provided by `file_io`, instead of `path`.\n-    file_io: Option<Arc<dyn FileIo>>,\n+    file_io: Option<Box<dyn FileIo>>,",
+          "body": "I agree the `Arc<dyn FileIo>` is problematic.\r\n\r\nWhile working on #2550 I ran into the same issue. It’s awkward that `PtySlaveFile` already contains an `Arc<PtySlave>`, yet we have to return an `Arc<PtySlaveFile>` because open must return `Arc<dyn FileIo>`. We need to perform cleanup when an `InodeHandle` is dropped, but the `Arc<dyn FileIo>` (i.e. `Arc<PtySlave>`) is also referenced by `PtyMaster` and `PtySlaveInode`, so we can’t rely on `PtySlave`'s `Drop` for that cleanup. That’s why we introduced `PtySlaveFile` (and similarly `NamedPipeHandle`) to handle this.\r\n\r\nI see two possible approaches:\r\n1. Return `Box<dyn FileIo>` instead of `Arc<dyn FileIo>` just like this PR suggests. That guarantees the `Box<dyn FileIo>` is dropped when the `InodeHandle` is dropped. The downside is an extra indirection: for example, a `Box` would still contain an inner `Arc`.  The `Box<PtySlaveFile>` is actually `Box<Arc<PtySlave>>`\r\n2. Keep `Arc<dyn FileIo>` but add a `close_file` method to the `FileIo` trait and invoke it from `InodeHandle::drop`. This lets us explicitly run the `close_file` method in `InodeHandle::Drop`. The downside is that `Arc<dyn FileIo>` can be unnecessarily heavy for trivial devices (e.g. /dev/null), where a Box would be simpler and more efficient.\r\n\r\nFor me, both should be accepable but is not very satisfactory.  I’d like to hear your thoughts about this."
+        },
+        {
+          "path": "kernel/src/device/full.rs",
+          "line": 29,
+          "diff_hunk": "@@ -23,8 +23,8 @@ impl Device for Full {\n         DeviceId::new(1, 7)\n     }\n \n-    fn open(&self) -> Option<Result<Arc<dyn FileIo>>> {\n-        Some(Ok(Arc::new(Full)))\n+    fn open(&self) -> Result<Box<dyn FileIo>> {\n+        Ok(Box::new(Self))",
+          "body": "I recently noticed that `Device::open` now returns `Some` for all devices (e.g. `/dev/full`, `/dev/null`). When the `file_io` field in `InodeHandle` was first introduced, `Device::open` returned Some only for tty devices (i.e. `/dev/tty`); for other devices it returned `None`. I check the commit history, the change in behavior was introduced by #1284 to speed up I/O on special devices.\r\n\r\nAs the comment on the `file_io` field in InodeHandle indicates, that field corresponds to the `private_data` field in Linux’s `struct file`. In [older Linux versions (e.g. 6.0)](https://elixir.bootlin.com/linux/v6.0.9/source/include/linux/fs.h#L968) that field is documented as being used for tty drivers and possibly some other drivers (the specific tty comment has been removed in [newer kernels](https://elixir.bootlin.com/linux/v6.17/source/include/linux/fs.h#L1104)). Since Asterinas doesn’t have those \"other drivers\", we didn't expect private_data used by code at that time. That explains why our `FileIo` trait is very limited (no seek, pread/pwrite, etc.).\r\n\r\nTo support the usage pattern introduced by #1284, the current `FileIo` trait is insufficient. This PR appears to introduce `InodeIo` to cover pread/pwrite cases. In Linux, opening a device provides a struct file_operations ([the /dev/zero case](https://elixir.bootlin.com/linux/v6.17/source/drivers/char/mem.c#L650)), which is conceptually closer to our `FileLike` trait. So perhaps Device::open should return `Box<dyn FileLike>` instead of `Box<dyn FileIo>`. What do you think?\r\n\r\nI also agree that the direction in this PR to split file operations into separate trait groups (e.g. FileIo, Seekable, Pollable, InodeIo) to enable reuse is a good approach."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-10T07:56:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 31,
+          "diff_hunk": "@@ -38,7 +38,7 @@ struct InodeHandle_ {\n     /// `file_io` is Similar to `file_private` field in `file` structure in linux. If\n     /// `file_io` is Some, typical file operations including `read`, `write`, `poll`,\n     /// `ioctl` will be provided by `file_io`, instead of `path`.\n-    file_io: Option<Arc<dyn FileIo>>,\n+    file_io: Option<Box<dyn FileIo>>,",
+          "body": "Thanks for your review!\r\n\r\n> While working on https://github.com/asterinas/asterinas/pull/2550\r\n\r\nSorry, I didn't rebase this PR on top of #2550 yet. Consequently, the diff is slightly outdated. Hopefully, this won't affect much.\r\n\r\n> That guarantees the `Box<dyn FileIo>` is dropped when the `InodeHandle` is dropped.\r\n\r\nYes, this is one benefit. But it's not the only benefit.\r\n\r\nReference-counting here is not really necessary for some other cases, e.g., `/dev/null`:\r\n\r\n```rust\r\npub struct Null;\r\n\r\nimpl Device for Null {\r\n    fn open(&self) -> Result<Box<dyn FileIo>> {\r\n        Ok(Box::new(Self))\r\n    }\r\n}\r\n```\r\nNote that `Null` is a unit type. So creating a `Box<Null>` does not need any heap allocation. Then this code should be as efficient as returning a `None`, but with simpler APIs (i.e., no need to return an `Option`, which makes the semantic more complex). `Arc<Null>` will need heap allocation for the reference counter and will also be slower because of reference counting.\r\n\r\nConceptually, a `FileIo` instance is always associated with an `InodeHandle`, so from the perspective of `InodeHandle`, I'd prefer to remove this `Arc`.\r\n\r\n> The `Box<PtySlaveFile>` is actually `Box<Arc<PtySlave>>`\r\n\r\nWe should be able to avoid this in the future by playing more tricks with the pointer metadata. It should be possible to introduce a new type in OSTD, `Lane<dyn FileIo>`, that can represent either a `Box<X>` or an `Arc<Y>` and implement `FileIo` on them (`impl FileIo for Box<X>`/`impl FileIo for Arc<Y>`). It will not introduce any additional cost (especially no redundant vtable dispatch) but can avoid the unnecessary indirection.\r\n\r\n> a `close_file` method to the `FileIo` trait\r\n\r\nThen I guess the first approach is clearly better?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-10T07:56:33Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/full.rs",
+          "line": 29,
+          "diff_hunk": "@@ -23,8 +23,8 @@ impl Device for Full {\n         DeviceId::new(1, 7)\n     }\n \n-    fn open(&self) -> Option<Result<Arc<dyn FileIo>>> {\n-        Some(Ok(Arc::new(Full)))\n+    fn open(&self) -> Result<Box<dyn FileIo>> {\n+        Ok(Box::new(Self))",
+          "body": "> I check the commit history, the change in behavior was introduced by #1284 to speed up I/O on special devices.\r\n\r\nThanks for the background!\r\n\r\nAs I've explained in the comment above, using `Box` on a unit type does not introduce any cost. Then I believe there are no performance issues.\r\n\r\n> So perhaps Device::open should return `Box<dyn FileLike>` instead of `Box<dyn FileIo>`.\r\n\r\nThis will make other things more complicated, such as reopening the file via `/proc/[pid]/fd/[n]`. I don't think we can do that easily now. Being a `FileLike` also means that it needs to manage the status flag, the offset, and perhaps other things. I'm not sure if this is the right approach.\r\n\r\n> That explains why our `FileIo` trait is very limited\r\n\r\nIt seems that in Linux, a socket is a `struct inode` (instead of a `struct file`). Our design isn't really aligned with it well. But I am also not sure whether fixing it will provide any real benefit."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-10T08:30:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 31,
+          "diff_hunk": "@@ -38,7 +38,7 @@ struct InodeHandle_ {\n     /// `file_io` is Similar to `file_private` field in `file` structure in linux. If\n     /// `file_io` is Some, typical file operations including `read`, `write`, `poll`,\n     /// `ioctl` will be provided by `file_io`, instead of `path`.\n-    file_io: Option<Arc<dyn FileIo>>,\n+    file_io: Option<Box<dyn FileIo>>,",
+          "body": "Thanks for your detailed reply! \r\n\r\n> Note that Null is a unit type. So creating a `Box<Null>` does not need any heap allocation.\r\n\r\nI haven't noticed this benefit. This really makes sense!\r\n\r\n> We should be able to avoid this in the future by playing more tricks with the pointer metadata. It should be possible to introduce a new type in OSTD, `Lane<dyn FileIo>`\r\n\r\nThis seems to an awesome pattern if we could have it!\r\n\r\n> Then I guess the first approach is clearly better?\r\n\r\nYes, now I agree the first approach is absolutely better."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-10T08:30:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/full.rs",
+          "line": 29,
+          "diff_hunk": "@@ -23,8 +23,8 @@ impl Device for Full {\n         DeviceId::new(1, 7)\n     }\n \n-    fn open(&self) -> Option<Result<Arc<dyn FileIo>>> {\n-        Some(Ok(Arc::new(Full)))\n+    fn open(&self) -> Result<Box<dyn FileIo>> {\n+        Ok(Box::new(Self))",
+          "body": "Thanks for your reply!\r\n\r\n> Being a FileLike also means that it needs to manage the status flag, the offset, and perhaps other things. I'm not sure if this is the right approach.\r\n\r\nOh yes — I realized our `FileLike` doesn't really match Linux's `struct file_operations`, because it still carries state/data. So returning a `FileLike` would also cause problems.\r\n\r\n> It seems that in Linux, a socket is a struct inode (instead of a struct file). Our design isn't really aligned with it well. But I am also not sure whether fixing it will provide any real benefit.\r\n\r\nMakes sense. We can fix such problems until we encounter the real case.\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-14T08:19:52Z",
+      "body": "Thanks for your great work!",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 120,
+          "diff_hunk": "@@ -99,7 +104,12 @@ impl FileIo for PtyMaster {\n         Ok(read_len)\n     }\n \n-    fn write(&self, reader: &mut VmReader, status_flags: StatusFlags) -> Result<usize> {\n+    fn write_at(\n+        &self,\n+        _offset: usize,\n+        reader: &mut VmReader,\n+        status_flags: StatusFlags,\n+    ) -> Result<usize> {",
+          "body": "Using pread and pwrite for I/O triggers calls to these `read_at` and `write_at` methods. However, when applied to pty master and slaves, both pread and pwrite consistently fail with ESPIPE. I expect pipes and sockets would behave similarly. My mental model suggests that unseekable files cannot support pread/pwrite. Unseekable means this file cannot support read/write at random offset. Although I'm unsure if this applies to all files, it seems advisable to prioritize checking for seekability before calling read/write in read_at/write_at.\r\n\r\nAnother option is to check seekable in InodeHandle or HandleInner before calling InodeIo::read_at/write_at. However, that would make the InodeIo implementations for types like PtyMaster and PtySlave effectively dead code. We should make our intent explicit—for example, returning ESPIPE with an explanatory error message to indicate that those code paths are not meant to be reached.\r\n\r\nBelow is a test case for pty, it can be run by putting it in the last of `test/src/apps/pty/close_pty.c`.\r\n\r\n```C\r\nFN_TEST(pread)\r\n{\r\n\topen_and_set_slave_raw_mode();\r\n\r\n\tchar buf[3] = { 'a', 'b', 'c' };\r\n\tTEST_SUCC(write(master, buf, sizeof(buf)));\r\n\tTEST_ERRNO(pwrite64(master, buf, sizeof(buf), 0), ESPIPE);\r\n\r\n\tTEST_ERRNO(pread64(slave, buf, sizeof(buf), 0), ESPIPE);\r\n\tTEST_RES(read(slave, buf, sizeof(buf)),\r\n\t\t _ret == 3 && buf[0] == 'a');\r\n\r\n\tTEST_ERRNO(pwrite64(slave, buf, sizeof(buf), 0), ESPIPE);\r\n\tTEST_SUCC(write(slave, buf, sizeof(buf)));\r\n}\r\nEND_TEST()\r\n```"
+        },
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 312,
+          "diff_hunk": "@@ -286,6 +300,15 @@ impl Debug for HandleInner {\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {\n+    /// Returns whether the file-like object is seekable.\n+    ///\n+    /// The concrete meanings of the return values are as follows:\n+    ///  - `Ok(true)`: The `read()`/`write()` operation will use and advance the offset. The\n+    ///    `seek()` operation is supported.\n+    ///  - `Ok(false)`: The `read()`/`write()` operation will use a zero as the offset. The\n+    ///    `seek()` operation is not supported but it will always succeed with zero.\n+    ///  - `Err(_)`: The `read()`/`write()` operation will use a zero as the offset. The `seek()`\n+    ///    operation is not supported and it will fail with the returned error.\n     fn is_seekable(&self) -> Result<bool>;",
+          "body": "Should this method belong to `InodeIo`? Seekability seems like an Inode property.\r\n\r\nWe already have an `is_seekable` method on `Inode` that returns a bool; its meaning is clear — it simply indicates whether the file can be seeked. The newly added method encodes additional, more complex semantics, that is to say, whether we should update the offset. Since those are orthogonal concerns, could we split it into two methods: one for the pure seekable check, and a separate one (both on `InodeIo`) that decides whether the offset should be changed?\r\n\r\n```rust\r\npub trait InodeIo {\r\n    // Checks whether the Inode supports seek operation.\r\n    fn check_seekable(&self) -> Result<()>;\r\n    // Returns whether the `read()`/`write()` operation will use and advance the offset.\r\n    fn is_offset_aware(&self) -> bool;\r\n}\r\n```\r\n\r\nFurther, I'm not sure whether `mappable` and `ioctl` methods should be moved from `FileIo` to `InodeIo`? "
+        },
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 82,
+          "diff_hunk": "@@ -35,70 +36,81 @@ struct HandleInner {\n \n impl HandleInner {\n     pub(self) fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.read(writer, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.read_at(0, writer);\n+        if !is_seekable {\n+            return inode_io.read_at(0, writer, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        let len = self.read_at(*offset, writer)?;\n-\n+        let len = inode_io.read_at(*offset, writer, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n     pub(self) fn write(&self, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.write(reader, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.write_at(0, reader);\n+        if !is_seekable {\n+            return inode_io.write_at(0, reader, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        if self.status_flags().contains(StatusFlags::O_APPEND) {\n+        if status_flags.contains(StatusFlags::O_APPEND) {\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             *offset = self.path.size();\n         }\n \n-        let len = self.write_at(*offset, reader)?;\n-\n+        let len = inode_io.write_at(*offset, reader, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n-    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support read_at for FileIo\");\n-        }\n-\n-        if self.status_flags().contains(StatusFlags::O_DIRECT) {\n-            self.path.inode().read_direct_at(offset, writer)\n+    fn inode_io_and_is_seekable(&self) -> (&dyn InodeIo, bool) {\n+        if let Some(ref file_io) = self.file_io {\n+            let is_seekable = file_io.is_seekable().is_ok_and(|is_seekable| is_seekable);\n+            (file_io.as_ref(), is_seekable)\n         } else {\n-            self.path.inode().read_at(offset, writer)\n+            let inode = self.path.inode();\n+            let is_seekable = inode.type_().is_seekable();",
+          "body": "We can use `inode.is_seekable` here if is_seekable is moved from FileIo to InodeIo? I suppose this would simplify the code."
+        },
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 129,
+          "diff_hunk": "@@ -103,14 +103,30 @@ impl Pollable for TdxGuest {\n     }\n }\n \n-impl FileIo for TdxGuest {\n-    fn read(&self, _writer: &mut VmWriter, _status_flags: StatusFlags) -> Result<usize> {\n+impl InodeIo for TdxGuest {\n+    fn read_at(\n+        &self,\n+        _offset: usize,\n+        _writer: &mut VmWriter,\n+        _status_flags: StatusFlags,\n+    ) -> Result<usize> {\n         return_errno_with_message!(Errno::EPERM, \"Read operation not supported\")\n     }\n \n-    fn write(&self, _reader: &mut VmReader, _status_flags: StatusFlags) -> Result<usize> {\n+    fn write_at(\n+        &self,\n+        _offset: usize,\n+        _reader: &mut VmReader,\n+        _status_flags: StatusFlags,\n+    ) -> Result<usize> {\n         return_errno_with_message!(Errno::EPERM, \"Write operation not supported\")\n     }\n+}\n+\n+impl FileIo for TdxGuest {\n+    fn is_seekable(&self) -> Result<bool> {\n+        Ok(false)\n+    }",
+          "body": "Perhaps we should conservatively return EPERM or ESPIPE here. The TdxGuest cannot be read from or written to at all. I don't know the exact errno used on Linux, though."
+        },
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 103,
+          "diff_hunk": "@@ -35,70 +36,81 @@ struct HandleInner {\n \n impl HandleInner {\n     pub(self) fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.read(writer, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.read_at(0, writer);\n+        if !is_seekable {\n+            return inode_io.read_at(0, writer, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        let len = self.read_at(*offset, writer)?;\n-\n+        let len = inode_io.read_at(*offset, writer, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n     pub(self) fn write(&self, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.write(reader, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.write_at(0, reader);\n+        if !is_seekable {\n+            return inode_io.write_at(0, reader, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        if self.status_flags().contains(StatusFlags::O_APPEND) {\n+        if status_flags.contains(StatusFlags::O_APPEND) {\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             *offset = self.path.size();\n         }\n \n-        let len = self.write_at(*offset, reader)?;\n-\n+        let len = inode_io.write_at(*offset, reader, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n-    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support read_at for FileIo\");\n-        }\n-\n-        if self.status_flags().contains(StatusFlags::O_DIRECT) {\n-            self.path.inode().read_direct_at(offset, writer)\n+    fn inode_io_and_is_seekable(&self) -> (&dyn InodeIo, bool) {\n+        if let Some(ref file_io) = self.file_io {\n+            let is_seekable = file_io.is_seekable().is_ok_and(|is_seekable| is_seekable);\n+            (file_io.as_ref(), is_seekable)\n         } else {\n-            self.path.inode().read_at(offset, writer)\n+            let inode = self.path.inode();\n+            let is_seekable = inode.type_().is_seekable();\n+            (inode.as_ref(), is_seekable)\n         }\n     }\n \n-    pub(self) fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support write_at for FileIo\");\n-        }\n+    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let inode_io = self.inode_io();\n+        let status_flags = self.status_flags();\n+\n+        inode_io.read_at(offset, writer, status_flags)\n+    }\n \n+    pub(self) fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {\n+        let inode_io = self.inode_io();\n         let status_flags = self.status_flags();\n+\n         if status_flags.contains(StatusFlags::O_APPEND) {\n-            // If the file has the O_APPEND flag, the offset is ignored\n+            // If the file has the `O_APPEND` flag, the offset is ignored.\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             offset = self.path.size();",
+          "body": "If `inode_io` is `self.file_io`, the code will end up using the size of self.path. Because file_io doesn't always correspond to the same inode as `self.path`, we should obtain the size from `inode_io` instead. \r\n\r\nAdding a temporary FIXME here is acceptable, since `InodeIo` does not currently provide a `size()` method.\r\n\r\nOr you can add another path to directly call FileIo::read for this special case. But I'm not sure whether it deserves.\r\n```rust\r\nif let Some(ref file_io) = self.file_io && status_flags.contains(StatusFlags::O_APPEND) {\r\n    // Should we check seekable here?\r\n    return file_io.read(reader, status_flags)?;\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-16T16:24:23Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 120,
+          "diff_hunk": "@@ -99,7 +104,12 @@ impl FileIo for PtyMaster {\n         Ok(read_len)\n     }\n \n-    fn write(&self, reader: &mut VmReader, status_flags: StatusFlags) -> Result<usize> {\n+    fn write_at(\n+        &self,\n+        _offset: usize,\n+        reader: &mut VmReader,\n+        status_flags: StatusFlags,\n+    ) -> Result<usize> {",
+          "body": "> Another option is to check seekable in InodeHandle or HandleInner before calling InodeIo::read_at/write_at.\r\n\r\nI think we can do this.\r\n\r\n> However, that would make the InodeIo implementations for types like PtyMaster and PtySlave effectively dead code.\r\n\r\nIt will not be dead code. `read`/`write` will call `InodeIo::read_at(0, ...)`/`InodeIo::write_at(0, ...)`. So this is not a concern?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-16T16:34:45Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 312,
+          "diff_hunk": "@@ -286,6 +300,15 @@ impl Debug for HandleInner {\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {\n+    /// Returns whether the file-like object is seekable.\n+    ///\n+    /// The concrete meanings of the return values are as follows:\n+    ///  - `Ok(true)`: The `read()`/`write()` operation will use and advance the offset. The\n+    ///    `seek()` operation is supported.\n+    ///  - `Ok(false)`: The `read()`/`write()` operation will use a zero as the offset. The\n+    ///    `seek()` operation is not supported but it will always succeed with zero.\n+    ///  - `Err(_)`: The `read()`/`write()` operation will use a zero as the offset. The `seek()`\n+    ///    operation is not supported and it will fail with the returned error.\n     fn is_seekable(&self) -> Result<bool>;",
+          "body": "> We already have an `is_seekable` method on `Inode` that returns a bool\r\n\r\nI want to remove `is_seekable` from `Inode` because `is_seekable` is a property of an `InodeType`, instead of a property of an `Inode`. But it's a property of `FileIo`, so it only belongs to `FileIo` instead of `InodeIo`.\r\n\r\nIf we have it in `InodeIo`, then we'll have to repeat its implementation for all inode implementations, which is not very ideal.\r\n\r\n> could we split it into two methods: one for the pure seekable check, and a separate one (both on `InodeIo`) that decides whether the offset should be changed?\r\n\r\nI'll give this a try, but I still think these methods should be in the `FileIo` trait. I don't see how moving them to `InodeIo` can help the code here:\r\n```rust\r\n    pub(self) fn seek(&self, pos: SeekFrom) -> Result<usize> {\r\n        if let Some(ref file_io) = self.file_io {\r\n            file_io.is_seekable();\r\n            if file_io.is_offset_aware() {\r\n                // TODO: Figure out whether we need to add support for seeking from the end of\r\n                // special files.\r\n                return do_seek_util(&self.offset, pos, None);\r\n            } else {\r\n                return Ok(0);\r\n            }\r\n        }\r\n\r\n        let inode = self.path.inode();\r\n        if !inode.type_().is_seekable() {\r\n            return_errno_with_message!(Errno::ESPIPE, \"seek is not supported\");\r\n        }\r\n        do_seek_util(&self.offset, pos, inode.seek_end())\r\n    }\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-16T16:36:49Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 82,
+          "diff_hunk": "@@ -35,70 +36,81 @@ struct HandleInner {\n \n impl HandleInner {\n     pub(self) fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.read(writer, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.read_at(0, writer);\n+        if !is_seekable {\n+            return inode_io.read_at(0, writer, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        let len = self.read_at(*offset, writer)?;\n-\n+        let len = inode_io.read_at(*offset, writer, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n     pub(self) fn write(&self, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.write(reader, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.write_at(0, reader);\n+        if !is_seekable {\n+            return inode_io.write_at(0, reader, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        if self.status_flags().contains(StatusFlags::O_APPEND) {\n+        if status_flags.contains(StatusFlags::O_APPEND) {\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             *offset = self.path.size();\n         }\n \n-        let len = self.write_at(*offset, reader)?;\n-\n+        let len = inode_io.write_at(*offset, reader, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n-    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support read_at for FileIo\");\n-        }\n-\n-        if self.status_flags().contains(StatusFlags::O_DIRECT) {\n-            self.path.inode().read_direct_at(offset, writer)\n+    fn inode_io_and_is_seekable(&self) -> (&dyn InodeIo, bool) {\n+        if let Some(ref file_io) = self.file_io {\n+            let is_seekable = file_io.is_seekable().is_ok_and(|is_seekable| is_seekable);\n+            (file_io.as_ref(), is_seekable)\n         } else {\n-            self.path.inode().read_at(offset, writer)\n+            let inode = self.path.inode();\n+            let is_seekable = inode.type_().is_seekable();",
+          "body": "But the logic here is not inode-specific. Methods on `InodeIo` cannot have a default implementation because they cannot access `Inode::type_`. Therefore, the same implementation must be repeated for all inode implementations.\r\n\r\nBesides, I don't see how removing `type_()` simplifies the code?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-16T16:43:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 129,
+          "diff_hunk": "@@ -103,14 +103,30 @@ impl Pollable for TdxGuest {\n     }\n }\n \n-impl FileIo for TdxGuest {\n-    fn read(&self, _writer: &mut VmWriter, _status_flags: StatusFlags) -> Result<usize> {\n+impl InodeIo for TdxGuest {\n+    fn read_at(\n+        &self,\n+        _offset: usize,\n+        _writer: &mut VmWriter,\n+        _status_flags: StatusFlags,\n+    ) -> Result<usize> {\n         return_errno_with_message!(Errno::EPERM, \"Read operation not supported\")\n     }\n \n-    fn write(&self, _reader: &mut VmReader, _status_flags: StatusFlags) -> Result<usize> {\n+    fn write_at(\n+        &self,\n+        _offset: usize,\n+        _reader: &mut VmReader,\n+        _status_flags: StatusFlags,\n+    ) -> Result<usize> {\n         return_errno_with_message!(Errno::EPERM, \"Write operation not supported\")\n     }\n+}\n+\n+impl FileIo for TdxGuest {\n+    fn is_seekable(&self) -> Result<bool> {\n+        Ok(false)\n+    }",
+          "body": "It will fail with `ESPIPE` in Linux:\r\nhttps://github.com/torvalds/linux/blob/868941b14441282ba08761b770fc6cad69d5bdb7/fs/read_write.c#L287-L288\r\n\r\nI guess the `read`/`write`'s error code is also wrong, it may be `EINVAL`:\r\nhttps://github.com/torvalds/linux/blob/868941b14441282ba08761b770fc6cad69d5bdb7/fs/read_write.c#L457-L458"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T02:53:00Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/pty/master.rs",
+          "line": 120,
+          "diff_hunk": "@@ -99,7 +104,12 @@ impl FileIo for PtyMaster {\n         Ok(read_len)\n     }\n \n-    fn write(&self, reader: &mut VmReader, status_flags: StatusFlags) -> Result<usize> {\n+    fn write_at(\n+        &self,\n+        _offset: usize,\n+        reader: &mut VmReader,\n+        status_flags: StatusFlags,\n+    ) -> Result<usize> {",
+          "body": "> So this is not a concern?\r\n\r\nMakes sense. Thanks for your explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T02:53:07Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 312,
+          "diff_hunk": "@@ -286,6 +300,15 @@ impl Debug for HandleInner {\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {\n+    /// Returns whether the file-like object is seekable.\n+    ///\n+    /// The concrete meanings of the return values are as follows:\n+    ///  - `Ok(true)`: The `read()`/`write()` operation will use and advance the offset. The\n+    ///    `seek()` operation is supported.\n+    ///  - `Ok(false)`: The `read()`/`write()` operation will use a zero as the offset. The\n+    ///    `seek()` operation is not supported but it will always succeed with zero.\n+    ///  - `Err(_)`: The `read()`/`write()` operation will use a zero as the offset. The `seek()`\n+    ///    operation is not supported and it will fail with the returned error.\n     fn is_seekable(&self) -> Result<bool>;",
+          "body": "> If we have it in InodeIo, then we'll have to repeat its implementation for all inode implementations, which is not very ideal.\r\n\r\nThanks for the explanation — I can see the problem now. Since `InodeIo` is a supertrait of `Inode`, it can't access Inode-specific properties.\r\n\r\nThat means `is_seekable` can only reasonably be a method on the `Inode` trait (or on `FileIo`). The Inode trait already exposes a `type_()` method, so `is_seekable` could be provided as a default method on `Inode`. However, that alone doesn't eliminate the two code paths we currently have for `FileIo` and `Path`.\r\n\r\n> I don't see how moving them to InodeIo can help the code here:\r\n\r\nMy original hope was to handle `FileIo` and `Path` with the same code, e.g.:\r\n\r\n```rust\r\nlet inode_io = self.inode_io();\r\ninde_io.check_seekable()?\r\nif inode_io.is_offset_aware() {\r\n    do_seek_util(&self.offset, pos, None)?\r\n} else {\r\n    Ok(0)\r\n}\r\n```\r\n\r\nBut if `InodeIo` can't provide seek-related methods, we can't write code like that.\r\n\r\nIn summary, it looks like we still need two branches for `FileIo` and `Path`. Given that, adding `is_seekable` to FileIo seems acceptable."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T02:53:26Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 82,
+          "diff_hunk": "@@ -35,70 +36,81 @@ struct HandleInner {\n \n impl HandleInner {\n     pub(self) fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.read(writer, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.read_at(0, writer);\n+        if !is_seekable {\n+            return inode_io.read_at(0, writer, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        let len = self.read_at(*offset, writer)?;\n-\n+        let len = inode_io.read_at(*offset, writer, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n     pub(self) fn write(&self, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.write(reader, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.write_at(0, reader);\n+        if !is_seekable {\n+            return inode_io.write_at(0, reader, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        if self.status_flags().contains(StatusFlags::O_APPEND) {\n+        if status_flags.contains(StatusFlags::O_APPEND) {\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             *offset = self.path.size();\n         }\n \n-        let len = self.write_at(*offset, reader)?;\n-\n+        let len = inode_io.write_at(*offset, reader, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n-    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support read_at for FileIo\");\n-        }\n-\n-        if self.status_flags().contains(StatusFlags::O_DIRECT) {\n-            self.path.inode().read_direct_at(offset, writer)\n+    fn inode_io_and_is_seekable(&self) -> (&dyn InodeIo, bool) {\n+        if let Some(ref file_io) = self.file_io {\n+            let is_seekable = file_io.is_seekable().is_ok_and(|is_seekable| is_seekable);\n+            (file_io.as_ref(), is_seekable)\n         } else {\n-            self.path.inode().read_at(offset, writer)\n+            let inode = self.path.inode();\n+            let is_seekable = inode.type_().is_seekable();",
+          "body": "Same as https://github.com/asterinas/asterinas/pull/2564#discussion_r2532502415"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T02:53:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/device/tdxguest/mod.rs",
+          "line": 129,
+          "diff_hunk": "@@ -103,14 +103,30 @@ impl Pollable for TdxGuest {\n     }\n }\n \n-impl FileIo for TdxGuest {\n-    fn read(&self, _writer: &mut VmWriter, _status_flags: StatusFlags) -> Result<usize> {\n+impl InodeIo for TdxGuest {\n+    fn read_at(\n+        &self,\n+        _offset: usize,\n+        _writer: &mut VmWriter,\n+        _status_flags: StatusFlags,\n+    ) -> Result<usize> {\n         return_errno_with_message!(Errno::EPERM, \"Read operation not supported\")\n     }\n \n-    fn write(&self, _reader: &mut VmReader, _status_flags: StatusFlags) -> Result<usize> {\n+    fn write_at(\n+        &self,\n+        _offset: usize,\n+        _reader: &mut VmReader,\n+        _status_flags: StatusFlags,\n+    ) -> Result<usize> {\n         return_errno_with_message!(Errno::EPERM, \"Write operation not supported\")\n     }\n+}\n+\n+impl FileIo for TdxGuest {\n+    fn is_seekable(&self) -> Result<bool> {\n+        Ok(false)\n+    }",
+          "body": "Thanks for your investigation! Then we'd better fix all the error numbers here."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T06:04:47Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -272,16 +299,17 @@ impl Debug for HandleInner {\n ///\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n-//\n-// TODO: The `status_flags` parameter in `read` and `write` may need to be stored directly\n-// in the `FileIo`. We need further refactoring to find an appropriate way to enable `FileIo`\n-// to utilize the information in the `HandleInner`.\n-pub trait FileIo: Pollable + Send + Sync + 'static {\n-    /// Reads data from the file into the given `VmWriter`.\n-    fn read(&self, writer: &mut VmWriter, status_flags: StatusFlags) -> Result<usize>;\n-\n-    /// Writes data from the given `VmReader` into the file.\n-    fn write(&self, reader: &mut VmReader, status_flags: StatusFlags) -> Result<usize>;\n+pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {",
+          "body": "Another point for discussion is whether we should remove the read/write methods from FileIo. It appears FileIo::read/write consistently delegate to `InodeIo::read_at(0, ...) / write_at(0, ...)` respectively. Are there any exceptions to this behavior, and what potential issues could arise if we make this change?\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T07:28:30Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 103,
+          "diff_hunk": "@@ -35,70 +36,81 @@ struct HandleInner {\n \n impl HandleInner {\n     pub(self) fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.read(writer, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.read_at(0, writer);\n+        if !is_seekable {\n+            return inode_io.read_at(0, writer, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        let len = self.read_at(*offset, writer)?;\n-\n+        let len = inode_io.read_at(*offset, writer, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n     pub(self) fn write(&self, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.write(reader, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.write_at(0, reader);\n+        if !is_seekable {\n+            return inode_io.write_at(0, reader, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        if self.status_flags().contains(StatusFlags::O_APPEND) {\n+        if status_flags.contains(StatusFlags::O_APPEND) {\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             *offset = self.path.size();\n         }\n \n-        let len = self.write_at(*offset, reader)?;\n-\n+        let len = inode_io.write_at(*offset, reader, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n-    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support read_at for FileIo\");\n-        }\n-\n-        if self.status_flags().contains(StatusFlags::O_DIRECT) {\n-            self.path.inode().read_direct_at(offset, writer)\n+    fn inode_io_and_is_seekable(&self) -> (&dyn InodeIo, bool) {\n+        if let Some(ref file_io) = self.file_io {\n+            let is_seekable = file_io.is_seekable().is_ok_and(|is_seekable| is_seekable);\n+            (file_io.as_ref(), is_seekable)\n         } else {\n-            self.path.inode().read_at(offset, writer)\n+            let inode = self.path.inode();\n+            let is_seekable = inode.type_().is_seekable();\n+            (inode.as_ref(), is_seekable)\n         }\n     }\n \n-    pub(self) fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support write_at for FileIo\");\n-        }\n+    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let inode_io = self.inode_io();\n+        let status_flags = self.status_flags();\n+\n+        inode_io.read_at(offset, writer, status_flags)\n+    }\n \n+    pub(self) fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {\n+        let inode_io = self.inode_io();\n         let status_flags = self.status_flags();\n+\n         if status_flags.contains(StatusFlags::O_APPEND) {\n-            // If the file has the O_APPEND flag, the offset is ignored\n+            // If the file has the `O_APPEND` flag, the offset is ignored.\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             offset = self.path.size();",
+          "body": "Now it's:\r\n```c\r\n        // FIXME: How can we deal with the `O_APPEND` flag if `file_io` is set?\r\n        if status_flags.contains(StatusFlags::O_APPEND) && self.file_io.is_none() {\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T07:30:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 312,
+          "diff_hunk": "@@ -286,6 +300,15 @@ impl Debug for HandleInner {\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {\n+    /// Returns whether the file-like object is seekable.\n+    ///\n+    /// The concrete meanings of the return values are as follows:\n+    ///  - `Ok(true)`: The `read()`/`write()` operation will use and advance the offset. The\n+    ///    `seek()` operation is supported.\n+    ///  - `Ok(false)`: The `read()`/`write()` operation will use a zero as the offset. The\n+    ///    `seek()` operation is not supported but it will always succeed with zero.\n+    ///  - `Err(_)`: The `read()`/`write()` operation will use a zero as the offset. The `seek()`\n+    ///    operation is not supported and it will fail with the returned error.\n     fn is_seekable(&self) -> Result<bool>;",
+          "body": "```rust\r\n        do_seek_util(&self.offset, pos, inode.seek_end())\r\n```\r\n\r\nThere is also a `Inode::seek_end`. Actually I admit it's a bit messy but I cannot figure out a better design."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T07:31:27Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -272,16 +299,17 @@ impl Debug for HandleInner {\n ///\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n-//\n-// TODO: The `status_flags` parameter in `read` and `write` may need to be stored directly\n-// in the `FileIo`. We need further refactoring to find an appropriate way to enable `FileIo`\n-// to utilize the information in the `HandleInner`.\n-pub trait FileIo: Pollable + Send + Sync + 'static {\n-    /// Reads data from the file into the given `VmWriter`.\n-    fn read(&self, writer: &mut VmWriter, status_flags: StatusFlags) -> Result<usize>;\n-\n-    /// Writes data from the given `VmReader` into the file.\n-    fn write(&self, reader: &mut VmReader, status_flags: StatusFlags) -> Result<usize>;\n+pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {",
+          "body": "> what potential issues could arise if we make this change?\r\n\r\nFor example, if a `FileIo`'s `read`/`write` behavior is completely different from its `read_at`/`write_at` behavior? I'm not sure if there is such a case."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-17T07:55:55Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 312,
+          "diff_hunk": "@@ -286,6 +300,15 @@ impl Debug for HandleInner {\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {\n+    /// Returns whether the file-like object is seekable.\n+    ///\n+    /// The concrete meanings of the return values are as follows:\n+    ///  - `Ok(true)`: The `read()`/`write()` operation will use and advance the offset. The\n+    ///    `seek()` operation is supported.\n+    ///  - `Ok(false)`: The `read()`/`write()` operation will use a zero as the offset. The\n+    ///    `seek()` operation is not supported but it will always succeed with zero.\n+    ///  - `Err(_)`: The `read()`/`write()` operation will use a zero as the offset. The `seek()`\n+    ///    operation is not supported and it will fail with the returned error.\n     fn is_seekable(&self) -> Result<bool>;",
+          "body": "> Further, I'm not sure whether `mappable` and `ioctl` methods should be moved from `FileIo` to `InodeIo`?\r\n\r\nSorry, I forgot to respond to this. It's because all the inodes currently have the same implementation (`mappable` always returns `None` and `ioctl` always fails with `ENOTTY`). So, moving it to `InodeIo` does not seem to offer any benefits."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-17T08:16:01Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": [
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 103,
+          "diff_hunk": "@@ -35,70 +36,81 @@ struct HandleInner {\n \n impl HandleInner {\n     pub(self) fn read(&self, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.read(writer, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.read_at(0, writer);\n+        if !is_seekable {\n+            return inode_io.read_at(0, writer, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        let len = self.read_at(*offset, writer)?;\n-\n+        let len = inode_io.read_at(*offset, writer, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n     pub(self) fn write(&self, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref file_io) = self.file_io {\n-            return file_io.write(reader, self.status_flags());\n-        }\n+        let (inode_io, is_seekable) = self.inode_io_and_is_seekable();\n+        let status_flags = self.status_flags();\n \n-        if !self.path.inode().is_seekable() {\n-            return self.write_at(0, reader);\n+        if !is_seekable {\n+            return inode_io.write_at(0, reader, status_flags);\n         }\n \n         let mut offset = self.offset.lock();\n \n-        if self.status_flags().contains(StatusFlags::O_APPEND) {\n+        if status_flags.contains(StatusFlags::O_APPEND) {\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             *offset = self.path.size();\n         }\n \n-        let len = self.write_at(*offset, reader)?;\n-\n+        let len = inode_io.write_at(*offset, reader, status_flags)?;\n         *offset += len;\n+\n         Ok(len)\n     }\n \n-    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support read_at for FileIo\");\n-        }\n-\n-        if self.status_flags().contains(StatusFlags::O_DIRECT) {\n-            self.path.inode().read_direct_at(offset, writer)\n+    fn inode_io_and_is_seekable(&self) -> (&dyn InodeIo, bool) {\n+        if let Some(ref file_io) = self.file_io {\n+            let is_seekable = file_io.is_seekable().is_ok_and(|is_seekable| is_seekable);\n+            (file_io.as_ref(), is_seekable)\n         } else {\n-            self.path.inode().read_at(offset, writer)\n+            let inode = self.path.inode();\n+            let is_seekable = inode.type_().is_seekable();\n+            (inode.as_ref(), is_seekable)\n         }\n     }\n \n-    pub(self) fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {\n-        if let Some(ref _file_io) = self.file_io {\n-            todo!(\"support write_at for FileIo\");\n-        }\n+    pub(self) fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {\n+        let inode_io = self.inode_io();\n+        let status_flags = self.status_flags();\n+\n+        inode_io.read_at(offset, writer, status_flags)\n+    }\n \n+    pub(self) fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {\n+        let inode_io = self.inode_io();\n         let status_flags = self.status_flags();\n+\n         if status_flags.contains(StatusFlags::O_APPEND) {\n-            // If the file has the O_APPEND flag, the offset is ignored\n+            // If the file has the `O_APPEND` flag, the offset is ignored.\n+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process\n+            // is writing to the file concurrently.\n             offset = self.path.size();",
+          "body": "Makes sense to me!"
+        },
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 305,
+          "diff_hunk": "@@ -272,16 +299,17 @@ impl Debug for HandleInner {\n ///\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n-//\n-// TODO: The `status_flags` parameter in `read` and `write` may need to be stored directly\n-// in the `FileIo`. We need further refactoring to find an appropriate way to enable `FileIo`\n-// to utilize the information in the `HandleInner`.\n-pub trait FileIo: Pollable + Send + Sync + 'static {\n-    /// Reads data from the file into the given `VmWriter`.\n-    fn read(&self, writer: &mut VmWriter, status_flags: StatusFlags) -> Result<usize>;\n-\n-    /// Writes data from the given `VmReader` into the file.\n-    fn write(&self, reader: &mut VmReader, status_flags: StatusFlags) -> Result<usize>;\n+pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {",
+          "body": "I'm not sure about that either. So, we might not need to address this problem in this PR. Let's investigate this question later."
+        },
+        {
+          "path": "kernel/src/fs/inode_handle/mod.rs",
+          "line": 312,
+          "diff_hunk": "@@ -286,6 +300,15 @@ impl Debug for HandleInner {\n /// This trait is typically implemented for special files like devices or\n /// named pipes (FIFOs), which have behaviors different from regular on-disk files.\n pub trait FileIo: Pollable + InodeIo + Send + Sync + 'static {\n+    /// Returns whether the file-like object is seekable.\n+    ///\n+    /// The concrete meanings of the return values are as follows:\n+    ///  - `Ok(true)`: The `read()`/`write()` operation will use and advance the offset. The\n+    ///    `seek()` operation is supported.\n+    ///  - `Ok(false)`: The `read()`/`write()` operation will use a zero as the offset. The\n+    ///    `seek()` operation is not supported but it will always succeed with zero.\n+    ///  - `Err(_)`: The `read()`/`write()` operation will use a zero as the offset. The `seek()`\n+    ///    operation is not supported and it will fail with the returned error.\n     fn is_seekable(&self) -> Result<bool>;",
+          "body": "> Actually I admit it's a bit messy but I cannot figure out a better design.\r\n\r\nYes, I have the same feeling that the code could be refactored more elegantly, but I haven't come up with a better solution yet. For now, the current implementation is acceptable since it resolves many existing issues.\r\n\r\n> It's because all the inodes currently have the same implementation (mappable always returns None and ioctl always fails with ENOTTY).\r\n\r\nThis makes sense."
+        }
+      ]
+    },
+    {
+      "reviewer": "cchanging",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-18T03:26:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 250,
+          "diff_hunk": "@@ -242,7 +243,25 @@ impl From<Arc<dyn Device>> for MknodType {\n     }\n }\n \n-pub trait Inode: Any + Sync + Send {\n+pub trait InodeIo {",
+          "body": "This refactoring looks good to me! However, like @StevenJiang1110 , I also feel that the seekable-related implementation is a bit unusual and somewhat logically redundant, but after reading your discussion, I understand the reasons for doing it this way.\r\n\r\nI'm wondering if the following implementation approach would work? I haven't actually tried it, but if it could work, it might simplify the seekable-related logic somewhat. If not, I think the current implementation is also OK.\r\n\r\nIn addition, I feel that some documentation could be added to InodeIo to clarify its semantics.\r\n\r\n```rust\r\npub trait Inode {\r\n    /// Reads data from the file into the given `VmWriter`.\r\n    fn read_at(\r\n        &self,\r\n        offset: usize,\r\n        writer: &mut VmWriter,\r\n        status_flags: StatusFlags,\r\n    ) -> Result<usize>;\r\n\r\n    /// Writes data from the given `VmReader` into the file.\r\n    fn write_at(\r\n        &self,\r\n        offset: usize,\r\n        reader: &mut VmReader,\r\n        status_flags: StatusFlags,\r\n    ) -> Result<usize>;\r\n    ...\r\n}\r\n\r\npub trait InodeIo {\r\n    /// Reads data from the file into the given `VmWriter`.\r\n    fn read_at(\r\n        &self,\r\n        offset: usize,\r\n        writer: &mut VmWriter,\r\n        status_flags: StatusFlags,\r\n    ) -> Result<usize>;\r\n\r\n    /// Writes data from the given `VmReader` into the file.\r\n    fn write_at(\r\n        &self,\r\n        offset: usize,\r\n        reader: &mut VmReader,\r\n        status_flags: StatusFlags,\r\n    ) -> Result<usize>;\r\n\r\n    // Checks whether the Inode supports seek operation.\r\n    fn check_seekable(&self) -> Result<()>;\r\n\r\n    // Returns whether the `read()`/`write()` operation will use and advance the offset.\r\n    fn is_offset_aware(&self) -> bool;\r\n}\r\n\r\nimpl InodeIo for dyn Inode {\r\n    fn read_at(\r\n        &self,\r\n        offset: usize,\r\n        writer: &mut VmWriter,\r\n        status_flags: StatusFlags,\r\n    ) -> Result<usize> {\r\n        self.read_at(...)\r\n    }\r\n\r\n    fn write_at(\r\n        &self,\r\n        offset: usize,\r\n        reader: &mut VmReader,\r\n        status_flags: StatusFlags,\r\n    ) -> Result<usize> {\r\n        self.write_at(...)\r\n    }\r\n\r\n    fn check_seekable(&self) -> Result<()> {\r\n        Ok(())\r\n    }\r\n\r\n    fn is_offset_aware(&self) -> bool {\r\n        self.type_().is_seekable()\r\n    }\r\n}\r\n\r\npub trait FileIo: InodeIo {\r\n    ...\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2025-11-18T06:37:09Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/fs/utils/inode.rs",
+          "line": 250,
+          "diff_hunk": "@@ -242,7 +243,25 @@ impl From<Arc<dyn Device>> for MknodType {\n     }\n }\n \n-pub trait Inode: Any + Sync + Send {\n+pub trait InodeIo {",
+          "body": "> ```rust\r\n> impl InodeIo for dyn Inode {\r\n> ```\r\n\r\nDo you want to `impl InodeIo for dyn Inode` so that you can get a `dyn InodeIo` from a `dyn Inode`? It won't work ([Rust playground](https://play.rust-lang.org/?version=stable&mode=debug&edition=2024&gist=9555afe736ced21195d5e811d512d82e)):\r\n```rust\r\ntrait X {}\r\n\r\ntrait Y {}\r\n\r\nimpl Y for dyn X {}\r\n\r\nfn cast(x: &dyn X) -> &dyn Y {\r\n    x as _ // <- error: non-primitive cast: `&dyn X` as `&dyn Y`\r\n}\r\n```\r\n\r\nThere is no such feature in the Rust language. It cannot even be trivially implemented: `&dyn X` and `&dyn Y` are two fat pointers. How can you generate a `&dyn Y` from a `&dyn X`?\r\n\r\n> In addition, I feel that some documentation could be added to InodeIo to clarify its semantics.\r\n\r\nYes. We should perhaps explain that it's the common part of both the `Inode` type and the `FileIo` type."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "APPROVED",
+      "submitted_at": "2025-11-19T02:27:39Z",
+      "body": "LGTM! Thanks for your contribution!",
+      "comments": []
+    }
+  ]
+}

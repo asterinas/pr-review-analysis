@@ -1,0 +1,146 @@
+{
+  "number": 1231,
+  "title": "Implement `VmIoOnce` for `IoMem`",
+  "url": "https://github.com/asterinas/asterinas/pull/1231",
+  "author": "lrh2000",
+  "state": "MERGED",
+  "created_at": "2024-08-24T05:28:12Z",
+  "merged_at": "2024-09-17T09:46:56Z",
+  "reviews": [
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T04:23:32Z",
+      "body": "Good job on improving the robustness of our driver code accessing MMIO.",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-util/src/safe_ptr.rs",
+          "line": 153,
+          "diff_hunk": "@@ -150,14 +150,14 @@ pub use typeflags_util::SetContain;\n ///\n /// A safe pointer may have a combination of three access rights:\n /// Read, Write, and Dup.\n-pub struct SafePtr<T, M, R = Full> {\n+pub struct SafePtr<T: Pod, M, R = Full> {",
+          "body": "Could you share your motivation of adding `T: Pod` trait bound to the type definition? I believe that the generally-accepted best practice is to apply trait bounds _lazily_, until it is actually used. Trait bounds allow one to call methods on the type. This is why trait bounds are mostly seen in implementation blocks, not type definitions.\r\n\r\nAll other changes in this commit \"Make field_ptr! accept VmIoOnce\" are related to where trait bounds should be added. So I think we should discuss this topic."
+        },
+        {
+          "path": "ostd/src/io_mem.rs",
+          "line": 59,
+          "diff_hunk": "@@ -51,29 +51,20 @@ impl IoMem {\n         self.limit\n     }\n \n-    /// Resizes the I/O memory region to the new `range`.\n+    /// Slices the `IoMem`, returning another `IoMem` representing the subslice.\n     ///\n-    /// # Errors\n+    /// # Panics\n     ///\n-    /// Returns an error if the new `range` is not within the current range.\n-    pub fn resize(&mut self, range: Range<Paddr>) -> Result<()> {\n-        let start_vaddr = paddr_to_vaddr(range.start);\n-        let virtual_end = self\n-            .virtual_address\n-            .checked_add(self.limit)\n-            .ok_or(Error::Overflow)?;\n-        if start_vaddr < self.virtual_address || start_vaddr >= virtual_end {\n-            return Err(Error::InvalidArgs);\n-        }\n-        let end_vaddr = start_vaddr\n-            .checked_add(range.len())\n-            .ok_or(Error::Overflow)?;\n-        if end_vaddr <= self.virtual_address || end_vaddr > virtual_end {\n-            return Err(Error::InvalidArgs);\n+    /// This method will panic if the range is empty or out of bounds.\n+    pub fn slice(&self, range: Range<usize>) -> IoMem {",
+          "body": "I agree that taking `Range<usize>` seems to be better, but I still think taking `&mut self` is better than taking `&self` and returning `Self`.\r\n\r\n```rust\r\nimpl IoMem {\r\n    pub fn slice(&self, range: Range<usize>) -> IoMem {\r\n        self.clone().resize(range)\r\n    }\r\n\r\n    pub fn resize(&mut self, range: Range<usize>) { ... }\r\n}\r\n```\r\n\r\nAs you can see, the `slice` semantics can be easily implemented with `resize`, but not the other way around."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/block/mod.rs",
+          "line": 123,
+          "diff_hunk": "@@ -119,15 +119,11 @@ impl VirtioBlockConfig {\n         SECTOR_SIZE\n     }\n \n-    pub(self) fn block_size(&self) -> usize {\n-        self.blk_size as usize\n+    pub(self) fn block_size(this: &SafePtr<Self, IoMem>) -> usize {\n+        field_ptr!(this, Self, blk_size).read_once().unwrap() as usize",
+          "body": "Let's call this method `read_block_size` to emphasize the fact that it is not a simple getter."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/block/mod.rs",
+          "line": 127,
+          "diff_hunk": "@@ -119,15 +119,11 @@ impl VirtioBlockConfig {\n         SECTOR_SIZE\n     }\n \n-    pub(self) fn block_size(&self) -> usize {\n-        self.blk_size as usize\n+    pub(self) fn block_size(this: &SafePtr<Self, IoMem>) -> usize {\n+        field_ptr!(this, Self, blk_size).read_once().unwrap() as usize\n     }\n \n-    pub(self) fn capacity_sectors(&self) -> usize {\n-        self.capacity as usize\n-    }\n-\n-    pub(self) fn capacity_bytes(&self) -> usize {\n-        self.capacity_sectors() * Self::sector_size()\n+    pub(self) fn capacity_sectors(this: &SafePtr<Self, IoMem>) -> usize {\n+        field_ptr!(this, Self, capacity).read_once().unwrap() as usize",
+          "body": "Let's call this method `read_capacity_sectors ` to emphasize the fact that it is not a simple getter."
+        },
+        {
+          "path": "ostd/src/bus/mmio/common_device.rs",
+          "line": 58,
+          "diff_hunk": "@@ -55,12 +55,12 @@ impl MmioCommonDevice {\n \n     /// Device ID\n     pub fn device_id(&self) -> u32 {\n-        self.io_mem.read_val::<u32>(8).unwrap()\n+        self.io_mem.read_once::<u32>(8).unwrap()",
+          "body": "Again, let's call this method `read_device_id` to differentiate it from a simple getter method."
+        },
+        {
+          "path": "ostd/src/bus/mmio/common_device.rs",
+          "line": 63,
+          "diff_hunk": "@@ -55,12 +55,12 @@ impl MmioCommonDevice {\n \n     /// Device ID\n     pub fn device_id(&self) -> u32 {\n-        self.io_mem.read_val::<u32>(8).unwrap()\n+        self.io_mem.read_once::<u32>(8).unwrap()\n     }\n \n     /// Version of the MMIO device.\n     pub fn version(&self) -> VirtioMmioVersion {\n-        VirtioMmioVersion::try_from(self.io_mem.read_val::<u32>(4).unwrap()).unwrap()\n+        VirtioMmioVersion::try_from(self.io_mem.read_once::<u32>(4).unwrap()).unwrap()",
+          "body": "Again, let's call this method `read_version` to differentiate it from a simple getter method."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-15T13:07:25Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-util/src/safe_ptr.rs",
+          "line": 153,
+          "diff_hunk": "@@ -150,14 +150,14 @@ pub use typeflags_util::SetContain;\n ///\n /// A safe pointer may have a combination of three access rights:\n /// Read, Write, and Dup.\n-pub struct SafePtr<T, M, R = Full> {\n+pub struct SafePtr<T: Pod, M, R = Full> {",
+          "body": "Thanks for your explanation about the generally-accepted best practice!\r\n\r\n> Could you share your motivation of adding `T: Pod` trait bound to the type definition?\r\n\r\nI originally thought that the entire `SafePtr` type relies on the `T: Pod` fact, so it makes sense to add the trait bound to the type.\r\n\r\nI found out later that I'm wrong. I looked at the Rust standard library: The entire [`BTreeSet`](https://doc.rust-lang.org/std/collections/struct.BTreeSet.html) type also relies on the `T: Ord` fact, but it does not have the trait bound to the type definition.\r\n\r\nI've changed the code accordingly. Could you please take another look?"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-15T13:11:46Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io_mem.rs",
+          "line": 59,
+          "diff_hunk": "@@ -51,29 +51,20 @@ impl IoMem {\n         self.limit\n     }\n \n-    /// Resizes the I/O memory region to the new `range`.\n+    /// Slices the `IoMem`, returning another `IoMem` representing the subslice.\n     ///\n-    /// # Errors\n+    /// # Panics\n     ///\n-    /// Returns an error if the new `range` is not within the current range.\n-    pub fn resize(&mut self, range: Range<Paddr>) -> Result<()> {\n-        let start_vaddr = paddr_to_vaddr(range.start);\n-        let virtual_end = self\n-            .virtual_address\n-            .checked_add(self.limit)\n-            .ok_or(Error::Overflow)?;\n-        if start_vaddr < self.virtual_address || start_vaddr >= virtual_end {\n-            return Err(Error::InvalidArgs);\n-        }\n-        let end_vaddr = start_vaddr\n-            .checked_add(range.len())\n-            .ok_or(Error::Overflow)?;\n-        if end_vaddr <= self.virtual_address || end_vaddr > virtual_end {\n-            return Err(Error::InvalidArgs);\n+    /// This method will panic if the range is empty or out of bounds.\n+    pub fn slice(&self, range: Range<usize>) -> IoMem {",
+          "body": "> As you can see, the `slice` semantics can be easily implemented with `resize`, but not the other way around.\r\n\r\nI don't think so. The following code will compile ([playground link](https://play.rust-lang.org/?version=stable&mode=debug&edition=2021&gist=4bd3ff7d7403a5ad9179e2016d263578))\r\n```rust\r\nimpl IoMem {\r\n    pub fn slice(&self, _range: Range<usize>) -> Self {\r\n        todo!();\r\n    }\r\n\r\n    pub fn resize(&mut self, range: Range<usize>) {\r\n        *self = self.slice(range);\r\n    }\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-15T13:31:40Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/mmio/common_device.rs",
+          "line": 58,
+          "diff_hunk": "@@ -55,12 +55,12 @@ impl MmioCommonDevice {\n \n     /// Device ID\n     pub fn device_id(&self) -> u32 {\n-        self.io_mem.read_val::<u32>(8).unwrap()\n+        self.io_mem.read_once::<u32>(8).unwrap()",
+          "body": "This problem exists before this PR, and renaming the method requires a bit more code changes. So I created a new commit for renaming the method: [\"Rename some misleading method names\"](https://github.com/asterinas/asterinas/pull/1231/commits/92ec012baf9c91a10246ebc58304efb3796dcaec)."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-15T13:32:31Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/bus/mmio/common_device.rs",
+          "line": 63,
+          "diff_hunk": "@@ -55,12 +55,12 @@ impl MmioCommonDevice {\n \n     /// Device ID\n     pub fn device_id(&self) -> u32 {\n-        self.io_mem.read_val::<u32>(8).unwrap()\n+        self.io_mem.read_once::<u32>(8).unwrap()\n     }\n \n     /// Version of the MMIO device.\n     pub fn version(&self) -> VirtioMmioVersion {\n-        VirtioMmioVersion::try_from(self.io_mem.read_val::<u32>(4).unwrap()).unwrap()\n+        VirtioMmioVersion::try_from(self.io_mem.read_once::<u32>(4).unwrap()).unwrap()",
+          "body": "Same as above. See [\"Rename some misleading method names\"](https://github.com/asterinas/asterinas/pull/1231/commits/92ec012baf9c91a10246ebc58304efb3796dcaec)."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-17T09:43:10Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/io_mem.rs",
+          "line": 59,
+          "diff_hunk": "@@ -51,29 +51,20 @@ impl IoMem {\n         self.limit\n     }\n \n-    /// Resizes the I/O memory region to the new `range`.\n+    /// Slices the `IoMem`, returning another `IoMem` representing the subslice.\n     ///\n-    /// # Errors\n+    /// # Panics\n     ///\n-    /// Returns an error if the new `range` is not within the current range.\n-    pub fn resize(&mut self, range: Range<Paddr>) -> Result<()> {\n-        let start_vaddr = paddr_to_vaddr(range.start);\n-        let virtual_end = self\n-            .virtual_address\n-            .checked_add(self.limit)\n-            .ok_or(Error::Overflow)?;\n-        if start_vaddr < self.virtual_address || start_vaddr >= virtual_end {\n-            return Err(Error::InvalidArgs);\n-        }\n-        let end_vaddr = start_vaddr\n-            .checked_add(range.len())\n-            .ok_or(Error::Overflow)?;\n-        if end_vaddr <= self.virtual_address || end_vaddr > virtual_end {\n-            return Err(Error::InvalidArgs);\n+    /// This method will panic if the range is empty or out of bounds.\n+    pub fn slice(&self, range: Range<usize>) -> IoMem {",
+          "body": "Fair enough. I won't insist on this point."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-17T09:43:43Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/libs/aster-util/src/safe_ptr.rs",
+          "line": 153,
+          "diff_hunk": "@@ -150,14 +150,14 @@ pub use typeflags_util::SetContain;\n ///\n /// A safe pointer may have a combination of three access rights:\n /// Read, Write, and Dup.\n-pub struct SafePtr<T, M, R = Full> {\n+pub struct SafePtr<T: Pod, M, R = Full> {",
+          "body": "Sure."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-17T09:46:50Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

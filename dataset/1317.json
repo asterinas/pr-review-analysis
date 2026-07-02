@@ -1,0 +1,313 @@
+{
+  "number": 1317,
+  "title": "Implement cpu_local with GS and ensure GS points to TSS",
+  "url": "https://github.com/asterinas/asterinas/pull/1317",
+  "author": "cqs21",
+  "state": "MERGED",
+  "created_at": "2024-09-10T09:37:23Z",
+  "merged_at": "2024-09-19T05:00:36Z",
+  "reviews": [
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-11T04:02:18Z",
+      "body": "Nice work. I need more time to read them though; seems to maintain `TrapFrame` by our own.",
+      "comments": [
+        {
+          "path": "kernel/src/context.rs",
+          "line": 34,
+          "diff_hunk": "@@ -29,6 +29,11 @@ impl Context<'_> {\n     pub fn get_user_space(&self) -> CurrentUserSpace {\n         CurrentUserSpace(self.task.user_space().unwrap().vm_space().clone())\n     }\n+\n+    /// Sets user fsbase.\n+    pub fn set_fsbase(&self, fsbase: usize) {",
+          "body": "`fsbase` is architecture-dependent and this is a arch-independent module. So name it `set_tls_pointer` instead."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-11T04:37:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/gdt.rs",
+          "line": 5,
+          "diff_hunk": "@@ -0,0 +1,106 @@\n+// SPDX-License-Identifier: MPL-2.0 OR MIT\n+\n+//! Configure Global Descriptor Table (GDT).\n+//!\n+//! The most contents of this file come from https://github.com/rcore-os/trapframe-rs.",
+          "body": "First of all, do not include license or source origin information as Rust doc. Just make them regular comments. Second, it does not say the original code is licensed under MIT. Third, it is unclear which parts are changed by us, which is protected by our copyright license (MPL).\r\n\r\nSo I suggest changing the file to the following form.\r\n\r\n```rust\r\n// The original source code is from [trapframe-rs](https://github.com/rcore-os/trapframe-rs),\r\n// which licensed under the following license.\r\n//\r\n// SPDX-License-Identifier: MIT\r\n//\r\n// Copyright (c) 2020 - 2024 The authors of trapframe-rs \r\n//\r\n// We make the following new changes:\r\n// * Change 1\r\n// * Change 2\r\n//\r\n// These changes are released under the following license:\r\n//\r\n// SPDX-License-Identifier: MPL-2.0\r\n```\r\n\r\nApply this pattern to all code copied from trapframe-rs\r\n\r\n"
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-12T11:13:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/gdt.rs",
+          "line": 76,
+          "diff_hunk": "@@ -0,0 +1,106 @@\n+// SPDX-License-Identifier: MPL-2.0 OR MIT\n+\n+//! Configure Global Descriptor Table (GDT).\n+//!\n+//! The most contents of this file come from https://github.com/rcore-os/trapframe-rs.\n+\n+use alloc::{boxed::Box, vec::Vec};\n+use core::mem::size_of;\n+\n+use x86_64::{\n+    instructions::tables::{lgdt, load_tss, sgdt},\n+    registers::{\n+        model_specific::Star,\n+        segmentation::{Segment64, GS},\n+    },\n+    structures::{\n+        gdt::{Descriptor, SegmentSelector},\n+        tss::TaskStateSegment,\n+        DescriptorTablePointer,\n+    },\n+    PrivilegeLevel, VirtAddr,\n+};\n+\n+/// Init TSS & GDT.\n+pub unsafe fn init(on_bsp: bool) {\n+    // Allocate stack for trap from user, set the stack top to TSS,\n+    // so that when trap from ring3 to ring0, CPU can switch stack correctly.\n+    let tss = if on_bsp {\n+        init_local_tss_on_bsp()\n+    } else {\n+        init_local_tss_on_ap()\n+    };\n+\n+    let (tss0, tss1) = match Descriptor::tss_segment(tss) {\n+        Descriptor::SystemSegment(tss0, tss1) => (tss0, tss1),\n+        _ => unreachable!(),\n+    };\n+    // FIXME: the segment limit assumed by x86_64 does not include the I/O port bitmap.\n+\n+    // Get current GDT.\n+    let gdtp = sgdt();\n+    let entry_count = (gdtp.limit + 1) as usize / size_of::<u64>();\n+    let old_gdt = core::slice::from_raw_parts(gdtp.base.as_ptr::<u64>(), entry_count);\n+\n+    // Allocate new GDT with 7 more entries.\n+    //\n+    // NOTICE: for fast syscall:\n+    //   STAR[47:32] = K_CS   = K_SS - 8\n+    //   STAR[63:48] = U_CS32 = U_SS32 - 8 = U_CS - 16\n+    let mut gdt = Vec::from(old_gdt);\n+    gdt.extend([tss0, tss1, KCODE64, KDATA64, UCODE32, UDATA32, UCODE64].iter());\n+    let gdt = Vec::leak(gdt);\n+\n+    // Load new GDT and TSS.\n+    lgdt(&DescriptorTablePointer {\n+        limit: gdt.len() as u16 * 8 - 1,\n+        base: VirtAddr::new(gdt.as_ptr() as _),\n+    });\n+    load_tss(SegmentSelector::new(\n+        entry_count as u16,\n+        PrivilegeLevel::Ring0,\n+    ));\n+\n+    let sysret = SegmentSelector::new(entry_count as u16 + 4, PrivilegeLevel::Ring3).0;\n+    let syscall = SegmentSelector::new(entry_count as u16 + 2, PrivilegeLevel::Ring0).0;\n+    Star::write_raw(sysret, syscall);\n+\n+    USER_SS = sysret + 8;\n+    USER_CS = sysret + 16;\n+}\n+\n+// The linker script ensure that cpu_local_tss section is\n+// at the beginning of cpu_local, so that gsbase -> LOCAL_TSS.\n+#[allow(dead_code)]\n+#[link_section = \".cpu_local_tss\"]\n+static mut LOCAL_TSS: TaskStateSegment = TaskStateSegment::new();",
+          "body": "The semantics of `.cpu_local_tss` is exactly the same as the current `cpu_local` implementation, you can even define it with:\r\n\r\n```rust\r\ncpu_local! {\r\n    static LOCAL_TSS: UnsafeCell<TaskStateSegment> = UnsafeCell:new(TaskStateSegment::new());\r\n}\r\n```\r\n\r\nYou can use the `LOCAL_TSS.as_ptr()` method to get the address of the task state segment on the current CPU.\r\n\r\nAlso, use an unsafe cell instead of a static mutable."
+        },
+        {
+          "path": "osdk/src/base_crate/x86_64.ld.template",
+          "line": 124,
+          "diff_hunk": "@@ -117,11 +117,14 @@ SECTIONS\n     # processor, while it would be copied to other dynamically allocated memory\n     # areas for the application processors.\n     . = ALIGN(4096);\n+    __cpu_local_start = .;\n+    .cpu_local_tss          : AT(ADDR(.cpu_local_tss) - KERNEL_VMA) {",
+          "body": "See the comments on the trapframe implementation for the ideas on the task state segment. There's no need for an extra `.cpu_local_tss` segment.\r\n\r\nAlso if you insist to do so, make the comments better. The above comments just a apply to the `.cpu_local` section. The readers will be confused for the `tss` sectrion."
+        },
+        {
+          "path": "ostd/src/task/mod.rs",
+          "line": 58,
+          "diff_hunk": "@@ -53,6 +54,14 @@ impl Task {\n         &self.ctx\n     }\n \n+    /// Sets user fsbase.\n+    pub fn set_fsbase(&self, fsbase: usize) {",
+          "body": "Rename it to `set_tls_pointer`"
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 97,
+          "diff_hunk": "@@ -90,6 +92,11 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     //    context and the next task context.\n     // 2. The next task context is a valid task context.\n     unsafe {\n+        let fsbase = (*next_task_ctx_ptr).fsbase;\n+        if fsbase != 0 {\n+            wrfsbase(fsbase as u64);",
+          "body": "Here we should have an abstraction in the architecture dependent module for writing the TLS pointer. This is an architecture-independent module."
+        },
+        {
+          "path": "ostd/src/trap/softirq.rs",
+          "line": 98,
+          "diff_hunk": "@@ -96,11 +96,11 @@ impl SoftIrqLine {\n static LINES: Once<[SoftIrqLine; SoftIrqLine::NR_LINES as usize]> = Once::new();\n \n /// Initializes the softirq lines.",
+          "body": "```rust\r\n/// Initializes the software IRQ lines if not initialized.\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T02:13:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/base_crate/x86_64.ld.template",
+          "line": 124,
+          "diff_hunk": "@@ -117,11 +117,14 @@ SECTIONS\n     # processor, while it would be copied to other dynamically allocated memory\n     # areas for the application processors.\n     . = ALIGN(4096);\n+    __cpu_local_start = .;\n+    .cpu_local_tss          : AT(ADDR(.cpu_local_tss) - KERNEL_VMA) {",
+          "body": "This segment is intend to make sure that `GSBASE` is pointed to `TSS` struct, so that we don't need to calculate its offset when do `syscall_entry`. This offset could be determined at compile time, but I can't think of a good way to get it."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T06:59:18Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "osdk/src/base_crate/x86_64.ld.template",
+          "line": 124,
+          "diff_hunk": "@@ -117,11 +117,14 @@ SECTIONS\n     # processor, while it would be copied to other dynamically allocated memory\n     # areas for the application processors.\n     . = ALIGN(4096);\n+    __cpu_local_start = .;\n+    .cpu_local_tss          : AT(ADDR(.cpu_local_tss) - KERNEL_VMA) {",
+          "body": "I see. You can leave the implementation as is. But remember to improve the comments."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-13T14:51:14Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mod.rs",
+          "line": 68,
+          "diff_hunk": "@@ -60,7 +60,12 @@ pub(crate) fn check_tdx_init() {\n }\n \n pub(crate) fn init_on_bsp() {\n+    // SAFETY: this function is only called once on BSP.\n+    unsafe {\n+        crate::arch::trap::init(true);\n+    }\n     irq::init();\n+    crate::trap::softirq::init();",
+          "body": "Is this a bugfix? Why does softirq is enabled on BSPs until this PR of using GS for cpu local storage?"
+        },
+        {
+          "path": "ostd/src/trap/softirq.rs",
+          "line": 100,
+          "diff_hunk": "@@ -95,12 +95,12 @@ impl SoftIrqLine {\n /// A slice that stores the [`SoftIrqLine`]s, whose ID is equal to its offset in the slice.\n static LINES: Once<[SoftIrqLine; SoftIrqLine::NR_LINES as usize]> = Once::new();\n \n-/// Initializes the softirq lines.\n-///\n-/// # Safety\n-///\n-/// This function must be called only once.\n-pub unsafe fn init() {\n+/// Initializes the software IRQ lines if not initialized.\n+pub fn init() {\n+    if LINES.get().is_some() {",
+          "body": "What is the motivation of this change?"
+        },
+        {
+          "path": "kernel/src/context.rs",
+          "line": 34,
+          "diff_hunk": "@@ -29,6 +29,16 @@ impl Context<'_> {\n     pub fn get_user_space(&self) -> CurrentUserSpace {\n         CurrentUserSpace(self.task.user_space().unwrap().vm_space().clone())\n     }\n+\n+    /// Sets thread-local storage pointer.\n+    pub fn set_tls_pointer(&self, tls: usize) {",
+          "body": "I am doubtful about adding `set_tls_pointer` and `tls_pointer` methods for `Context`. They are rarely used. And even without them, the user can still use `ctx.task` to call its `set_tls_pointer` and `tls_pointer` methods directly."
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/mod.rs",
+          "line": 92,
+          "diff_hunk": "@@ -76,6 +77,27 @@ impl UserContext {\n     pub fn fp_regs_mut(&mut self) -> &mut FpRegs {\n         &mut self.fp_regs\n     }\n+\n+    /// Sets thread-local storage pointer.\n+    pub fn set_tls_pointer(&mut self, tls: usize) {\n+        self.set_fsbase(tls)\n+    }\n+\n+    /// Gets thread-local storage pointer.\n+    pub fn tls_pointer(&self) -> usize {\n+        self.fsbase()\n+    }\n+\n+    /// Loads thread-local storage pointer from fsbase register.\n+    pub fn load_tls_pointer(&self) {",
+          "body": "This method is confusing. `load_xxx` usually means reading xxx from memory or some other storage medium. But apparently, this means does not load TLS pointer from a source. I suggest calling it `activate_tls_pointer` and revising the Rust doc accordingly."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T01:52:36Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mod.rs",
+          "line": 68,
+          "diff_hunk": "@@ -60,7 +60,12 @@ pub(crate) fn check_tdx_init() {\n }\n \n pub(crate) fn init_on_bsp() {\n+    // SAFETY: this function is only called once on BSP.\n+    unsafe {\n+        crate::arch::trap::init(true);\n+    }\n     irq::init();\n+    crate::trap::softirq::init();",
+          "body": "No, I just thought it's more reasonable to init softirq after irq."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T01:56:48Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/trap/softirq.rs",
+          "line": 100,
+          "diff_hunk": "@@ -95,12 +95,12 @@ impl SoftIrqLine {\n /// A slice that stores the [`SoftIrqLine`]s, whose ID is equal to its offset in the slice.\n static LINES: Once<[SoftIrqLine; SoftIrqLine::NR_LINES as usize]> = Once::new();\n \n-/// Initializes the softirq lines.\n-///\n-/// # Safety\n-///\n-/// This function must be called only once.\n-pub unsafe fn init() {\n+/// Initializes the software IRQ lines if not initialized.\n+pub fn init() {\n+    if LINES.get().is_some() {",
+          "body": "It's not necessarily unsafe."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T02:00:34Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/src/context.rs",
+          "line": 34,
+          "diff_hunk": "@@ -29,6 +29,16 @@ impl Context<'_> {\n     pub fn get_user_space(&self) -> CurrentUserSpace {\n         CurrentUserSpace(self.task.user_space().unwrap().vm_space().clone())\n     }\n+\n+    /// Sets thread-local storage pointer.\n+    pub fn set_tls_pointer(&self, tls: usize) {",
+          "body": "Right, it's redundant. I'll remove those methods."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T02:53:51Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/trap/softirq.rs",
+          "line": 100,
+          "diff_hunk": "@@ -95,12 +95,12 @@ impl SoftIrqLine {\n /// A slice that stores the [`SoftIrqLine`]s, whose ID is equal to its offset in the slice.\n static LINES: Once<[SoftIrqLine; SoftIrqLine::NR_LINES as usize]> = Once::new();\n \n-/// Initializes the softirq lines.\n-///\n-/// # Safety\n-///\n-/// This function must be called only once.\n-pub unsafe fn init() {\n+/// Initializes the software IRQ lines if not initialized.\n+pub fn init() {\n+    if LINES.get().is_some() {",
+          "body": "It has been removed, since it's not related to this PR."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T03:04:56Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/trap/gdt.rs",
+          "line": 4,
+          "diff_hunk": "@@ -0,0 +1,120 @@\n+// SPDX-License-Identifier: MPL-2.0 OR MIT\n+//\n+// The original source code is from [trapframe-rs](https://github.com/rcore-os/trapframe-rs),\n+// which licensed under the following license:",
+          "body": "```\r\nwhich is released under the following license:\r\n```"
+        },
+        {
+          "path": "ostd/src/trap/softirq.rs",
+          "line": 100,
+          "diff_hunk": "@@ -95,12 +95,12 @@ impl SoftIrqLine {\n /// A slice that stores the [`SoftIrqLine`]s, whose ID is equal to its offset in the slice.\n static LINES: Once<[SoftIrqLine; SoftIrqLine::NR_LINES as usize]> = Once::new();\n \n-/// Initializes the softirq lines.\n-///\n-/// # Safety\n-///\n-/// This function must be called only once.\n-pub unsafe fn init() {\n+/// Initializes the software IRQ lines if not initialized.\n+pub fn init() {\n+    if LINES.get().is_some() {",
+          "body": "I suppose the `unsafe` keyword can be removed. But you do not have to modify the body and guard against calling `init` multiple times (with `if LINES.get().is_some()`). It is a logic error to call `init` more than once. In this case, `Once` will simply panic."
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T03:07:16Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/mod.rs",
+          "line": 68,
+          "diff_hunk": "@@ -60,7 +60,12 @@ pub(crate) fn check_tdx_init() {\n }\n \n pub(crate) fn init_on_bsp() {\n+    // SAFETY: this function is only called once on BSP.\n+    unsafe {\n+        crate::arch::trap::init(true);\n+    }\n     irq::init();\n+    crate::trap::softirq::init();",
+          "body": "But why is `softirq::init` called in `init_on_bsp`? This means initializing softirq for every CPU."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T14:10:52Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/arch/x86/cpu/mod.rs",
+          "line": 99,
+          "diff_hunk": "@@ -76,6 +77,27 @@ impl UserContext {\n     pub fn fp_regs_mut(&mut self) -> &mut FpRegs {\n         &mut self.fp_regs\n     }\n+\n+    /// Sets thread-local storage pointer.\n+    pub fn set_tls_pointer(&mut self, tls: usize) {\n+        self.set_fsbase(tls)\n+    }\n+\n+    /// Gets thread-local storage pointer.\n+    pub fn tls_pointer(&self) -> usize {\n+        self.fsbase()\n+    }\n+\n+    /// Activates thread-local storage pointer.\n+    pub fn activate_tls_pointer(&self) {\n+        if self.fsbase() == 0 {\n+            return;\n+        }\n+\n+        // SAFETY: fsbase is set by `set_tls_pointer`, we checked above that\n+        // it's not zero, so it's valid.\n+        unsafe { wrfsbase(self.fsbase() as u64) }",
+          "body": "I guess that even if `fsbase` is zero it is safe, because that the kernel won't use the `fs` register. So in the safety comments you can simply state that writing to `fs` won't affect any kernel code.\r\n\r\nThe check can be removed also."
+        },
+        {
+          "path": "osdk/src/base_crate/x86_64.ld.template",
+          "line": 122,
+          "diff_hunk": "@@ -117,11 +117,16 @@ SECTIONS\n     # processor, while it would be copied to other dynamically allocated memory\n     # areas for the application processors.\n     . = ALIGN(4096);\n+    __cpu_local_start = .;\n+    # Make sure that cpu_local_tss is right at the beginning of CPU local area,\n+    # so that when trap from ring3 to ring0, CPU can switch stack correctly.",
+          "body": "It is better to explain that `tss` refers to the \"task state segment\" in x86 here."
+        },
+        {
+          "path": "ostd/src/arch/x86/cpu/mod.rs",
+          "line": 91,
+          "diff_hunk": "@@ -76,6 +77,27 @@ impl UserContext {\n     pub fn fp_regs_mut(&mut self) -> &mut FpRegs {\n         &mut self.fp_regs\n     }\n+\n+    /// Sets thread-local storage pointer.\n+    pub fn set_tls_pointer(&mut self, tls: usize) {\n+        self.set_fsbase(tls)\n+    }\n+\n+    /// Gets thread-local storage pointer.\n+    pub fn tls_pointer(&self) -> usize {\n+        self.fsbase()\n+    }\n+\n+    /// Activates thread-local storage pointer.",
+          "body": "```\r\n/// Activates thread-local storage pointer on the current CPU.\r\n///\r\n/// # Safety\r\n///\r\n/// The method by itself is safe because the value of the TLS register won't affect kernel code.\r\n/// But if the user relies on the TLS pointer, make sure that the pointer is correctly set when entering\r\n/// the user space. \r\n```"
+        },
+        {
+          "path": "ostd/src/arch/x86/task/mod.rs",
+          "line": 46,
+          "diff_hunk": "@@ -11,15 +13,38 @@ core::arch::global_asm!(include_str!(\"switch.S\"));\n pub(crate) struct TaskContext {\n     pub regs: CalleeRegs,\n     pub rip: usize,\n+    pub fsbase: usize,\n }\n \n impl TaskContext {\n     pub const fn new() -> Self {\n         Self {\n             regs: CalleeRegs::new(),\n             rip: 0,\n+            fsbase: 0,\n         }\n     }\n+\n+    /// Sets thread-local storage pointer.\n+    pub fn set_tls_pointer(&mut self, tls: usize) {\n+        self.fsbase = tls;\n+    }\n+\n+    /// Gets thread-local storage pointer.\n+    pub fn tls_pointer(&self) -> usize {\n+        self.fsbase\n+    }\n+\n+    /// Activates thread-local storage pointer.\n+    pub fn activate_tls_pointer(&self) {\n+        if self.fsbase == 0 {\n+            return;\n+        }\n+\n+        // SAFETY: fsbase is set by `set_tls_pointer`, we checked above that\n+        // it's not zero, so it's valid.\n+        unsafe { wrfsbase(self.fsbase as u64) }",
+          "body": "Here too. Maybe there's no need for a check."
+        },
+        {
+          "path": "ostd/src/arch/x86/trap/mod.rs",
+          "line": 207,
+          "diff_hunk": "@@ -31,14 +48,176 @@ cpu_local_cell! {\n     static IS_KERNEL_INTERRUPTED: bool = false;\n }\n \n+/// Trap frame of kernel interrupt\n+///\n+/// # Trap handler\n+///\n+/// You need to define a handler function like this:\n+///\n+/// ```\n+/// #[no_mangle]\n+/// extern \"sysv64\" fn trap_handler(tf: &mut TrapFrame) {\n+///     match tf.trap_num {\n+///         3 => {\n+///             println!(\"TRAP: BreakPoint\");\n+///             tf.rip += 1;\n+///         }\n+///         _ => panic!(\"TRAP: {:#x?}\", tf),\n+///     }\n+/// }\n+/// ```\n+#[derive(Debug, Default, Clone, Copy)]\n+#[repr(C)]\n+#[allow(missing_docs)]\n+pub struct TrapFrame {\n+    // Pushed by 'trap.S'\n+    pub rax: usize,\n+    pub rbx: usize,\n+    pub rcx: usize,\n+    pub rdx: usize,\n+    pub rsi: usize,\n+    pub rdi: usize,\n+    pub rbp: usize,\n+    pub rsp: usize,\n+    pub r8: usize,\n+    pub r9: usize,\n+    pub r10: usize,\n+    pub r11: usize,\n+    pub r12: usize,\n+    pub r13: usize,\n+    pub r14: usize,\n+    pub r15: usize,\n+    pub _pad: usize,\n+\n+    pub trap_num: usize,\n+    pub error_code: usize,\n+\n+    // Pushed by CPU\n+    pub rip: usize,\n+    pub cs: usize,\n+    pub rflags: usize,\n+}\n+\n+/// Initialize interrupt handling on x86_64.\n+///\n+/// # Safety\n+///\n+/// This function will:\n+///\n+/// - Disable interrupt.\n+/// - Switch to a new [GDT], extend 7 more entries from the current one.\n+/// - Switch to a new [TSS], `GSBASE` pointer to its base address.\n+/// - Switch to a new [IDT], override the current one.\n+/// - Enable [`syscall`] instruction.\n+///     - set `EFER::SYSTEM_CALL_EXTENSIONS`\n+///\n+/// [GDT]: https://wiki.osdev.org/GDT\n+/// [IDT]: https://wiki.osdev.org/IDT\n+/// [TSS]: https://wiki.osdev.org/Task_State_Segment\n+/// [`syscall`]: https://www.felixcloutier.com/x86/syscall\n+///\n+#[cfg(any(target_os = \"none\", target_os = \"uefi\"))]\n+pub unsafe fn init(on_bsp: bool) {\n+    x86_64::instructions::interrupts::disable();\n+    gdt::init(on_bsp);\n+    idt::init();\n+    syscall::init();\n+}\n+\n+/// User space context.\n+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]\n+#[repr(C)]\n+#[allow(missing_docs)]\n+pub struct UserContext {\n+    pub general: GeneralRegs,\n+    pub trap_num: usize,\n+    pub error_code: usize,\n+}\n+\n+/// General registers.\n+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]\n+#[repr(C)]\n+#[allow(missing_docs)]\n+pub struct GeneralRegs {\n+    pub rax: usize,\n+    pub rbx: usize,\n+    pub rcx: usize,\n+    pub rdx: usize,\n+    pub rsi: usize,\n+    pub rdi: usize,\n+    pub rbp: usize,\n+    pub rsp: usize,\n+    pub r8: usize,\n+    pub r9: usize,\n+    pub r10: usize,\n+    pub r11: usize,\n+    pub r12: usize,\n+    pub r13: usize,\n+    pub r14: usize,\n+    pub r15: usize,\n+    pub rip: usize,\n+    pub rflags: usize,\n+    pub fsbase: usize,\n+    pub gsbase: usize,\n+}\n+\n+impl UserContext {\n+    /// Get number of syscall.\n+    pub fn get_syscall_num(&self) -> usize {\n+        self.general.rax\n+    }\n+\n+    /// Get return value of syscall.\n+    pub fn get_syscall_ret(&self) -> usize {\n+        self.general.rax\n+    }\n+\n+    /// Set return value of syscall.\n+    pub fn set_syscall_ret(&mut self, ret: usize) {\n+        self.general.rax = ret;\n+    }\n+\n+    /// Get syscall args.\n+    pub fn get_syscall_args(&self) -> [usize; 6] {\n+        [\n+            self.general.rdi,\n+            self.general.rsi,\n+            self.general.rdx,\n+            self.general.r10,\n+            self.general.r8,\n+            self.general.r9,\n+        ]\n+    }\n+\n+    /// Set instruction pointer.\n+    pub fn set_ip(&mut self, ip: usize) {\n+        self.general.rip = ip;\n+    }\n+\n+    /// Set stack pointer.\n+    pub fn set_sp(&mut self, sp: usize) {\n+        self.general.rsp = sp;\n+    }\n+\n+    /// Get stack pointer.\n+    pub fn get_sp(&self) -> usize {\n+        self.general.rsp\n+    }\n+\n+    /// Set tls pointer.",
+          "body": "Use plain English in comments. \"TLS\" all caps or \"the thread local storage pointer\" for \"tls\"."
+        },
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 95,
+          "diff_hunk": "@@ -90,6 +90,8 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     //    context and the next task context.\n     // 2. The next task context is a valid task context.\n     unsafe {\n+        (*next_task_ctx_ptr).activate_tls_pointer();\n+\n         // This function may not return, for example, when the current task exits. So make sure\n         // that all variables on the stack can be forgotten without causing resource leakage.\n         context_switch(current_task_ctx_ptr, next_task_ctx_ptr);",
+          "body": "This is a little bit tricky. Since from the activation of the TLS pointer to the context switch, neither preemption nor IRQs are disabled. So if on SMP preemptive cases the task may be moved to another CPU before the switch happen. Should we `cli` at some place above and call `sti` after loading the registers in the context switch assemby? "
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-14T14:12:41Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 95,
+          "diff_hunk": "@@ -90,6 +90,8 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     //    context and the next task context.\n     // 2. The next task context is a valid task context.\n     unsafe {\n+        (*next_task_ctx_ptr).activate_tls_pointer();\n+\n         // This function may not return, for example, when the current task exits. So make sure\n         // that all variables on the stack can be forgotten without causing resource leakage.\n         context_switch(current_task_ctx_ptr, next_task_ctx_ptr);",
+          "body": "Or maybe activate the TLS pointer in the assembly along with the code loading the registers, which may be better."
+        }
+      ]
+    },
+    {
+      "reviewer": "cqs21",
+      "state": "COMMENTED",
+      "submitted_at": "2024-09-18T03:10:03Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "ostd/src/task/processor.rs",
+          "line": 95,
+          "diff_hunk": "@@ -90,6 +90,8 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {\n     //    context and the next task context.\n     // 2. The next task context is a valid task context.\n     unsafe {\n+        (*next_task_ctx_ptr).activate_tls_pointer();\n+\n         // This function may not return, for example, when the current task exits. So make sure\n         // that all variables on the stack can be forgotten without causing resource leakage.\n         context_switch(current_task_ctx_ptr, next_task_ctx_ptr);",
+          "body": "> activate the TLS pointer in the assembly along with the code loading the registers\r\n\r\nDone."
+        }
+      ]
+    },
+    {
+      "reviewer": "junyang-zh",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-18T03:19:04Z",
+      "body": "Looks decently good to me!",
+      "comments": []
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-09-19T05:00:30Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

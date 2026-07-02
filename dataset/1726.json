@@ -1,0 +1,120 @@
+{
+  "number": 1726,
+  "title": "Notify virtqueue in a batch manner",
+  "url": "https://github.com/asterinas/asterinas/pull/1726",
+  "author": "StevenJiang1110",
+  "state": "MERGED",
+  "created_at": "2024-12-17T08:26:09Z",
+  "merged_at": "2024-12-19T06:49:56Z",
+  "reviews": [
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-18T14:03:29Z",
+      "body": "The design looks reasonable, so I only have a few minor comments.",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 320,
+          "diff_hunk": "@@ -288,6 +315,32 @@ impl AnyNetworkDevice for NetworkDevice {\n             self.tx_buffers[token as usize] = None;\n         }\n     }\n+\n+    fn notify_poll_start(&mut self) {\n+        self.poll_stat.reset();",
+          "body": "Just FYI, it is not necessary to have this `notify_poll_start` method because you can do the `poll_stat.reset()` at the end of `notify_poll_end`. I think removing the method can make things simpler, but if you prefer, feel free to keep it for other reasons (e.g. consistency)."
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 211,
+          "diff_hunk": "@@ -184,8 +204,15 @@ impl NetworkDevice {\n             .send_queue\n             .add_dma_buf(&[&tx_buffer], &[])\n             .map_err(queue_to_network_error)?;\n-        if self.send_queue.should_notify() {\n-            self.send_queue.notify();\n+\n+        self.poll_stat.sent_packet += 1;\n+\n+        if self.send_queue.available_desc() == 0 {\n+            // If send queue is full, we will notify as soon as possible.",
+          "body": "Since you have this path for the sending path, is there any reason not to have a similar path for the receiving path?"
+        },
+        {
+          "path": "kernel/libs/aster-bigtcp/src/iface/phy/ether.rs",
+          "line": 76,
+          "diff_hunk": "@@ -73,11 +73,13 @@ impl<D, E: Ext> IfaceInternal<E> for EtherIface<D, E> {\n impl<D: WithDevice + 'static, E: Ext> Iface<E> for EtherIface<D, E> {\n     fn poll(&self) {\n         self.driver.with(|device| {\n+            device.notify_poll_start();",
+          "body": "The current implementation does not call `notify_poll_{start,end}` on `IpIface`, so it is possible to remove the `NotifyDevice` bound to `WithDevice::Device`, remove the `NotifyDevice` implementation for `Loopback`, and do the following:\r\n```rust\r\nimpl<D: WithDevice + 'static, E: Ext> Iface<E> for EtherIface<D, E>\r\nwhere NotifyDevice: D::Device {\r\n   /* ... */\r\n}\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-19T03:08:29Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 320,
+          "diff_hunk": "@@ -288,6 +315,32 @@ impl AnyNetworkDevice for NetworkDevice {\n             self.tx_buffers[token as usize] = None;\n         }\n     }\n+\n+    fn notify_poll_start(&mut self) {\n+        self.poll_stat.reset();",
+          "body": "I agree removing `notify_poll_start` can make code simpler. And the code is refactored as suggested."
+        }
+      ]
+    },
+    {
+      "reviewer": "StevenJiang1110",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-19T03:13:06Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 211,
+          "diff_hunk": "@@ -184,8 +204,15 @@ impl NetworkDevice {\n             .send_queue\n             .add_dma_buf(&[&tx_buffer], &[])\n             .map_err(queue_to_network_error)?;\n-        if self.send_queue.should_notify() {\n-            self.send_queue.notify();\n+\n+        self.poll_stat.sent_packet += 1;\n+\n+        if self.send_queue.available_desc() == 0 {\n+            // If send queue is full, we will notify as soon as possible.",
+          "body": "This is because we cannot apply the same condition to check the receive queue. The receive queue consistently contains buffers, which are either filled with packets or empty.\r\n\r\nHowever, we can implement a similar check to determine if there are no empty buffers available for receiving (We have received all buffers but haven't notified device about new empty buffers). I have now incorporated this check."
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-19T04:07:39Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 170,
+          "diff_hunk": "@@ -139,22 +160,29 @@ impl NetworkDevice {\n         Ok(())\n     }\n \n-    /// Add a rx buffer to recv queue\n-    /// FIEME: Replace rx_buffer with VM segment-based data structure to use dma mapping.\n+    /// Adds a `RxBuffer` to the receive queue.\n     fn add_rx_buffer(&mut self, rx_buffer: RxBuffer) -> Result<(), VirtioNetError> {\n         let token = self\n             .recv_queue\n             .add_dma_buf(&[], &[&rx_buffer])\n             .map_err(queue_to_network_error)?;\n         assert!(self.rx_buffers.put_at(token as usize, rx_buffer).is_none());\n-        if self.recv_queue.should_notify() {\n-            self.recv_queue.notify();\n+\n+        self.poll_stat.received_packet += 1;\n+\n+        if self.poll_stat.received_packet == QUEUE_SIZE as _ {\n+            // If we know there are no free buffers for receiving,\n+            // we will notify the receive queue as soon as possible",
+          "body": "This should be `debug!(\"notify send queue: sent {} packets\")` to make the log message reliable (otherwise you have to guess if this path is used to judge if the log messages really contain all the packets sent).\r\n\r\nMaybe this also means that we want a method to do the notification and statistics reset?\r\n```rust\r\n            debug!(\r\n                \"notify receive queue: received {} packets\",\r\n                self.poll_stat.received_packet\r\n            );\r\n            if self.recv_queue.should_notify() {\r\n                self.recv_queue.notify();\r\n            }\r\n            self.poll_stat.received_packet = 0;\r\n```"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "COMMENTED",
+      "submitted_at": "2024-12-19T04:08:12Z",
+      "body": "",
+      "comments": [
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 211,
+          "diff_hunk": "@@ -184,8 +204,15 @@ impl NetworkDevice {\n             .send_queue\n             .add_dma_buf(&[&tx_buffer], &[])\n             .map_err(queue_to_network_error)?;\n-        if self.send_queue.should_notify() {\n-            self.send_queue.notify();\n+\n+        self.poll_stat.sent_packet += 1;\n+\n+        if self.send_queue.available_desc() == 0 {\n+            // If send queue is full, we will notify as soon as possible.",
+          "body": "> This is because we cannot apply the same condition to check the receive queue. The receive queue consistently contains buffers, which are either filled with packets or empty.\r\n\r\nOK, I see. It's tricky. Thanks for the explanation!"
+        }
+      ]
+    },
+    {
+      "reviewer": "lrh2000",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-19T06:15:52Z",
+      "body": "Thanks, LGTM!\r\n\r\nBelow are just format nits, sorry for not catching a bit earlier.",
+      "comments": [
+        {
+          "path": "kernel/comps/network/src/driver.rs",
+          "line": 43,
+          "diff_hunk": "@@ -32,6 +35,12 @@ impl device::Device for dyn AnyNetworkDevice {\n         self.capabilities()\n     }\n }\n+\n+impl NotifyDevice for dyn AnyNetworkDevice {\n+    fn notify_poll_end(&mut self) {\n+        self.notify_poll_end();\n+    }\n+}",
+          "body": "Could you please insert a blank line here?"
+        },
+        {
+          "path": "kernel/comps/virtio/src/device/network/device.rs",
+          "line": 170,
+          "diff_hunk": "@@ -139,22 +155,26 @@ impl NetworkDevice {\n         Ok(())\n     }\n \n-    /// Add a rx buffer to recv queue\n-    /// FIEME: Replace rx_buffer with VM segment-based data structure to use dma mapping.\n+    /// Adds a `RxBuffer` to the receive queue.\n     fn add_rx_buffer(&mut self, rx_buffer: RxBuffer) -> Result<(), VirtioNetError> {\n         let token = self\n             .recv_queue\n             .add_dma_buf(&[], &[&rx_buffer])\n             .map_err(queue_to_network_error)?;\n         assert!(self.rx_buffers.put_at(token as usize, rx_buffer).is_none());\n-        if self.recv_queue.should_notify() {\n-            self.recv_queue.notify();\n+\n+        self.poll_stat.received_packet += 1;\n+\n+        if self.poll_stat.received_packet == QUEUE_SIZE as _ {\n+            // If we know there are no free buffers for receiving,\n+            // we will notify the receive queue as soon as possible",
+          "body": "Could you please add the missing period here?"
+        }
+      ]
+    },
+    {
+      "reviewer": "tatetian",
+      "state": "APPROVED",
+      "submitted_at": "2024-12-19T06:49:51Z",
+      "body": "LGTM. Thanks for the contribution!",
+      "comments": []
+    }
+  ]
+}

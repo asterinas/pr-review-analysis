@@ -3,11 +3,11 @@
 A summary of conventions, idioms, and best practices distilled from the entire
 PR review history of [asterinas/asterinas](https://github.com/asterinas/asterinas).
 
-**Dataset**: 1,853 PRs with reviews, 15,536 inline comments, 3,464 review-level
+**Dataset**: 2,213 PRs with reviews, 19,134 inline comments, 4,343 review-level
 comments.
 
-**Top reviewers**: tatetian (4,823 comments), lrh2000 (4,424), StevenJiang1110
-(1,547), junyang-zh (928).
+**Top reviewers**: lrh2000 (5,531 comments), tatetian (5,441), StevenJiang1110
+(2,048), junyang-zh (937).
 
 ---
 
